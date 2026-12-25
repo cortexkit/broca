@@ -923,7 +923,7 @@ impl StoreRuntime {
     /// session moving, moved or needing a recovery), which the full read answers. A kept head
     /// skips the expiry check every other read makes, so a session in the ephemeral root, which
     /// can expire while it stays put, is left out once its deadline at this position has come.
-    /// That deadline is read from its records once per position (see [`Self::deadline_of`]).
+    /// That deadline is read from its ledger once per position (see [`Self::deadline_at`]).
     pub(crate) async fn closed_position(
         &self,
         registry: &crate::LineageRegistry,
@@ -932,6 +932,7 @@ impl StoreRuntime {
         if registry.open_handle(key).is_some() {
             return None;
         }
+        let _let_go = LetGoIfOpened::watch(self, registry, key);
         let class = self.class_of(key).ok()??;
         let addr = SessionAddr(broca_core::session_addr(key));
         // Left to the full read, which refuses it.
@@ -944,7 +945,8 @@ impl StoreRuntime {
         // Without retention nothing expires, as the expiry check finds.
         let retention = registry.handle().retention_service();
         if let (StorageClass::Ephemeral, Some(retention)) = (class, retention) {
-            let deadline = match retention.kept_deadline(&addr.0, &position) {
+            let known = Box::pin(self.deadline_at(key, class, position, &retention)).await;
+            let deadline = match known {
                 Some(deadline) => deadline,
                 None => {
                     let view = self.view_at(key, class, position, "expiry").await.ok()?;
@@ -1132,6 +1134,7 @@ impl StoreRuntime {
     > {
         use crate::store_reads::media_timing::Phase;
         use crate::store_reads::StoreReadRequest;
+        let _let_go = LetGoIfOpened::watch(self, registry, key);
         if !request.answers_when_left() {
             self.refuse_left(&SessionAddr(broca_core::session_addr(key)))?;
         }
@@ -1585,6 +1588,22 @@ impl StoreRuntime {
                             Err(error) => {
                                 return ByActor::Answered(Err(view_error(key, error).into()))
                             }
+                        }
+                    }
+                    // A view already loaded at the position costs nothing more.
+                    let loaded = probed.is_some_and(|view| view.position() == position);
+                    if !loaded {
+                        if let Some(reply) = self
+                            .read_open_send_status(
+                                key,
+                                class,
+                                position,
+                                request,
+                                deletion_generation,
+                            )
+                            .await
+                        {
+                            return ByActor::Answered(Ok(Box::new(reply)));
                         }
                     }
                     let reason = match request {
@@ -2235,6 +2254,41 @@ impl StoreSlot {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(key.clone());
+    }
+}
+
+/// A read that found no actor for its session can come to keep a view after one has opened it,
+/// when the open already let go of what was kept. Such a read lets go of its own view when it
+/// ends. The registry publishes the actor before it lets go, so one of the two always does.
+struct LetGoIfOpened<'a> {
+    runtime: &'a StoreRuntime,
+    registry: &'a crate::LineageRegistry,
+    key: &'a BindIdentity,
+    found_none: bool,
+}
+
+impl<'a> LetGoIfOpened<'a> {
+    fn watch(
+        runtime: &'a StoreRuntime,
+        registry: &'a crate::LineageRegistry,
+        key: &'a BindIdentity,
+    ) -> Self {
+        Self {
+            runtime,
+            registry,
+            key,
+            found_none: registry.open_handle(key).is_none(),
+        }
+    }
+}
+
+impl Drop for LetGoIfOpened<'_> {
+    fn drop(&mut self) {
+        if self.found_none && self.registry.open_handle(self.key).is_some() {
+            self.runtime
+                .views
+                .let_go(&broca_core::session_addr(self.key));
+        }
     }
 }
 

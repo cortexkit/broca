@@ -29,6 +29,8 @@ mod closed_view_slots;
 mod harness_freeze;
 #[path = "retention_store_tests/leaving.rs"]
 mod leaving;
+#[path = "retention_store_tests/ledger_deadline.rs"]
+mod ledger_deadline;
 
 /// An executor for sessions whose tests run nothing.
 struct NoRuns;
@@ -1203,7 +1205,8 @@ async fn session_subscribe_racing_retention_deletion_is_unknown_session() {
     use crate::serve::{ServeError, ServeHandler, SubscribeFrom};
     let (rig, key, cut) =
         retained_read_fixture("subscribe-deleting", StorageClass::Ephemeral).await;
-    // Cut the expiry view load, before attaching can take the session lease.
+    // Delete the session while the expiry check reads it, before attaching can take the session
+    // lease.
     cut_after_head_reads(1, move || cut(true));
     let (sink, _deliveries) = tokio::sync::mpsc::channel(4);
     let reply = rig
@@ -1601,8 +1604,8 @@ async fn a_restarted_pass_reads_no_session_the_kept_deadlines_already_decide() {
 
 /// Opening a closed session decides its expiry from the deadline a pass kept for its current
 /// head, without loading the session: the open reads it anyway once its actor starts. Before any
-/// pass, nothing is kept and the session is loaded to tell; once the deadline has come, it is
-/// loaded to confirm before anything acts on it.
+/// pass, nothing is kept and the session's ledger tells it; once the deadline has come, the
+/// session is loaded to confirm before anything acts on it.
 #[tokio::test]
 async fn an_open_decides_expiry_from_the_kept_deadline_without_loading_the_session() {
     let rig = Rig::new("open-kept-deadline", Duration::from_secs(600)).await;
@@ -1630,10 +1633,10 @@ async fn an_open_decides_expiry_from_the_kept_deadline_without_loading_the_sessi
         rig.runtime
             .expiry_with_view(&key, None, DEADLINE_MS - 1, false, Some(&rig.service), None)
     };
-    // No pass has run: nothing is known, so the session is loaded to tell.
+    // No pass has run: nothing is known, so the session's ledger is read to tell.
     let (expired, view) = check().await.unwrap();
-    assert_eq!((expired, view.is_some()), (None, true));
-    assert_eq!(expiry_loads(), 1);
+    assert_eq!((expired, view.is_some()), (None, false));
+    assert_eq!(expiry_loads(), 0);
 
     assert!(rig
         .service
@@ -1646,7 +1649,7 @@ async fn an_open_decides_expiry_from_the_kept_deadline_without_loading_the_sessi
         (None, false),
         "the kept deadline decided it, without the session's records"
     );
-    assert_eq!(expiry_loads(), 1);
+    assert_eq!(expiry_loads(), 0);
 
     // Once the deadline has come, the session is loaded to confirm it before anything acts.
     let (expired, _) = rig
@@ -1655,6 +1658,7 @@ async fn an_open_decides_expiry_from_the_kept_deadline_without_loading_the_sessi
         .await
         .unwrap();
     assert_eq!(expired, Some(DEADLINE_MS));
+    assert_eq!(expiry_loads(), 1);
 }
 
 /// A pass decides a session whose head file hasn't changed since the last pass from its kept

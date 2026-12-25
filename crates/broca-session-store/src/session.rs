@@ -1757,7 +1757,7 @@ pub use read::{
 };
 mod stored;
 pub use stored::{replay_start, LogFrom, StoredRecords};
-pub use tail::{LedgerTail, ProjectedLedger, ReplayedLedger, StoredLedger};
+pub use tail::{LedgerTail, ProjectedLedger, ReplayedLedger, StoredLedger, WholeLedger};
 mod part;
 pub use part::{
     readable_features, CallLookup, NoPartRef, NumberedBlock, PageDirection, PartError, PartMedia,

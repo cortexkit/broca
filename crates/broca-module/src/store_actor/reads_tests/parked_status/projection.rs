@@ -9,6 +9,7 @@ use serde_json::json;
 
 mod delivered_message;
 mod memory_relief;
+mod open_chat;
 mod undelivered;
 
 fn send(id: &str, key: &str, principal: Option<BindPrincipal>) -> StoreReadRequest {
