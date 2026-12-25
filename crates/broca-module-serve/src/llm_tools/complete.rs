@@ -101,12 +101,21 @@ type Answer = Result<Box<RawValue>, Vec<u8>>;
 #[async_trait]
 pub trait Select: Send + Sync {
     async fn select(&self, request: &SelectRequest) -> Result<SelectAnswer, RoutingCallError>;
+
+    /// Translate a model-list refusal only when this selector follows the runner's trust reader.
+    fn list_block(&self, _error: &RoutingCallError) -> Option<String> {
+        None
+    }
 }
 
 #[async_trait]
 impl Select for crate::account_routing::RoutingClient {
     async fn select(&self, request: &SelectRequest) -> Result<SelectAnswer, RoutingCallError> {
         self.classifier_select(request).await
+    }
+
+    fn list_block(&self, error: &RoutingCallError) -> Option<String> {
+        self.system_one_list_block(error)
     }
 }
 
@@ -693,7 +702,13 @@ impl Complete {
         requirements.structured_output = request.output_schema.is_some().then_some(true);
         let query = SelectRequest::new(call.consumer.clone(), requirements)
             .with_runners(vec![self.runner.clone()]);
-        let answer = self.select.select(&query).await.map_err(select_refusal)?;
+        let answer = self.select.select(&query).await.map_err(|error| {
+            if let Some(message) = self.select.list_block(&error) {
+                refused(batch::PROVIDER_ERROR, message)
+            } else {
+                select_refusal(error)
+            }
+        })?;
         let route = &answer.runner.model;
         let model = complete::Model {
             provider: route.provider.clone(),
@@ -769,6 +784,15 @@ impl Complete {
                             .into(),
                     ),
                     Ok(RetractResponse::NotPending) | Err(_) => {
+                        if let Err(error) = self
+                            .sessions
+                            .send_status(&session, SEND_ID, principal)
+                            .await
+                        {
+                            if blocked_queued_send(&error) {
+                                return (Err(unspent(send_refusal(&error))), nothing);
+                            }
+                        }
                         let refusal = internal("broca could not withdraw the queued completion");
                         return (Err(serialize(Spend::Unknown.mark(refusal))), None);
                     }
@@ -781,6 +805,9 @@ impl Complete {
             ) => RunId(run_id),
             // The retraction may have been synced before broca recorded the tool's answer.
             Err(ServeError::SendRetracted { .. }) => return (Err(withdrawn()), nothing),
+            Err(error) if blocked_queued_send(&error) => {
+                return (Err(unspent(send_refusal(&error))), nothing);
+            }
             Err(error) => {
                 // What the refusal says about this send says nothing about an earlier one under
                 // the same key, whose run may be going on. Only the session's records do.
@@ -798,6 +825,15 @@ impl Complete {
                     }
                     Err(ServeError::UnknownSend) if refuses_for_good(&error) => {
                         return (Err(unspent(send_refusal(&error))), nothing);
+                    }
+                    Err(ServeError::UnknownSend)
+                        if matches!(
+                            error,
+                            ServeError::CatalogWithdrawn(_) | ServeError::Transient(_)
+                        ) =>
+                    {
+                        // This admission did not start a run; a repeat can still start one.
+                        return (Err(unspent(send_refusal(&error))), None);
                     }
                     // A store error without a class may have followed the run's start.
                     Err(ServeError::UnknownSend)
@@ -1220,7 +1256,8 @@ fn finish(
             ),
             None => run_refusal(result),
         };
-        // A free refusal does not erase an earlier attempt that began streaming.
+        // A free refusal does not erase an earlier stream or a possibly sent attempt recovered
+        // after a crash.
         let spend = match cost {
             Some(nanos) => Spend::Measured(usd(nanos)),
             None if unbilled && !ran => Spend::Nothing,
@@ -1411,14 +1448,18 @@ fn too_long() -> Refusal {
     )
 }
 
-/// The completion code for a provider error, by its code and class, and whether the provider
-/// refused the request without billing it: a limit, a sign-in, an account or an oversized or
-/// malformed request answered before any model work.
+/// The completion code for a provider error, and whether this attempt could not bill: a local
+/// model-list block or a provider refusal before model work.
 fn provider_refusal(error: &broca_protocol::caller::SharedProviderError) -> (Refusal, bool) {
     use cortexkit_role_llm_runner::errors::provider_codes as codes;
     let inner = error.as_inner();
     let message = inner.message.clone();
+    let no_list = broca_module::serve::admission_refusal::no_catalog_error();
     let (code, unbilled) = match inner.provider_code.as_deref().unwrap_or_default() {
+        codes::CATALOG_WITHDRAWN => (batch::PROVIDER_ERROR, true),
+        _ if inner.provider_code == no_list.provider_code && message == no_list.message => {
+            (batch::PROVIDER_ERROR, true)
+        }
         codes::ACCOUNT_LIMIT_EXHAUSTED | codes::INSUFFICIENT_QUOTA => {
             (batch::ACCOUNT_LIMIT_EXHAUSTED, true)
         }
@@ -1499,6 +1540,16 @@ fn send_refusal(error: &ServeError) -> Refusal {
     refused(
         batch::PROVIDER_ERROR,
         format!("the completion's run could not start: {error}"),
+    )
+}
+
+fn blocked_queued_send(error: &ServeError) -> bool {
+    matches!(
+        error,
+        ServeError::SendEnded {
+            reason: Some(cortexkit_role_llm_runner::send::REASON_CATALOG_WITHDRAWN),
+            ..
+        }
     )
 }
 

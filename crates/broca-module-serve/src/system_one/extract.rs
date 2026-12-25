@@ -38,7 +38,7 @@ use super::{
 mod tool;
 use tool::ToolCall;
 
-const STORE_ROLE: &str = "extractor";
+pub(super) const STORE_ROLE: &str = "extractor";
 const MAX_FIELDS: u64 = 64;
 const MAX_INSTRUCTION_BYTES: u64 = 60_000;
 const MAX_ANSWER_BYTES: u64 = 8_192;
