@@ -85,6 +85,21 @@ async fn recorded(
     Ok(recorded)
 }
 
+/// Waits until broca, whose logs are in `logs`, has its account on the bus and can publish.
+#[cfg(feature = "test-clock")]
+pub(super) async fn bus_is_reached(logs: &Path) {
+    broca_test_support::wait_until("broca reached its bus", || async {
+        let files = std::fs::read_dir(logs).map_err(|error| error.to_string())?;
+        let reached = files
+            .filter_map(|entry| std::fs::read_to_string(entry.ok()?.path()).ok())
+            .any(|text| text.contains("run events armed: the machine account is known"));
+        reached
+            .then_some(())
+            .ok_or_else(|| "its log doesn't say so".to_owned())
+    })
+    .await;
+}
+
 #[cfg(feature = "test-clock")]
 fn handoffs(logs: &Path) -> Result<Vec<BTreeMap<String, String>>, String> {
     let mut handoffs = Vec::new();
