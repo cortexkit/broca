@@ -36,7 +36,7 @@ use async_trait::async_trait;
 use broca_module::{LineageKey, RetractResponse, SendRequest, SendResponse, ServeError};
 use broca_protocol::{BindIdentity, BindPrincipal, RunId, SendScope, SubmissionId};
 use broca_store::system_one::{
-    BatchClaim, BatchScope, Claimed, Outcome, StoredOutcome, SystemOneStore,
+    BatchClaim, BatchScope, Claimed, FrozenChoice, Outcome, StoredOutcome, SystemOneStore,
 };
 use broca_wire::RunResultResponse;
 use cortexkit_llm_tools::complete;
@@ -54,6 +54,7 @@ use tokio::sync::watch;
 
 use super::spend::Spend;
 use crate::account_routing::RoutingCallError;
+use crate::{catalog_trust::SendList, system_one::list_admission};
 
 /// The tool's catalog name. Codemode programs call tools as `tools.<name>`, so it is a plain
 /// identifier; the contract's tag goes in `capabilities`.
@@ -264,8 +265,7 @@ impl Sessions for broca_module::LineageRegistry {
     }
 }
 
-/// What a completion froze when it was first admitted: the route routing chose and its prices.
-/// Every attempt and every repeat of the call runs and is priced by these.
+/// A completion's admitted route and price from Routing. A run that already started keeps both.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct Frozen {
     model: complete::Model,
@@ -286,6 +286,9 @@ struct Frozen {
     cache_read_rate: Option<RateNanosPerMtok>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cache_write_rate: Option<RateNanosPerMtok>,
+    /// Also carried while the call is held for consent, before there is a System One row for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    list_id: Option<String>,
 }
 
 /// A call that passed admission: its checked request and where it is recorded.
@@ -306,12 +309,21 @@ struct Admitted {
     ceiling_nanos: u64,
 }
 
+struct Admission<'a> {
+    gate: &'a dyn Gate,
+    consent: Option<&'a dyn Consent>,
+    approved: bool,
+    was_stored: bool,
+    wait: list_admission::Wait,
+}
+
 pub struct Complete {
     store: Arc<SystemOneStore>,
     /// This process's name on a record it holds.
     owner: String,
     select: Arc<dyn Select>,
     sessions: Arc<dyn Sessions>,
+    send_list: Option<Arc<SendList>>,
     /// The runner module routing may answer: this broca.
     runner: String,
     clock: Arc<dyn Fn() -> i64 + Send + Sync>,
@@ -361,6 +373,7 @@ impl Complete {
             owner: owner.into(),
             select,
             sessions,
+            send_list: None,
             runner: runner.into(),
             clock: Arc::new(crate::system_one::now_ms),
             poll: Duration::from_millis(250),
@@ -371,6 +384,11 @@ impl Complete {
 
     pub fn with_clock(mut self, clock: Arc<dyn Fn() -> i64 + Send + Sync>) -> Self {
         self.clock = clock;
+        self
+    }
+
+    pub(crate) fn with_send_list(mut self, list: Option<Arc<SendList>>) -> Self {
+        self.send_list = list;
         self
     }
 
@@ -461,8 +479,7 @@ impl Complete {
         consent: Option<&dyn Consent>,
     ) -> Answer {
         let now = (self.clock)();
-        // The record is read before routing is asked anything: a recorded answer is final, and
-        // a call admitted before keeps the route and prices it was admitted with.
+        // A recorded answer replays before either model-list or Routing work.
         let stored = if call.keyed {
             let (store, key) = (Arc::clone(&self.store), call.key.clone());
             tokio::task::spawn_blocking(move || store.lookup_live(STORE_ROLE, &key, now))
@@ -472,6 +489,7 @@ impl Complete {
         } else {
             None
         };
+        let mut wait = list_admission::Wait::new();
         let frozen = match &stored {
             Some(stored) if expired(stored.admitted_at_ms, now) => {
                 return Err(unspent(being_cleared()))
@@ -486,14 +504,53 @@ impl Complete {
                 serde_json::from_str::<Frozen>(&stored.frozen_row)
                     .map_err(|_| unspent(internal("the completion record is unreadable")))?
             }
-            None => self.price(call).await.map_err(unspent)?,
+            None => {
+                let id = self.current_list(&mut wait).await?;
+                let mut frozen = self
+                    .price(call, None, 0, call.ceiling_nanos)
+                    .await
+                    .map_err(unspent)?;
+                frozen.list_id = id;
+                frozen
+            }
         };
+        // A resumed call gates whichever provider its claimed row actually admits, after
+        // establishing whether there is already a run to join.
+        if stored.is_none() || self.send_list.is_none() {
+            if let Err(answer) = self.gate_route(call, scope, gate, consent, &frozen).await {
+                return answer;
+            }
+        }
+        self.run_on(
+            call,
+            frozen,
+            principal,
+            scope,
+            Admission {
+                gate,
+                consent,
+                approved: false,
+                was_stored: stored.is_some(),
+                wait,
+            },
+        )
+        .await
+    }
+
+    async fn gate_route(
+        &self,
+        call: &Admitted,
+        scope: &SendScope,
+        gate: &dyn Gate,
+        consent: Option<&dyn Consent>,
+        frozen: &Frozen,
+    ) -> Result<(), Answer> {
         // Every call that may send text is gated, a resumed one too: a scope may have read the
         // person's private content since the call was first admitted. A replay is not. A call
         // the person may still consent to is held for them, when its caller can wait.
         if let Err(refused) = gate.admit(scope, &frozen.model.provider).await {
             let Some(consent) = consent.filter(|_| call.keyed) else {
-                return Err(refused);
+                return Err(Err(refused));
             };
             let held = ConsentCall {
                 batch_id: held_batch_id(&call.key),
@@ -507,10 +564,10 @@ impl Complete {
             };
             match consent.consent(refused, scope, held).await {
                 Consented::Released => {}
-                Consented::Answered(answer) => return answer,
+                Consented::Answered(answer) => return Err(answer),
             }
         }
-        self.run_on(call, frozen, principal, scope, gate).await
+        Ok(())
     }
 
     /// Whether the call `key` has a recorded outcome: one that every repeat of the key answers.
@@ -562,7 +619,19 @@ impl Complete {
         // The person approved this route's provider: a record that froze another one (another
         // process admitted the key differently) is not what they approved.
         let answer = self
-            .run_on(&call, frozen, held.principal.as_ref(), scope, &Approval)
+            .run_on(
+                &call,
+                frozen,
+                held.principal.as_ref(),
+                scope,
+                Admission {
+                    gate: &Approval,
+                    consent: None,
+                    approved: true,
+                    was_stored: true,
+                    wait: list_admission::Wait::new(),
+                },
+            )
             .await;
         drop(landing);
         let _ = flight.send(Some(answer.clone()));
@@ -574,12 +643,22 @@ impl Complete {
     async fn run_on(
         &self,
         call: &Admitted,
-        frozen: Frozen,
+        mut frozen: Frozen,
         principal: Option<&BindPrincipal>,
         scope: &SendScope,
-        gate: &dyn Gate,
+        Admission {
+            gate,
+            consent,
+            approved,
+            was_stored,
+            mut wait,
+        }: Admission<'_>,
     ) -> Answer {
         let now = (self.clock)();
+        if !was_stored {
+            self.check_row_list(&frozen, &mut wait).await?;
+        }
+        let approved_route = approved.then(|| frozen.clone());
         let frozen_row = serde_json::to_string(&frozen).expect("a frozen route encodes");
         let model_key = route_key(&frozen.model);
         let claim = BatchClaim {
@@ -589,9 +668,9 @@ impl Complete {
             identity: &call.identity,
             body_digest: &call.digest,
             frozen_row: &frozen_row,
-            // The model and its prices come from routing's answer, which names no model list, so
-            // any id here would be a guess. The call's run stores the id of its own settings.
-            trust_id: None,
+            // The runner's permitted list at admission, used to detect a change before a run
+            // starts. Routing supplies the price independently; this id doesn't certify it.
+            trust_id: frozen.list_id.as_deref(),
             scope: &call.scope,
             ceiling_nanos: Some(call.ceiling_nanos),
             owner: &self.owner,
@@ -612,12 +691,11 @@ impl Complete {
             owner: &self.owner,
         };
         // The claimed record is the one that counts, not the lookup above: another process
-        // sharing the store may have run and recorded the call in between. Its recorded outcome
-        // is answered as recorded, and an unfinished attempt runs on the route and prices it
-        // froze, gated again when that route's provider is not the one gated above.
+        // sharing the store may have run and recorded the call in between. Only a key without
+        // a run can be admitted again on another list.
         let fresh = resumed.is_none();
-        let (frozen, attempt, admitted_at, spent, ceiling) = match resumed {
-            None => (frozen, 0, now, 0, call.ceiling_nanos),
+        let (attempt, admitted_at, spent, ceiling) = match resumed {
+            None => (0, now, 0, call.ceiling_nanos),
             Some(record) => {
                 if expired(record.admitted_at_ms, now) {
                     return Err(unspent(being_cleared()));
@@ -627,11 +705,14 @@ impl Complete {
                 }
                 let recorded: Frozen = serde_json::from_str(&record.frozen_row)
                     .map_err(|_| unspent(internal("the completion record is unreadable")))?;
-                if recorded.model.provider != frozen.model.provider {
+                if self.send_list.is_none() && recorded.model.provider != frozen.model.provider {
                     gate.admit(scope, &recorded.model.provider).await?;
                 }
+                frozen = Frozen {
+                    list_id: record.trust_id,
+                    ..recorded
+                };
                 (
-                    recorded,
                     record.outcomes.len() as u64,
                     record.admitted_at_ms,
                     record.spent_nanos,
@@ -639,6 +720,54 @@ impl Complete {
                 )
             }
         };
+        if self.send_list.is_some() && (!fresh || was_stored) {
+            let session = session_of(&call.key, admitted_at, attempt);
+            let idle = if fresh {
+                true
+            } else {
+                match self
+                    .sessions
+                    .send_status(&session, SEND_ID, principal)
+                    .await
+                {
+                    Err(ServeError::UnknownSend) => true,
+                    Ok(_) | Err(ServeError::SendRetracted { .. }) => false,
+                    Err(error) if blocked_queued_send(&error) => false,
+                    Err(_) => return Err(still_running()),
+                }
+            };
+            if idle {
+                let id = self.current_list(&mut wait).await?;
+                let accepted = approved_route.as_ref().unwrap_or(&frozen);
+                let next = if accepted.list_id != id {
+                    let pin = approved_route.as_ref().map(|route| route_key(&route.model));
+                    let mut next = self
+                        .price(call, pin.as_deref(), spent, ceiling)
+                        .await
+                        .map_err(unspent)?;
+                    next.list_id = id;
+                    next
+                } else {
+                    accepted.clone()
+                };
+                if let Err(answer) = self.gate_route(call, scope, gate, consent, &next).await {
+                    return answer;
+                }
+                self.check_row_list(&next, &mut wait).await?;
+                if next != frozen {
+                    self.replace_row(call, &next).await?;
+                    frozen = next;
+                }
+            } else if approved_route
+                .as_ref()
+                .is_some_and(|route| route.model != frozen.model)
+            {
+                return Err(unspent(refused(
+                    NO_ROUTE,
+                    "the started completion did not use the approved model",
+                )));
+            }
+        }
         if spent > 0 && spent.saturating_add(cost_bound(&call.request, &frozen)) > ceiling {
             return Err(unspent(refused(
                 batch::COST_EXCEEDED,
@@ -691,7 +820,13 @@ impl Complete {
     }
 
     /// Ask routing for a route meeting the demand, and check its price against the ceiling.
-    async fn price(&self, call: &Admitted) -> Result<Frozen, Refusal> {
+    async fn price(
+        &self,
+        call: &Admitted,
+        pin: Option<&str>,
+        spent: u64,
+        ceiling: u64,
+    ) -> Result<Frozen, Refusal> {
         let request = &call.request;
         let input_tokens = input_bound(request);
         let mut requirements = Requirements::iq(demand(request.demand.iq));
@@ -700,8 +835,11 @@ impl Complete {
         requirements.input_tokens = Some(input_tokens);
         requirements.max_cost_usd = Some(request.max_cost_usd.clone());
         requirements.structured_output = request.output_schema.is_some().then_some(true);
-        let query = SelectRequest::new(call.consumer.clone(), requirements)
+        let mut query = SelectRequest::new(call.consumer.clone(), requirements)
             .with_runners(vec![self.runner.clone()]);
+        if let Some(pin) = pin {
+            query = query.with_pin(pin);
+        }
         let answer = self.select.select(&query).await.map_err(|error| {
             if let Some(message) = self.select.list_block(&error) {
                 refused(batch::PROVIDER_ERROR, message)
@@ -715,6 +853,12 @@ impl Complete {
             model: route.model.clone(),
             variant: route.variant.clone(),
         };
+        if pin.is_some_and(|pin| pin != route_key(&model)) {
+            return Err(refused(
+                NO_ROUTE,
+                "routing no longer serves the approved completion model",
+            ));
+        }
         let Some(price) = &answer.price else {
             return Err(refused(
                 COST_UNPRICEABLE,
@@ -731,7 +875,7 @@ impl Complete {
             price,
         )?;
         let estimate = cost_bound(request, &frozen);
-        if estimate > call.ceiling_nanos {
+        if spent.saturating_add(estimate) > ceiling {
             let mut refusal = refused(
                 batch::COST_EXCEEDED,
                 format!(
@@ -744,6 +888,63 @@ impl Complete {
             return Err(refusal);
         }
         Ok(frozen)
+    }
+
+    async fn current_list(
+        &self,
+        wait: &mut list_admission::Wait,
+    ) -> Result<Option<String>, Vec<u8>> {
+        match &self.send_list {
+            Some(list) => wait.current(list).await.map_err(|_| list_unavailable()),
+            None => Ok(None),
+        }
+    }
+
+    async fn check_row_list(
+        &self,
+        frozen: &Frozen,
+        wait: &mut list_admission::Wait,
+    ) -> Result<(), Vec<u8>> {
+        // Check before storing the price. A subsequent list change is handled by session.send's
+        // own admission: it checks the settings it will freeze, and the price is Routing's either way.
+        if let Some(list) = &self.send_list {
+            if !list_admission::still_current(list, frozen.list_id.as_deref())
+                && self.current_list(wait).await? != frozen.list_id
+            {
+                return Err(list_unavailable());
+            }
+        }
+        Ok(())
+    }
+
+    async fn replace_row(&self, call: &Admitted, frozen: &Frozen) -> Result<(), Vec<u8>> {
+        let (store, key, owner) = (self.store.clone(), call.key.clone(), self.owner.clone());
+        let model = route_key(&frozen.model);
+        let row = serde_json::to_string(frozen).expect("a frozen completion route encodes");
+        let trust_id = frozen.list_id.clone();
+        if tokio::task::spawn_blocking(move || {
+            store.relist(
+                STORE_ROLE,
+                &key,
+                &owner,
+                FrozenChoice {
+                    model: &model,
+                    frozen_row: &row,
+                    trust_id: trust_id.as_deref(),
+                },
+            )
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+            == Some(true)
+        {
+            Ok(())
+        } else {
+            Err(unspent(internal(
+                "the completion record could not be updated",
+            )))
+        }
     }
 
     /// Run one attempt and turn its end into the answer and what the ended run spent. If broca
@@ -1148,6 +1349,7 @@ fn freeze(
         decision_id,
         auth,
         model,
+        list_id: None,
     })
 }
 
@@ -1625,6 +1827,10 @@ fn serialize(refusal: Refusal) -> Vec<u8> {
 
 fn unspent(refusal: Refusal) -> Vec<u8> {
     serialize(Spend::Nothing.mark(refusal))
+}
+
+fn list_unavailable() -> Vec<u8> {
+    unspent(refused(batch::PROVIDER_ERROR, list_admission::UNAVAILABLE))
 }
 
 /// The recorded outcome, if the record holds one. Every outcome is final for its key, a

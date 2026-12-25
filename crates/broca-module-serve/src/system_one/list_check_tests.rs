@@ -16,6 +16,8 @@ use crate::catalog_trust::TestTrust;
 use crate::llm_tools::held_images_tests::{principal, stamp};
 use crate::llm_tools::{LlmTools, NoPrivateContent};
 
+mod relist;
+
 const A: &str = "b5c5d3e41310b47d2bf2e7e3663c8c4f";
 const B: &str = "c6d6e4f52421c58e3c03f8f4774d9d50";
 const CLAIRIC: &str = "cloudflare-workers-ai/@cf/cloudflare/clairic";
@@ -125,6 +127,10 @@ impl Rig {
 
     /// A process serving the batches stored on this computer, with list `installed`.
     fn process(&self, installed: &'static str) -> Arc<SystemOne> {
+        Arc::new(self.service(installed, Arc::new(Installed(installed))))
+    }
+
+    fn service(&self, owner: &str, catalog: Arc<dyn BatchCatalog>) -> SystemOne {
         let client = |model| {
             let key = Arc::new(SignIn {
                 credential_id: ROW.into(),
@@ -138,18 +144,17 @@ impl Rig {
         let store = SystemOneStore::open(self.root.join("system-one.db"))
             .unwrap()
             .with_feature_floor(floor(&self.root));
-        let service = SystemOne::new(
+        SystemOne::new(
             Arc::new(store),
-            format!("process-{installed}"),
-            Arc::new(Installed(installed)),
+            format!("process-{owner}"),
+            catalog,
             vec![ModelPin::clef(client(CLEF_MODEL_PATH))],
             Config::default(),
             Arc::default(),
         )
         .with_clairic(client(CLAIRIC_MODEL_PATH))
         .with_tool_billing(Billing::metered(&[ROW]).lookup())
-        .with_catalog_trust(self.trust.reader.clone());
-        Arc::new(service)
+        .with_catalog_trust(self.trust.reader.clone())
     }
 
     fn sent(&self) -> usize {
@@ -167,11 +172,24 @@ async fn batch_item(service: Arc<SystemOne>, kind: Kind) -> Value {
 }
 
 async fn batch_items(service: Arc<SystemOne>, kind: Kind, id: &str, states: &[&str]) -> Value {
+    batch_result(service, kind, id, states, None).await.unwrap()["items"].clone()
+}
+
+async fn batch_result(
+    service: Arc<SystemOne>,
+    kind: Kind,
+    id: &str,
+    states: &[&str],
+    cap: Option<f64>,
+) -> Result<Value, Value> {
     let items: Vec<_> = states.iter().map(|state| json!({"state": state})).collect();
     let reply = match kind {
         Kind::Classify => {
-            let params = json!({"batch_id": id, "model": CLEF, "items": items,
+            let mut params = json!({"batch_id": id, "model": CLEF, "items": items,
                 "questions": {"q": {"type": "noul", "instructions": "Urgent?"}}});
+            if let Some(cap) = cap {
+                params["max_cost_usd"] = json!(cap);
+            }
             let scope = BatchScope::Run {
                 agent_id: "agent".into(),
                 run_id: "run".into(),
@@ -181,17 +199,20 @@ async fn batch_items(service: Arc<SystemOne>, kind: Kind, id: &str, states: &[&s
                 .await
         }
         Kind::Extract => {
-            let params = json!({"batch_id": id, "model": CLAIRIC, "items": items,
+            let mut params = json!({"batch_id": id, "model": CLAIRIC, "items": items,
                 "fields": {"total": {"type": "number"}}});
+            if let Some(cap) = cap {
+                params["max_cost_usd"] = json!(cap);
+            }
             let body = json!({"method": OP_EXTRACT_RUN, "params": params}).to_string();
             service
                 .answer_extractor(body.as_bytes(), Some(&principal()), &stamp())
                 .await
         }
     };
-    let reply = reply.unwrap_or_else(|body| panic!("{}", String::from_utf8_lossy(&body)));
-    let reply: Value = serde_json::from_str(reply.get()).unwrap();
-    reply["items"].clone()
+    reply
+        .map(|reply| serde_json::from_str(reply.get()).unwrap())
+        .map_err(|body| serde_json::from_slice(&body).unwrap())
 }
 
 async fn blocked_item_spend(kind: Kind) {

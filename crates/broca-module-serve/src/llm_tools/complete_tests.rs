@@ -3,6 +3,9 @@ use cortexkit_role_routing::price::RatesPerMtok;
 use cortexkit_role_routing::select::{RouteRef, RunnerAuth, RunnerRef};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[path = "complete_tests/relist.rs"]
+mod relist;
+
 #[path = "complete_withdrawal_tests.rs"]
 mod withdrawal;
 

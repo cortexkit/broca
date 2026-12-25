@@ -87,9 +87,7 @@ pub struct BatchClaim<'a> {
     pub body_digest: &'a str,
     /// The catalog facts the batch is priced and checked by, frozen at first admission.
     pub frozen_row: &'a str,
-    /// The trust id of the catalog `frozen_row` was taken from, or `None` when that catalog has
-    /// none or its id is not known. Stored only with a first admission: a resumed batch keeps the
-    /// prices and the id recorded for it.
+    /// The trust id of the catalog used at admission, or `None` when its id is not known.
     pub trust_id: Option<&'a str>,
     pub scope: &'a BatchScope,
     /// The ceiling this call sent, in nanodollars (rounded down). `None` sends no ceiling.
@@ -106,7 +104,7 @@ pub struct BatchRecord {
     pub model: String,
     pub identity: String,
     pub frozen_row: String,
-    /// The trust id of the catalog `frozen_row` was taken from. `None` means no id is known,
+    /// The trust id of the catalog used at admission. `None` means no id is known,
     /// never that the row is trusted.
     pub trust_id: Option<String>,
     /// The recorded ceiling after this call's claim: the lower of the recorded one and the
@@ -131,9 +129,9 @@ pub struct StoredBatch {
     /// The request digest recorded at first admission (the claim's `body_digest`). The
     /// `llm.classify` tool records its `args_digest` here.
     pub args_digest: String,
-    /// The catalog facts frozen at first admission, as JSON.
+    /// The batch's admitted pricing and catalog facts, as JSON.
     pub frozen_row: String,
-    /// The trust id of the catalog `frozen_row` was taken from. `None` means no id is known,
+    /// The trust id of the catalog used at admission. `None` means no id is known,
     /// never that the row is trusted.
     pub trust_id: Option<String>,
     pub ceiling_nanos: Option<u64>,
@@ -236,6 +234,33 @@ fn to_u64(value: Option<i64>) -> Option<u64> {
 }
 
 impl SystemOneStore {
+    /// Install a new admission for the unanswered work of a held, non-routed batch.
+    /// Recorded answers, spend, ceiling and identity are not part of the update.
+    pub fn relist(
+        &self,
+        role: &str,
+        batch_id: &str,
+        owner: &str,
+        row: FrozenChoice<'_>,
+    ) -> Result<bool> {
+        if row.trust_id.is_some() {
+            self.raise_trust_id_floor()?;
+        }
+        Ok(self.lock().execute(
+            "UPDATE batch SET model=?4, frozen_row=?5, trust_id=?6
+             WHERE role=?1 AND batch_id=?2 AND owner=?3 AND state='running'
+               AND routing_choice IS NULL",
+            rusqlite::params![
+                role,
+                batch_id,
+                owner,
+                row.model,
+                row.frozen_row,
+                row.trust_id
+            ],
+        )? != 0)
+    }
+
     /// Open (creating when absent) the store file, owner-only.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let opened_at = std::time::Instant::now();

@@ -29,7 +29,9 @@ use crate::llm_tools::spend::Spend;
 use super::{
     caller_scope_for, clairic,
     classify::{self, blocking, Hold},
-    error_body, images, internal_refusal, refusal_body,
+    error_body, images, internal_refusal,
+    list_admission::{self, Earlier},
+    refusal_body,
     workers_ai::WorkersAi,
     ClassifierProvider, ListedRow, SystemOne, BATCH_IN_PROGRESS_RETRY_AFTER_MS, INTERNAL_ERROR,
     OP_EXTRACT_RUN, OP_ROLE_DESCRIBE,
@@ -37,6 +39,49 @@ use super::{
 
 mod tool;
 use tool::ToolCall;
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(untagged)]
+enum PriceRow {
+    Rate(Option<i64>),
+    WithEarlier {
+        rate: Option<i64>,
+        earlier: Earlier<Option<i64>>,
+    },
+}
+
+impl PriceRow {
+    fn parts(self) -> (Option<i64>, Earlier<Option<i64>>) {
+        match self {
+            Self::Rate(rate) => (rate, Earlier::default()),
+            Self::WithEarlier { rate, earlier } => (rate, earlier),
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn relist_extractor_price_extends_only_rows_with_earlier_answers() {
+    for (bytes, rate) in [("110000000", Some(110_000_000)), ("null", None)] {
+        let row: PriceRow = serde_json::from_str(bytes).unwrap();
+        assert_eq!(serde_json::to_string(&row).unwrap(), bytes);
+        assert_eq!(row.parts().0, rate);
+    }
+    let mut earlier = Earlier::default();
+    earlier.replace(Some(110_000_000), Some(330_000_000), [0].into_iter());
+    let row = PriceRow::WithEarlier {
+        rate: Some(330_000_000),
+        earlier,
+    };
+    let bytes = serde_json::to_string(&row).unwrap();
+    // Older extractors refuse this row before dispatch: the scalar price no longer decodes.
+    assert!(serde_json::from_str::<Option<i64>>(&bytes).is_err());
+    let (rate, prior) = serde_json::from_str::<PriceRow>(&bytes).unwrap().parts();
+    assert_eq!(
+        prior.groups(rate, [(0, 10), (1, 20)]),
+        vec![(Some(330_000_000), vec![20]), (Some(110_000_000), vec![10]),]
+    );
+}
 
 pub(super) const STORE_ROLE: &str = "extractor";
 const MAX_FIELDS: u64 = 64;
@@ -103,6 +148,7 @@ impl SystemOne {
         service.fact_flush = self.fact_flush.clone();
         service.tool_billing = self.tool_billing.clone();
         service.catalog_trust = self.catalog_trust.clone();
+        service.send_list = self.send_list.clone();
         service.image_resolver = self.image_resolver.clone();
         Extractor {
             service: Arc::new(service),
@@ -332,7 +378,7 @@ impl Extractor {
                 snapshot = self.snapshot(&request.batch_id).await?;
             }
         }
-        let listed = if let Some(stored) = &snapshot {
+        if let Some(stored) = &snapshot {
             if stored.scope.as_ref() != Some(scope) {
                 return Err(scope_mismatch());
             }
@@ -345,29 +391,51 @@ impl Extractor {
                     return self.replay_tool(stored).await;
                 }
             }
-            None
-        } else if tool.is_some() {
-            // Tool admission already checked the catalog and froze the applicable price.
-            None
-        } else {
-            Some(self.live_row(&request.model)?)
-        };
-        let model = self.model_entry(listed.as_ref().map(|listed| &listed.row));
-        check_request_limits(request, &model, limits)?;
+        }
         let identity =
             BatchIdentity::of(request).map_err(|e| Refusal::invalid_params("items", e.0))?;
         if let Some(stored) = &snapshot {
             check_identity(&identity, &stored.identity)?;
         }
-        let bodies = self
-            .prepare(
+        let needs_work = snapshot.as_ref().is_none_or(|stored| {
+            stored.outcomes.iter().filter(|item| retained(item)).count() != request.items.len()
+        });
+        let prior = snapshot
+            .as_ref()
+            .map(|stored| &stored.trust_id)
+            .or_else(|| tool.as_ref().map(|tool| &tool.admission.trust_id));
+        let (listed, blocked) = match service.send_list.as_ref().filter(|_| needs_work) {
+            Some(list) => match list_admission::current(list).await {
+                Ok(id) if prior != Some(&id) => {
+                    let row = self.live_row(&request.model)?;
+                    if row.trust_id == id {
+                        (Some(row), false)
+                    } else {
+                        (None, true)
+                    }
+                }
+                Ok(_) => (None, false),
+                Err(_) => (None, true),
+            },
+            None if snapshot.is_none() && tool.is_none() => {
+                (Some(self.live_row(&request.model)?), false)
+            }
+            None => (None, false),
+        };
+        let model = self.model_entry(listed.as_ref().map(|listed| &listed.row));
+        check_request_limits(request, &model, limits)?;
+        let bodies = if blocked {
+            (0..request.items.len()).map(|_| None).collect()
+        } else {
+            self.prepare(
                 request,
                 &model,
                 send,
                 snapshot.as_ref(),
                 tool.as_ref().map(|tool| tool.images),
             )
-            .await?;
+            .await?
+        };
         let estimates = (0..request.items.len())
             .map(|index| {
                 spend::item_cost_input(request, index, &model, BOUNDS, None, None)
@@ -376,12 +444,16 @@ impl Extractor {
             .collect::<Result<Vec<_>, _>>()?;
 
         service.publish_facts().await?;
-        let (admission_rate, trust_id) = if let Some(tool) = &tool {
+        let replacement = listed.as_ref().filter(|_| snapshot.is_some());
+        let (admission_rate, trust_id) = if let Some(ListedRow { row, trust_id }) = &listed {
+            (
+                row.input_rate_nanos.filter(|rate| *rate >= 0),
+                trust_id.clone(),
+            )
+        } else if let Some(tool) = &tool {
             let rate = serde_json::from_str(&tool.admission.frozen_row)
                 .map_err(|_| internal_refusal("the admitted Clairic price does not decode"))?;
             (rate, tool.admission.trust_id.clone())
-        } else if let Some(ListedRow { row, trust_id }) = listed {
-            (row.input_rate_nanos.filter(|rate| *rate >= 0), trust_id)
         } else {
             (None, None)
         };
@@ -429,7 +501,7 @@ impl Extractor {
             })
             .await?
         };
-        let (fresh, rate, trust_id, ceiling, spent, outcomes) = match claimed {
+        let (fresh, mut rate, mut trust_id, mut earlier, ceiling, spent, outcomes) = match claimed {
             Claimed::Expired | Claimed::InProgress => return Err(in_progress()),
             Claimed::ScopeMismatch => return Err(scope_mismatch()),
             Claimed::Reuse { recorded_identity } => {
@@ -451,7 +523,15 @@ impl Extractor {
                         "batch expired during replay; re-send the batch",
                     ));
                 }
-                (true, admission_rate, trust_id, sent_ceiling, 0, Vec::new())
+                (
+                    true,
+                    admission_rate,
+                    trust_id,
+                    Earlier::default(),
+                    sent_ceiling,
+                    0,
+                    Vec::new(),
+                )
             }
             Claimed::Resumed(record) => {
                 hold.stored = true;
@@ -467,18 +547,56 @@ impl Extractor {
                     service.publish_facts().await?;
                     return tool::replay(&record.outcomes);
                 }
-                let rate = serde_json::from_str(&record.frozen_row)
+                let (rate, earlier) = serde_json::from_str::<PriceRow>(&record.frozen_row)
+                    .map(PriceRow::parts)
                     .map_err(|_| internal_refusal("the recorded Clairic price does not decode"))?;
                 (
                     false,
                     rate,
                     record.trust_id,
+                    earlier,
                     record.ceiling_nanos,
                     record.spent_nanos,
                     record.outcomes,
                 )
             }
         };
+
+        if let Some(replacement) = replacement.filter(|row| row.trust_id != trust_id) {
+            earlier.replace(
+                rate,
+                admission_rate,
+                outcomes.iter().filter_map(|item| {
+                    matches!(item.outcome, Outcome::Answered(_)).then_some(item.index)
+                }),
+            );
+            rate = admission_rate;
+            trust_id = replacement.trust_id.clone();
+            // A request denied by the ceiling does not install a new admission.
+            if estimates.iter().enumerate().any(|(index, estimate)| {
+                !outcomes
+                    .iter()
+                    .any(|item| item.index == index as u64 && retained(item))
+                    && spend::check_before_call(estimate, rate, spent, ceiling).is_ok()
+            }) {
+                let row = if earlier.is_empty() {
+                    PriceRow::Rate(rate)
+                } else {
+                    PriceRow::WithEarlier {
+                        rate,
+                        earlier: earlier.clone(),
+                    }
+                };
+                service
+                    .relist(
+                        &request.batch_id,
+                        &request.model,
+                        serde_json::to_string(&row).expect("the input price encodes"),
+                        trust_id.clone(),
+                    )
+                    .await?;
+            }
+        }
 
         let mut batch = Dispatch {
             request,
@@ -490,6 +608,7 @@ impl Extractor {
             tool: tool.is_some(),
             tool_result: None,
             spend: Spend::Nothing,
+            blocked,
         };
         let items = self
             .dispatch(&mut batch, hold, outcomes, bodies, estimates)
@@ -503,12 +622,16 @@ impl Extractor {
         }
         let items = items?;
         let answered = || items.iter().filter(|item| item.answers.is_some());
-        let cost = input_cost_nanos(
-            answered().map(|item| item.usage.as_ref().and_then(|u| u.input_tokens)),
-            rate,
-        )
-        .ok()
-        .flatten();
+        let cost = earlier
+            .groups(
+                rate,
+                answered()
+                    .map(|item| (item.index, item.usage.as_ref().and_then(|u| u.input_tokens))),
+            )
+            .into_iter()
+            .try_fold(0u64, |sum, (rate, tokens)| {
+                sum.checked_add(input_cost_nanos(tokens, rate).ok().flatten()?)
+            });
         let usage = cortexkit_role_extractor::reply::sum_usage(answered());
         let mut reply = ExtractReply::new(&request.batch_id, &request.model, items);
         reply.usage = usage;
@@ -652,10 +775,11 @@ impl Extractor {
         }
         // Usually a missing prepared body means the item has a retained outcome. If retention
         // replaced the batch while preparing a replay, don't send a request with missing images.
-        if kept
-            .iter()
-            .zip(&bodies)
-            .any(|(item, body)| item.is_none() && body.is_none())
+        if !batch.blocked
+            && kept
+                .iter()
+                .zip(&bodies)
+                .any(|(item, body)| item.is_none() && body.is_none())
         {
             return Err(internal_refusal(
                 "batch changed during replay; re-send the batch",
@@ -675,6 +799,19 @@ impl Extractor {
             let i = index as u64;
             if let Some(item) = retained {
                 items.push(item);
+                continue;
+            }
+            if batch.blocked {
+                if batch.tool {
+                    return Err(Refusal::new(
+                        errors::PROVIDER_ERROR,
+                        list_admission::UNAVAILABLE,
+                    ));
+                }
+                items.push(ItemResult::failed(
+                    i,
+                    ItemError::for_code(errors::PROVIDER_ERROR, list_admission::UNAVAILABLE),
+                ));
                 continue;
             }
             if let Some(error) = &stopped {
@@ -910,6 +1047,7 @@ struct Dispatch<'a> {
     tool: bool,
     tool_result: Option<Result<Box<RawValue>, Refusal>>,
     spend: Spend,
+    blocked: bool,
 }
 
 fn in_progress() -> Refusal {

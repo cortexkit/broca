@@ -64,9 +64,8 @@ pub(super) fn catalog_row(row: Option<&ModelBatchRow>) -> CatalogRow<'_> {
     }
 }
 
-/// The catalog facts a batch is priced by, frozen at its first admission so a re-send after a
-/// catalog change prices the batch as it was admitted.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+/// The catalog price and charge basis used for a provider attempt.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub(super) struct FrozenRow {
     #[serde(default)]
     pub(super) input_rate_nanos: Option<i64>,
@@ -74,6 +73,31 @@ pub(super) struct FrozenRow {
     pub(super) output_rate_nanos: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) charge_basis: Option<broca_core::ChargeBasis>,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+pub(super) struct StoredPrices {
+    #[serde(flatten)]
+    pub(super) current: FrozenRow,
+    #[serde(
+        default,
+        skip_serializing_if = "super::list_admission::Earlier::is_empty"
+    )]
+    pub(super) earlier: super::list_admission::Earlier<FrozenRow>,
+}
+
+impl StoredPrices {
+    pub(super) fn cost(
+        &self,
+        tokens: impl IntoIterator<Item = (u64, (Option<u64>, Option<u64>))>,
+    ) -> Option<u64> {
+        self.earlier
+            .groups(self.current, tokens)
+            .into_iter()
+            .try_fold(0u64, |sum, (rate, tokens)| {
+                sum.checked_add(batch_cost(&rate, &tokens)?)
+            })
+    }
 }
 
 impl FrozenRow {
@@ -859,7 +883,55 @@ pub(super) async fn run_inner(
     )?;
     let raw: RawParams<'_> = serde_json::from_str(params)
         .map_err(|e| Refusal::invalid_params("params", e.to_string()))?;
-    let listed = if let Some((_, admission)) = tool {
+    let snapshot = if service.send_list.is_some() {
+        service
+            .stored_batch(&request.batch_id)
+            .await
+            .map_err(|_| internal_refusal("batch replay is unavailable"))?
+            .filter(|row| {
+                row.scope.as_ref() == Some(scope)
+                    && (service.clock)().saturating_sub(row.admitted_at_ms)
+                        < broca_store::system_one::RETENTION_MS
+            })
+    } else {
+        None
+    };
+    let replay = snapshot.as_ref().is_some_and(|row| {
+        row.outcomes
+            .iter()
+            .filter(|item| super::routed::retained(item))
+            .count()
+            == request.items.len()
+    });
+    let current = match service.send_list.as_ref().filter(|_| !replay) {
+        Some(list) => Some(super::list_admission::current(list).await),
+        None => None,
+    };
+    let blocked = current.as_ref().is_some_and(Result::is_err);
+    let replacement = current
+        .as_ref()
+        .and_then(|current| current.as_ref().ok())
+        .is_some_and(|id| {
+            snapshot
+                .as_ref()
+                .map(|row| &row.trust_id)
+                .or_else(|| tool.map(|(_, admission)| &admission.trust_id))
+                != Some(id)
+        });
+    let listed = if replay || blocked {
+        Some(ListedRow {
+            row: broca_catalog::ModelBatchRow {
+                model_name: None,
+                provider_name: None,
+                kind: Some(DECISION_KIND.into()),
+                context_tokens: None,
+                attachment: true,
+                input_rate_nanos: None,
+                output_rate_nanos: None,
+            },
+            trust_id: snapshot.as_ref().and_then(|row| row.trust_id.clone()),
+        })
+    } else if let Some((_, admission)) = tool.filter(|_| !replacement) {
         let frozen: FrozenRow = serde_json::from_str(&admission.frozen_row)
             .map_err(|_| internal_refusal("the stored tool price does not decode"))?;
         Some(ListedRow {
@@ -884,6 +956,14 @@ pub(super) async fn run_inner(
         catalog_row(listed.as_ref().map(|listed| &listed.row)),
     )?;
     let listed = listed.expect("check_catalog_row refuses an absent row");
+    if let Some(Ok(id)) = &current {
+        if replacement && listed.trust_id != *id {
+            return Err(Refusal::new(
+                errors::PROVIDER_ERROR,
+                super::list_admission::UNAVAILABLE,
+            ));
+        }
+    }
     // A classifier row broca has no route to: the catalog knows it, broca cannot serve it.
     let pin = service
         .pin(request.model.as_deref().unwrap_or_default())
@@ -898,8 +978,29 @@ pub(super) async fn run_inner(
         ));
     }
     let entry = service.model_entry(&pin, &listed.row);
-    if tool.is_none() {
-        service.check_images_request(&request, &entry)?;
+    if (tool.is_none() || replacement) && !blocked && !replay {
+        if service.send_list.is_some() {
+            let mut unanswered = request.clone();
+            if let Some(snapshot) = &snapshot {
+                for item in snapshot
+                    .outcomes
+                    .iter()
+                    .filter(|item| super::routed::retained(item))
+                {
+                    if let Some(request) = unanswered.items.get_mut(item.index as usize) {
+                        request.images = None;
+                    }
+                }
+            }
+            super::routed::check_model_request(
+                service,
+                &unanswered,
+                &entry,
+                images.unwrap_or(&super::images::PreparedImages::default()),
+            )?;
+        } else {
+            service.check_images_request(&request, &entry)?;
+        }
     }
     for (i, item) in request.items.iter().enumerate() {
         if let Some(j) = item
@@ -968,6 +1069,8 @@ pub(super) async fn run_inner(
         sent_ceiling,
         admitted_at_ms,
         tool.map(|(_, admission)| admission.frozen_row.as_str()),
+        replacement,
+        blocked,
         images,
         dispatched,
     )
@@ -996,6 +1099,8 @@ async fn serve_claimed(
     sent_ceiling: Option<u64>,
     admitted_at_ms: Option<i64>,
     tool_frozen: Option<&str>,
+    replacement: bool,
+    blocked: bool,
     prepared: Option<&super::images::PreparedImages>,
     dispatched: &mut bool,
 ) -> Result<Box<RawValue>, Refusal> {
@@ -1003,14 +1108,14 @@ async fn serve_claimed(
     // Only a model-tool call marks its item errors with their spend; `classifier/v1` replies
     // stay as they were.
     let mark = |spend: ItemSpend| is_tool.then_some(spend);
-    let live_frozen = if let Some(frozen) = tool_frozen {
+    let live_frozen = if let Some(frozen) = tool_frozen.filter(|_| !replacement) {
         serde_json::from_str(frozen)
             .map_err(|_| internal_refusal("the admitted tool price does not decode"))?
     } else {
         FrozenRow {
             input_rate_nanos: listed.row.input_rate_nanos,
             output_rate_nanos: listed.row.output_rate_nanos,
-            charge_basis: None,
+            charge_basis: is_tool.then_some(broca_core::ChargeBasis::MeteredApi),
         }
     };
     let now = (service.clock)();
@@ -1046,7 +1151,7 @@ async fn serve_claimed(
         })
         .await?
     };
-    let (fresh, frozen, trust_id, ceiling, mut spent, stored) = match claimed {
+    let (fresh, mut prices, mut trust_id, ceiling, mut spent, stored) = match claimed {
         Claimed::Expired => return Err(super::routed::unavailable_refusal(
             "batch content has expired; routing cleanup must finish before this id can be reused",
         )),
@@ -1072,7 +1177,10 @@ async fn serve_claimed(
         }
         Claimed::Fresh => (
             true,
-            live_frozen,
+            StoredPrices {
+                current: live_frozen,
+                ..Default::default()
+            },
             listed.trust_id.clone(),
             sent_ceiling,
             0u64,
@@ -1082,7 +1190,7 @@ async fn serve_claimed(
             hold.stored = true;
             (
                 false,
-                serde_json::from_str(&record.frozen_row).unwrap_or_default(),
+                serde_json::from_str::<StoredPrices>(&record.frozen_row).unwrap_or_default(),
                 record.trust_id,
                 record.ceiling_nanos,
                 record.spent_nanos,
@@ -1091,7 +1199,6 @@ async fn serve_claimed(
         }
     };
     hold.stored = true;
-    let rate = frozen.input_rate_nanos.unwrap_or(0);
 
     // §4: what each item needs. A stored answer and a stored permanent error are served as
     // stored; a stored transient error and an item with nothing stored get a provider call.
@@ -1110,6 +1217,37 @@ async fn serve_claimed(
             slots[index] = Some(Slot::Stored(outcome));
         }
     }
+    if blocked {
+        for slot in slots.iter_mut().filter(|slot| slot.is_none()) {
+            *slot = Some(Slot::Unsent(MarkedItemError::new(
+                ItemError::for_code(errors::PROVIDER_ERROR, super::list_admission::UNAVAILABLE),
+                mark(ItemSpend::Nothing),
+            )));
+        }
+        if fresh {
+            discard_fresh(service, &request.batch_id).await;
+            hold.stored = false;
+        }
+        return reply_with_prices(request, &prices, slots, is_tool, None);
+    }
+    let replace =
+        !fresh && replacement && trust_id != listed.trust_id && slots.iter().any(Option::is_none);
+    if replace {
+        prices.earlier.replace(
+            prices.current,
+            live_frozen,
+            slots.iter().filter_map(|slot| match slot {
+                Some(Slot::Stored(item)) if matches!(item.outcome, Outcome::Answered(_)) => {
+                    Some(item.index)
+                }
+                _ => None,
+            }),
+        );
+        prices.current = live_frozen;
+        trust_id = listed.trust_id.clone();
+    }
+    let frozen = prices.current;
+    let rate = frozen.input_rate_nanos.unwrap_or(0);
     let estimates = (0..request.items.len())
         .map(|index| estimate(request, index, rate))
         .collect::<Result<Vec<_>, _>>()?;
@@ -1122,7 +1260,7 @@ async fn serve_claimed(
             .iter()
             .zip(&estimates)
             .filter(|(slot, _)| slot.is_none())
-            .fold(0u64, |total, (_, estimate)| {
+            .fold(if replace { spent } else { 0 }, |total, (_, estimate)| {
                 total.saturating_add(estimate.cost_nanos)
             });
         if wanted > ceiling {
@@ -1142,6 +1280,15 @@ async fn serve_claimed(
     // is held and only when an item still needs a provider call, so a stored outcome is never
     // refused for a sign-in it no longer needs; the gated credential checks each attempt again.
     let provider = if is_tool && slots.iter().any(Option::is_none) {
+        if replacement
+            && (frozen.input_rate_nanos.is_none_or(|rate| rate < 0)
+                || frozen.output_rate_nanos.is_some_and(|rate| rate > 0))
+        {
+            return Err(Refusal::new(
+                "cost_unpriceable",
+                "the model requires a per-token input price and no positive output price",
+            ));
+        }
         match service.tool_provider(&pin.provider) {
             Ok(provider) => provider,
             Err(reason) => {
@@ -1155,6 +1302,16 @@ async fn serve_claimed(
     } else {
         pin.provider.clone()
     };
+    if replace {
+        service
+            .relist(
+                &request.batch_id,
+                request.model.as_deref().unwrap_or_default(),
+                serde_json::to_string(&prices).expect("the classifier prices encode"),
+                trust_id.clone(),
+            )
+            .await?;
+    }
     // The prices this batch keeps came from the list with this id, so its requests are judged by it.
     let pin = &ModelPin {
         provider: service.checked_provider(provider, trust_id.as_deref())?,
@@ -1354,7 +1511,7 @@ async fn serve_claimed(
     for outcome in pending {
         record(service, &request.batch_id, &outcome, 0).await?;
     }
-    reply(request, &frozen, slots, is_tool)
+    reply_with_prices(request, &prices, slots, is_tool, None)
 }
 
 /// The debug test hook can stop after a provider answer, before the atomic outcome/fact write.
@@ -1479,6 +1636,25 @@ pub(super) fn reply_decision(
     tool: bool,
     decision_id: Option<&str>,
 ) -> Result<Box<RawValue>, Refusal> {
+    reply_with_prices(
+        request,
+        &StoredPrices {
+            current: *frozen,
+            ..Default::default()
+        },
+        slots,
+        tool,
+        decision_id,
+    )
+}
+
+pub(super) fn reply_with_prices(
+    request: &ClassifyRequest,
+    prices: &StoredPrices,
+    slots: Vec<Option<Slot>>,
+    tool: bool,
+    decision_id: Option<&str>,
+) -> Result<Box<RawValue>, Refusal> {
     let mut answers_raw: Vec<Option<Box<RawValue>>> = Vec::with_capacity(slots.len());
     let mut errors_parsed: Vec<Option<MarkedItemError>> = Vec::with_capacity(slots.len());
     let mut usages: Vec<Option<Usage>> = Vec::with_capacity(slots.len());
@@ -1496,7 +1672,8 @@ pub(super) fn reply_decision(
                         let raw = RawValue::from_string(text.clone()).map_err(|_| {
                             internal_refusal("a stored answer is not JSON; re-send the batch")
                         })?;
-                        answered_tokens.push((outcome.input_tokens, outcome.output_tokens));
+                        answered_tokens
+                            .push((outcome.index, (outcome.input_tokens, outcome.output_tokens)));
                         if let Some(usage) = usage {
                             total.input_tokens =
                                 add_reported(total.input_tokens, usage.input_tokens);
@@ -1546,7 +1723,7 @@ pub(super) fn reply_decision(
         decision_id,
         items,
         usage: total,
-        cost_usd: batch_cost(frozen, &answered_tokens).map(nanos_to_usd),
+        cost_usd: prices.cost(answered_tokens).map(nanos_to_usd),
     };
     serde_json::value::to_raw_value(&reply).map_err(|e| internal_refusal(&e.to_string()))
 }
