@@ -319,6 +319,23 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         }
     }
 
+    /// Whether a run whose task just parked has to go on for a late result that was handed over
+    /// while it ran. Not when its batch already wrote that result down and paused for another held
+    /// call: resuming then would only pause again.
+    pub(super) fn parked_with_a_result(&self) -> bool {
+        self.held_resume_owed
+            && self
+                .executor
+                .provider_held_lifecycle()
+                .is_none_or(|lifecycle| {
+                    let mut open = self
+                        .unfinished_run()
+                        .into_iter()
+                        .flat_map(held_release::open_holds);
+                    open.any(|held| lifecycle.result_waits(&self.key, &held.call_key))
+                })
+    }
+
     /// A saved result is its own wake once thawed. Neither a feed deposit nor a pending hold on
     /// a sibling should decide whether we try this continuation.
     pub(super) fn saved_held_ready(&self) -> bool {

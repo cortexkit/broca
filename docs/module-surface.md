@@ -2962,9 +2962,11 @@ call's ToolIntent>`) go only on a consumer-identity connection with held replies
 A provider that declares `call_key` without `late_results` also gets the plain key, without
 registering with the intake. Approved calls keep their deferred key and exact argument bytes.
 Dispatch uses the run's frozen plan manifest and recorded transport overrides, never a live
-catalog. An accepted held reply first syncs a `ToolHeld` record, then waits in its slot; when
-every remaining call is held the run pauses `tool_held` (an internal `Pause` record) and sends
-nothing to the model. This provider-owned wait remains `active` on `run.status`; it does not
+catalog. An accepted held reply first syncs a `ToolHeld` record, then waits in its slot beside the
+step's other calls. Its result is taken as soon as it arrives, also while those still run (see
+below). Once only held calls without a result are left, the run pauses `tool_held` (an internal
+`Pause` record) and sends nothing to the model; if every held call has its result by then, the step
+ends without a pause. This provider-owned wait remains `active` on `run.status`; it does not
 emit `run_paused` on `session.subscribe`.
 
 With `held_release`, a person's steer or an admitted urgent steer still joins the active run
@@ -2997,11 +2999,19 @@ its feed, backing off to 30 s after errors. Each entry is classed from the intak
 and the registered session's own records, never from a projection: an entry for an open held
 call
 is mapped with the same `content/v1` mapper a synchronous reply uses (`not_started` and
-`expired` become error results whose text is pinned by golden), deposited in the call's slot,
-and the session's actor resumes a paused run into its original batch, which asks the tool's
+`expired` become error results whose text is pinned by golden) and deposited in the call's slot.
+The run's batch takes it from there: at once if the batch is live, or after the session's actor has
+resumed a paused run into its original batch. The batch asks the tool's
 `post_tool` hooks, cuts what they return to the model's limits, writes the result
-as the call's result at the call's position and syncs it. Only then is the entry acked,
-through exactly the cursor the provider returned. An entry whose call already has its terminal
+as the call's result and syncs it. Only then is the entry acked,
+through exactly the cursor the provider returned. A result that arrives while other calls of the
+step still run is written and acked in the same way and doesn't wait for them: a provider keeps a
+limited number of unacked results, and a step can run for hours. From then on it is an ordinary
+result. `held_calls` no longer lists the call, the model's next request has the results in the
+order of the calls, and a cancel or a crash before the step's end leaves the result in the chat, as
+it leaves that of a call answered on its dispatch. The one exception is a chat frozen for a move
+whose run needs a person: while other calls of the step run, the entry stays with the provider, and
+once only held calls are left the result is saved for the thaw. An entry whose call already has its terminal
 (including an inline answer), whose dispatching run has ended, whose kind is unknown, or which
 no registration names is acked as a no-op. A durable intent with no terminal or held record is
 pending only while its dispatching run is open; unreadable session storage remains blocked. An answer

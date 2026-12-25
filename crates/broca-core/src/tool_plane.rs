@@ -117,6 +117,13 @@ pub trait ProviderHeldLifecycle: Send + Sync {
         None
     }
 
+    /// Whether a late result for the held call `call_key` of the session `bind` was handed over
+    /// and no batch has written it down yet. `true` where that isn't known: a run that is resumed
+    /// for nothing only waits again.
+    fn result_waits(&self, _bind: &BindIdentity, _call_key: &str) -> bool {
+        true
+    }
+
     async fn wait(
         &self,
         ctx: &BatchCtx,
