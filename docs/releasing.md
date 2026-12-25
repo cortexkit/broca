@@ -68,8 +68,9 @@ commit. So that nothing is tested twice, each of them first runs the job
    to publish. The version must be newer than any published version, with no existing GitHub
    release (even a draft) for that tag.
 
-The preflight downloads the host `ck-subc` ZIP and its SHA-256 sidecar from the immutable
-`cortexkit/subconscious` `subc-core-v<requires_core>` release. It verifies the ZIP
+The preflight downloads the host `ck-subc` ZIP and its SHA-256 sidecar from the oldest public
+`cortexkit/subconscious` release `subc-core-vX.Y.Z` that `requires_core` allows: not every core
+version becomes a public release. Without one, publish the core first. It verifies the ZIP
 before extracting `ck-subc`, checks each binary separately in Cargo's normal
 dependency graph, and runs the real-daemon launch, shutdown seal and respawn tests
 with `SUBC_CORE_BIN` set to that exact copy and `BROCA_REQUIRE_SUBC=1`.

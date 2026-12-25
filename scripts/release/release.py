@@ -111,6 +111,22 @@ def release_pages(pages):
     return pages
 
 
+def oldest_core(floor, pages):
+    """The oldest public core that a release with the minimum `floor` can meet.
+
+    Not every core version becomes a public release, so the minimum itself may never be one.
+    """
+    tag = "subc-core-v"
+    versions = [release["tag_name"][len(tag):] for page in release_pages(pages) for release in page
+                if release["tag_name"].startswith(tag)
+                and not release.get("draft") and not release.get("prerelease", False)]
+    allowed = [version for version in versions
+               if VERSION.fullmatch(version) and version_key(version) >= version_key(floor)]
+    if not allowed:
+        raise ValueError(f"no public core release is {floor} or newer; publish the core first")
+    return min(allowed, key=version_key)
+
+
 def has_public_release(pages):
     """Drafts and prereleases don't count as public releases."""
     return any(not release.get("draft") and not release.get("prerelease", False)
@@ -375,6 +391,8 @@ def main():
         check_notes(args[0], pages)
     elif command == "first-version":
         print(first_version(args[0], json.load(sys.stdin)))
+    elif command == "oldest-core":
+        print(oldest_core(args[0], json.load(sys.stdin)))
     elif command == "draft-text":
         check_draft_text(args[0], args[1], args[2], json.load(sys.stdin))
     elif command == "check-docs":
