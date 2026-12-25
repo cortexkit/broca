@@ -1,0 +1,7 @@
+PASS saved_output_whole_text
+PASS saved_output_text_after_hooks
+PASS saved_output_same_call_replaces
+PASS saved_output_none_when_uncut
+PASS saved_output_none_without_reader
+PASS saved_output_none_for_unkept_session
+PASS saved_output_none_after_hook_bound

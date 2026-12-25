@@ -75,6 +75,11 @@ pub struct Hooks {
     pub ops: Vec<HookOp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unavailable: Option<Vec<String>>,
+    /// For the input of a send: which modules that the person allowed to change messages did so,
+    /// with one list for each user message of the input, in its order. Empty when none did. It
+    /// waits here until the messages are placed, whose own facts then name the modules.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed_by: Vec<Vec<String>>,
 }
 
 // A tool's input can itself be JSON null. Keep a present null distinct from an omitted

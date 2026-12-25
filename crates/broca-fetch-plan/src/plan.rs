@@ -8,10 +8,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use cortexkit_role_llm_runner::capabilities;
 use cortexkit_role_step_transform_provider::{
     grant::{check_runner_takes_grants, plan_user_grants, UserGrant},
     subscription::{
-        check_reduction, InvalidSubscriptionDetail, OnUnavailable, Op, Phase, Subscription,
+        check_reduction, Hook, InvalidSubscriptionDetail, OnUnavailable, Op, Phase, Subscription,
     },
 };
 use serde_json::{Map, Value};
@@ -25,10 +26,13 @@ use crate::refusal::Refusal;
 /// preset.
 pub const PERSONA_PROVIDER: &str = "prefrontal-core";
 
-/// The hook groups of the runner contract that this runner declares and that change which plans it
-/// takes. While there is none, a plan that uses one of them is refused, because its hooks would run
-/// by rules this runner doesn't keep.
-const HOOK_GROUPS: &[&str] = &[];
+/// The hook groups of the runner contract that this runner serves and that change which plans it
+/// takes. A plan that needs another one is refused, because its hooks would run by rules this runner
+/// doesn't keep.
+const HOOK_GROUPS: &[&str] = &[
+    capabilities::HOOK_STRUCTURED,
+    capabilities::PRE_USER_REPLACE,
+];
 
 /// `session.send` members a send carrying a plan must not carry: the plan replaces them.
 pub const MEMBERS_REPLACED_BY_PLAN: &[&str] = &["tools", "system", "context_management"];
@@ -612,11 +616,16 @@ pub(crate) fn parse_plan_supporting_routes(
                     .expect("a subscription detail is JSON"),
                 });
             }
-            let unserved = subscription.reads_structured
-                || subscription.ops.contains(&Op::ReplaceStructured)
-                // A hook that only reads. `pre_tool` answers by phase and never has operations.
-                || (subscription.hook.takes_ops() && subscription.ops.is_empty());
-            if HOOK_GROUPS.is_empty() && unserved {
+            let reads_data =
+                subscription.reads_structured || subscription.ops.contains(&Op::ReplaceStructured);
+            // A hook that only reads a message. One that only reads a tool's result is served, and
+            // `pre_tool` answers by phase and never has operations.
+            let only_reads = matches!(subscription.hook, Hook::PreUser | Hook::PostAssistant)
+                && subscription.ops.is_empty();
+            let unserved = |group| !HOOK_GROUPS.contains(&group);
+            if (reads_data && unserved(capabilities::HOOK_STRUCTURED))
+                || (only_reads && unserved(capabilities::PRE_USER_REPLACE))
+            {
                 return Err(Refusal::invalid(format!("{at}.subscriptions[{position}]")));
             }
         }

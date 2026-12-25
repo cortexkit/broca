@@ -65,6 +65,11 @@ together, before the first write that needs a new name, and never lowers N. A ro
 `feature-floor` gets the file when Broca starts. The SQLite databases have no floor here, because
 `ck` copies them before an upgrade that changes their schema number.
 
+One folder lies outside the state root: `<data home>/cortexkit/tool-outputs/broca/` holds the whole
+text of tool results that were cut for the model, one folder for each session, for at most seven
+days and never encrypted (llm-runner 11.3.1). The tools that open the files look there, so
+`BROCA_STATE_ROOT` doesn't move it. Backups leave it out, and nothing is lost when it is deleted.
+
 Only one `ck-broca` process may serve a state root. At boot, before it touches anything else
 in the root, it takes an exclusive OS advisory lock on `broca.lock` (`flock` on Unix,
 `LockFileEx` on Windows) and holds it until it exits; the kernel releases it however the

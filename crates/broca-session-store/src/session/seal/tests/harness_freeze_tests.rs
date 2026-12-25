@@ -587,6 +587,7 @@ fn a_session_names_the_formats_of_its_move_before_it() {
         promoted_into: None,
         first_refused_ms: None,
         waits_for_vault: None,
+        changed_by: None,
         expires_at_ms: Some(4),
         kept_notice: None,
     };

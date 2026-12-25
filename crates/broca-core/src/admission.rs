@@ -265,6 +265,57 @@ pub fn digest_client_message_id(stored: &str) -> Option<String> {
         .and_then(|digest| digest.client_message_id)
 }
 
+/// Whether `request` has the messages that a stored identity digest was made from. `None` when the
+/// digest doesn't parse. A stored send can hold other words than its sender wrote, because a module
+/// may take some of them out; the digest is always that of the request as it came.
+pub fn digest_has_input(stored: &str, request: &SubmissionRequest) -> Option<bool> {
+    let stored = serde_json::from_str::<SubmissionIdentityDigestV1>(stored).ok()?;
+    Some(stored.input == digest_json(serde_json::json!(logical_input(request))))
+}
+
+/// `digest` with the messages of the send whose digest is `stored`. For a repeated send whose text
+/// the runner makes itself: it can only be read back from the first send's record, which may hold
+/// other words by now.
+pub fn digest_with_input_of(digest: &str, stored: &str) -> Option<String> {
+    let mut digest = serde_json::from_str::<SubmissionIdentityDigestV1>(digest).ok()?;
+    digest.input = serde_json::from_str::<SubmissionIdentityDigestV1>(stored)
+        .ok()?
+        .input;
+    serde_json::to_string(&digest).ok()
+}
+
+/// The only member of a stored template's `slots` once their values are gone. No slot can have this
+/// name: a slot's name has only lowercase letters, digits and `_`.
+const SLOTS_DIGEST: &str = "#sha256";
+
+/// Puts a digest in place of the values that a send gave its template.
+///
+/// The send's text is made from them, so when a module took a number out of the text, the number
+/// must not stay here either. After the text is made, the values only serve to tell whether a
+/// repeated send is the same one, and the digest does that as well ([`same_slots_as_stored`]). It
+/// stands inside `slots`, so an older build can still read and deliver the send.
+pub fn digest_slots(slots: &mut serde_json::Map<String, serde_json::Value>) {
+    if !slots.is_empty() {
+        let digest = digest_json(std::mem::take(slots).into());
+        slots.insert(SLOTS_DIGEST.into(), digest.into());
+    }
+}
+
+/// Whether a repeated send gives its template the values that the first one gave, of which the
+/// first one's record holds `stored`: the values, or their digest.
+pub fn same_slots_as_stored(
+    repeated: &serde_json::Map<String, serde_json::Value>,
+    stored: &serde_json::Map<String, serde_json::Value>,
+) -> bool {
+    if stored.contains_key(SLOTS_DIGEST) {
+        let mut repeated = repeated.clone();
+        digest_slots(&mut repeated);
+        repeated == *stored
+    } else {
+        repeated == stored
+    }
+}
+
 fn digest_json(value: serde_json::Value) -> String {
     crate::request_digest_hex(&canonical_json_bytes(&value))
 }

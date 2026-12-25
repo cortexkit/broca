@@ -1,0 +1,1 @@
+{"method":"session.send","params":{"client_message_id":"app-none","model":{"model":"fake","provider":"fake"},"prompt":"Thank you.","send_id":"send-app-none"}}

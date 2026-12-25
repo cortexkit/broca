@@ -202,8 +202,8 @@ async fn the_dialler_sends_no_bytes() {
     let mut received = Vec::new();
     socket.read_to_end(&mut received).await.unwrap();
     assert!(received.is_empty(), "{received:?}");
-    drop(listener);
-    assert!(!Tcp.connects("127.0.0.1", port).await);
+    let closed = crate::transport::tests::ClosedPort::new();
+    assert!(!Tcp.connects("127.0.0.1", closed.port()).await);
     assert!(!Tcp.connects("not\0a name", port).await);
 }
 

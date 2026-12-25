@@ -1448,6 +1448,48 @@ async fn a_pass_keeps_the_mark_of_a_session_a_writer_holds() {
     assert!(!mark.exists());
 }
 
+/// The files with the whole text of a session's cut tool results go with the session, and a full
+/// pass removes those that are too old.
+#[tokio::test]
+async fn saved_tool_outputs_go_with_their_session_and_after_seven_days() {
+    use cortexkit_role_llm_runner::saved_output::{file_name, folder, KEEP};
+    let rig = Rig::new("outputs", Duration::from_secs(600)).await;
+    let data = rig.root.join("data");
+    let outputs = broca_core::saved_output::OutputFolder::new(&data).unwrap();
+    rig.service.set_output_folder(outputs);
+    let (gone, kept) = (rig.key("gone"), rig.key("kept"));
+    let start = |retention| store_start("r1", retention, STARTED_MS);
+    let ended = [store_end("r1", ENDED_MS), store_billed("r1")];
+    let records = |retention| [&[start(retention)], &ended[..]].concat();
+    rig.seed(&gone, &records(Some(SECONDS)), false).await;
+    rig.seed(&kept, &records(None), false).await;
+    let saved = |key: &BindIdentity| {
+        let folder = folder(&data, "broca", "runner", &key.session).unwrap();
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join(file_name("call"));
+        std::fs::write(&file, "the whole text").unwrap();
+        file
+    };
+    let (of_gone, of_kept) = (saved(&gone), saved(&kept));
+
+    assert_eq!(rig.registry.sweep_once(DEADLINE_MS).await.unwrap(), 1);
+    assert!(!rig.holds(&gone) && !of_gone.exists());
+    assert!(rig.holds(&kept) && of_kept.exists());
+
+    let now = broca_core::clock::epoch_millis().unwrap();
+    let seven_days = u64::try_from(KEEP.as_millis()).unwrap();
+    rig.registry
+        .sweep_once(now + seven_days - 60_000)
+        .await
+        .unwrap();
+    assert!(of_kept.exists());
+    rig.registry
+        .sweep_once(now + seven_days + 60_000)
+        .await
+        .unwrap();
+    assert!(!of_kept.exists() && rig.holds(&kept));
+}
+
 /// A session whose policy hasn't expired is kept until its deadline; one whose lease is held is
 /// kept by the sweep past it, and so is one whose run's spend isn't exported yet, since only
 /// the session records it; one with a run still going, or whose first run set no retention,

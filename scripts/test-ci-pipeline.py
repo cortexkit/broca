@@ -1047,7 +1047,8 @@ class WorkflowGraph(unittest.TestCase):
                         self.assertEqual(permissions.get('actions'), 'read', name)
         self.assertEqual(consumers, {('ci.yml', name) for name in (
             'integration', 'linux-deploy', 'production-features', 'unit',
-        )} | {('release.yml', 'verify-assets'), ('release.yml', 'publish')})
+        )} | {('release.yml', 'verify-assets'), ('release.yml', 'publish'),
+              ('release-build.yml', 'starts-on-macos-15')})
 
     def test_release_downloads_each_platform_artifact_into_the_shared_asset_directory(self):
         jobs = self.workflow('release.yml')['jobs']

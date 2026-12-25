@@ -1,686 +1,791 @@
 {
-  "generated_at": "2026-11-24",
+  "generated_at": "2026-12-25",
   "window_days": 30,
   "source": "export_facts",
   "pairs": [
     {
       "provider": "openai",
-      "model": "gpt-6-luna",
+      "model": "gpt-6.2-sol",
       "auth_method": "chatgpt",
-      "facts": 37358,
-      "last_used": "2026-11-24"
+      "facts": 71140,
+      "last_used": "2026-12-24"
     },
     {
       "provider": "openai",
       "model": "gpt-6-luna",
       "auth_method": "chatgpt",
-      "facts": 28571,
-      "last_used": "2026-11-24"
-    },
-    {
-      "provider": "google",
-      "model": "antigravity-gemini-4-hydrogen",
-      "auth_method": "antigravity",
-      "facts": 12019,
-      "last_used": "2026-11-23"
-    },
-    {
-      "provider": "google",
-      "model": "antigravity-gemini-4-hydrogen",
-      "auth_method": "antigravity",
-      "facts": 11713,
-      "last_used": "2026-11-23"
-    },
-    {
-      "provider": "openai",
-      "model": "gpt-6.1-sol",
-      "auth_method": "chatgpt",
-      "facts": 9284,
-      "last_used": "2026-11-17"
-    },
-    {
-      "provider": "openai",
-      "model": "gpt-6.1-sol",
-      "auth_method": "chatgpt",
-      "facts": 8502,
-      "last_used": "2026-11-18"
+      "facts": 53593,
+      "last_used": "2026-12-25"
     },
     {
       "provider": "openai",
       "model": "gpt-6-luna",
       "auth_method": "chatgpt",
-      "facts": 8057,
-      "last_used": "2026-11-23"
+      "facts": 19286,
+      "last_used": "2026-12-22"
     },
     {
       "provider": "openai",
       "model": "gpt-6.2-sol",
       "auth_method": "chatgpt",
-      "facts": 6714,
-      "last_used": "2026-11-24"
+      "facts": 16472,
+      "last_used": "2026-12-22"
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-opus-5-6",
+      "auth_method": "oauth",
+      "facts": 15243,
+      "last_used": "2026-12-25"
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-opus-5-5",
+      "auth_method": "oauth",
+      "facts": 12701,
+      "last_used": "2026-12-20"
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-opus-5-5",
+      "auth_method": "oauth",
+      "facts": 11683,
+      "last_used": "2026-12-17"
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-opus-5-6",
+      "auth_method": "oauth",
+      "facts": 11449,
+      "last_used": "2026-12-24"
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-opus-5-5",
+      "auth_method": "oauth",
+      "facts": 10921,
+      "last_used": "2026-12-22"
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-opus-5-5",
+      "auth_method": "oauth",
+      "facts": 10389,
+      "last_used": "2026-12-17"
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-opus-5-6",
+      "auth_method": "oauth",
+      "facts": 9997,
+      "last_used": "2026-12-23"
+    },
+    {
+      "provider": "openai",
+      "model": "gpt-6-luna",
+      "auth_method": "chatgpt",
+      "facts": 9928,
+      "last_used": "2026-12-25"
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-opus-5-5",
+      "auth_method": "oauth",
+      "facts": 9867,
+      "last_used": "2026-12-19"
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-opus-5-5",
+      "auth_method": "oauth",
+      "facts": 8995,
+      "last_used": "2026-12-22"
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-opus-5-6",
+      "auth_method": "oauth",
+      "facts": 8691,
+      "last_used": "2026-12-25"
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-opus-5-5",
+      "auth_method": "oauth",
+      "facts": 7907,
+      "last_used": "2026-12-22"
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-opus-5-6",
+      "auth_method": "oauth",
+      "facts": 7815,
+      "last_used": "2026-12-22"
+    },
+    {
+      "provider": "opencode-go",
+      "model": "hy4-flash",
+      "auth_method": "apikey",
+      "facts": 4796,
+      "last_used": "2026-12-21"
     },
     {
       "provider": "meta",
+      "model": "muse-ember-1.1",
+      "auth_method": "apikey",
+      "facts": 4558,
+      "last_used": "2026-12-10"
+    },
+    {
+      "provider": "google",
+      "model": "antigravity-gemini-4-hydrogen",
+      "auth_method": "antigravity",
+      "facts": 3036,
+      "last_used": "2026-12-20"
+    },
+    {
+      "provider": "google",
+      "model": "antigravity-gemini-4-hydrogen",
+      "auth_method": "antigravity",
+      "facts": 2348,
+      "last_used": "2026-12-12"
+    },
+    {
+      "provider": "xai",
+      "model": "grok-4.7",
+      "auth_method": "oauth",
+      "facts": 1915,
+      "last_used": "2026-12-25"
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-fable-5-2",
+      "auth_method": "oauth",
+      "facts": 1702,
+      "last_used": "2026-12-10"
+    },
+    {
+      "provider": "openai",
+      "model": "gpt-6.3-astra",
+      "auth_method": "chatgpt",
+      "facts": 1663,
+      "last_used": "2026-12-24"
+    },
+    {
+      "provider": "openai",
+      "model": "gpt-6.2-sol",
+      "auth_method": "chatgpt",
+      "facts": 1494,
+      "last_used": "2026-12-24"
+    },
+    {
+      "provider": "openai",
+      "model": "gpt-6.3-astra",
+      "auth_method": "chatgpt",
+      "facts": 1285,
+      "last_used": "2026-12-24"
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-opus-5-6",
+      "auth_method": "oauth",
+      "facts": 1000,
+      "last_used": "2026-12-25"
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-fable-5-2",
+      "auth_method": "oauth",
+      "facts": 965,
+      "last_used": "2026-12-05"
+    },
+    {
+      "provider": "openai",
+      "model": "gpt-6.2-astra",
+      "auth_method": "chatgpt",
+      "facts": 904,
+      "last_used": "2026-12-11"
+    },
+    {
+      "provider": "opencode-go",
       "model": "muse-spark-1.3-contributor",
-      "auth_method": "oauth",
-      "facts": 5889,
-      "last_used": "2026-11-13"
+      "auth_method": "apikey",
+      "facts": 859,
+      "last_used": "2026-12-16"
     },
     {
-      "provider": "openai",
-      "model": "gpt-6.2-sol",
-      "auth_method": "chatgpt",
-      "facts": 5440,
-      "last_used": "2026-11-24"
-    },
-    {
-      "provider": "anthropic",
-      "model": "claude-opus-5-5",
-      "auth_method": "oauth",
-      "facts": 3775,
-      "last_used": "2026-11-24"
-    },
-    {
-      "provider": "anthropic",
-      "model": "claude-opus-5-5",
-      "auth_method": "oauth",
-      "facts": 3614,
-      "last_used": "2026-11-24"
-    },
-    {
-      "provider": "anthropic",
-      "model": "claude-opus-5-5",
-      "auth_method": "oauth",
-      "facts": 3341,
-      "last_used": "2026-11-20"
-    },
-    {
-      "provider": "anthropic",
-      "model": "claude-opus-5-5",
-      "auth_method": "oauth",
-      "facts": 3066,
-      "last_used": "2026-11-24"
-    },
-    {
-      "provider": "anthropic",
-      "model": "claude-opus-5-5",
-      "auth_method": "oauth",
-      "facts": 3024,
-      "last_used": "2026-11-24"
-    },
-    {
-      "provider": "anthropic",
-      "model": "claude-opus-5-5",
-      "auth_method": "oauth",
-      "facts": 3015,
-      "last_used": "2026-11-23"
-    },
-    {
-      "provider": "anthropic",
-      "model": "claude-opus-5-5",
-      "auth_method": "oauth",
-      "facts": 2875,
-      "last_used": "2026-11-23"
-    },
-    {
-      "provider": "openai",
-      "model": "gpt-6.2-sol",
-      "auth_method": "chatgpt",
-      "facts": 1450,
-      "last_used": "2026-11-23"
-    },
-    {
-      "provider": "openai",
-      "model": "gpt-6.1-sol",
-      "auth_method": "chatgpt",
-      "facts": 1401,
-      "last_used": "2026-11-12"
-    },
-    {
-      "provider": "openai",
-      "model": "gpt-6-astra",
-      "auth_method": "chatgpt",
-      "facts": 1382,
-      "last_used": "2026-11-16"
+      "provider": "google",
+      "model": "antigravity-gemini-4-carbon",
+      "auth_method": "antigravity",
+      "facts": 755,
+      "last_used": "2026-12-20"
     },
     {
       "provider": "google",
       "model": "antigravity-claude-sonnet-5-5",
       "auth_method": "antigravity",
-      "facts": 1238,
-      "last_used": "2026-11-24"
-    },
-    {
-      "provider": "inception",
-      "model": "mercury-3",
-      "auth_method": "apikey",
-      "facts": 1105,
-      "last_used": "2026-11-08"
-    },
-    {
-      "provider": "kimi-code-plan-global",
-      "model": "k3.1-pro",
-      "auth_method": "apikey",
-      "facts": 763,
-      "last_used": "2026-11-08"
+      "facts": 693,
+      "last_used": "2026-12-24"
     },
     {
       "provider": "openai",
-      "model": "gpt-6-astra",
+      "model": "gpt-6.3-astra",
       "auth_method": "chatgpt",
-      "facts": 617,
-      "last_used": "2026-11-18"
-    },
-    {
-      "provider": "openai",
-      "model": "gpt-6.2-astra",
-      "auth_method": "chatgpt",
-      "facts": 589,
-      "last_used": "2026-11-24"
-    },
-    {
-      "provider": "google",
-      "model": "antigravity-gemini-4-carbon",
-      "auth_method": "antigravity",
-      "facts": 571,
-      "last_used": "2026-11-23"
-    },
-    {
-      "provider": "google",
-      "model": "antigravity-gemini-4-carbon",
-      "auth_method": "antigravity",
-      "facts": 547,
-      "last_used": "2026-11-23"
-    },
-    {
-      "provider": "openai",
-      "model": "gpt-6.1-terra",
-      "auth_method": "chatgpt",
-      "facts": 488,
-      "last_used": "2026-11-23"
-    },
-    {
-      "provider": "anthropic",
-      "model": "claude-fable-5-2",
-      "auth_method": "oauth",
-      "facts": 463,
-      "last_used": "2026-11-23"
-    },
-    {
-      "provider": "openai",
-      "model": "gpt-6.2-astra",
-      "auth_method": "chatgpt",
-      "facts": 453,
-      "last_used": "2026-11-24"
-    },
-    {
-      "provider": "anthropic",
-      "model": "claude-opus-5-5",
-      "auth_method": "apikey",
-      "facts": 344,
-      "last_used": "2026-11-24"
-    },
-    {
-      "provider": "openai",
-      "model": "gpt-6.1-terra",
-      "auth_method": "chatgpt",
-      "facts": 340,
-      "last_used": "2026-11-24"
-    },
-    {
-      "provider": "anthropic",
-      "model": "claude-fable-5-2",
-      "auth_method": "oauth",
-      "facts": 320,
-      "last_used": "2026-11-23"
-    },
-    {
-      "provider": "opencode-go",
-      "model": "deepseek-v4.1-flash",
-      "auth_method": "apikey",
-      "facts": 320,
-      "last_used": "2026-11-02"
-    },
-    {
-      "provider": "meta",
-      "model": "muse-wonder-full-1.0",
-      "auth_method": "oauth",
-      "facts": 318,
-      "last_used": "2026-11-12"
-    },
-    {
-      "provider": "openai",
-      "model": "gpt-6-astra",
-      "auth_method": "chatgpt",
-      "facts": 314,
-      "last_used": "2026-11-12"
-    },
-    {
-      "provider": "google",
-      "model": "antigravity-gemini-4-argon",
-      "auth_method": "antigravity",
-      "facts": 271,
-      "last_used": "2026-11-11"
-    },
-    {
-      "provider": "anthropic",
-      "model": "claude-opus-5-5",
-      "auth_method": "apikey",
-      "facts": 270,
-      "last_used": "2026-11-23"
-    },
-    {
-      "provider": "kimi-code-plan-global",
-      "model": "k3.1-pro",
-      "auth_method": "apikey",
-      "facts": 258,
-      "last_used": "2026-11-24"
-    },
-    {
-      "provider": "anthropic",
-      "model": "claude-fable-5-2",
-      "auth_method": "oauth",
-      "facts": 252,
-      "last_used": "2026-11-23"
-    },
-    {
-      "provider": "anthropic",
-      "model": "claude-fable-5-2",
-      "auth_method": "oauth",
-      "facts": 252,
-      "last_used": "2026-11-23"
+      "facts": 672,
+      "last_used": "2026-12-21"
     },
     {
       "provider": "anthropic",
       "model": "claude-sonnet-5-5",
       "auth_method": "oauth",
-      "facts": 221,
-      "last_used": "2026-11-18"
+      "facts": 657,
+      "last_used": "2026-12-21"
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-opus-5-5",
+      "auth_method": "apikey",
+      "facts": 618,
+      "last_used": "2026-12-21"
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-fable-5-2",
+      "auth_method": "oauth",
+      "facts": 605,
+      "last_used": "2026-12-07"
+    },
+    {
+      "provider": "openai",
+      "model": "gpt-6.1-terra",
+      "auth_method": "chatgpt",
+      "facts": 571,
+      "last_used": "2026-12-20"
     },
     {
       "provider": "google",
-      "model": "antigravity-gemini-3.8-flash",
+      "model": "antigravity-gemini-4-carbon",
       "auth_method": "antigravity",
-      "facts": 219,
-      "last_used": "2026-11-15"
+      "facts": 561,
+      "last_used": "2026-12-12"
+    },
+    {
+      "provider": "openai",
+      "model": "gpt-6.1-terra",
+      "auth_method": "chatgpt",
+      "facts": 531,
+      "last_used": "2026-12-24"
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-sonnet-5-5",
+      "auth_method": "oauth",
+      "facts": 511,
+      "last_used": "2026-12-20"
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-fable-5-2",
+      "auth_method": "oauth",
+      "facts": 498,
+      "last_used": "2026-12-07"
+    },
+    {
+      "provider": "kimi-code-plan-global",
+      "model": "k3.1-pro",
+      "auth_method": "apikey",
+      "facts": 492,
+      "last_used": "2026-12-22"
+    },
+    {
+      "provider": "typesafe",
+      "model": "jev-1.14.0",
+      "auth_method": "apikey",
+      "facts": 476,
+      "last_used": "2026-12-22"
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-sonnet-5-5",
+      "auth_method": "oauth",
+      "facts": 395,
+      "last_used": "2026-12-17"
+    },
+    {
+      "provider": "openai",
+      "model": "gpt-6-luna-decisions",
+      "auth_method": "apikey",
+      "facts": 370,
+      "last_used": "2026-12-23"
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-sonnet-5-5",
+      "auth_method": "oauth",
+      "facts": 369,
+      "last_used": "2026-12-21"
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-sonnet-5-6",
+      "auth_method": "oauth",
+      "facts": 369,
+      "last_used": "2026-12-24"
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-sonnet-5-6",
+      "auth_method": "oauth",
+      "facts": 365,
+      "last_used": "2026-12-24"
+    },
+    {
+      "provider": "openai",
+      "model": "gpt-6.2-astra",
+      "auth_method": "chatgpt",
+      "facts": 355,
+      "last_used": "2026-12-11"
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-fable-5-2",
+      "auth_method": "oauth",
+      "facts": 346,
+      "last_used": "2026-12-02"
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-opus-5-5",
+      "auth_method": "apikey",
+      "facts": 338,
+      "last_used": "2026-12-08"
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-sonnet-5-6",
+      "auth_method": "oauth",
+      "facts": 322,
+      "last_used": "2026-12-23"
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-sonnet-5-6",
+      "auth_method": "oauth",
+      "facts": 301,
+      "last_used": "2026-12-24"
+    },
+    {
+      "provider": "kimi-code-plan-global",
+      "model": "k3.2-flash",
+      "auth_method": "apikey",
+      "facts": 300,
+      "last_used": "2026-12-25"
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-sonnet-5-5",
+      "auth_method": "oauth",
+      "facts": 279,
+      "last_used": "2026-12-20"
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-sonnet-5-6",
+      "auth_method": "oauth",
+      "facts": 255,
+      "last_used": "2026-12-22"
     },
     {
       "provider": "google",
       "model": "antigravity-claude-sonnet-5-5",
       "auth_method": "antigravity",
       "facts": 218,
-      "last_used": "2026-11-19"
-    },
-    {
-      "provider": "anthropic",
-      "model": "claude-opus-5-5",
-      "auth_method": "apikey",
-      "facts": 188,
-      "last_used": "2026-10-27"
+      "last_used": "2026-12-08"
     },
     {
       "provider": "anthropic",
       "model": "claude-sonnet-5-5",
       "auth_method": "oauth",
-      "facts": 162,
-      "last_used": "2026-11-12"
-    },
-    {
-      "provider": "openai",
-      "model": "gpt-daybreak-blue-latest",
-      "auth_method": "chatgpt",
-      "facts": 156,
-      "last_used": "2026-10-29"
-    },
-    {
-      "provider": "openai",
-      "model": "gpt-daybreak-blue-latest",
-      "auth_method": "chatgpt",
-      "facts": 152,
-      "last_used": "2026-10-29"
-    },
-    {
-      "provider": "anthropic",
-      "model": "claude-haiku-5-5",
-      "auth_method": "oauth",
-      "facts": 143,
-      "last_used": "2026-11-12"
-    },
-    {
-      "provider": "xai",
-      "model": "grok-4.7",
-      "auth_method": "oauth",
-      "facts": 124,
-      "last_used": "2026-11-19"
-    },
-    {
-      "provider": "anthropic",
-      "model": "claude-haiku-5-5",
-      "auth_method": "oauth",
-      "facts": 123,
-      "last_used": "2026-11-12"
-    },
-    {
-      "provider": "openai",
-      "model": "gpt-6.2-astra",
-      "auth_method": "chatgpt",
-      "facts": 108,
-      "last_used": "2026-11-20"
-    },
-    {
-      "provider": "anthropic",
-      "model": "claude-fable-5-2",
-      "auth_method": "oauth",
-      "facts": 106,
-      "last_used": "2026-11-12"
+      "facts": 208,
+      "last_used": "2026-12-17"
     },
     {
       "provider": "anthropic",
       "model": "claude-opus-5-5",
       "auth_method": "apikey",
-      "facts": 103,
-      "last_used": "2026-10-26"
+      "facts": 203,
+      "last_used": "2026-12-21"
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-opus-5-5",
+      "auth_method": "apikey",
+      "facts": 184,
+      "last_used": "2026-11-30"
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-opus-5-5",
+      "auth_method": "apikey",
+      "facts": 179,
+      "last_used": "2026-11-28"
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-opus-5-5",
+      "auth_method": "apikey",
+      "facts": 178,
+      "last_used": "2026-12-16"
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-opus-5-5",
+      "auth_method": "apikey",
+      "facts": 172,
+      "last_used": "2026-12-14"
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-sonnet-5-5",
+      "auth_method": "oauth",
+      "facts": 156,
+      "last_used": "2026-12-19"
     },
     {
       "provider": "openai",
       "model": "gpt-6.1-terra",
       "auth_method": "chatgpt",
-      "facts": 86,
-      "last_used": "2026-11-20"
-    },
-    {
-      "provider": "anthropic",
-      "model": "claude-haiku-5-5",
-      "auth_method": "oauth",
-      "facts": 77,
-      "last_used": "2026-11-14"
+      "facts": 156,
+      "last_used": "2026-12-24"
     },
     {
       "provider": "anthropic",
       "model": "claude-fable-5-2",
       "auth_method": "oauth",
-      "facts": 70,
-      "last_used": "2026-11-12"
+      "facts": 147,
+      "last_used": "2026-11-29"
+    },
+    {
+      "provider": "google",
+      "model": "antigravity-gemini-helium",
+      "auth_method": "antigravity",
+      "facts": 128,
+      "last_used": "2026-12-22"
     },
     {
       "provider": "anthropic",
-      "model": "claude-sonnet-5-5",
+      "model": "claude-sonnet-5-6",
       "auth_method": "oauth",
-      "facts": 65,
-      "last_used": "2026-11-20"
+      "facts": 88,
+      "last_used": "2026-12-25"
     },
     {
-      "provider": "anthropic",
-      "model": "claude-haiku-5-5",
-      "auth_method": "oauth",
-      "facts": 59,
-      "last_used": "2026-11-14"
-    },
-    {
-      "provider": "anthropic",
-      "model": "claude-sonnet-5-5",
-      "auth_method": "oauth",
-      "facts": 58,
-      "last_used": "2026-11-22"
-    },
-    {
-      "provider": "anthropic",
-      "model": "claude-opus-5",
-      "auth_method": "oauth",
-      "facts": 56,
-      "last_used": "2026-11-23"
-    },
-    {
-      "provider": "anthropic",
-      "model": "claude-haiku-5-5",
-      "auth_method": "oauth",
-      "facts": 54,
-      "last_used": "2026-11-16"
-    },
-    {
-      "provider": "anthropic",
-      "model": "claude-sonnet-5-5",
-      "auth_method": "oauth",
-      "facts": 49,
-      "last_used": "2026-11-19"
-    },
-    {
-      "provider": "typesafe",
-      "model": "jev-1.13.0",
+      "provider": "deepseek",
+      "model": "deepseek-flash",
       "auth_method": "apikey",
-      "facts": 48,
-      "last_used": "2026-11-16"
+      "facts": 78,
+      "last_used": "2026-12-19"
     },
     {
-      "provider": "anthropic",
-      "model": "claude-sonnet-5-5",
-      "auth_method": "oauth",
-      "facts": 44,
-      "last_used": "2026-11-23"
-    },
-    {
-      "provider": "anthropic",
-      "model": "claude-opus-5",
-      "auth_method": "oauth",
-      "facts": 43,
-      "last_used": "2026-11-23"
-    },
-    {
-      "provider": "anthropic",
-      "model": "claude-haiku-5-5",
-      "auth_method": "oauth",
-      "facts": 42,
-      "last_used": "2026-11-14"
-    },
-    {
-      "provider": "anthropic",
-      "model": "claude-sonnet-5-5",
-      "auth_method": "apikey",
-      "facts": 42,
-      "last_used": "2026-11-12"
-    },
-    {
-      "provider": "anthropic",
-      "model": "claude-haiku-5-5",
-      "auth_method": "apikey",
-      "facts": 41,
-      "last_used": "2026-11-12"
-    },
-    {
-      "provider": "anthropic",
-      "model": "claude-opus-5",
-      "auth_method": "oauth",
-      "facts": 38,
-      "last_used": "2026-11-19"
+      "provider": "google",
+      "model": "antigravity-gemini-4-hydrogen",
+      "auth_method": "antigravity",
+      "facts": 69,
+      "last_used": "2026-12-20"
     },
     {
       "provider": "anthropic",
       "model": "claude-opus-5",
       "auth_method": "oauth",
       "facts": 34,
-      "last_used": "2026-11-24"
+      "last_used": "2026-12-23"
+    },
+    {
+      "provider": "google",
+      "model": "gemini-4-neon",
+      "auth_method": "apikey",
+      "facts": 34,
+      "last_used": "2026-12-19"
     },
     {
       "provider": "anthropic",
-      "model": "claude-fable-5-1",
+      "model": "claude-opus-4-8",
       "auth_method": "oauth",
-      "facts": 31,
-      "last_used": "2026-11-03"
-    },
-    {
-      "provider": "openai",
-      "model": "gpt-daybreak-blue-latest",
-      "auth_method": "chatgpt",
-      "facts": 30,
-      "last_used": "2026-10-28"
-    },
-    {
-      "provider": "anthropic",
-      "model": "claude-opus-5",
-      "auth_method": "oauth",
-      "facts": 27,
-      "last_used": "2026-11-17"
+      "facts": 32,
+      "last_used": "2026-12-13"
     },
     {
       "provider": "xai",
       "model": "grok-4.20-0309-non-reasoning",
       "auth_method": "oauth",
-      "facts": 27,
-      "last_used": "2026-11-23"
+      "facts": 31,
+      "last_used": "2026-11-30"
     },
     {
       "provider": "anthropic",
       "model": "claude-opus-5",
       "auth_method": "oauth",
-      "facts": 26,
-      "last_used": "2026-11-20"
+      "facts": 23,
+      "last_used": "2026-12-17"
+    },
+    {
+      "provider": "openai",
+      "model": "gpt-6.3-astra",
+      "auth_method": "apikey",
+      "facts": 23,
+      "last_used": "2026-12-20"
     },
     {
       "provider": "anthropic",
-      "model": "claude-fable-5-1",
+      "model": "claude-opus-5",
+      "auth_method": "oauth",
+      "facts": 22,
+      "last_used": "2026-12-20"
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-opus-5",
+      "auth_method": "oauth",
+      "facts": 21,
+      "last_used": "2026-12-25"
+    },
+    {
+      "provider": "google",
+      "model": "antigravity-gemini-4-carbon",
+      "auth_method": "antigravity",
+      "facts": 18,
+      "last_used": "2026-12-20"
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-opus-5",
       "auth_method": "oauth",
       "facts": 17,
-      "last_used": "2026-10-29"
+      "last_used": "2026-12-23"
     },
     {
-      "provider": "cerebras",
-      "model": "qwen-3.8-27b",
-      "auth_method": "apikey",
+      "provider": "anthropic",
+      "model": "claude-opus-4-8",
+      "auth_method": "oauth",
       "facts": 14,
-      "last_used": "2026-11-11"
-    },
-    {
-      "provider": "ollama-cloud",
-      "model": "gemma4:31b",
-      "auth_method": "apikey",
-      "facts": 14,
-      "last_used": "2026-11-06"
+      "last_used": "2026-12-07"
     },
     {
       "provider": "anthropic",
       "model": "claude-opus-5",
       "auth_method": "oauth",
-      "facts": 13,
-      "last_used": "2026-11-21"
-    },
-    {
-      "provider": "anthropic",
-      "model": "claude-sonnet-5-5",
-      "auth_method": "oauth",
-      "facts": 7,
-      "last_used": "2026-11-17"
-    },
-    {
-      "provider": "cloudflare-workers-ai",
-      "model": "@cf/cloudflare/clef",
-      "auth_method": "apikey",
-      "facts": 5,
-      "last_used": "2026-10-28"
-    },
-    {
-      "provider": "typesafe",
-      "model": "typesafe/jev-1.13.0",
-      "auth_method": "apikey",
-      "facts": 5,
-      "last_used": "2026-10-27"
+      "facts": 12,
+      "last_used": "2026-12-24"
     },
     {
       "provider": "openai",
       "model": "gpt-6.1-sol",
+      "auth_method": "chatgpt",
+      "facts": 12,
+      "last_used": "2026-12-01"
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-opus-5",
+      "auth_method": "oauth",
+      "facts": 11,
+      "last_used": "2026-12-18"
+    },
+    {
+      "provider": "google",
+      "model": "antigravity-gemini-helium",
+      "auth_method": "antigravity",
+      "facts": 10,
+      "last_used": "2026-12-20"
+    },
+    {
+      "provider": "opencode-go",
+      "model": "deepseek-v4.1-flash",
+      "auth_method": "apikey",
+      "facts": 10,
+      "last_used": "2026-12-20"
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-opus-4-8",
+      "auth_method": "oauth",
+      "facts": 7,
+      "last_used": "2026-12-19"
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-haiku-5-5",
+      "auth_method": "oauth",
+      "facts": 6,
+      "last_used": "2026-12-24"
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-haiku-5-5",
+      "auth_method": "oauth",
+      "facts": 5,
+      "last_used": "2026-12-10"
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-haiku-5-5",
+      "auth_method": "oauth",
+      "facts": 5,
+      "last_used": "2026-12-16"
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-haiku-5-5",
+      "auth_method": "oauth",
+      "facts": 4,
+      "last_used": "2026-12-12"
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-opus-4-8",
+      "auth_method": "oauth",
+      "facts": 4,
+      "last_used": "2026-12-08"
+    },
+    {
+      "provider": "fireworks-ai",
+      "model": "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+      "auth_method": "apikey",
+      "facts": 4,
+      "last_used": "2026-12-21"
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-haiku-5-5",
+      "auth_method": "oauth",
+      "facts": 3,
+      "last_used": "2026-12-20"
+    },
+    {
+      "provider": "cloudflare-workers-ai",
+      "model": "@cf/deepseek-ai/deepseek-v4.1-flash-1017",
       "auth_method": "apikey",
       "facts": 3,
-      "last_used": "2026-10-25"
+      "last_used": "2026-11-28"
     },
     {
-      "provider": "anthropic",
-      "model": "claude-fable-5-1",
-      "auth_method": "oauth",
-      "facts": 2,
-      "last_used": "2026-11-06"
-    },
-    {
-      "provider": "anthropic",
-      "model": "claude-haiku-4-5",
-      "auth_method": "oauth",
-      "facts": 2,
-      "last_used": "2026-10-28"
-    },
-    {
-      "provider": "anthropic",
-      "model": "claude-haiku-5-5",
+      "provider": "google",
+      "model": "gemini-3.5-flash-lite",
       "auth_method": "apikey",
-      "facts": 2,
-      "last_used": "2026-11-14"
-    },
-    {
-      "provider": "anthropic",
-      "model": "claude-haiku-5-5",
-      "auth_method": "apikey",
-      "facts": 2,
-      "last_used": "2026-11-12"
+      "facts": 3,
+      "last_used": "2026-12-23"
     },
     {
       "provider": "anthropic",
       "model": "claude-opus-4-8",
       "auth_method": "oauth",
       "facts": 2,
-      "last_used": "2026-11-14"
+      "last_used": "2026-12-09"
     },
     {
       "provider": "anthropic",
-      "model": "claude-fable-5-1",
+      "model": "claude-opus-4-8",
       "auth_method": "oauth",
-      "facts": 1,
-      "last_used": "2026-11-04"
-    },
-    {
-      "provider": "anthropic",
-      "model": "claude-haiku-4-5",
-      "auth_method": "oauth",
-      "facts": 1,
-      "last_used": "2026-11-03"
-    },
-    {
-      "provider": "anthropic",
-      "model": "claude-haiku-4-5",
-      "auth_method": "oauth",
-      "facts": 1,
-      "last_used": "2026-10-25"
-    },
-    {
-      "provider": "cloudflare-workers-ai",
-      "model": "@cf/cloudflare/clef-flash",
-      "auth_method": "apikey",
-      "facts": 1,
-      "last_used": "2026-10-28"
-    },
-    {
-      "provider": "deepseek",
-      "model": "deepseek-flash",
-      "auth_method": "apikey",
-      "facts": 1,
-      "last_used": "2026-11-12"
+      "facts": 2,
+      "last_used": "2026-12-07"
     },
     {
       "provider": "google",
       "model": "antigravity-gemini-4-neon",
       "auth_method": "antigravity",
-      "facts": 1,
-      "last_used": "2026-11-19"
+      "facts": 2,
+      "last_used": "2026-11-25"
     },
     {
       "provider": "google",
-      "model": "gemini-3.5-flash",
+      "model": "antigravity-gemini-4-neon",
       "auth_method": "antigravity",
+      "facts": 2,
+      "last_used": "2026-12-16"
+    },
+    {
+      "provider": "openai",
+      "model": "gpt-6.1-sol",
+      "auth_method": "chatgpt",
+      "facts": 2,
+      "last_used": "2026-12-15"
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-haiku-5-5",
+      "auth_method": "oauth",
       "facts": 1,
-      "last_used": "2026-11-14"
+      "last_used": "2026-12-19"
+    },
+    {
+      "provider": "anthropic",
+      "model": "claude-haiku-5-5",
+      "auth_method": "oauth",
+      "facts": 1,
+      "last_used": "2026-11-25"
+    },
+    {
+      "provider": "cloudflare-workers-ai",
+      "model": "@cf/cloudflare/clairic",
+      "auth_method": "apikey",
+      "facts": 1,
+      "last_used": "2026-11-25"
     },
     {
       "provider": "ollama-cloud",
-      "model": "kimi-k2.7-code",
+      "model": "deepseek-v4.1-flash:1017",
       "auth_method": "apikey",
       "facts": 1,
-      "last_used": "2026-11-14"
+      "last_used": "2026-11-29"
+    },
+    {
+      "provider": "openai",
+      "model": "gpt-6.1-sol",
+      "auth_method": "chatgpt",
+      "facts": 1,
+      "last_used": "2026-11-29"
+    },
+    {
+      "provider": "openai",
+      "model": "gpt-6.2-astra",
+      "auth_method": "chatgpt",
+      "facts": 1,
+      "last_used": "2026-11-26"
+    },
+    {
+      "provider": "openai",
+      "model": "gpt-6.3-astra",
+      "auth_method": "apikey",
+      "facts": 1,
+      "last_used": "2026-12-20"
+    },
+    {
+      "provider": "openai",
+      "model": "gpt-6.3-astra",
+      "auth_method": "apikey",
+      "facts": 1,
+      "last_used": "2026-12-20"
+    },
+    {
+      "provider": "opencode-go",
+      "model": "glm-5.3-flash",
+      "auth_method": "apikey",
+      "facts": 1,
+      "last_used": "2026-12-24"
+    },
+    {
+      "provider": "opencode-go",
+      "model": "hy4-flash-free",
+      "auth_method": "apikey",
+      "facts": 1,
+      "last_used": "2026-11-27"
+    },
+    {
+      "provider": "typesafe",
+      "model": "jev-1.13.0",
+      "auth_method": "apikey",
+      "facts": 1,
+      "last_used": "2026-12-22"
     }
   ]
 }

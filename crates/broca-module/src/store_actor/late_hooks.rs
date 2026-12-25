@@ -18,6 +18,8 @@ pub(super) struct LateHooks {
     step_id: u64,
     tool: String,
     call_key: String,
+    /// Saves the whole text of a result that is cut, when a tool of the chat's plan can open it.
+    saver: Option<broca_core::saved_output::OutputSaver>,
     seal: tokio_util::sync::CancellationToken,
 }
 
@@ -49,8 +51,9 @@ impl LateHooks {
             tool: &self.tool,
             call_key: &self.call_key,
         };
+        let saver = self.saver.as_ref();
         if !self.subscribed() || !result.is_for_hooks() {
-            return Ok(result.settle(None, call).await);
+            return Ok(result.settle(None, saver, call).await);
         }
         // A late result's media were never captured for this chat, so none of them may be named.
         result.enforce_provenance(&[]);
@@ -58,7 +61,7 @@ impl LateHooks {
         tokio::select! {
             biased;
             () = self.seal.cancelled() => Err("session actor is closing".into()),
-            settled = result.settle(runtime.as_ref(), call) => Ok(settled),
+            settled = result.settle(runtime.as_ref(), saver, call) => Ok(settled),
         }
     }
 }
@@ -93,6 +96,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             plane.is_some(),
         )
         .map_err(|error| format!("the plan's hooks: {error:?}"))?;
+        // The model reads on with a tool of the plan it has now.
+        let saver = match plan::applied_manifest(operations, &self.parts)? {
+            Some(plan) => self.output_saver(&plan).await?,
+            None => None,
+        };
         Ok(LateHooks {
             bind: self.key.clone(),
             scope: self.ownership()?.scope,
@@ -101,8 +109,23 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             step_id,
             tool: intent.tool_name.unwrap_or_default(),
             call_key: call_key.to_owned(),
+            saver,
             seal: self.seal.clone(),
         })
+    }
+
+    async fn output_saver(
+        &self,
+        plan: &broca_records::record::PlanManifest,
+    ) -> Result<Option<broca_core::saved_output::OutputSaver>, String> {
+        let policy = &self.session.operations().retention_policy;
+        if !broca_core::saved_output::may_save(policy.as_ref()) {
+            return Ok(None);
+        }
+        let manifest = broca_core::ToolManifest::from_tools(plan.tools.to_vec())
+            .with_plan_manifest(plan)
+            .map_err(|error| format!("the plan's tools: {error}"))?;
+        Ok(self.executor.output_saver(&self.key, &manifest).await)
     }
 
     /// The final result of a call that was handed back, as the chat may show it. A run that goes on

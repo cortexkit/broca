@@ -203,6 +203,8 @@ pub struct Script {
     /// `block_order`), as an ordered wire family does.
     pub block_order: Mutex<bool>,
     pub stream_gate: Notify,
+    /// The scripted provider takes turn-scoped system messages, as some routes do.
+    pub turn_system: Mutex<bool>,
     /// Model steps, consumed in order across every run. An exhausted script answers text.
     pub steps: Mutex<VecDeque<Step>>,
     /// Family-normalized events take precedence over generated steps so wire fixtures retain
@@ -326,6 +328,10 @@ impl ScriptedProvider {
 
 #[async_trait]
 impl Provider for ScriptedProvider {
+    fn turn_system_possible(&self, _: Option<&Message>, _: bool) -> bool {
+        *self.0.turn_system.lock().unwrap()
+    }
+
     async fn step_with_runtime(
         &self,
         step_id: StepId,

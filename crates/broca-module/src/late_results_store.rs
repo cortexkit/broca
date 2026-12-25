@@ -153,6 +153,11 @@ pub struct LateResultsStore {
     connection: Mutex<Connection>,
     path: PathBuf,
     held_history: std::sync::atomic::AtomicBool,
+    /// The providers with a registered call that ended since their feed was last read for such
+    /// calls. A provider can list the answer of every registered call in its feed, also of one it
+    /// answered on the call itself, and keeps it until it is acknowledged. Only in memory: after a
+    /// restart the next call to the provider names it again.
+    ended_calls: Mutex<std::collections::BTreeSet<String>>,
 }
 
 impl LateResultsStore {
@@ -264,6 +269,7 @@ impl LateResultsStore {
             connection: Mutex::new(connection),
             path,
             held_history: std::sync::atomic::AtomicBool::new(false),
+            ended_calls: Mutex::default(),
         };
         // Backfill the rows Broca needs to send cancellation requests to providers after
         // a crash. Databases without call registrations need no writes for this.
@@ -326,6 +332,24 @@ impl LateResultsStore {
     /// second marker probe or schema query. Feed rows survive registration pruning.
     pub fn has_held_history(&self) -> bool {
         self.held_history.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The providers whose feed may hold answers of ended calls that nobody has read.
+    pub(crate) fn providers_with_ended_calls(&self) -> Vec<String> {
+        let ended = self.ended_calls.lock().expect("ended calls");
+        ended.iter().cloned().collect()
+    }
+
+    pub(crate) fn note_ended_calls<'a>(&self, modules: impl IntoIterator<Item = &'a str>) {
+        let mut ended = self.ended_calls.lock().expect("ended calls");
+        ended.extend(modules.into_iter().map(|m| canonical_module(m).to_owned()));
+    }
+
+    /// Forget that calls to `module` ended, just before its feed is read: a call that ends during
+    /// the read names the provider again.
+    pub(crate) fn forget_ended_calls(&self, module: &str) {
+        let mut ended = self.ended_calls.lock().expect("ended calls");
+        ended.remove(canonical_module(module));
     }
 
     pub fn recovery_snapshot(
@@ -645,10 +669,30 @@ impl LateResultsStore {
         kind: &str,
         disposition: Disposition,
     ) -> Result<(), String> {
-        let connection = self.lock()?;
-        connection
-            .execute(
-                "INSERT INTO receipts (provider, custodian, call_key, event_id, kind, disposition)
+        self.record_receipts(&[(key.clone(), kind.to_owned())], disposition)
+    }
+
+    /// [`Self::record_receipt`] for several entries, each with its kind, in one synced write. A
+    /// page of a feed can hold a hundred entries that need no delivery, and a write for each of
+    /// them would flush the disk as often.
+    pub fn record_receipts(
+        &self,
+        entries: &[(IntakeKey, String)],
+        disposition: Disposition,
+    ) -> Result<(), String> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        #[cfg(test)]
+        boot_io::record(|counts| counts.receipt_writes += 1);
+        let mut connection = self.lock()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        for (key, kind) in entries {
+            transaction
+                .execute(
+                    "INSERT INTO receipts (provider, custodian, call_key, event_id, kind, disposition)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT (provider, custodian, call_key, event_id) DO UPDATE SET
                      kind = excluded.kind,
@@ -656,17 +700,18 @@ impl LateResultsStore {
                          WHEN receipts.disposition = 'delivered' THEN 'delivered'
                          ELSE excluded.disposition
                      END",
-                params![
-                    canonical_module(&key.provider),
-                    key.custodian,
-                    key.call_key,
-                    key.event_id,
-                    kind,
-                    disposition.as_str()
-                ],
-            )
-            .map_err(|error| error.to_string())?;
-        Ok(())
+                    params![
+                        canonical_module(&key.provider),
+                        key.custodian,
+                        key.call_key,
+                        key.event_id,
+                        kind,
+                        disposition.as_str()
+                    ],
+                )
+                .map_err(|error| error.to_string())?;
+        }
+        transaction.commit().map_err(|error| error.to_string())
     }
 
     /// Drop the receipts an ack through `through` covers: those up to that sequence of the
@@ -976,11 +1021,15 @@ impl LateResultsIntake for LateResultsStore {
     }
 
     async fn prune(&self, calls: &[(String, String)]) -> Result<(), String> {
-        self.remove_calls(calls)
+        self.remove_calls(calls)?;
+        self.note_ended_calls(calls.iter().map(|(module, _)| module.as_str()));
+        Ok(())
     }
 
     async fn prune_inline(&self, calls: &[(String, String)]) -> Result<(), String> {
-        self.remove_spent_calls(calls).map(|_| ())
+        self.remove_spent_calls(calls)?;
+        self.note_ended_calls(calls.iter().map(|(module, _)| module.as_str()));
+        Ok(())
     }
 }
 
@@ -1111,7 +1160,8 @@ mod tests {
                 opens: 1,
                 reads: 3,
                 writes: 0,
-                schema_batches: 1
+                schema_batches: 1,
+                receipt_writes: 0,
             }
         );
         assert!(!root.join(REGISTRATION_MARKER).exists());
@@ -1501,15 +1551,16 @@ mod tests {
 }
 
 #[cfg(test)]
-mod boot_io {
+pub(crate) mod boot_io {
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct Counts {
         pub opens: usize,
         pub reads: usize,
         pub writes: usize,
         pub schema_batches: usize,
+        pub receipt_writes: usize,
     }
-    thread_local! { static COUNTS: std::cell::Cell<Counts> = const { std::cell::Cell::new(Counts { opens: 0, reads: 0, writes: 0, schema_batches: 0 }) }; }
+    thread_local! { static COUNTS: std::cell::Cell<Counts> = const { std::cell::Cell::new(Counts { opens: 0, reads: 0, writes: 0, schema_batches: 0, receipt_writes: 0 }) }; }
     thread_local! { pub static INTERRUPT_SCHEMA: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
     pub fn record(update: impl FnOnce(&mut Counts)) {
         COUNTS.with(|counts| {

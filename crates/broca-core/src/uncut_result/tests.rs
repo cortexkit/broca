@@ -6,9 +6,11 @@ use broca_records::record::{FrozenDeclaration, OpaqueJson, PlanManifest};
 use serde_json::{json, Value};
 
 use super::*;
-use crate::hooks::{
-    HookAnswer, HookCall, HookPlan, HookPlane, HookUnavailable, HOOK_BLOCKS_MAX_BYTES,
-};
+use crate::hooks::{HookAnswer, HookCall, HookPlan, HookPlane, HookUnavailable};
+use tool_result_limit::HOOK_BLOCKS_MAX_BYTES;
+
+mod data;
+mod saved;
 
 const KEY: &str = "sk-live-0123456789abcdef";
 const MASK: &str = "[hidden]";
@@ -21,6 +23,8 @@ type Script = fn(&str) -> Result<Value, HookUnavailable>;
 struct Providers {
     scripts: Vec<Script>,
     seen: Mutex<Vec<Vec<String>>>,
+    /// The hook requests as they are sent.
+    requests: Mutex<Vec<Value>>,
 }
 
 #[async_trait]
@@ -32,6 +36,8 @@ impl HookPlane for Providers {
         _: Option<&SessionScope>,
         call: HookCall,
     ) -> Result<HookAnswer, HookUnavailable> {
+        let request = serde_json::to_value(&call).unwrap();
+        self.requests.lock().unwrap().push(request);
         let Subject::PostTool { blocks, .. } = call.subject else {
             panic!("only a tool result's hooks are subscribed");
         };
@@ -46,17 +52,26 @@ impl HookPlane for Providers {
 }
 
 fn plan(count: usize, on_unavailable: &str) -> HookPlan {
-    let subscriptions = json!([{"hook": "post_tool", "tools": ["read"],
-        "ops": ["prepend", "append", "replace"], "on_unavailable": on_unavailable, "budget_ms": 5000}]);
+    let subscription = json!({"hook": "post_tool", "tools": ["read"],
+        "ops": ["prepend", "append", "replace"], "on_unavailable": on_unavailable, "budget_ms": 5000});
+    plan_of(&vec![subscription; count], &vec![true; count])
+}
+
+/// A plan with one provider for each of `subscriptions`; `granted` says which may replace.
+fn plan_of(subscriptions: &[Value], granted: &[bool]) -> HookPlan {
+    let count = subscriptions.len();
     let opaque = |value: Value| OpaqueJson::from_json_text(value.to_string()).unwrap();
     let providers: Vec<String> = (0..count).map(|at| format!("p{at}")).collect();
     let items: Vec<Value> = providers
         .iter()
-        .map(|provider| json!({"provider": provider, "subscriptions": subscriptions}))
+        .zip(subscriptions)
+        .map(|(provider, planned)| json!({"provider": provider, "subscriptions": [planned]}))
         .collect();
     let grants: Vec<Value> = providers
         .iter()
-        .map(|provider| {
+        .zip(granted)
+        .filter(|(_, granted)| **granted)
+        .map(|(provider, _)| {
             json!({"module": provider, "hook": "post_tool", "tools": ["read"], "ops": ["replace"]})
         })
         .collect();
@@ -73,9 +88,10 @@ fn plan(count: usize, on_unavailable: &str) -> HookPlan {
         .map(|mut manifest| {
             manifest.declarations = providers
                 .iter()
-                .map(|provider| FrozenDeclaration {
+                .zip(subscriptions)
+                .map(|(provider, planned)| FrozenDeclaration {
                     provider: provider.clone(),
-                    answer: opaque(json!({"subscriptions": subscriptions})),
+                    answer: opaque(json!({"subscriptions": [planned]})),
                 })
                 .collect();
             manifest
@@ -118,15 +134,28 @@ async fn settle_parts(
     on_unavailable: &str,
     scripts: &[Script],
 ) -> (SettledResult, Vec<Vec<String>>) {
+    let plan = plan(scripts.len(), on_unavailable);
+    let (settled, providers) = settle_with(result, &plan, scripts, None).await;
+    let seen = std::mem::take(&mut *providers.seen.lock().unwrap());
+    (settled, seen)
+}
+
+/// `result` through the providers of `scripts` as `plan` has them, with `saver` for the whole text.
+async fn settle_with(
+    result: impl Into<UncutResult>,
+    plan: &HookPlan,
+    scripts: &[Script],
+    saver: Option<&OutputSaver>,
+) -> (SettledResult, Arc<Providers>) {
     let providers = Arc::new(Providers {
         scripts: scripts.to_vec(),
         seen: Mutex::default(),
+        requests: Mutex::default(),
     });
     let plane: Arc<dyn HookPlane> = providers.clone();
-    let plan = plan(scripts.len(), on_unavailable);
     let bind = BindIdentity::new("/project", "test", "session");
     let runtime = HookRuntime {
-        plan: &plan,
+        plan,
         plane: &plane,
         bind: &bind,
         scope: None,
@@ -139,9 +168,8 @@ async fn settle_parts(
         tool: "read",
         call_key: "lineage:1",
     };
-    let settled = result.into().settle(Some(&runtime), call).await;
-    let seen = std::mem::take(&mut *providers.seen.lock().unwrap());
-    (settled, seen)
+    let settled = result.into().settle(Some(&runtime), saver, call).await;
+    (settled, providers)
 }
 
 async fn without_hooks(result: ToolResult) -> ToolResult {
@@ -383,10 +411,7 @@ async fn what_a_passing_hook_did_not_get_is_left_out_and_counted() {
     };
     for (whole, answer) in [
         (&short, UncutResult::within_limits(text(short.clone()))),
-        (
-            &long,
-            UncutResult::over_limits(text(long.clone()), text(kept), stored),
-        ),
+        (&long, UncutResult::over_limits(text(long.clone()), stored)),
     ] {
         assert!(answer.0.stored().output.model_text().contains("sk-live"));
         let (settled, seen) = settle(answer, "pass", &[change_nothing]).await;
@@ -574,8 +599,16 @@ async fn a_result_without_text_has_no_blocks_and_takes_no_operation() {
 async fn a_notice_about_a_file_is_no_block() {
     let mut answer = UncutResult::from(parts(vec![part("one"), picture(), part("two")]));
     answer.enforce_provenance(&[]);
-    assert_eq!(answer.0.whole.texts(), ["one", "two"]);
     assert_eq!(answer.0.whole.notices, [1]);
+    let notice = answer.0.whole.result.output.clone();
+    let (settled, seen) = settle_parts(answer, "pass", &[add_line]).await;
+    assert_eq!(seen, [["one", "two"]]);
+    let (ToolOutput::Parts { parts }, ToolOutput::Parts { parts: before }) =
+        (settled.result.output, notice)
+    else {
+        panic!("the result keeps its parts");
+    };
+    assert_eq!(parts[1..], before[1..]);
 }
 
 /// The runner's own words for a call without an answer are no provider's output.

@@ -46,7 +46,7 @@ impl Both {
     }
 
     /// The pages of `chat`, without its entries. Both name the model that wrote each reply,
-    /// whichever runner it was written in. [`known_faults`] has the one exception.
+    /// whichever runner it was written in.
     async fn pages_of(&self, chat: &Chat) -> Served {
         let served = Served {
             messages: self.messages(chat).await,
@@ -307,31 +307,6 @@ fn only_answers_calls(served: &Served, number: u64) -> bool {
     let mut messages = served.messages.iter();
     let message = messages.find(|message| message["ordinal"] == number);
     message.unwrap()["role"] == "tool"
-}
-
-/// What Third-Party Harnesses doesn't say yet of the messages that a run of this module wrote and
-/// this module sealed, as [`closed_differences`] says it. `before` is what this module served of
-/// the chat that then went back there with `parts`, and the messages up to `came_along` had come
-/// from there while they were in use.
-///
-/// - Its `session.read` doesn't say which model wrote a reply.
-/// - An entry that only answers calls still has the role it had while it was open.
-fn known_faults(before: &Served, parts: &Value, came_along: u64) -> Vec<String> {
-    let mut known = Vec::new();
-    for message in &before.messages {
-        let number = message["ordinal"].as_u64().unwrap();
-        if !(came_along + 1..=last_closed(parts)).contains(&number) {
-            continue;
-        }
-        let (at, model) = (number - 1, &message["reply_model"]);
-        if !model.is_null() {
-            known.push(format!("read[{at}].reply_model: {model} became null"));
-        }
-        if only_answers_calls(before, number) {
-            known.push(format!("entries[{at}].role: \"user\" became \"assistant\""));
-        }
-    }
-    known
 }
 
 /// The number of the last closed message, or 0 when nothing is closed.
@@ -774,10 +749,9 @@ async fn a_chat_goes_to_model_runner_and_back() {
     let after = both.served_at_first(&second).await;
     let newest = after.messages.last().unwrap();
     assert_eq!(head["last_ordinal"], newest["ordinal"], "{head}");
-    let came_along = newest["ordinal"].as_u64().unwrap();
     assert_whole(&after);
     let found = closed_differences(&before, OPENCODE, &after, MODEL_RUNNER, out.parts());
-    both.expect_only(vec![], found);
+    both.expect_none(found);
     assert_said_alike(&before, &after);
     let hidden = number_of(&before.entries, &closed);
     both.asks_with_what_is_in_use(&second, "Tell me about elderberries", hidden)
@@ -786,7 +760,7 @@ async fn a_chat_goes_to_model_runner_and_back() {
     let after = both.served(&second).await;
     assert_eq!(ordered(&after, out.parts()), at_first);
     let found = closed_differences(&before, OPENCODE, &after, MODEL_RUNNER, out.parts());
-    both.expect_only(vec![], found);
+    both.expect_none(found);
     both.assert_reads(&second, &before).await;
     // The other runner has no tag map. Its entries say where its numbers are.
     let numbered = before.entries.iter().flat_map(|entry| {
@@ -831,7 +805,7 @@ async fn a_chat_goes_to_model_runner_and_back() {
     let after = both.served(&third).await;
     assert_whole(&after);
     let found = closed_differences(&before, MODEL_RUNNER, &after, OPENCODE, back.parts());
-    both.expect_only(known_faults(&before, back.parts(), came_along), found);
+    both.expect_none(found);
     assert_said_alike(&before, &after);
     both.assert_reads(&third, &before).await;
     let hidden = number_of(&after.entries, &closed);

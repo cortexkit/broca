@@ -232,6 +232,7 @@ fn message_ids_copy_rebased_facts_not_a_converted_steps_earlier_announcement() {
             mid: None,
             started_at_ms: None,
             account_ref: None,
+            steers: Vec::new(),
         }),
     );
     let calls = OpenCalls::default();

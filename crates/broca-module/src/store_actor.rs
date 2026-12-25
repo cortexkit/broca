@@ -1916,6 +1916,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         Ok(Keyed::Fresh(digest)) => identity = Some(digest),
                         Ok(Keyed::Resume) => {
                             phases.details.branch = Some("resume_auth");
+                            // `keyed` found this `auth` to be the one the run was started with, and
+                            // the run recorded the sign-in that came of it. A resume goes on with
+                            // that one: the executor refuses `auth` on it, which ends the run.
+                            request.auth = None;
                             let start = Start {
                                 conversation_key,
                                 run_id: run_id.clone(),
@@ -3295,9 +3299,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// the scope a session's first send freezes, else under the one the session froze. They give
     /// up when the module stops or the sender waiting on `reply` stops waiting. A running run
     /// goes on writing while they run: a slow transform holds up only the send it transforms.
+    ///
+    /// What a module that the person allowed takes out of `sent` is gone from it afterwards.
     async fn transform_input(
         &mut self,
-        input: Vec<broca_protocol::Message>,
+        sent: crate::actor::pre_user::SentWords<'_>,
         delivery: broca_protocol::Delivery,
         starting: Option<&broca_records::record::PlanManifest>,
         scope: Option<&broca_protocol::SessionScope>,
@@ -3312,7 +3318,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let started = std::time::Instant::now();
         let prepared = pre_user::PreparedInput {
             at_ms,
-            input,
+            input: sent.to_transform(),
+            kept: None,
             hooks: None,
             refused: None,
         };
@@ -3384,6 +3391,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .await
         };
         let result = self.while_serving_run(transform, mailbox, phases).await;
+        if let Ok(prepared) = &result {
+            if sent.keep_only(prepared.kept.as_deref()) {
+                // The prepared history comparison still holds the words that a module took out.
+                phases.ordered_history = send_preview::OrderedHistory::Off;
+            }
+        }
         let elapsed = started.elapsed();
         phases.hooks += elapsed;
         phases.details.note(timing::SendPhase::Hooks, elapsed);
@@ -3950,6 +3963,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             }
             return;
         }
+        self.held_resume_owed = self.parked_with_a_result();
         self.rearm_after_park().await;
         if std::mem::take(&mut self.held_resume_owed) {
             if let Err(error) = self.resume_held().await {
@@ -4768,7 +4782,18 @@ fn retry_of_queued(
             .service_tier_level
             .clone_from(&queued.service_tier_level);
     }
+    // The record may hold other words than the sender wrote (`SentWords`), so the digest decides.
+    let same_input = match same_send {
+        true => Some(true),
+        false => {
+            stored.and_then(|stored| broca_core::admission::digest_has_input(stored, &request))
+        }
+    };
+    if same_input == Some(true) {
+        request.input.clone_from(&queued.input);
+    }
     match broca_core::submission_difference(&queued, &request) {
+        None if same_input == Some(false) => reuse("input"),
         None => SendOutcome::Pending {
             submission_id,
             send_awaits: queue::send_awaits(existing).map(Box::new),

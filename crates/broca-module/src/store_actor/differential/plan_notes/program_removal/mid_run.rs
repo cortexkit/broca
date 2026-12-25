@@ -34,6 +34,7 @@ fn ride_boundary(step: u64, view: u64) -> [Record; 2] {
             mid: None,
             started_at_ms: None,
             account_ref: None,
+            steers: Vec::new(),
         }),
         Record::ViewApplied(ViewApplied {
             step_id: step,

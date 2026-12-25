@@ -99,7 +99,7 @@ mod mid_run;
 mod offline_pause;
 mod post_hooks;
 pub use mid_run::{defers_reply_method_start, tests_mid_run_refresh};
-use post_hooks::{post_assistant, post_tool};
+use post_hooks::{output_saver, post_assistant, post_tool};
 mod model_step;
 pub(crate) use dispatch::Known;
 use dispatch::{dispatch_all, entry_guard, known_calls, tool_open_guard, DispatchPlan, Dispatched};
@@ -133,7 +133,7 @@ mod setup;
 use setup::{store_setup, Setup};
 mod ordered_sends;
 mod start_config;
-use ordered_sends::{ordered_sends, tool_batch_deliveries, OrderedSend, OrderedSendsRead};
+use ordered_sends::{ordered_sends, tool_batch_deliveries, turn_system_input, OrderedSendsRead};
 use start_config::differs_only_in_persona;
 mod tag_numbering;
 pub use start_config::{
@@ -1181,7 +1181,7 @@ async fn close_interrupted<W: Writer, P, T>(
 /// first ([`take_deposited`]). Each call still held then gets its close result, durable with
 /// the batch's and the run's end; its slot is released and its provider asked to withdraw it.
 /// Closing a held obligation needs neither a renderer nor model admission.
-async fn close_held_cancelled<W: Writer, P, T>(
+async fn close_held_cancelled<W: Writer, P, T: ToolPlane>(
     writer: &mut W,
     seams: &Seams<'_, P, T>,
     admission: &Admission,
@@ -2255,6 +2255,7 @@ where
                             mid: None,
                             started_at_ms,
                             account_ref,
+                            steers: Vec::new(),
                         });
                         if replaying_boundary {
                             // Keep the accepted messages pending until a new step can show them
@@ -2356,6 +2357,7 @@ where
                                 written_at_ms: send.written_at_ms,
                                 tags_v1: None,
                                 input_listed: Some(true),
+                                message: None,
                             }));
                         }
                         batch.extend(placed_copies(operations, &run_id));
@@ -4529,6 +4531,7 @@ where
         run_id,
         sequential,
         hooks,
+        saver: output_saver(writer, seams, manifest).await,
         step_id,
         changes,
     };
@@ -4826,18 +4829,6 @@ fn system_after_results<P: Provider>(provider: &P) -> bool {
     provider.turn_system_possible(Some(&Message::new(Role::Tool, Vec::new())), false)
 }
 
-/// The messages a `turn_system` delivery of `send` places: its text as turn-scoped system text
-/// (`broca_core::delivery_order::system_messages`).
-fn turn_system_input(send: &OrderedSend, submission_id: &str) -> Vec<Message> {
-    broca_core::delivery_order::system_messages(&broca_core::delivery_order::OrderedSend {
-        admitted_at_ms: send.written_at_ms,
-        submission_id: broca_protocol::SubmissionId(submission_id.into()),
-        order: send.order.clone(),
-        principal: None,
-        input: send.input.clone(),
-    })
-}
-
 /// The result a call gets when the run stopped before the call was dispatched.
 const NOT_DISPATCHED: &str =
     "tool not run: the run was interrupted before this call was dispatched";
@@ -4873,16 +4864,16 @@ fn checked_result(ctx: &BatchCtx, result: &mut UncutResult) {
     result.enforce_provenance(&captured);
 }
 
-/// A model answer's text through the post-assistant hooks: each accepted edit is applied to the
-/// answer's text parts in place. Returns what the hooks did, for the step's end record, or
-/// `None` when they did nothing. The trace records the answer as the provider gave it.
-/// A batch's last record apart from the entry facts after it: what a boundary batch decided,
-/// whether the run's end, a pause or the step's start.
+/// What a boundary batch decided: the run's end, a pause or the step's start. The writer adds facts
+/// after it: those of the messages the batch placed, and those of a turn whose calls the end closed.
 fn decision(records: &[Record]) -> Option<&Record> {
-    records
-        .iter()
-        .rev()
-        .find(|record| !matches!(record, Record::EntryFacts(_)))
+    let decides = |record: &&Record| {
+        matches!(
+            record,
+            Record::RunEnd(_) | Record::Pause(_) | Record::StepStart(_)
+        )
+    };
+    records.iter().rev().find(decides)
 }
 
 pub(crate) fn run_state<W: Writer>(writer: &W) -> &broca_session_store::fold::operations::Run {

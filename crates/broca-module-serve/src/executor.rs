@@ -3328,7 +3328,10 @@ impl LiveLoopExecutor {
         // method-qualified vault credential id.
         control.max_same_account_wait = self.max_same_account_wait;
         control.account_limit_pause = self.max_same_account_wait.enabled();
-        control.hook_plane = self.hook_plane();
+        // The run's own hook plane, if it brings one, asks before each hook whether the session's
+        // newest accepted plan still allows it, so a hook that the person took away stops at once.
+        // A run without one gets the plain plane, which doesn't ask.
+        control.hook_plane = control.hook_plane.or_else(|| self.hook_plane());
         // Module subscribers source ordinary AssistantMessage/ToolCall/ToolResult units from
         // the durable log projector. The actor's live-output task discards those same units,
         // so suppress their payload clones while retaining display, lifecycle, pause, and
@@ -4770,6 +4773,14 @@ impl RunExecutor for LiveLoopExecutor {
         self.hooks
             .as_ref()
             .map(|hooks| hooks.clone() as Arc<dyn broca_core::HookPlane>)
+    }
+
+    async fn output_saver(
+        &self,
+        bind: &BindIdentity,
+        manifest: &broca_core::ToolManifest,
+    ) -> Option<broca_core::saved_output::OutputSaver> {
+        broca_core::ToolPlane::output_saver(&*self.plane, bind, manifest).await
     }
 
     fn compaction_plane(&self) -> Option<Arc<dyn broca_core::compaction::CompactionPlane>> {

@@ -2157,14 +2157,15 @@ impl Reader<'_> {
                 }),
                 Some(QueuedSendFate::Retracted) => RunStatusReply::Send(QueuedSendState::Retracted),
                 // Delivered into a run that was already going: the send is part of that run now,
-                // so its status is that run's, with the receipt naming the run.
+                // so its status is that run's, with the send's receipt.
                 Some(QueuedSendFate::Delivered { run_id: into, .. }) => RunStatusReply::Run {
                     status: Box::new(self.run_status_from(source, &into, status_only).await?),
                     delivered: Some(
-                        cortexkit_role_llm_runner::send::Delivered::new(
-                            cortexkit_role_llm_runner::send::delivered_as::STEP,
-                        )
-                        .with_ref(into.0),
+                        SendLookup { source }
+                            .message_receipt(run_id)
+                            .await
+                            .map_err(refused)?
+                            .unwrap_or_else(|| receipt::names_the_run(&into)),
                     ),
                 },
                 // A run naming the send started: the lookup above found no run with this id, so it
@@ -2854,34 +2855,6 @@ impl<B: SessionBackend> SendLookup<'_, '_, B> {
         Ok(None)
     }
 
-    /// Where the steer at `seq`, which joined `joined`, was delivered: the first model step after
-    /// it rendered, in the run it joined (`step`) or a later one (`turn`). `None` while no step
-    /// has.
-    async fn steer_delivery(
-        &self,
-        seq: u64,
-        joined: &RunId,
-    ) -> Result<Option<cortexkit_role_llm_runner::send::Delivered>, StatusError> {
-        use cortexkit_role_llm_runner::send::{delivered_as, Delivered};
-        let end = self.source.next_seq();
-        let mut first = seq + 1;
-        while first < end {
-            let last = first.saturating_add(STEP_SPAN).min(end - 1);
-            for (_, record) in self.source.records_between(first, last, false).await? {
-                if let Record::StepStart(step) = record {
-                    let kind = if step.run_id == joined.0 {
-                        delivered_as::STEP
-                    } else {
-                        delivered_as::TURN
-                    };
-                    return Ok(Some(Delivered::new(kind).with_ref(step.run_id)));
-                }
-            }
-            first = last + 1;
-        }
-        Ok(None)
-    }
-
     /// Who sent the queued submission whose records are `records`, as
     /// `send_fate::recorded_submission_sender` reads it: a delegated send's `DeliveryOrdered`
     /// sender, else its queued record's principal. `None` when its records repeat.
@@ -3268,7 +3241,6 @@ impl Reader<'_> {
     ) -> Result<Option<crate::actor::SendOutcome>, StatusError> {
         use crate::actor::SendOutcome;
         use broca_core::delivery_order::QueuedSendFate;
-        use cortexkit_role_llm_runner::send::{delivered_as, Delivered};
         if legacy_steers {
             if let Some(seq) = lookup.steer(send_id).await? {
                 let Some(target) = lookup.joined_run(seq).await? else {
@@ -3328,10 +3300,16 @@ impl Reader<'_> {
             },
             QueuedSendFate::Retracted => SendOutcome::Retracted { submission_id },
             QueuedSendFate::Delivered { run_id, mode } => {
-                let mut delivered = Delivered::new(delivered_as::STEP).with_ref(run_id.0.clone());
-                if let Some(key) = lookup.delivered_call_key(own_run, mode).await? {
-                    delivered = delivered.with_call_key(key);
-                }
+                let delivered = match lookup.message_receipt(own_run).await? {
+                    Some(delivered) => delivered,
+                    None => {
+                        let delivered = receipt::names_the_run(&run_id);
+                        match lookup.delivered_call_key(own_run, mode).await? {
+                            Some(key) => delivered.with_call_key(key),
+                            None => delivered,
+                        }
+                    }
+                };
                 self.run_outcome(lookup.source, &run_id, Some(delivered), true, status_only)
                     .await?
             }
@@ -3396,6 +3374,7 @@ impl Reader<'_> {
 
 mod held;
 mod place;
+mod receipt;
 pub(crate) use place::SendPlace;
 
 #[cfg(test)]

@@ -791,6 +791,7 @@ fn an_id_a_steps_start_announced_resolves_in_the_window_and_sealed_history(ciphe
                 mid: Some(mid.clone()),
                 started_at_ms: None,
                 account_ref: None,
+                steers: Vec::new(),
             })
         };
         // A step that wrote nothing, then one whose answer is the next message.
@@ -912,6 +913,7 @@ fn records_from_a_seq_read_both_streams_sealed_and_open(cipher: Cipher) {
                         mid: None,
                         started_at_ms: None,
                         account_ref: None,
+                        steers: Vec::new(),
                     }),
                 );
                 let first = session.append(&batch, true).await.unwrap();

@@ -111,12 +111,6 @@ pub(in crate::transport) fn set_proxy(port: u16) {
     }
 }
 
-/// A port where nobody listens.
-async fn nobody() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    listener.local_addr().unwrap().port()
-}
-
 /// The settings of a TLS server that is `provider.example` for a child process of
 /// [`run_child_that_trusts_the_provider`].
 pub(in crate::transport) fn tls_config() -> Arc<rustls::ServerConfig> {
@@ -253,6 +247,19 @@ async fn a_change_of_the_settings_counts_for_the_next_connection() {
     assert_eq!(connections.load(Ordering::SeqCst), 2);
 }
 
+/// [`failing_step`] whose connections are refused by a port where nobody listens. Windows tries such
+/// a connection again for about two seconds, and a step of thirty minutes makes more than thirty.
+/// So only the first one and those of the last minute are real; the test refuses the others.
+async fn step_refused_by_nobody(provider: &mut LiveProvider<RetryTestFamily>) -> Ended {
+    let refused_here = Arc::clone(&provider.client.fail_connects);
+    failing_step_with(provider, move |attempt, waited| {
+        // No wait is longer than a minute, so the step's last attempt is in its last minute.
+        let real = attempt == 0 || waited >= THIRTY_MINUTES - Duration::from_secs(60);
+        refused_here.store(usize::from(!real), Ordering::SeqCst);
+    })
+    .await
+}
+
 /// Everything a step said and logged, checked for the proxy's name and password.
 struct Ended {
     error: ProviderError,
@@ -260,9 +267,53 @@ struct Ended {
     waited: Duration,
 }
 
+/// Calls `run` before each attempt of a step, with the attempt's number from zero and how long the
+/// step has waited until then: the transport asks for a token that is valid now each time.
+struct BeforeEachAttempt<F> {
+    attempt: AtomicUsize,
+    waits: Arc<Mutex<Vec<Duration>>>,
+    run: F,
+}
+
+impl<F: Fn(usize, Duration) + Send + Sync> crate::transport::CredentialRefresher
+    for BeforeEachAttempt<F>
+{
+    fn refresh_rejected(
+        &self,
+        _: u16,
+    ) -> crate::credential_refresh::RefreshFuture<'_, crate::credential_refresh::RefreshedCredential>
+    {
+        unreachable!("no request reaches the provider")
+    }
+
+    fn refresh_expiring(
+        &self,
+    ) -> crate::credential_refresh::ExpiringRefreshFuture<
+        '_,
+        crate::credential_refresh::RefreshedCredential,
+    > {
+        let waited = self.waits.lock().unwrap().iter().sum();
+        (self.run)(self.attempt.fetch_add(1, Ordering::SeqCst), waited);
+        Box::pin(async { crate::credential_refresh::ExpiringRefresh::Unavailable })
+    }
+}
+
 /// Runs one step that can't connect, on virtual time for its waits.
 async fn failing_step(provider: &mut LiveProvider<RetryTestFamily>) -> Ended {
+    failing_step_with(provider, |_, _| ()).await
+}
+
+/// [`failing_step`] that calls `before` as [`BeforeEachAttempt`] says.
+async fn failing_step_with(
+    provider: &mut LiveProvider<RetryTestFamily>,
+    before: impl Fn(usize, Duration) + Send + Sync + 'static,
+) -> Ended {
     let waits = use_virtual_retry_waits(provider);
+    provider.refresher = Some(Arc::new(BeforeEachAttempt {
+        attempt: AtomicUsize::new(0),
+        waits: Arc::clone(&waits),
+        run: before,
+    }));
     provider.retry_clock.virtual_wait_overhead = Some(Duration::ZERO);
     // This process runs nothing else, so every line of it is this step's.
     let logs = broca_test_support::LogCapture::observe(|_| true);
@@ -300,37 +351,35 @@ fn assert_error(ended: &Ended, class: ErrorClass, code: &str, port: u16, rest: &
 }
 
 async fn a_proxy_that_does_not_answer_is_an_outage() {
+    // Every attempt meets this one, so it also shows that naming the proxy costs no time.
     let closes = TestProxy::start(0, |_| Answer::Close).await;
-    for port in [nobody().await, closes.port] {
-        set_proxy(port);
-        let mut provider = retry_test_provider_at(PROVIDER.into());
-        let ended = failing_step(&mut provider).await;
-        let rest = format!("doesn't answer. {CHECK}");
-        assert_error(
-            &ended,
-            ErrorClass::Transient,
-            "proxy_unreachable",
-            port,
-            &rest,
-        );
-        assert_eq!(ended.waited, THIRTY_MINUTES);
-        assert!(ended.attempts > super::super::MAX_ATTEMPTS);
-    }
-    assert!(!closes.heads().is_empty());
+    set_proxy(closes.port);
+    let ended = failing_step(&mut retry_test_provider_at(PROVIDER.into())).await;
+    assert_unreachable(&ended, closes.port);
+    assert_eq!(closes.heads().len(), ended.attempts);
 
-    // Without a tunnel the only connection is the one to the proxy.
-    let port = nobody().await;
-    set_proxy(port);
-    let mut provider = retry_test_provider_at("http://provider.example".into());
-    let ended = failing_step(&mut provider).await;
+    // The second one is asked without a tunnel: its only connection is the one to the proxy.
+    let nobody = ClosedPort::new();
+    set_proxy(nobody.port());
+    for provider in [PROVIDER, "http://provider.example"] {
+        let mut provider = retry_test_provider_at(provider.into());
+        let ended = step_refused_by_nobody(&mut provider).await;
+        assert_unreachable(&ended, nobody.port());
+    }
+}
+
+/// The step ended after thirty minutes and names the proxy at `port`.
+fn assert_unreachable(ended: &Ended, port: u16) {
     let rest = format!("doesn't answer. {CHECK}");
     assert_error(
-        &ended,
+        ended,
         ErrorClass::Transient,
         "proxy_unreachable",
         port,
         &rest,
     );
+    assert_eq!(ended.waited, THIRTY_MINUTES);
+    assert!(ended.attempts > super::super::MAX_ATTEMPTS);
 }
 
 /// On the paused clock, which jumps to the end of a connection's 30 seconds because nothing else
@@ -398,6 +447,58 @@ async fn a_refusal_of_the_proxy_ends_the_step_after_two_minutes_and_the_next_at_
     }
 }
 
+/// What refuses the connection changes while a step waits: the same proxy wants something else, or
+/// another proxy is set that says the same. That is a new cause, so its two minutes start afresh.
+async fn a_new_cause_within_a_step_starts_the_two_minutes_afresh() {
+    const BEFORE: usize = 3;
+    for (first, then, other_proxy, code, rest) in [
+        (
+            FORBIDDEN,
+            SIGN_IN,
+            false,
+            "proxy_wants_sign_in",
+            WANTS_SIGN_IN,
+        ),
+        (SIGN_IN, FORBIDDEN, false, "proxy_refused", REFUSES),
+        (FORBIDDEN, FORBIDDEN, true, "proxy_refused", REFUSES),
+        (SIGN_IN, SIGN_IN, true, "proxy_wants_sign_in", WANTS_SIGN_IN),
+    ] {
+        let other = TestProxy::start(0, move |_| then).await;
+        let asked = AtomicUsize::new(0);
+        let proxy = TestProxy::start(0, move |_| {
+            if asked.fetch_add(1, Ordering::SeqCst) < BEFORE {
+                first
+            } else {
+                then
+            }
+        })
+        .await;
+        set_proxy(proxy.port);
+        let mut provider = retry_test_provider_at(PROVIDER.into());
+        let next = other.port;
+        let ended = failing_step_with(&mut provider, move |attempt, _| {
+            if other_proxy && attempt == BEFORE {
+                set_proxy(next);
+            }
+        })
+        .await;
+        let port = if other_proxy { other.port } else { proxy.port };
+        assert_error(&ended, ErrorClass::Permanent, code, port, rest);
+        if other_proxy {
+            assert_eq!(proxy.heads().len(), BEFORE);
+        }
+        // One wait follows each refusal, so these are the ones after the new cause.
+        let waits = provider.retry_clock.virtual_waits.as_ref().unwrap();
+        let waits = waits.lock().unwrap();
+        assert!(waits[..BEFORE].iter().sum::<Duration>() > Duration::ZERO);
+        assert_eq!(
+            waits[BEFORE..].iter().sum::<Duration>(),
+            TWO_MINUTES,
+            "{code}, another proxy: {other_proxy}: {waits:?}"
+        );
+    }
+}
+
 /// Reaches only the host that every installation knows, and keeps what it was asked.
 struct OnlyTheCommonHost(Arc<Mutex<Vec<String>>>);
 
@@ -412,7 +513,8 @@ impl Dial for OnlyTheCommonHost {
 /// A laptop at home that still has the company's proxy set: it has a network, so the step ends
 /// after thirty minutes, and the error names the proxy.
 async fn a_proxy_of_another_network_is_named_after_thirty_minutes() {
-    let port = nobody().await;
+    let closes = TestProxy::start(0, |_| Answer::Close).await;
+    let port = closes.port;
     set_proxy(port);
     let mut provider = retry_test_provider_at(PROVIDER.into());
     let asked = Arc::new(Mutex::new(Vec::new()));
@@ -483,30 +585,63 @@ async fn a_proxy_of_an_unknown_kind_is_an_error() {
     }
 }
 
-/// The address in the setting has a typing error that makes it no address at all, and reqwest can't
-/// read it. A direct connection would work here, and it must not be made.
-async fn a_mistyped_address_leads_nowhere() {
-    let (server, connections) = https_server();
-    let direct = std::net::SocketAddr::from(([127, 0, 0, 1], server));
+/// Sets a proxy whose address has a typing error that makes it no address at all, which reqwest
+/// can't read.
+pub(in crate::transport) fn set_mistyped_proxy() {
     for variable in ["HTTPS_PROXY", "HTTP_PROXY"] {
-        std::env::set_var(variable, "http://203.0.113.999:8080");
+        let setting = format!("http://{NAME}:{PASSWORD}@203.0.113.999:8080");
+        std::env::set_var(variable, setting);
     }
-    let mut provider = retry_test_provider_at(format!("{PROVIDER}:{server}"));
-    provider.client = super::super::ProviderHttpClient::build(
+}
+
+/// What a step says that ended because of [`set_mistyped_proxy`].
+pub(in crate::transport) fn assert_mistyped(error: &ProviderError) {
+    assert_eq!(error.class, ErrorClass::Transient, "{error:?}");
+    assert_eq!(error.provider_code.as_deref(), Some("proxy_unreachable"));
+    assert_eq!(
+        error.message,
+        format!("The proxy that is set on this computer can't be used: only HTTP, HTTPS and SOCKS5 proxies with a valid address work. {CHECK}")
+    );
+}
+
+/// A client that reaches `provider.example` directly at this port, if nothing keeps it from that.
+pub(in crate::transport) fn client_that_could_go_direct(
+    port: u16,
+) -> super::super::ProviderHttpClient {
+    let direct = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    super::super::ProviderHttpClient::build(
         move || super::super::provider_client_builder().resolve("provider.example", direct),
         super::super::request_gzip::RequestGzipPolicy::isolated(false),
-    );
-    let _waits = use_virtual_retry_waits(&mut provider);
-    let events = step_with(&provider).await;
+    )
+}
+
+/// A direct connection would work here, and it must not be made.
+async fn a_mistyped_address_leads_nowhere() {
+    let (server, connections) = https_server();
+    let client = client_that_could_go_direct(server);
+    let url = format!("{PROVIDER}:{server}");
+    set_mistyped_proxy();
+    for anthropic in [false, true] {
+        for journaled in [false, true] {
+            let pool = client.for_model_host(anthropic, journaled);
+            let error = pool.get(&url).send().await.unwrap_err();
+            assert!(error.is_connect(), "{error:?}");
+        }
+    }
+    let mut provider = retry_test_provider_at(url);
+    provider.client = client;
+    assert_mistyped(&failing_step(&mut provider).await.error);
     assert_eq!(
         connections.load(Ordering::SeqCst),
         0,
-        "a connection went around the proxy: {events:?}"
+        "went around the proxy"
     );
-    assert_eq!(
-        terminal_error(&events).provider_code.as_deref(),
-        Some("proxy_unreachable")
-    );
+
+    // Without the proxy the same client does reach the server.
+    std::env::set_var("NO_PROXY", "provider.example");
+    provider.refresher = None;
+    assert_step_succeeds(&provider).await;
+    assert_eq!(connections.load(Ordering::SeqCst), 1);
 }
 
 /// The scenario that a parent test below names; without one there is nothing to do.
@@ -524,6 +659,7 @@ async fn proxy_child() {
         "refusals" => {
             a_refusal_of_the_proxy_ends_the_step_after_two_minutes_and_the_next_at_once().await
         }
+        "new_cause" => a_new_cause_within_a_step_starts_the_two_minutes_afresh().await,
         "another_network" => a_proxy_of_another_network_is_named_after_thirty_minutes().await,
         "unusable" => a_proxy_of_an_unknown_kind_is_an_error().await,
         "mistyped" => a_mistyped_address_leads_nowhere().await,
@@ -580,6 +716,11 @@ fn a_proxy_that_refuses_or_wants_a_sign_in_ends_the_step_for_good() {
 }
 
 #[test]
+fn another_proxy_or_refusal_starts_the_two_minutes_afresh() {
+    run("new_cause");
+}
+
+#[test]
 fn the_companys_proxy_is_named_in_another_network() {
     run("another_network");
 }
@@ -590,7 +731,6 @@ fn a_proxy_setting_that_cannot_be_used_is_an_error() {
 }
 
 #[test]
-#[ignore = "waits for cortexkit-tls 0.1.2: 0.1.1 takes such an address for a host name, and reqwest then drops the proxy and connects directly"]
 fn a_mistyped_proxy_address_never_leads_around_the_proxy() {
     run("mistyped");
 }

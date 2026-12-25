@@ -465,14 +465,9 @@ impl Both {
         })
     }
 
-    /// Notes each of the differences `found` that isn't a `known` fault, and each known fault that
-    /// is gone, so that nobody goes on allowing it.
-    fn expect_only(&self, known: Vec<String>, found: Vec<String>) {
-        let mut differences = self.differences.lock().unwrap();
-        let new = found.iter().filter(|found| !known.contains(found));
-        differences.extend(new.cloned());
-        let gone = known.iter().filter(|known| !found.contains(known));
-        differences.extend(gone.map(|gone| format!("no longer, so don't expect it: {gone}")));
+    /// Notes the differences `found`, which [`Self::finish`] fails for.
+    fn expect_none(&self, found: Vec<String>) {
+        self.differences.lock().unwrap().extend(found);
     }
 
     /// Stops the rig and removes its files, after a test has passed.

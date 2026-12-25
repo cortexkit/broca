@@ -99,8 +99,26 @@ async fn proxy_child() {
         assert!(message.starts_with(&expected), "{message}");
         assert!(!message.contains("pass-word"), "{message}");
     }
-    let seen = requests.lock().unwrap();
-    assert_eq!(*seen, ["CONNECT decisions.example:443 HTTP/1.1"; 3]);
+    assert_eq!(
+        *requests.lock().unwrap(),
+        ["CONNECT decisions.example:443 HTTP/1.1"; 3]
+    );
+
+    // An address with a typing error is no reason to connect directly. A direct connection would
+    // fail too, but its text wouldn't blame the setting.
+    for variable in ["HTTPS_PROXY", "HTTP_PROXY"] {
+        std::env::set_var(variable, "http://name:pass-word@203.0.113.999:8080");
+    }
+    for (client, request) in clients("https") {
+        let ProviderReply::Unconnected(message) = client.call(request).await else {
+            panic!("there is no proxy to connect to");
+        };
+        assert!(
+            message.starts_with("The proxy that is set on this computer can't be used: "),
+            "{message}"
+        );
+        assert!(!message.contains("pass-word"), "{message}");
+    }
 }
 
 #[test]

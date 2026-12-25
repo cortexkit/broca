@@ -14,6 +14,7 @@ use super::{
     frozen_media, send_preview::SendPhases, unserved, warn_refusal, Commands, Start, StoreActor,
     READ_RUN_FAILED, SAVE_SEND_FAILED,
 };
+use crate::actor::pre_user::SentWords;
 use crate::actor::SendOutcome;
 use crate::executor::{StoreRunError, StoreRunMode};
 
@@ -177,17 +178,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             Ok(staged) => staged,
             Err(outcome) => return outcome,
         };
-        // The paused run already has its system prompt; a steer adds conversation only.
-        let input = start
-            .request
-            .input
-            .iter()
-            .filter(|message| message.role != broca_protocol::content::Role::System)
-            .cloned()
-            .collect();
         let prepared = match self
             .transform_input(
-                input,
+                // The paused run already has its system prompt; a steer adds conversation only.
+                SentWords::joining(&mut start.request.input, &mut start.title),
                 Delivery::Steer,
                 None,
                 None,

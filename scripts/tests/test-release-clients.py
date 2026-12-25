@@ -40,7 +40,8 @@ class StageClientsTests(unittest.TestCase):
             for name in ("stage-release.sh", "build-mac-release.sh", "dsym.sh", "feature-floor.sh", "running-image.sh", "signing-posture.sh", "nonshipping-markers.sh"):
                 shutil.copy2(ROOT / "scripts" / name, scripts / name)
             (scripts / "lib").mkdir()
-            shutil.copy2(ROOT / "scripts/lib/artifact-probe.sh", scripts / "lib/artifact-probe.sh")
+            for name in ("artifact-probe.sh", "mac-pack.sh"):
+                shutil.copy2(ROOT / "scripts/lib" / name, scripts / "lib" / name)
             script = scripts / "stage-release.sh"
             source = script.read_text()
             anchor = "BUILD_SCRATCH=/tmp/broca-release-staging"

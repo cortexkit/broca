@@ -22,7 +22,8 @@ cortexkit-tokens.workspace = true
 cortexkit-compaction-view.workspace = true
 cortexkit-role-step-transform-provider.workspace = true
 cortexkit-role-tool-provider.workspace = true
-cortexkit-role-llm-runner.workspace = true
+# `saved-output-files`: the shared writer of the files that hold the whole text of cut tool results.
+cortexkit-role-llm-runner = { workspace = true, features = ["saved-output-files"] }
 # The shared single-writer durable lease (OS advisory lock + monotonic forensic epoch stamp).
 cortexkit-lease = { workspace = true }
 serde.workspace = true

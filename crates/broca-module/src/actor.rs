@@ -379,7 +379,7 @@ pub(crate) fn run_id_of_queued(submission_id: &broca_protocol::SubmissionId) -> 
 
 /// Whether a keyed send's retry asks for the same delivery order as the send it repeats: the
 /// list, dedupe key and template, by llm-runner's comparison (`same_payload`), which leaves out
-/// the expiry.
+/// the expiry. The stored template can hold a digest in place of its values.
 pub(crate) fn same_order(
     retry: &broca_protocol::DeliveryOrder,
     earlier: &broca_protocol::DeliveryOrder,
@@ -392,7 +392,13 @@ pub(crate) fn same_order(
         published.template = order.template.clone();
         published
     };
-    role_order(retry).same_payload(&role_order(earlier))
+    let (retry, mut earlier) = (role_order(retry), role_order(earlier));
+    if let (Some(retry), Some(earlier)) = (&retry.template, &mut earlier.template) {
+        if broca_core::admission::same_slots_as_stored(&retry.slots, &earlier.slots) {
+            earlier.slots.clone_from(&retry.slots);
+        }
+    }
+    retry.same_payload(&earlier)
 }
 
 pub(crate) use crate::session_cmd::pre_user;

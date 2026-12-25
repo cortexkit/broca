@@ -372,6 +372,9 @@ mod held_late_results;
 #[cfg(feature = "test-clock")]
 #[path = "llm_runner_conformance/keep_warm.rs"]
 mod keep_warm;
+#[cfg(feature = "test-clock")]
+#[path = "llm_runner_conformance/message_hooks.rs"]
+mod message_hooks;
 #[path = "llm_runner_conformance/output_refs.rs"]
 mod output_refs;
 #[path = "llm_runner_conformance/quick_session_direct.rs"]
@@ -395,12 +398,17 @@ mod session_class;
 mod signed_floor;
 #[path = "llm_runner_conformance/step_events.rs"]
 mod step_events;
+#[path = "llm_runner_conformance/step_hooks.rs"]
+mod step_hooks;
 #[path = "llm_runner_conformance/stopped_reply.rs"]
 mod stopped_reply;
 #[path = "llm_runner_conformance/tool_outcomes.rs"]
 mod tool_outcomes;
 #[path = "llm_runner_conformance/tool_result_cut.rs"]
 mod tool_result_cut;
+#[cfg(feature = "test-clock")]
+#[path = "llm_runner_conformance/tool_results.rs"]
+mod tool_results;
 #[path = "llm_runner_conformance/turn_end_word.rs"]
 mod turn_end_word;
 #[path = "llm_runner_conformance/voice_handoff.rs"]
@@ -562,6 +570,8 @@ struct Shared {
     structured_output_support: Mutex<HashMap<String, Option<bool>>>,
     /// The scripted provider's held calls and its `late_results` feed (see `held_late_results`).
     held_feed: Mutex<held_late_results::FeedState>,
+    /// The scripted hook providers and the sessions whose plans have them.
+    step_hooks: Mutex<step_hooks::State>,
 }
 
 /// One held call's two edges: the tool provider has received it, and the suite has released it.
@@ -2193,6 +2203,8 @@ struct BrocaSubject {
     only_send_promote: bool,
     /// Only the kit's `stopped_reply` cases run against the full capability list they need.
     stopped_reply_only: bool,
+    /// Only these capabilities, for a test that runs a few of the kit's cases.
+    only: Option<&'static [Capability]>,
     reserved_reader: bool,
     quick_session_direct: bool,
     #[cfg(feature = "test-clock")]
@@ -2224,6 +2236,7 @@ impl BrocaSubject {
             test_tool_routes: true,
             only_send_promote: false,
             stopped_reply_only: false,
+            only: None,
             reserved_reader: false,
             quick_session_direct: false,
             #[cfg(feature = "test-clock")]
@@ -2471,6 +2484,7 @@ impl BrocaSubject {
             sleep(Duration::from_millis(25)).await;
         }
         let tools = self.start_tool_provider(&connection_file).await?;
+        step_hooks::serve_installed(&self.shared, &connection_file).await?;
         let route_target = if broca_protocol::TOOL_ROUTES_SERVED
             || cfg!(all(debug_assertions, feature = "test-clock"))
         {
@@ -3181,6 +3195,7 @@ impl BrocaRoute {
             {
                 params["conversation_key"] = json!(key);
             }
+            step_hooks::complete_plan(&self.subject.shared, &self.session.session, &mut params);
         }
         let _fork_capture = fork_answer::AskCapture::new(
             &self.subject.shared,
@@ -3354,7 +3369,9 @@ impl BrocaSubject {
             );
             return fields;
         }
-        if (session.contains("tool_result_too_large") || tool_result_cut::cut_session(session))
+        if (session.contains("tool_result_too_large")
+            || tool_result_cut::cut_session(session)
+            || step_hooks::needs_plan(&self.shared, session))
             && !self.shared.plan_sessions.lock().unwrap().contains(session)
         {
             return self
@@ -3969,6 +3986,16 @@ impl LlmRunnerSubject for BrocaSubject {
         let mut capabilities: BTreeSet<_> = [
             Capability::TranscriptReads,
             Capability::ToolResultCut,
+            // role.describe declares saved_output.
+            Capability::SavedOutput,
+            // role.describe declares pre_user_replace and hooks_at_acceptance.
+            Capability::PreUserReplace,
+            Capability::HooksAtAcceptance,
+            // role.describe declares hook_structured.
+            Capability::HookStructured,
+            // Off: Capability::ToolResultHooksFirst. One of its cases expects the error code of a
+            // failed result that wasn't cut to be stored, and Model Runner stores none. The other
+            // cases run by themselves: see `tool_results`.
             Capability::Serves,
             Capability::HostHistory,
             Capability::HistoryDisplay,
@@ -4087,6 +4114,9 @@ impl LlmRunnerSubject for BrocaSubject {
             Capability::MediaRefs,
             Capability::ToolMediaRefs,
         ]);
+        if let Some(only) = self.only {
+            return only.iter().copied().collect();
+        }
         if self.only_send_promote {
             // Only what these cases need, so that the suite skips the others.
             return send_promote::CAPABILITIES.iter().copied().collect();
@@ -4399,6 +4429,7 @@ impl LlmRunnerSubject for BrocaSubject {
                 fields.insert("session_class".into(), json!("head"));
             }
             plan.as_object_mut().unwrap().extend(members.clone());
+            step_hooks::extend_plan(&self.shared, session, &mut plan);
             fields.insert("plan".into(), plan);
         }
         place_cache_once(&mut fields, first, true);
@@ -5029,6 +5060,78 @@ impl LlmRunnerSubject for BrocaSubject {
     fn model_reports_tool_result_status(&self) -> bool {
         // The scripted Chat endpoint receives text and a call ID, not an error flag.
         false
+    }
+
+    async fn install_post_tool_hooks(
+        &self,
+        session: &str,
+        hooks: &[cortexkit_role_llm_runner_conformance::ScriptedPostToolHook],
+    ) -> Result<bool, HarnessError> {
+        step_hooks::install_post_tool(&self.shared, session, hooks).await
+    }
+
+    async fn install_step_hooks(
+        &self,
+        session: &str,
+        providers: &[cortexkit_role_llm_runner_conformance::ScriptedHookProvider],
+    ) -> Result<bool, HarnessError> {
+        step_hooks::install_any(&self.shared, session, providers).await
+    }
+
+    /// Hooks get the data that a tool sends beside its text, and nothing of Model Runner reads it
+    /// after them.
+    fn keeps_program_data(&self) -> bool {
+        false
+    }
+
+    async fn kill_runner(&self, handle: &Live) -> Result<bool, HarnessError> {
+        if self.process_kills_disabled || skip_crash_kills() {
+            return Ok(false);
+        }
+        Ok(handle.stop(true))
+    }
+
+    fn step_hooks_refresh_plan(
+        &self,
+        session: &str,
+    ) -> Option<cortexkit_role_llm_runner_conformance::HookRefreshPlan> {
+        let mut first = self.send_fields_with_plan(session, true, &Map::new())?;
+        let Some(Value::Object(plan)) = first.remove("plan") else {
+            return None;
+        };
+        Some(step_hooks::refresh_plan(plan))
+    }
+
+    async fn offer_output_read(&self, session: &str) -> Result<bool, HarnessError> {
+        step_hooks::offer_output_read(&self.shared, session);
+        Ok(true)
+    }
+
+    async fn saved_output_place(
+        &self,
+        handle: &Live,
+        session: &str,
+    ) -> Result<Option<cortexkit_role_llm_runner_conformance::SavedOutputPlace>, HarnessError> {
+        Ok(Some(step_hooks::saved_output_place(handle, session)))
+    }
+
+    async fn stored_tool_result(
+        &self,
+        handle: &Live,
+        session: &str,
+        tool_call_id: &str,
+    ) -> Result<Option<cortexkit_role_llm_runner_conformance::StoredToolResult>, HarnessError> {
+        let records = self.records(handle, session).await;
+        Ok(step_hooks::stored_result(&records, tool_call_id))
+    }
+
+    async fn post_tool_durable_state(
+        &self,
+        handle: &Live,
+        session: &str,
+    ) -> Result<Option<Vec<u8>>, HarnessError> {
+        let records = self.records(handle, session).await;
+        Ok(Some(format!("{records:?}").into_bytes()))
     }
 
     fn stored_tool_result_is_error(&self, message: &Value, id: &str) -> Option<bool> {
@@ -5966,6 +6069,8 @@ fn expected_native_case_pins() -> Vec<(&'static str, CaseOutcome)> {
         .chain(include_str!("golden/llm_runner_01033.applicability.txt").lines())
         .chain(include_str!("golden/llm_runner_01040.applicability.txt").lines())
         .chain(include_str!("golden/llm_runner_01053.applicability.txt").lines())
+        .chain(include_str!("golden/llm_runner_saved_output.applicability.txt").lines())
+        .chain(include_str!("golden/llm_runner_message_hooks.applicability.txt").lines())
         .chain(send_promote::pins())
         .map(|line| {
             let (status, row) = line.split_once(' ').unwrap();
@@ -6031,6 +6136,11 @@ fn conformance_call_outcomes_declares_and_pins_all_cases() {
     assert_eq!(pins, cases);
 }
 
+const NEEDS_KILL_RUNNER: [&str; 2] = [
+    "pre_user_replace_restart",
+    "hooks_at_acceptance_run_removed_restart",
+];
+
 fn check_native_case_pins(
     cases: &[cortexkit_role_llm_runner_conformance::CaseReport],
     no_crash_kills: bool,
@@ -6043,6 +6153,12 @@ fn check_native_case_pins(
         if no_crash_kills && name == "plan_mid_run_apply_restart" {
             expected = CaseOutcome::Inapplicable {
                 reason: "adapter does not opt into plan mid-run apply restart".into(),
+            };
+        }
+        // The kit asks the adapter itself to kill the runner in these two.
+        if no_crash_kills && NEEDS_KILL_RUNNER.contains(&name) {
+            expected = CaseOutcome::Inapplicable {
+                reason: "the adapter can't kill the runner (kill_runner)".into(),
             };
         }
         match cases.iter().find(|case| case.case == name) {
@@ -6174,7 +6290,7 @@ fn runner_contract_cases_pin_exact_native_outcomes() {
         .collect();
     assert_eq!(
         cases.len(),
-        175 + send_promote::pins().count() + stopped_reply::pins().count()
+        198 + send_promote::pins().count() + stopped_reply::pins().count()
     );
     check_native_case_pins(&cases, false).unwrap();
     for index in 0..cases.len() {
@@ -6233,6 +6349,14 @@ fn mid_run_restart_pin_requires_the_exact_no_kill_outcome() {
         .unwrap_err()
         .contains(CASE));
 
+    // Without kills, two more cases can't run. Their pins aren't what this test is about.
+    for case in &mut cases {
+        if NEEDS_KILL_RUNNER.contains(&case.case) {
+            case.outcome = CaseOutcome::Inapplicable {
+                reason: "the adapter can't kill the runner (kill_runner)".into(),
+            };
+        }
+    }
     cases[index].outcome = CaseOutcome::Inapplicable {
         reason: "adapter does not opt into plan mid-run apply restart".into(),
     };
@@ -7816,6 +7940,7 @@ mod held_call_tests {
             test_tool_routes: false,
             only_send_promote: false,
             stopped_reply_only: false,
+            only: None,
             reserved_reader: false,
             quick_session_direct: false,
             #[cfg(feature = "test-clock")]

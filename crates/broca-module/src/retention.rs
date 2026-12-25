@@ -174,6 +174,8 @@ pub struct RetentionService {
     evict: std::sync::OnceLock<Arc<EvictCaches>>,
     /// Withdraws the calls a provider still holds for a session about to be deleted.
     withdraw: std::sync::OnceLock<Arc<dyn WithdrawBeforeDelete>>,
+    /// Where the whole text of cut tool results is saved, which goes with its session.
+    outputs: std::sync::OnceLock<broca_core::saved_output::OutputFolder>,
     acquire: Arc<AcquireLease>,
     store: store::StoreRetention,
 }
@@ -188,6 +190,7 @@ impl RetentionService {
             clock: Clock::for_state_root(state_root)?,
             evict: std::sync::OnceLock::new(),
             withdraw: std::sync::OnceLock::new(),
+            outputs: std::sync::OnceLock::new(),
             acquire: Arc::new(move |session| {
                 leases
                     .acquire(&broca_core::lease_key_for(session))
@@ -205,6 +208,23 @@ impl RetentionService {
     /// it, a session is deleted without withdrawing them.
     pub fn set_withdraw_before_delete(&self, withdraw: Arc<dyn WithdrawBeforeDelete>) {
         let _ = self.withdraw.set(withdraw);
+    }
+
+    /// Installs the folder of saved tool outputs, so that a session's files go with the session.
+    pub fn set_output_folder(&self, folder: broca_core::saved_output::OutputFolder) {
+        let _ = self.outputs.set(folder);
+    }
+
+    /// Removes saved tool outputs that are too old at `now_ms`, or the oldest ones when all of them
+    /// take too much room.
+    pub(crate) async fn clean_outputs(&self, now_ms: u64) {
+        let Some(folder) = self.outputs.get().cloned() else {
+            return;
+        };
+        let now = std::time::UNIX_EPOCH + std::time::Duration::from_millis(now_ms);
+        if let Err(error) = tokio::task::spawn_blocking(move || folder.clean(now)).await {
+            tracing::warn!(target: "retention", %error, "the pass over saved tool outputs failed");
+        }
     }
 
     pub(crate) fn lease(&self, key: &BindIdentity) -> Result<Box<dyn LeaseHandle>, String> {

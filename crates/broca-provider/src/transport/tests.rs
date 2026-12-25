@@ -894,14 +894,12 @@ mod attempt_receipts {
 
 #[tokio::test]
 async fn connect_failure_has_no_sent_at() {
-    // Bind and release a local port to get a real reqwest connect error, rather than
-    // exercising only the transport's synthetic fail-connect switch.
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let address = listener.local_addr().unwrap();
-    drop(listener);
+    // A closed port gives a real reqwest connect error, rather than exercising only the
+    // transport's synthetic fail-connect switch.
+    let closed = ClosedPort::new();
     let request = PreparedHttpRequest::from(HttpRequest {
         method: HttpMethod::Post,
-        url: format!("http://{address}"),
+        url: format!("http://127.0.0.1:{}", closed.port()),
         headers: vec![],
         body: b"{}".to_vec(),
     });
@@ -1356,6 +1354,33 @@ async fn warm_default_hook_refuses_settlement() {
     assert!(hook.sends.lock().unwrap().is_empty());
     assert!(hook.finished.lock().unwrap().is_empty());
     assert!(hook.order.lock().unwrap().is_empty());
+}
+
+/// A port of this computer that refuses every connection for as long as this value lives.
+///
+/// The port is the client's end of an open connection. A port that is merely found free and let go
+/// can be given to the server of another test, also one in another process. That server would then
+/// get the connections meant for nobody, and answer them with what it has for its own client. A
+/// port that is only bound doesn't do either: macOS leaves a connection to it without an answer.
+pub(in crate::transport) struct ClosedPort {
+    client: std::net::TcpStream,
+    _server: std::net::TcpStream,
+}
+
+impl ClosedPort {
+    pub(in crate::transport) fn new() -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        Self {
+            client,
+            _server: server,
+        }
+    }
+
+    pub(in crate::transport) fn port(&self) -> u16 {
+        self.client.local_addr().unwrap().port()
+    }
 }
 
 async fn read_http_request_body(socket: &mut tokio::net::TcpStream) -> Vec<u8> {
@@ -5617,10 +5642,8 @@ pub(super) fn attempt_records(events: &[NormalizedEvent]) -> Vec<&ModelAttempt> 
 /// clock. A request that does reach a server is noted, dated by its own send stamp.
 #[tokio::test]
 async fn a_connect_failure_does_not_restart_the_seal_cache_clock() {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let address = listener.local_addr().unwrap();
-    drop(listener);
-    let mut provider = retry_test_provider_at(format!("http://{address}"));
+    let closed = ClosedPort::new();
+    let mut provider = retry_test_provider_at(format!("http://127.0.0.1:{}", closed.port()));
     let _waits = use_virtual_retry_waits(&mut provider);
     let clock = broca_core::cache_warm::CacheClock::default();
     let seal = broca_core::ShutdownSeal::with_cache_clock(clock.clone());

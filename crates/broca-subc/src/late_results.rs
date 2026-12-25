@@ -443,15 +443,17 @@ pub fn late_entry_tool_result(
             None => unknown("its provider settled the call without a result"),
             Some(body) => {
                 let mut raw = body.clone();
-                if let Some(fields) = raw.as_object_mut() {
-                    fields.remove("structuredContent");
-                }
+                // Never part of what the model gets; only hooks that ask for it are given it.
+                let data = raw
+                    .as_object_mut()
+                    .and_then(|fields| fields.remove("structuredContent"));
                 serde_json::from_value(raw)
                     .ok()
                     .and_then(|reply| {
                         crate::content_v1::map_content_v1_result(tool_call_id, &reply).ok()
                     })
                     .unwrap_or_else(|| by_runner(crate::content_v1::no_model_content(tool_call_id)))
+                    .with_data(data)
             }
         }),
         // Whatever the reason, which is an open word: the contract treats each of them as a call

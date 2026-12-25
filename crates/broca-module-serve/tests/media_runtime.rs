@@ -92,7 +92,7 @@ impl ToolPlane for ImageTool {
                 tool: &call.tool_name,
                 call_key: "",
             };
-            mapped.settle(None, call).await.result.output
+            mapped.settle(None, None, call).await.result.output
         };
         DispatchResult::Completed(
             ToolResult {

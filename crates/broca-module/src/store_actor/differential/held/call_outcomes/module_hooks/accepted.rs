@@ -178,17 +178,15 @@ async fn a_running_run_loses_a_module_at_once_and_gets_none() {
     assert!(chat.side().registry.stop_and_seal().await);
 }
 
-/// The person takes back only that `key-guard` may change results. It's still asked, and its change
-/// is an answer it may not give, so the result is withheld, as the module requires.
-#[tokio::test]
-async fn a_running_run_loses_what_a_module_may_do_at_once() {
+/// `key-guard` replaces a result of a running run. Then a refreshed plan lets it answer with `ops`,
+/// under `grants`, and it replaces the next one. Returns why each result failed, if it did.
+async fn replaces_after(ops: Value, grants: Value) -> Vec<Option<String>> {
     let hides = |ops: Value| {
         module(
             "key-guard",
             vec![json!({"hook": "post_tool", "tools": ["read"], "ops": ops})],
         )
     };
-    let granted = json!([{"module": "key-guard", "hook": "post_tool", "tools": ["read"]}]);
     let replaces = |_: &str, call: &HookCall| {
         matches!(call.subject, Subject::PostTool { .. }).then(|| HookAnswer::Ops {
             ops: serde_json::from_value(json!([{"op": "replace", "block": 0, "value": "hidden"}]))
@@ -207,22 +205,100 @@ async fn a_running_run_loses_what_a_module_may_do_at_once() {
         Modules::new(replaces),
     )
     .await;
-    let first = hooked("first", &[hides(json!(["append", "replace"]))], granted);
+    let first = hooked("first", &[hides(both_ops())], on_read());
     chat.starts("r1", "hello", Some(&first)).await;
     chat.side().script().all_sent(&["one"]).await;
     chat.side().script().let_answer("one");
     chat.side().script().all_sent(&["two"]).await;
-    let second = hooked("second", &[hides(json!(["append"]))], json!([]));
+    let second = hooked("second", &[hides(ops)], grants);
     chat.refresh(1, "on_prefix_rebuild", &second).await;
     chat.side().script().let_answer("two");
     chat.ended("r1").await;
-    let outcomes = chat.side().outcomes().await;
-    let reasons: Vec<_> = outcomes
-        .iter()
-        .map(|outcome| outcome.reason.as_deref())
-        .collect();
-    assert_eq!(reasons, [None, Some("post_tool_unavailable")]);
+    // It was asked about both, whatever its answer was worth.
     assert_eq!(chat.modules.who().len(), 2);
+    let outcomes = chat.side().outcomes().await.into_iter();
+    let reasons = outcomes.map(|outcome| outcome.reason).collect();
+    assert!(chat.side().registry.stop_and_seal().await);
+    reasons
+}
+
+fn both_ops() -> Value {
+    json!(["append", "replace"])
+}
+
+/// The person's yes to `key-guard` changing the results of `read`.
+fn on_read() -> Value {
+    json!([{"module": "key-guard", "hook": "post_tool", "tools": ["read"]}])
+}
+
+const REFUSED: Option<&str> = Some("post_tool_unavailable");
+
+/// The person takes back only that `key-guard` may change results. The plan still has the module's
+/// hook with the same operations, so it's asked. Its change is an answer it may not give any more,
+/// and the result is withheld, as the module requires.
+#[tokio::test]
+async fn a_running_run_loses_a_grant_at_once() {
+    let reasons = replaces_after(both_ops(), json!([])).await;
+    assert_eq!(reasons, [None, REFUSED.map(str::to_owned)]);
+}
+
+/// The other way round: the yes stays, and the plan no longer lets the module replace.
+#[tokio::test]
+async fn a_running_run_loses_an_operation_at_once() {
+    let reasons = replaces_after(json!(["append"]), on_read()).await;
+    assert_eq!(reasons, [None, REFUSED.map(str::to_owned)]);
+}
+
+/// A refresh that takes neither away changes nothing for the module.
+#[tokio::test]
+async fn a_running_run_keeps_what_a_refresh_leaves() {
+    let reasons = replaces_after(both_ops(), on_read()).await;
+    assert_eq!(reasons, [None, None]);
+}
+
+/// The final result of a call that was handed back comes when the chat has another plan. It goes
+/// through the hooks that the chat has now, not those of the plan under which the call was made:
+/// `notes` is gone, and `word-counter` came since.
+#[tokio::test]
+async fn a_late_result_goes_by_the_hooks_of_the_chats_latest_run() {
+    let chat = Chat::new(
+        &[("yielded", Answer::Yielded("working on it"))],
+        &[],
+        vec![
+            calls_step(&[("yielded", "read")]),
+            text_step("m2", "two"),
+            text_step("m3", "three"),
+            text_step("m4", "four"),
+        ],
+        Modules::new(|_, _| None),
+    )
+    .await;
+    let first = hooked("first", &[reader("key-guard"), reader("notes")], json!([]));
+    chat.starts("r1", "hello", Some(&first)).await;
+    chat.ended("r1").await;
+    let second = hooked(
+        "second",
+        &[reader("key-guard"), reader("word-counter")],
+        json!([]),
+    );
+    chat.refresh(1, "immediately", &second).await;
+    chat.starts("r2", "again", None).await;
+    chat.ended("r2").await;
+    chat.modules.take();
+    chat.notices_late("yielded").await;
+    let asked = chat.modules.take();
+    let results: Vec<_> = asked
+        .iter()
+        .filter(|asked| asked.hook() == "post_tool")
+        .map(|asked| (asked.module.as_str(), asked.call.plan_id.as_deref()))
+        .collect();
+    assert_eq!(
+        results,
+        [
+            ("key-guard", Some("first")),
+            ("word-counter", Some("first"))
+        ]
+    );
     assert!(chat.side().registry.stop_and_seal().await);
 }
 

@@ -98,6 +98,18 @@ jobs:
           printf '%s\n' "$RUNNER_TEMP/$zig" "$RUNNER_TEMP/$zigbuild" >> "$GITHUB_PATH"
       - name: Check standalone binaries and build without dev features
         run: bash scripts/release/build-binaries.sh
+      # The same programs with their debug symbols, unsigned. scripts/stage-release.sh takes them to
+      # put a release on our own Macs without a build of its own.
+      - name: Save the macOS debug symbols and strip the programs
+        if: runner.os == 'macOS'
+        run: bash scripts/lib/mac-pack.sh "target/$TARGET/release" target/mac-release.tar.xz
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: runner.os == 'macOS'
+        with:
+          name: mac-release-pack
+          path: target/mac-release.tar.xz
+          compression-level: 0
+          if-no-files-found: error
       - name: Check Linux glibc requirements
         if: runner.os == 'Linux'
         run: bash scripts/release/check-glibc-floor.sh "target/$TARGET/release/ck-broca" "target/$TARGET/release/broca-session"
@@ -133,7 +145,7 @@ jobs:
         id: macos_app
         if: runner.os == 'macOS'
         # Build and check must use the same bundle layout and permission text.
-        uses: &macos_module_app cortexkit/commons/.github/actions/macos-module-app@260ca168caea30dab40578c5e002dce05ab8092c
+        uses: &macos_module_app cortexkit/commons/.github/actions/macos-module-app@43dd56f680310f2eef22b11b272d2497ef17caf0
         with:
           module-id: broca
           program: target/${{ matrix.target }}/release/ck-broca
@@ -249,3 +261,25 @@ jobs:
             dist/*.zip
             dist/*.zip.sha256
           if-no-files-found: error
+
+  # The packages are built on a newer macOS than the oldest one that Model Runner promises.
+  starts-on-macos-15:
+    name: The macOS package starts on macOS 15
+    needs: build
+    runs-on: macos-15
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Download the package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/download-ci-artifact.py release-darwin-arm64 "$RUNNER_TEMP/package"
+      - name: Start both programs
+        env:
+          VERSION: ${{ inputs.version }}
+        run: bash scripts/release/start-macos-package.sh "$RUNNER_TEMP/package" "$VERSION"

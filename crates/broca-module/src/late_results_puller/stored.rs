@@ -1,6 +1,7 @@
 //! Late-result eligibility comes from the session's own durable records, not a log projection.
 
 use super::*;
+use broca_session_loop::freeze::person_pause;
 use broca_session_store::backend::SessionBackend;
 use broca_session_store::fold::operations::{Resolution, Run};
 use broca_session_store::record::{
@@ -914,8 +915,8 @@ impl StoredLineage {
             // ended. A cancel request alone doesn't show that.
             return Classified::Blocked("held_call_closing".into());
         }
-        // A call key belongs to one intent, run and batch. Even an open later run cannot take
-        // an earlier run's answer, and only a durable held resolution can wake the actor.
+        // A call key belongs to one intent, run and batch, so even an open later run cannot take
+        // an earlier run's answer.
         match run
             .as_ref()
             .filter(|run| run.run_id == call.intent.run_id && run.finished.is_none())
@@ -929,10 +930,20 @@ impl StoredLineage {
                     Classified::Blocked("held_call_cancelling".into())
                 }
             }
-            Some(run) if matches!(run.resolution(), Resolution::ProviderHeld(_)) => {
-                Classified::Delivered
+            // While other calls of the step still run, a frozen chat takes no result for a run that
+            // needs a person: it saves the result once the step waits for its held calls only.
+            Some(run)
+                if frozen
+                    && person_pause(run).is_some()
+                    && !matches!(run.resolution(), Resolution::ProviderHeld(_)) =>
+            {
+                Classified::Blocked("episode_unsettled".into())
             }
-            _ => Classified::Blocked("episode_unsettled".into()),
+            // The step's other calls may still run. Its batch takes the result all the same and
+            // writes it down at once, so that it doesn't depend on how long the provider keeps it.
+            // The actor refuses it if no batch is there to take it.
+            Some(_) => Classified::Delivered,
+            None => Classified::Blocked("episode_unsettled".into()),
         }
     }
 }

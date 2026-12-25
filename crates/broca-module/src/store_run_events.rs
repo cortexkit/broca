@@ -168,6 +168,13 @@ impl Projector {
         }
     }
 
+    /// Whether `run_id` is the open run and came with an import or a fork.
+    fn seeded(&self, run_id: &str) -> bool {
+        self.run
+            .as_ref()
+            .is_some_and(|(open, seeded)| open == run_id && *seeded)
+    }
+
     fn appended(&mut self, appended: Appended<'_>) {
         match appended {
             Appended::Records {
@@ -296,11 +303,25 @@ impl Projector {
                         reason: end.reason,
                     });
                 }
-                let error_class = end.error.as_ref().and_then(|error| {
-                    serde_json::from_value::<broca_protocol::ProviderError>(error.parse())
-                        .map(|error| error.class.shared_class())
-                        .ok()
+                let error = end.error.as_ref().and_then(|error| {
+                    serde_json::from_value::<broca_protocol::ProviderError>(error.parse()).ok()
                 });
+                let error_class = error.as_ref().map(|error| error.class.shared_class());
+                if end.reason == RunFinishReason::Error && !self.seeded(&end.run_id) {
+                    // Without the error's own sentence, which can quote the provider. It's served
+                    // to the run's readers.
+                    tracing::warn!(
+                        target: "lifecycle",
+                        session = %broca_core::session_addr(&self.session),
+                        run_id = %end.run_id,
+                        class = ?error_class,
+                        provider_code = error
+                            .as_ref()
+                            .and_then(|error| error.provider_code.as_deref())
+                            .unwrap_or("none"),
+                        "a run ended with an error"
+                    );
+                }
                 Some((
                     end.run_id.as_str(),
                     end.ts_ms,
@@ -320,10 +341,7 @@ impl Projector {
         let Some((run_id, at_ms, detail)) = detail else {
             return;
         };
-        let seeded = self
-            .run
-            .as_ref()
-            .is_some_and(|(open, seeded)| open == run_id && *seeded);
+        let seeded = self.seeded(run_id);
         let event = RunEvent {
             v: 1,
             session_ref: self.session_ref.clone(),
@@ -477,6 +495,47 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    /// The log says that a run ended with an error, and by which class and code, but not the
+    /// error's sentence, which can quote what a provider sent. An imported run's end isn't news.
+    #[test]
+    fn a_failed_end_is_logged_without_the_errors_sentence() {
+        let Record::RunEnd(mut end) = failed_end() else {
+            unreachable!("a run's end")
+        };
+        end.error = Some(broca_protocol::json::Json::from_value(&serde_json::json!({
+            "class": "permanent",
+            "message": "the provider's own words",
+            "provider_code": "credential_host_not_allowed",
+        })));
+        let append = |projector: &mut Projector| {
+            projector.appended(Appended::Records {
+                first: 10,
+                records: &[Record::RunEnd(end.clone())],
+                durable: true,
+            });
+        };
+        let logs = broca_test_support::LogCapture::new();
+        let mut imported = projector(Arc::default());
+        imported.run = Some(("r1".into(), true));
+        logs.in_scope(|| append(&mut imported));
+        assert!(
+            logs.events().is_empty(),
+            "an imported run's end isn't logged"
+        );
+
+        logs.in_scope(|| append(&mut projector(Arc::default())));
+        let events = logs.events();
+        let [event] = events.as_slice() else {
+            panic!("expected one line, got {events:?}");
+        };
+        assert_eq!(event.level, tracing::Level::WARN);
+        assert_eq!(event.message(), "a run ended with an error");
+        assert_eq!(event.fields["run_id"], "r1");
+        assert_eq!(event.fields["class"], "Some(Permanent)");
+        assert_eq!(event.fields["provider_code"], "credential_host_not_allowed");
+        assert!(!format!("{event:?}").contains("own words"), "{event:?}");
     }
 
     /// A revert takes back records appended without a barrier, and their events with them.

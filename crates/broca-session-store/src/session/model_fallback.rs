@@ -213,6 +213,7 @@ mod tests {
                 mid: Some("reply".into()),
                 started_at_ms: None,
                 account_ref: None,
+                steers: Vec::new(),
             }),
             ..Default::default()
         }

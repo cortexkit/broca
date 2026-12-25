@@ -182,9 +182,22 @@ The Model Runner creates its folders and files so only your account can use them
 folders and `0600` files on macOS and Linux; on Windows, an access list for your account and the
 system).
 
+A module that you allowed to change your messages does so before the Model Runner stores them. What
+it takes out, a password for example, is kept nowhere: not in the session, the queue or the log. The
+session only notes which module changed the message. If a module has to see every message and can't
+be used, the message isn't accepted, and nothing of it is stored.
+
 New sessions are encrypted by default. Each encrypted session has its own key, protected by a
 storage key kept in the vault. You can turn encryption off for new sessions with
 [`/session_storage/encryption`](#/session_storage/encryption).
+
+A tool can answer with more text than a model takes in. The Model Runner then cuts the answer and
+writes the whole text into a file, so that the model can read on, if a tool of the chat can open
+such files. The files are in `cortexkit/tool-outputs/broca` in the same base folder as the data
+folder, also when `BROCA_STATE_ROOT` moves the data folder. **They are not encrypted**, because
+another program has to read them; only your account can open them. Each one is deleted after seven
+days, or earlier when its chat is deleted or all of them together take more than 200 MB. A chat
+that moves to another computer doesn't take them along, and a chat that keeps nothing has none.
 
 Session usage records store token counts and billing details, not prices. One-off model calls
 also record their computed spend.

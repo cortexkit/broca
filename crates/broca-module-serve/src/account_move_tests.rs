@@ -164,7 +164,10 @@ fn a_resume_routing_gives_no_account_keeps_the_recorded_one() {
         let mut asks = true;
         let choice = resumed_choice(Err(error), &mut asks, &run_id);
         assert!(matches!(choice, Ok(AccountChoice::NotApplicable)));
-        assert!(!asks, "nothing after follows an account routing didn't give");
+        assert!(
+            !asks,
+            "nothing after follows an account routing didn't give"
+        );
     }
     let mut fresh = false;
     assert!(matches!(
@@ -250,7 +253,10 @@ struct OffersAccount {
 
 #[async_trait::async_trait]
 impl broca_module_serve::account_routing::RoutingTransport for OffersAccount {
-    async fn capability(&self, _name: &str) -> broca_module_serve::routing_capabilities::CapabilitySupport {
+    async fn capability(
+        &self,
+        _name: &str,
+    ) -> broca_module_serve::routing_capabilities::CapabilitySupport {
         broca_module_serve::routing_capabilities::CapabilitySupport::Declared
     }
 
@@ -413,10 +419,8 @@ async fn a_wall_offered(
     // As in a live run: a fresh run's admission moves the send's model out of its request,
     // so the request the move sees names none. The run's own model is in its config.
     req.model = broca_protocol::request::ModelHandle::new("", "");
-    let refusals = vec![
-        broca_session_loop::account_move::Refusal::usage_limit(run.account);
-        run.refusals
-    ];
+    let refusals =
+        vec![broca_session_loop::account_move::Refusal::usage_limit(run.account); run.refusals];
     let now = epoch_millis().max(0) as u64;
     let wall = broca_session_loop::account_move::Wall {
         run_id: "walled-run",
@@ -440,8 +444,7 @@ async fn a_wall_offered(
         head_turn: false,
     };
     let moves = AccountMoves::new(&executor, &req, None, None);
-    let answer =
-        broca_session_loop::account_move::AccountContinue::ask(&moves, &wall).await;
+    let answer = broca_session_loop::account_move::AccountContinue::ask(&moves, &wall).await;
     let asked = routing.requests.lock().unwrap().clone();
     let vault = daemon.requests();
     drop(moves);
@@ -534,7 +537,8 @@ async fn a_claude_run_with_a_refusal_fallback_moves_to_the_offered_account() {
         ("move-claude-opus", "claude-opus-5-5", true),
         ("move-claude-unrecorded", "claude-opus-5-5", false),
     ] {
-        let answer = a_claude_run_with_a_refusal_fallback_offered_b(label, model, records_method).await;
+        let answer =
+            a_claude_run_with_a_refusal_fallback_offered_b(label, model, records_method).await;
         let broca_session_loop::account_move::Answer::Move(moved) = answer else {
             panic!("{label}: the offer is taken");
         };
@@ -544,7 +548,10 @@ async fn a_claude_run_with_a_refusal_fallback_moves_to_the_offered_account() {
             Some("claude-b:org"),
             "{label}"
         );
-        assert_eq!(moved.selection.credential_id, "oauth:anthropic:second", "{label}");
+        assert_eq!(
+            moved.selection.credential_id, "oauth:anthropic:second",
+            "{label}"
+        );
     }
 }
 
@@ -555,7 +562,13 @@ async fn a_claude_run_with_a_refusal_fallback_moves_to_the_offered_account() {
 async fn a_claude_run_goes_on_with_its_own_account_once() {
     use broca_session_loop::account_move::Answer;
     let offered = |label, refusals| {
-        a_claude_run_offered(label, "claude-opus-5-5", true, ("first", "claude-a"), refusals)
+        a_claude_run_offered(
+            label,
+            "claude-opus-5-5",
+            true,
+            ("first", "claude-a"),
+            refusals,
+        )
     };
     let Answer::Move(moved) = offered("own-claude-once", 1).await else {
         panic!("the run's own account is taken once more");
@@ -566,7 +579,10 @@ async fn a_claude_run_goes_on_with_its_own_account_once() {
     assert_eq!(decision.decision_id.as_deref(), Some("decision-b"));
     let (_, render) = moved.render.as_ref().expect("the persona is frozen again");
     assert!(!render["claude_code_persona"].is_null());
-    assert!(matches!(offered("own-claude-twice", 2).await, Answer::Ignored));
+    assert!(matches!(
+        offered("own-claude-twice", 2).await,
+        Answer::Ignored
+    ));
 }
 
 /// Through the executor: an offer whose credential the vault serves for the offered account is
@@ -606,12 +622,9 @@ async fn the_executor_moves_to_an_offer_the_vault_serves_for_the_offered_account
 /// the admission budget and the run ended with it unused).
 #[tokio::test]
 async fn the_executor_waits_for_an_offer_slower_than_an_admission_budget() {
-    let (answer, asked, _) = a_chatgpt_wall_offered_b_after(
-        "move-offer-slow",
-        "chatgpt-b",
-        Duration::from_secs(3),
-    )
-    .await;
+    let (answer, asked, _) =
+        a_chatgpt_wall_offered_b_after("move-offer-slow", "chatgpt-b", Duration::from_secs(3))
+            .await;
     let broca_session_loop::account_move::Answer::Move(moved) = answer else {
         panic!("the slow offer is taken");
     };
@@ -643,7 +656,10 @@ struct AnswersAdmission {
 
 #[async_trait::async_trait]
 impl broca_module_serve::account_routing::RoutingTransport for AnswersAdmission {
-    async fn capability(&self, _name: &str) -> broca_module_serve::routing_capabilities::CapabilitySupport {
+    async fn capability(
+        &self,
+        _name: &str,
+    ) -> broca_module_serve::routing_capabilities::CapabilitySupport {
         broca_module_serve::routing_capabilities::CapabilitySupport::Declared
     }
 
@@ -656,7 +672,9 @@ impl broca_module_serve::account_routing::RoutingTransport for AnswersAdmission 
         if request["method"] != "route.account_for" {
             // A report, such as the scoped not_found broca sends for a routed credential the
             // vault doesn't serve.
-            return Ok(Ok(serde_json::to_vec(&serde_json::json!({"result": {}})).unwrap()));
+            return Ok(Ok(
+                serde_json::to_vec(&serde_json::json!({"result": {}})).unwrap()
+            ));
         }
         self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.params.lock().unwrap().push(request["params"].clone());
@@ -872,7 +890,10 @@ async fn admit_chatgpt_resume_capturing_requests(
                 continue_offer: None,
                 routing_serves_continuation: true,
                 probe_sign_in: false,
-                spend_budget: Some(&broca_session_loop::spend_limit::RunBudget::new(Arc::new(NoVerdicts), req.session.clone())),
+                spend_budget: Some(&broca_session_loop::spend_limit::RunBudget::new(
+                    Arc::new(NoVerdicts),
+                    req.session.clone(),
+                )),
                 recheck_spend_admission: fixture.recheck_spend_admission,
                 saved_admission: None,
                 moved_here: false,
@@ -904,28 +925,56 @@ struct NoVerdicts;
 
 #[async_trait::async_trait]
 impl broca_session_loop::spend_limit::BudgetOwner for NoVerdicts {
-    fn needs_check(&self, _: &broca_core::AuthSelection) -> bool { false }
-    fn rates(&self, _: &str, _: &str) -> Option<broca_provider::spec::CostSchedule> { None }
-    async fn verdict(&self, _: &broca_protocol::BindIdentity, _: Option<&broca_protocol::SessionScope>, _: broca_protocol::spend_budget::VerdictRequest,
-        _: broca_session_loop::spend_limit::Question, _: tokio::time::Instant) -> broca_session_loop::spend_limit::BudgetReply {
+    fn needs_check(&self, _: &broca_core::AuthSelection) -> bool {
+        false
+    }
+    fn rates(&self, _: &str, _: &str) -> Option<broca_provider::spec::CostSchedule> {
+        None
+    }
+    async fn verdict(
+        &self,
+        _: &broca_protocol::BindIdentity,
+        _: Option<&broca_protocol::SessionScope>,
+        _: broca_protocol::spend_budget::VerdictRequest,
+        _: broca_session_loop::spend_limit::Question,
+        _: tokio::time::Instant,
+    ) -> broca_session_loop::spend_limit::BudgetReply {
         unreachable!("routing, not the runner, checks the admission")
     }
-    async fn release(&self, _: &str, _: String) -> bool { true }
+    async fn release(&self, _: &str, _: String) -> bool {
+        true
+    }
 }
 
 #[tokio::test]
 async fn spend_limit_audit_moved_resume_does_not_fall_back_to_the_recorded_account() {
-    let (admitted, asked) = admit_chatgpt_resume("moved-spend-refusal", "chatgpt-a", true, true,
-        Err(serde_json::json!({"code":"spend_limit_reached", "message":"limit reached", "detail": {
-            "limit": {"scope":"overall", "period":"day", "limit_nanos":20, "spent_nanos":20,
-                "resets_at_ms": 4_102_444_800_000_u64}, "card_id":"example-card"
-        }})), None, true).await;
+    let (admitted, asked) = admit_chatgpt_resume(
+        "moved-spend-refusal",
+        "chatgpt-a",
+        true,
+        true,
+        Err(
+            serde_json::json!({"code":"spend_limit_reached", "message":"limit reached", "detail": {
+                "limit": {"scope":"overall", "period":"day", "limit_nanos":20, "spent_nanos":20,
+                    "resets_at_ms": 4_102_444_800_000_u64}, "card_id":"example-card"
+            }}),
+        ),
+        None,
+        true,
+    )
+    .await;
     assert_eq!(asked, 1);
-    let admitted = admitted.unwrap_or_else(|error| panic!("a decodable spend refusal should pause: {error}"));
-    let pause = admitted.spend_at_admission.expect("the moved run remains paused at its spend limit");
+    let admitted =
+        admitted.unwrap_or_else(|error| panic!("a decodable spend refusal should pause: {error}"));
+    let pause = admitted
+        .spend_at_admission
+        .expect("the moved run remains paused at its spend limit");
     assert_eq!(pause.request_id, "chatgpt-run");
     assert_eq!(pause.detail.card_id.as_deref(), Some("example-card"));
-    assert!(admitted.resolution.selection.is_none(), "do not use the recorded account to bypass routing's refusal");
+    assert!(
+        admitted.resolution.selection.is_none(),
+        "do not use the recorded account to bypass routing's refusal"
+    );
 }
 
 /// A moved run's readmission that routing refuses at a spending limit keeps, for its new pause,
@@ -938,9 +987,11 @@ async fn a_moved_readmission_refused_at_its_spend_limit_keeps_the_refused_reques
         let (admitted, requests) = admit_chatgpt_resume_capturing_requests(
             "moved-spend-refusal-kept",
             "chatgpt-a",
-            Err(serde_json::json!({"code":"spend_limit_reached", "message":"limit reached",
+            Err(
+                serde_json::json!({"code":"spend_limit_reached", "message":"limit reached",
                 "detail": {"limit": {"scope":"overall", "period":"day", "limit_nanos":20,
-                    "spent_nanos":20, "resets_at_ms": 4_102_444_800_000_u64}}})),
+                    "spent_nanos":20, "resets_at_ms": 4_102_444_800_000_u64}}}),
+            ),
             ChatgptResumeFixture {
                 moved: !recheck,
                 records_change: true,
@@ -951,9 +1002,14 @@ async fn a_moved_readmission_refused_at_its_spend_limit_keeps_the_refused_reques
         .await;
         let admitted = admitted.unwrap_or_else(|error| panic!("recheck {recheck}: {error}"));
         assert_eq!(requests.len(), 1, "recheck {recheck}");
-        let spend = admitted.spend_at_admission.expect("the run waits at its spend limit");
+        let spend = admitted
+            .spend_at_admission
+            .expect("the run waits at its spend limit");
         if recheck {
-            assert!(admitted.routing_admission.is_none(), "a recheck records no new pause");
+            assert!(
+                admitted.routing_admission.is_none(),
+                "a recheck records no new pause"
+            );
             continue;
         }
         let pause = broca_session_store::record::Pause {
@@ -969,7 +1025,11 @@ async fn a_moved_readmission_refused_at_its_spend_limit_keeps_the_refused_reques
             .validated_routing_admission(false)
             .unwrap()
             .expect("the moved run's pause keeps the refused request");
-        assert_eq!(saved.params_json(), requests[0], "exactly the request routing refused");
+        assert_eq!(
+            saved.params_json(),
+            requests[0],
+            "exactly the request routing refused"
+        );
         assert_eq!(saved.auth_method, AuthMethod::Chatgpt);
         assert_eq!(
             saved.conversation_key_source,
@@ -1002,14 +1062,18 @@ async fn a_refused_readmission_reads_the_base_model_only_from_the_runs_own_list(
         }))
         .unwrap();
         let cache = Arc::new(broca_catalog::CatalogCache::empty());
-        cache.install_for_test(response, broca_catalog::CatalogSource::Fusiform).unwrap();
+        cache
+            .install_for_test(response, broca_catalog::CatalogSource::Fusiform)
+            .unwrap();
         let _list = install_catalog(cache);
         let (admitted, _) = admit_chatgpt_resume_capturing_requests(
             "moved-refusal-list",
             "chatgpt-a",
-            Err(serde_json::json!({"code":"spend_limit_reached", "message":"limit reached",
+            Err(
+                serde_json::json!({"code":"spend_limit_reached", "message":"limit reached",
                 "detail": {"limit": {"scope":"overall", "period":"day", "limit_nanos":20,
-                    "spent_nanos":20, "resets_at_ms": 4_102_444_800_000_u64}}})),
+                    "spent_nanos":20, "resets_at_ms": 4_102_444_800_000_u64}}}),
+            ),
             ChatgptResumeFixture {
                 moved: true,
                 records_change: true,
@@ -1039,7 +1103,10 @@ async fn spend_limit_audit_malformed_moved_resume_refusal_does_not_fall_back() {
         Err(serde_json::json!({"code":"spend_limit_reached", "message":"limit reached", "detail": {"card_id": "no-limit-member"}})),
         None, true).await;
     assert_eq!(asked, 1);
-    assert!(matches!(admitted, Err(error) if error.contains("spend_limit_reached")), "malformed evidence is a transient refusal, never an account choice");
+    assert!(
+        matches!(admitted, Err(error) if error.contains("spend_limit_reached")),
+        "malformed evidence is a transient refusal, never an account choice"
+    );
 }
 
 fn chosen(account: &str, credential: &str) -> serde_json::Value {
@@ -1123,7 +1190,10 @@ async fn a_moved_run_is_refused_when_routing_does_not_answer_its_frozen_level() 
             if recheck_spend_admission {
                 let admitted = admitted.unwrap_or_else(|error| panic!("{label}: {error}"));
                 assert!(admitted.resolution.selection.is_none(), "{label}");
-                assert!(!matches!(admitted.account_choice, AccountChoice::Routed { .. }), "{label}");
+                assert!(
+                    !matches!(admitted.account_choice, AccountChoice::Routed { .. }),
+                    "{label}"
+                );
             } else {
                 let Err(error) = admitted else {
                     panic!("{label}: the run went on");
@@ -1187,11 +1257,31 @@ async fn a_paused_routed_run_lowers_output_only_when_routing_switches_its_accoun
         let mut reply = chosen(account, credential);
         reply["result"]["limits"] = serde_json::json!({"output_tokens":8_000, "context_tokens":200_000,
             "source":{"output_tokens":{"from":"rule"},"context_tokens":{"from":"rule"}}});
-        let (admitted, asked) = admit_chatgpt_resume("resume-routed-limits", account, true, true, Ok(reply), None, true).await;
+        let (admitted, asked) = admit_chatgpt_resume(
+            "resume-routed-limits",
+            account,
+            true,
+            true,
+            Ok(reply),
+            None,
+            true,
+        )
+        .await;
         assert_eq!(asked, 1);
         let admitted = admitted.unwrap();
-        assert_eq!(admitted.resolution.selection.unwrap().account_ref.as_deref(), Some(account));
-        assert_eq!(admitted.resolved.provider.render_config_blob()["max_output_tokens"], expected);
+        assert_eq!(
+            admitted
+                .resolution
+                .selection
+                .unwrap()
+                .account_ref
+                .as_deref(),
+            Some(account)
+        );
+        assert_eq!(
+            admitted.resolved.provider.render_config_blob()["max_output_tokens"],
+            expected
+        );
     }
 }
 
@@ -1203,8 +1293,10 @@ async fn a_moved_runs_resume_keeps_its_account_when_routing_holds_it() {
         "moved-resume-hold",
         "chatgpt-a",
         true,
-        Err(serde_json::json!({"code": "account_hold", "message": "held",
-            "detail": {"until_ms": 4_102_444_800_000u64}})),
+        Err(
+            serde_json::json!({"code": "account_hold", "message": "held",
+            "detail": {"until_ms": 4_102_444_800_000u64}}),
+        ),
     )
     .await;
     let selection = selection.unwrap();
@@ -1234,7 +1326,10 @@ fn kept_the_recorded_account(selection: &broca_core::AuthSelection) {
     assert_eq!(selection.credential_id, "chatgpt:openai");
     assert_eq!(selection.account_ref.as_deref(), Some("chatgpt-a"));
     let decision = selection.account_decision.as_ref().unwrap();
-    assert_eq!(decision.path, broca_records::record::ACCOUNT_DECISION_ROUTED);
+    assert_eq!(
+        decision.path,
+        broca_records::record::ACCOUNT_DECISION_ROUTED
+    );
     assert_eq!(decision.admission_id.as_deref(), Some("chatgpt-run"));
     assert_eq!(decision.decision_id.as_deref(), Some("decision-a"));
 }
@@ -1400,7 +1495,9 @@ impl broca_module_serve::account_routing::RoutingTransport for KeepsObservations
             .lock()
             .unwrap()
             .push(serde_json::from_slice(&body).unwrap());
-        Ok(Ok(serde_json::to_vec(&serde_json::json!({"result": {}})).unwrap()))
+        Ok(Ok(
+            serde_json::to_vec(&serde_json::json!({"result": {}})).unwrap()
+        ))
     }
 }
 
@@ -1455,7 +1552,7 @@ async fn a_routed_run_its_seal_ends_reports_its_end_to_routing() {
         let tools = broca_core::StubToolPlane::new();
         let now = || 1_000;
         let seams = broca_session_loop::Seams {
-ordered: None,
+            ordered: None,
             steer_yields: None,
             provider: &provider,
             tools: &tools,
@@ -1519,6 +1616,7 @@ ordered: None,
                         mid: None,
                         started_at_ms: None,
                         account_ref: None,
+                        steers: Vec::new(),
                     },
                 ),
             ],
@@ -1540,15 +1638,15 @@ ordered: None,
     let observed = broca_test_support::wait_until("routing hears the run end", || {
         let routing = Arc::clone(&routing);
         async move {
-        let observed = routing.0.lock().unwrap().clone();
-        if observed
-            .iter()
-            .any(|request| request["params"]["kind"] == "run_finished")
-        {
-            Ok(observed)
-        } else {
-            Err(format!("{observed:?}"))
-        }
+            let observed = routing.0.lock().unwrap().clone();
+            if observed
+                .iter()
+                .any(|request| request["params"]["kind"] == "run_finished")
+            {
+                Ok(observed)
+            } else {
+                Err(format!("{observed:?}"))
+            }
         }
     })
     .await;
