@@ -33,6 +33,9 @@
 //! unit exists, so a cursor naming it still resumes, but it is marked not visible.
 
 #[cfg(test)]
+#[path = "store_control/changed_by_tests.rs"]
+mod changed_by_tests;
+#[cfg(test)]
 #[path = "store_control/reader_outcomes_tests.rs"]
 mod reader_outcomes_tests;
 
@@ -1264,7 +1267,12 @@ impl StoreControl {
             match waiting {
                 Waiting::Input(message) => {
                     for unit in input_units(&mut self.input_owners, mid.to_owned(), &message) {
-                        let event = unit.event(|mid: &String| mid.clone());
+                        let mut event = unit.event(|mid: &String| mid.clone());
+                        if let LiveEvent::MessageStarted(event)
+                        | LiveEvent::MessageFinished(event) = &mut event
+                        {
+                            event.changed_by = crate::store_read::changed_by(&message, facts);
+                        }
                         units.boundary(unit.position(), event);
                     }
                 }

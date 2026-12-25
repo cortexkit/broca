@@ -59,6 +59,11 @@ def main() -> int:
         action="store_true",
         help="print the selected crate names and directories and exit",
     )
+    parser.add_argument(
+        "--output",
+        default=OUT_PATH,
+        help="write it there instead, for a build server that can't change tracked files",
+    )
     args = parser.parse_args()
 
     cargo = os.environ.get("CARGO", "cargo")
@@ -80,7 +85,7 @@ def main() -> int:
     generator_args.extend(
         [
             "--out",
-            OUT_PATH,
+            args.output,
             "--module-id",
             "broca",
             "--repository",

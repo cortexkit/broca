@@ -533,6 +533,64 @@ async fn a_late_result_whose_hook_never_answered_is_asked_about_again_after_a_re
     assert!(resumed.side.registry.stop_and_seal().await);
 }
 
+/// A late result that arrives while another call of its step runs is kept at once, but not before
+/// its hook has answered: until then nothing of it is on disk, and the provider keeps its entry.
+#[tokio::test]
+async fn a_late_result_kept_while_a_sibling_runs_goes_through_its_hook_first() {
+    for answers in [true, false] {
+        let script = Script::new(
+            &[("held", Answer::Held), ("slow", Answer::Text("quick"))],
+            &["slow"],
+        );
+        let steps = vec![
+            calls_step(&[("held", "read"), ("slow", "read")]),
+            text_step("last", "done"),
+        ];
+        let side = Side::scripted(Cipher::None, script, steps).await;
+        *side.executor.tools.5.lock().unwrap() = Some(LiveHeld {
+            slots: side.executor.slots.clone(),
+            sibling: RunCut::default(),
+        });
+        let masked = Masked::over(side);
+        masked.hook().stuck.store(!answers, Ordering::SeqCst);
+        masked.send().await;
+        masked.side.script().all_sent(&["held", "slow"]).await;
+        broca_test_support::wait_until("the provider holds its call", || async {
+            let status = masked.side.status().await;
+            match status["held_calls"].is_array() {
+                true => Ok(()),
+                false => Err(status.to_string()),
+            }
+        })
+        .await;
+        let chat = if answers {
+            assert!(matches!(
+                masked.answers_late("held").await,
+                Ok(HeldDeliveryOutcome::Delivered)
+            ));
+            let all = masked.keeps_no_piece("the sibling still runs").await;
+            assert!(all.contains(MASK));
+            masked.side.script().let_answer("slow");
+            masked.completed().await;
+            None
+        } else {
+            let delivery = masked.answers_late("held");
+            tokio::pin!(delivery);
+            tokio::select! {
+                outcome = &mut delivery => panic!("the hook has not answered: {:?}", outcome.is_ok()),
+                () = masked.asked() => {}
+            }
+            masked.keeps_no_piece("the hook is asked").await;
+            assert!(masked.side.outcomes().await.is_empty());
+            Some(masked.restarted().await)
+        };
+        let chat = chat.as_ref().unwrap_or(&masked);
+        chat.side.idle().await;
+        chat.keeps_no_piece("the run is over").await;
+        assert!(chat.side.registry.stop_and_seal().await);
+    }
+}
+
 /// The process ends between an ordinary answer and the hook's. The provider has no copy to deliver,
 /// so the call ends without a known outcome, and it is never sent again.
 #[tokio::test]

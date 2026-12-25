@@ -173,7 +173,7 @@ async fn a_closed_chats_send_says_that_it_waits_for_the_vault() {
         "since_ms": 5_000, "deadline_ms": 305_000,
     });
     for told in [true, false] {
-        broca_protocol::vault_wait::record_vault_wait_for_test(told);
+        let _switches = broca_protocol::vault_wait::record_vault_wait_for_test(told);
         let m = closed_run().await;
         let mut records = vec![
             ordered("wait", None),

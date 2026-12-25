@@ -62,8 +62,10 @@ An unknown outcome settles only its call. Other calls can finish, dispatch in or
 held until their providers answer.
 
 A **provider-held** call is one whose provider confirmed it holds the call and will answer later
-through a late-results feed. It is not indeterminate. The run pauses `tool_held` until the late
-result arrives. In a sequential batch, the calls after a held call are not sent until its result is
+through a late-results feed. It is not indeterminate. Its late result is written and synced when it
+arrives, also while other calls of its step still run, and only then may the provider forget it. When
+the step has only held calls without a result left, the run pauses `tool_held` until one arrives. In a
+sequential batch, the calls after a held call are not sent until its result is
 recorded, and that result is synced before the next call is sent.
 
 ## 4. Resume

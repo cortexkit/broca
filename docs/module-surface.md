@@ -2482,6 +2482,13 @@ several sends into this one message, and which bytes of its texts are whose word
 display-history row carry it, for messages that came with a chat and for closed ones. Broca never
 joins sends itself, so no other message has it, and raw history leaves it out.
 
+**Who changed a message.** `changed_by: ["<module id>", …]` on a user entry names the modules that
+changed the message before it was stored, in the order in which they did. It doesn't say what they
+changed. Every read has it without a flag: `session.read`, both forms of `session.history`, and the
+`message_started` and `message_finished` events. It is outside every digest. A message that came along
+with a chat keeps it. A move package made here doesn't carry it yet: another runner refuses a package
+with a fact that it doesn't know, so every runner has to read it for one release first.
+
 **Messages that came along with a chat.** A message that a move brought into a session is served as
 it was before the move, whether broca or another runner wrote it: with its `run`, `completed_at`,
 `part_orders`, `rich_ui`, `model_fallback`, `delivered_as`, calls, times and notices, and with what
@@ -2968,9 +2975,11 @@ call's ToolIntent>`) go only on a consumer-identity connection with held replies
 A provider that declares `call_key` without `late_results` also gets the plain key, without
 registering with the intake. Approved calls keep their deferred key and exact argument bytes.
 Dispatch uses the run's frozen plan manifest and recorded transport overrides, never a live
-catalog. An accepted held reply first syncs a `ToolHeld` record, then waits in its slot; when
-every remaining call is held the run pauses `tool_held` (an internal `Pause` record) and sends
-nothing to the model. This provider-owned wait remains `active` on `run.status`; it does not
+catalog. An accepted held reply first syncs a `ToolHeld` record, then waits in its slot beside the
+step's other calls. Its result is taken as soon as it arrives, also while those still run (see
+below). Once only held calls without a result are left, the run pauses `tool_held` (an internal
+`Pause` record) and sends nothing to the model; if every held call has its result by then, the step
+ends without a pause. This provider-owned wait remains `active` on `run.status`; it does not
 emit `run_paused` on `session.subscribe`.
 
 With `held_release`, a person's steer or an admitted urgent steer still joins the active run
@@ -3003,11 +3012,19 @@ its feed, backing off to 30 s after errors. Each entry is classed from the intak
 and the registered session's own records, never from a projection: an entry for an open held
 call
 is mapped with the same `content/v1` mapper a synchronous reply uses (`not_started` and
-`expired` become error results whose text is pinned by golden), deposited in the call's slot,
-and the session's actor resumes a paused run into its original batch, which asks the tool's
+`expired` become error results whose text is pinned by golden) and deposited in the call's slot.
+The run's batch takes it from there: at once if the batch is live, or after the session's actor has
+resumed a paused run into its original batch. The batch asks the tool's
 `post_tool` hooks, cuts what they return to the model's limits, writes the result
-as the call's result at the call's position and syncs it. Only then is the entry acked,
-through exactly the cursor the provider returned. An entry whose call already has its terminal
+as the call's result and syncs it. Only then is the entry acked,
+through exactly the cursor the provider returned. A result that arrives while other calls of the
+step still run is written and acked in the same way and doesn't wait for them: a provider keeps a
+limited number of unacked results, and a step can run for hours. From then on it is an ordinary
+result. `held_calls` no longer lists the call, the model's next request has the results in the
+order of the calls, and a cancel or a crash before the step's end leaves the result in the chat, as
+it leaves that of a call answered on its dispatch. The one exception is a chat frozen for a move
+whose run needs a person: while other calls of the step run, the entry stays with the provider, and
+once only held calls are left the result is saved for the thaw. An entry whose call already has its terminal
 (including an inline answer), whose dispatching run has ended, whose kind is unknown, or which
 no registration names is acked as a no-op. A durable intent with no terminal or held record is
 pending only while its dispatching run is open; unreadable session storage remains blocked. An answer
@@ -3569,6 +3586,7 @@ principal and the scope that the daemon stamped on the route.
   sealed messages of broca's last session of the chat, is answered as delivered with that
   message's id. For sealed messages this holds for seven days before and after the import. The
   same ids with another text are refused `send_id_reuse {field: "client_message_id"}`.
+  Where the message has `changed_by`, its text isn't compared, as it isn't the sender's any more.
 - `harness_move.abort` in the old session lifts the freeze. In the new session it deletes what the
   same move brought there, as long as no message was sent to it; after that it is refused
   `harness_move_started`. For any other move it changes nothing and answers `{}`.

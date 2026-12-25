@@ -3939,6 +3939,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             }
             return;
         }
+        self.held_resume_owed = self.parked_with_a_result();
         self.rearm_after_park().await;
         if std::mem::take(&mut self.held_resume_owed) {
             if let Err(error) = self.resume_held().await {

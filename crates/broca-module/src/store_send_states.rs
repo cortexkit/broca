@@ -553,7 +553,7 @@ mod tests {
             })
         };
         for told in [true, false] {
-            broca_protocol::vault_wait::record_vault_wait_for_test(told);
+            let _switches = broca_protocol::vault_wait::record_vault_wait_for_test(told);
             let notices = project(vec![
                 queued("sub-1", Some("a"), module("aft")),
                 waits("sub-1", true),
