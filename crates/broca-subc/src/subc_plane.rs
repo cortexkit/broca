@@ -61,6 +61,7 @@ use crate::route_close::{CloseTarget, RouteCloser};
 mod daemon_upgrade;
 mod held_release;
 pub use held_release::release_held_call;
+pub use scope_reading::current_stamp;
 mod run_transport;
 pub(crate) use run_transport::keep_admitted as keep_admitted_transport;
 mod scope_reading;
