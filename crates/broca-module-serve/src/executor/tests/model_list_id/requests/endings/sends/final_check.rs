@@ -606,10 +606,10 @@ async fn a_spending_limit_under_a_new_id_refuses_the_send_until_it_is_approved()
     stop(broca).await;
 }
 
-/// A send for a persistent run on a ChatGPT sign-in reads the sign-in's models before anything is
-/// frozen. If the list is withdrawn before that read, the read isn't sent, and the send is refused
-/// as withdrawn, also when an earlier answer is at hand. Only an endpoint that fails under a list
-/// that may be used is named as the missing prerequisite.
+/// A send for a persistent run on a ChatGPT sign-in reads the sign-in's models before the run's
+/// settings are recorded. If the list is withdrawn before that read, the read isn't sent, and the
+/// send is refused as withdrawn, also when an earlier answer is at hand. Only an endpoint that fails
+/// under a list that may be used is named as the missing prerequisite.
 #[tokio::test]
 async fn a_persistent_send_is_refused_for_its_list_and_not_for_the_models_it_did_not_read() {
     if !run_catalog_drift_child(
