@@ -39,6 +39,9 @@ struct Plane {
     /// The provider holds every call it gets.
     holds: bool,
     sent: Mutex<Vec<String>>,
+    /// A person's cancel to deliver once the batch closes on the plane, after the plane gave
+    /// up the run's scope.
+    cancel_on_batch_finished: Mutex<Option<CancellationToken>>,
 }
 
 impl Plane {
@@ -138,6 +141,9 @@ impl ToolPlane for Plane {
     }
 
     async fn batch_finished(&self, _: &BatchCtx) -> Result<(), ToolPlaneError> {
+        if let Some(cancel) = self.cancel_on_batch_finished.lock().unwrap().take() {
+            cancel.cancel();
+        }
         Ok(())
     }
 }
@@ -565,4 +571,101 @@ async fn a_stop_during_the_wait_leaves_a_held_batch_as_it_is() {
     let ended = chat.resume(&model, &plane, &Late::new(true)).await;
     assert_eq!(ended.reason, RunFinishReason::Completed);
     assert_eq!(plane.sent(), ["c2"]);
+}
+
+/// The plane gave up the scope, and a person's cancel arrives while the batch closes: the
+/// person's cancel decides the run's end, so the run ends cancelled and not with the scope's
+/// error.
+#[tokio::test]
+async fn a_persons_cancel_after_the_scope_is_given_up_ends_the_run_cancelled() {
+    let mut chat = Chat::new().await;
+    let model = Model::calling(&["c1"]);
+    let ends = Ends::default();
+    let plane = Plane {
+        cancel_on_batch_finished: Mutex::new(Some(ends.cancel.clone())),
+        ..Plane::starting([Start::Gone])
+    };
+    let ended = chat.run(&model, &plane, &ends, false).await;
+    assert_eq!(
+        (ended.reason, ended.paused),
+        (RunFinishReason::Cancelled, None)
+    );
+    let records = chat.records().await;
+    let end = records
+        .iter()
+        .rev()
+        .find_map(|record| match record {
+            Record::RunEnd(end) => Some(end),
+            _ => None,
+        })
+        .expect("the run wrote its end");
+    assert_eq!(end.reason, RunFinishReason::Cancelled);
+    assert!(
+        end.error.is_none(),
+        "a person's cancel carries no scope error: {:?}",
+        end.error
+    );
+    assert!(plane.sent().is_empty());
+    assert_eq!(model.requests_left(), 1, "the model isn't asked again");
+}
+
+/// A stop or a drain cuts a resumed batch's wait short while the held call's answer is ready
+/// from its provider: the batch is still left as it was, with its unsent call unsent and no
+/// outcome written, so a later resume sends the unsent call once and takes the held one.
+#[tokio::test]
+async fn a_stop_or_drain_during_the_wait_leaves_a_held_batch_with_an_unsent_call_untouched() {
+    for drains in [false, true] {
+        let mut chat = Chat::new().await;
+        let model = Model::calling(&["c1", "c2"]);
+        let holding = Plane {
+            holds: true,
+            ..Default::default()
+        };
+        chat.run(&model, &holding, &Ends::default(), true).await;
+        assert!(chat.results().await.is_empty());
+
+        let plane = Plane {
+            holds: false,
+            ..Plane::starting([Start::Waits])
+        };
+        let ends = Ends::default();
+        let held = Late::new(true);
+        let seams = chat.seams(&model, &plane, &held, &ends);
+        let (paused, ()) = tokio::join!(
+            crate::run::resume(&mut chat.session, &chat.parts, &seams),
+            async {
+                waits(&plane).await;
+                if drains { &ends.drain } else { &ends.stop }.cancel();
+            }
+        );
+        let paused = paused.unwrap();
+        assert!(
+            plane.sent().is_empty(),
+            "drains: {drains}: nothing is sent once stopped"
+        );
+        let results = chat.results().await;
+        assert!(
+            results.is_empty(),
+            "drains: {drains}: no outcome is written for the open batch: {results:?}"
+        );
+        assert!(
+            !chat
+                .records()
+                .await
+                .iter()
+                .any(|record| matches!(record, Record::BatchEnd(_) | Record::RunEnd(_))),
+            "drains: {drains}: batch and run stay open"
+        );
+        assert_eq!(
+            (paused.reason, paused.paused),
+            (RunFinishReason::Interrupted, Some(PauseReason::ToolHeld)),
+            "drains: {drains}"
+        );
+        assert_eq!(model.requests_left(), 1, "drains: {drains}");
+
+        let next_plane = Plane::default();
+        let ended = chat.resume(&model, &next_plane, &Late::new(true)).await;
+        assert_eq!(ended.reason, RunFinishReason::Completed, "drains: {drains}");
+        assert_eq!(next_plane.sent(), ["c2"], "drains: {drains}");
+    }
 }

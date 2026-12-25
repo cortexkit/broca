@@ -402,6 +402,55 @@ async fn a_withheld_message_names_no_senders_of_its_words() {
     }
 }
 
+/// A page of `session.read` serves the sends a message holds only when its display facts are
+/// served, and never when the message's display facts are withheld from the reader.
+#[tokio::test]
+async fn a_withheld_message_carries_no_joined_sends_on_a_page() {
+    const ROW: usize = 4;
+    for no_facts in [false, true] {
+        let mut chat = chat();
+        chat[3] = message(
+            4,
+            NeutralRole::User,
+            vec![text("0", "One.\n\nTwo.")],
+            json!({"sender": "example-app", "joined_sends": [
+                {"part": 0, "start": 0, "end": 4, "sender": "example-app"},
+                {"part": 0, "start": 6, "end": 10, "sender": "another-app"}]}),
+        );
+        let mut page = from_one(chat);
+        if no_facts {
+            Arc::make_mut(&mut page.rows[ROW].facts).no_display_facts = Some(true);
+        }
+        let session = goes_on(&page).await;
+        for include in [false, true] {
+            let key = broca_protocol::BindIdentity::new("/project", "store", "s1");
+            let mut request = crate::serve::SessionReadRequest::new(key, Some(1), None);
+            request.include_display_facts = include;
+            let parts = MemoryParts::default();
+            let read = crate::store_read::serve_view(&session, &parts, &request)
+                .await
+                .unwrap();
+            let entry = &read.messages[ROW];
+            let wire = json!(entry);
+            if include && !no_facts {
+                assert_eq!(entry.joined_sends.len(), 2);
+                assert_eq!(wire["joined_sends"][1]["sender"], "another-app");
+            } else {
+                assert!(
+                    entry.joined_sends.is_empty(),
+                    "no_facts={no_facts} include={include}: {}",
+                    entry.joined_sends.len()
+                );
+                assert_eq!(wire.get("joined_sends"), None);
+            }
+            if no_facts {
+                assert_eq!(entry.sender, None);
+                assert_eq!(entry.send_id, None);
+            }
+        }
+    }
+}
+
 /// What a read gave stays, and nothing is added to a row that has no such facts.
 #[test]
 fn a_fact_that_was_served_stays() {
