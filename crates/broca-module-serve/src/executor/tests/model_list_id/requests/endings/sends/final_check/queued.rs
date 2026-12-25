@@ -163,16 +163,11 @@ async fn a_spending_limit_under_a_new_id_ends_the_queued_send() {
     let computer = Computer::new("queued-spending").await;
     let mut model = Model::start().await;
     let router = Arc::<Router>::default();
-    let metered = |executor: LiveLoopExecutor| executor.with_spend_budget(Arc::new(NoVerdicts));
-    let started = start_with(&computer, &model.url, verified(A), &router, metered);
-    let (broca, _lists) = started.await;
+    let (broca, _lists) = start_metered(&computer, &model, &router).await;
     let open = queued_behind_a_run(&broca, &mut model).await;
-    let limit = json!({"scope": "overall", "period": "day", "limit_nanos": 20,
-        "spent_nanos": 20, "resets_at_ms": 4_102_444_800_000_u64});
     router.0.lock().unwrap().refusals = [
         json!({"code": "admission_conflict", "detail": {}}),
-        json!({"code": "spend_limit_reached", "message": "limit reached",
-            "detail": {"limit": limit, "card_id": "card"}}),
+        at_a_spending_limit(),
     ]
     .into();
     open.finish().await;

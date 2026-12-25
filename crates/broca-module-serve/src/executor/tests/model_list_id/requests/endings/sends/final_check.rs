@@ -628,6 +628,47 @@ async fn a_send_repeated_after_a_restart_asks_under_a_new_id_when_routing_knows_
     stop(broca).await;
 }
 
+/// Routing's refusal at a limit that the person has to raise.
+fn at_a_spending_limit() -> Value {
+    let limit = json!({"scope": "overall", "period": "day", "limit_nanos": 20,
+        "spent_nanos": 20, "resets_at_ms": 4_102_444_800_000_u64});
+    json!({"code": "spend_limit_reached", "message": "limit reached",
+        "detail": {"limit": limit, "card_id": "card"}})
+}
+
+/// A runner that checks what its runs spend.
+async fn start_metered(
+    computer: &Computer,
+    model: &Model,
+    router: &Arc<Router>,
+) -> (Arc<Broca>, Arc<Lists>) {
+    let metered = |executor: LiveLoopExecutor| executor.with_spend_budget(Arc::new(NoVerdicts));
+    start_with(computer, &model.url, verified(A), router, metered).await
+}
+
+/// The same refusal of an ask under the run id starts the run paused, and it waits for the approval.
+#[tokio::test]
+async fn a_spending_limit_under_the_run_id_pauses_the_run() {
+    if !run_catalog_drift_child(
+        "model_list_id::requests::endings::sends::final_check::a_spending_limit_under_the_run_id_pauses_the_run",
+    ) {
+        return;
+    }
+    let _list = install_catalog(list(Some(A), 1111));
+    let computer = Computer::new("final-spending-pause").await;
+    let mut model = Model::start().await;
+    let router = Arc::<Router>::default();
+    let (broca, _lists) = start_metered(&computer, &model, &router).await;
+    router.refuse_next(at_a_spending_limit());
+    let sent = ask(&broca, "paid", "again", QUEUE).await;
+    assert!(is_active(&sent, "paid"), "{sent:?}");
+    let status = broca.status_in("paid", &["paused", "error"]).await;
+    assert_eq!(status["pause_reason"], "spend_limit", "{status}");
+    assert_eq!(router.log(), ["asked paid"]);
+    model.assert_no_request();
+    stop(broca).await;
+}
+
 /// A send that asks under a new admission id is refused at a spending limit. Its run can't be
 /// started paused, because a pause only keeps a request made under the run id. So the sender hears
 /// routing's refusal, and the same send starts its one run once the person approved the spending.
@@ -642,20 +683,13 @@ async fn a_spending_limit_under_a_new_id_refuses_the_send_until_it_is_approved()
     let computer = Computer::new("final-spending").await;
     let mut model = Model::start().await;
     let router = Arc::<Router>::default();
-    let metered = |executor: LiveLoopExecutor| executor.with_spend_budget(Arc::new(NoVerdicts));
-    let started = start_with(&computer, &model.url, verified(A), &router, metered);
-    let (broca, _lists) = started.await;
+    let (broca, _lists) = start_metered(&computer, &model, &router).await;
     let (at_the_vault, release) = computer.vault.hold_next_scoped_read();
     let send = asking(&broca, "paid", QUEUE);
     at_the_vault.await.unwrap();
     broca_catalog::install_global_catalog_cache(list(Some(B), 2222));
     turn(&broca.trust, Some(verified(B)));
-    let limit = json!({"scope": "overall", "period": "day", "limit_nanos": 20,
-        "spent_nanos": 20, "resets_at_ms": 4_102_444_800_000_u64});
-    router.0.lock().unwrap().refusals.push_back(json!({
-        "code": "spend_limit_reached", "message": "limit reached",
-        "detail": {"limit": limit, "card_id": "card"},
-    }));
+    router.refuse_next(at_a_spending_limit());
     release.send(()).unwrap();
     let error = send.await.unwrap().unwrap_err();
     assert!(
