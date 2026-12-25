@@ -14,7 +14,9 @@
 //! A puller runs only while the module still needs its feed: a registered call with an open
 //! held record or an owed batch commit barrier, an entry no ack covers yet, or a registered
 //! session's log the intake cannot read (which may hide a hold). Ordinary calls to a provider
-//! that can settle late never start one.
+//! that can settle late never start one. A provider can list the answer of such a call in its feed
+//! all the same, and keeps it until it is acknowledged. So a feed is also read once, at most every
+//! minute, after calls to its provider ended ([`LateResultsIntake::read_after_ended_calls`]).
 //!
 //! This module deliberately enables nothing itself. The tool plane declares the held-reply
 //! capabilities on its routes, and the run holds a batch open; this module is the store, the
@@ -50,6 +52,8 @@ pub use stored::{
 pub const PULL_INTERVAL: Duration = Duration::from_secs(3);
 /// The longest wait between attempts after a transport error or a refusal.
 pub const MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// How often, at most, feeds are read for the answers of calls that ended without being held.
+pub const ENDED_CALLS_INTERVAL: Duration = Duration::from_secs(60);
 /// An entry that still prevents the feed's ack from advancing after this interval needs
 /// operator attention, even if the provider keeps returning successful feed replies.
 pub const PIN_WARN_AFTER: Duration = Duration::from_secs(5 * 60);
@@ -323,6 +327,8 @@ pub struct LateResultsIntake {
     rebuilding: std::sync::atomic::AtomicBool,
     sweep_after: tokio::sync::Mutex<Option<(String, String)>>,
     delivery_failures: Mutex<HashMap<IntakeKey, DeliveryFailure>>,
+    /// When feeds were last read because calls had ended.
+    ended_calls_read: Mutex<Option<tokio::time::Instant>>,
 }
 
 #[derive(Clone)]
@@ -349,6 +355,7 @@ impl LateResultsIntake {
             rebuilding: std::sync::atomic::AtomicBool::new(false),
             sweep_after: tokio::sync::Mutex::new(None),
             delivery_failures: Mutex::new(HashMap::new()),
+            ended_calls_read: Mutex::new(None),
         })
     }
 
@@ -590,6 +597,42 @@ impl LateResultsIntake {
         self.start_puller(broca_protocol::canonical_module(module), true);
     }
 
+    /// Reads the feed of every provider whose calls ended since its feed was last read, and
+    /// acknowledges what is settled there: while no call is held nothing else reads it, and the
+    /// answers of ordinary calls would pile up until the next held call. Does nothing within a
+    /// minute of the last time, when no call ended, or once the process drains or stops.
+    pub fn read_after_ended_calls(self: &Arc<Self>) {
+        if self.is_rebuilding() || self.closing() {
+            return;
+        }
+        let modules = self.store.providers_with_ended_calls();
+        if modules.is_empty() {
+            return;
+        }
+        {
+            let mut last = self.ended_calls_read.lock().expect("ended calls read");
+            if last.is_some_and(|at| at.elapsed() < ENDED_CALLS_INTERVAL) {
+                return;
+            }
+            *last = Some(tokio::time::Instant::now());
+        }
+        for module in modules {
+            // A running puller reads the feed anyway. The provider stays named until that puller
+            // has stopped, since calls can end after its last read.
+            if self.puller(&module).is_none() {
+                self.store.forget_ended_calls(&module);
+                self.start_puller(&module, true);
+            }
+        }
+    }
+
+    fn closing(&self) -> bool {
+        let registry = self.registry.lock().expect("registry");
+        registry
+            .as_ref()
+            .is_some_and(|registry| registry.begins_no_reads())
+    }
+
     fn start_puller(self: &Arc<Self>, module: &str, wake: bool) -> StartOutcome {
         let puller = Arc::new(Puller::new());
         {
@@ -709,6 +752,8 @@ impl LateResultsIntake {
                 // The provider changed incarnation. Its `event_id`s are deterministic across
                 // restarts, so receipts and pin ages still apply on the re-read from the start.
                 let _ = self.store.forget_cursor(module);
+                // This may have been the one read after ended calls, and it read nothing.
+                self.store.note_ended_calls([module]);
                 puller.reset_interval();
             }
             // Read afresh: a delivery this round may have settled a call since the round read it.
@@ -855,6 +900,7 @@ impl LateResultsIntake {
                 provider_incarnation: reply.cursor.provider_incarnation.clone(),
                 seq: reply.cursor.seq,
             });
+            let more = reply.more;
             let pinned_before_page = !round_pins.is_empty();
             // An entry delivered on a page is durable before anything can ack that page: a
             // delivery that could not be made pins the ack here instead.
@@ -874,13 +920,18 @@ impl LateResultsIntake {
             } else if settled > 0 && !pinned_before_page {
                 // The settled entries of this page form one run at its head, so a limit re-pull
                 // of that run returns exactly the cursor to ack. An entry pinned before it is
-                // not one of these, so the ack cannot pass it.
-                let prefix: Vec<LateEntry> = reply.entries[..settled].to_vec();
+                // not one of these, so the ack cannot pass it. The page goes first, so that only
+                // one is in memory at a time.
+                let prefix: Vec<IntakeKey> = reply.entries[..settled]
+                    .iter()
+                    .map(|entry| entry.intake_key(module))
+                    .collect();
+                drop(reply.entries);
                 let _ = self
                     .ack_prefix(module, from.as_ref(), &prefix, views)
                     .await?;
             }
-            if !reply.more {
+            if !more {
                 puller.finish_pin_round(&round_pins);
                 return Ok(());
             }
@@ -1257,7 +1308,7 @@ impl LateResultsIntake {
         &self,
         module: &str,
         since: Option<&FeedPosition>,
-        prefix: &[LateEntry],
+        prefix: &[IntakeKey],
         views: &mut HashMap<BindIdentity, LineageView>,
     ) -> Result<bool, FeedError> {
         let since = since.map(FeedPosition::cursor);
@@ -1266,8 +1317,7 @@ impl LateResultsIntake {
             .pull(module, since.as_ref(), Some(prefix.len() as u32))
             .await?;
         let keys: Vec<IntakeKey> = reply.entries.iter().map(|e| e.intake_key(module)).collect();
-        let expected: Vec<IntakeKey> = prefix.iter().map(|e| e.intake_key(module)).collect();
-        if keys != expected {
+        if keys != prefix {
             tracing::warn!(
                 target: "late_results",
                 module,

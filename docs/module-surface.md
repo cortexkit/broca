@@ -2995,7 +2995,11 @@ of the original arguments. Withdrawal is a separate idempotent operation, not ex
 delivery of withdrawal packets.
 The puller pulls `late_results` under broca's own principal on one unscoped route per module
 (the custodian is the carrier, tool-provider contract §7), every 3 s while the module needs
-its feed, backing off to 30 s after errors. Each entry is classed from the intake registrations
+its feed, backing off to 30 s after errors. A provider can list the answer of every registered call
+in its feed, also of one it answered on the call itself, and keeps it until it is acked. So that such
+answers don't pile up while no call is held, the feed is also read once after calls to its provider
+ended: at most every minute, page by page, and not while broca drains or stops. With no calls ending,
+no feed is read. Each entry is classed from the intake registrations
 and the registered session's own records, never from a projection: an entry for an open held
 call
 is mapped with the same `content/v1` mapper a synchronous reply uses (`not_started` and

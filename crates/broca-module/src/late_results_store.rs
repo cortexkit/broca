@@ -153,6 +153,11 @@ pub struct LateResultsStore {
     connection: Mutex<Connection>,
     path: PathBuf,
     held_history: std::sync::atomic::AtomicBool,
+    /// The providers with a registered call that ended since their feed was last read for such
+    /// calls. A provider can list the answer of every registered call in its feed, also of one it
+    /// answered on the call itself, and keeps it until it is acknowledged. Only in memory: after a
+    /// restart the next call to the provider names it again.
+    ended_calls: Mutex<std::collections::BTreeSet<String>>,
 }
 
 impl LateResultsStore {
@@ -264,6 +269,7 @@ impl LateResultsStore {
             connection: Mutex::new(connection),
             path,
             held_history: std::sync::atomic::AtomicBool::new(false),
+            ended_calls: Mutex::default(),
         };
         // Backfill the rows Broca needs to send cancellation requests to providers after
         // a crash. Databases without call registrations need no writes for this.
@@ -326,6 +332,24 @@ impl LateResultsStore {
     /// second marker probe or schema query. Feed rows survive registration pruning.
     pub fn has_held_history(&self) -> bool {
         self.held_history.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The providers whose feed may hold answers of ended calls that nobody has read.
+    pub(crate) fn providers_with_ended_calls(&self) -> Vec<String> {
+        let ended = self.ended_calls.lock().expect("ended calls");
+        ended.iter().cloned().collect()
+    }
+
+    pub(crate) fn note_ended_calls<'a>(&self, modules: impl IntoIterator<Item = &'a str>) {
+        let mut ended = self.ended_calls.lock().expect("ended calls");
+        ended.extend(modules.into_iter().map(|m| canonical_module(m).to_owned()));
+    }
+
+    /// Forget that calls to `module` ended, just before its feed is read: a call that ends during
+    /// the read names the provider again.
+    pub(crate) fn forget_ended_calls(&self, module: &str) {
+        let mut ended = self.ended_calls.lock().expect("ended calls");
+        ended.remove(canonical_module(module));
     }
 
     pub fn recovery_snapshot(
@@ -976,11 +1000,15 @@ impl LateResultsIntake for LateResultsStore {
     }
 
     async fn prune(&self, calls: &[(String, String)]) -> Result<(), String> {
-        self.remove_calls(calls)
+        self.remove_calls(calls)?;
+        self.note_ended_calls(calls.iter().map(|(module, _)| module.as_str()));
+        Ok(())
     }
 
     async fn prune_inline(&self, calls: &[(String, String)]) -> Result<(), String> {
-        self.remove_spent_calls(calls).map(|_| ())
+        self.remove_spent_calls(calls)?;
+        self.note_ended_calls(calls.iter().map(|(module, _)| module.as_str()));
+        Ok(())
     }
 }
 

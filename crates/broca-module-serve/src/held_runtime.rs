@@ -508,6 +508,7 @@ impl HeldRuntime {
                 _ = stopping.cancelled() => return,
                 _ = tokio::time::sleep(broca_module::late_results_puller::PULL_INTERVAL) => {}
             }
+            self.intake.read_after_ended_calls();
             match self.intake.sweep_registrations().await {
                 Ok(settled) if settled > 0 => {
                     tracing::info!(target: "late_results", settled, "retired settled late-results registrations")
