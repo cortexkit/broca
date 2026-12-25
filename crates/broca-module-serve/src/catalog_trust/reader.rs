@@ -530,6 +530,35 @@ impl CatalogTrustReader {
         }
     }
 
+    /// What the newest unexpired observation decides, and how much longer that may be used.
+    pub(super) fn decision_now(&self) -> Option<(TrustDecision, Duration)> {
+        let state = self.state.lock().unwrap();
+        let (ticket, observation) = state.recent.as_ref().filter(|_| !state.closing)?;
+        let expires = ticket.started_at + CHECK_WINDOW;
+        let usable_for = expires.checked_duration_since((self.now)())?;
+        let decision = state.decide(observation, self.writer.durable_revision());
+        (!usable_for.is_zero()).then_some((decision, usable_for))
+    }
+
+    /// Tells of each newer observation.
+    pub(super) fn changes(&self) -> watch::Receiver<()> {
+        self.changed.subscribe()
+    }
+
+    /// Waits until `changes` tells of a newer observation, or the newest one expires.
+    pub(super) async fn outdated(&self, changes: &mut watch::Receiver<()>) {
+        let expires = {
+            let state = self.state.lock().unwrap();
+            state.recent.as_ref().map_or(CHECK_WINDOW, |(ticket, _)| {
+                (ticket.started_at + CHECK_WINDOW).saturating_duration_since((self.now)())
+            })
+        };
+        tokio::select! {
+            _ = changes.changed() => {}
+            () = tokio::time::sleep(expires) => {}
+        }
+    }
+
     /// No waiting: permission must still come from the newest unexpired observation.
     pub(crate) fn is_current(&self, check: &TrustCheck) -> bool {
         let state = self.state.lock().unwrap();

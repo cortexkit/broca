@@ -456,6 +456,7 @@ async fn a_keyed_retry_after_the_list_changed_is_the_same_send() {
             let (reply, answer) = tokio::sync::oneshot::channel();
             commands
                 .send(LineageCmd::Send {
+                    list_wait: Default::default(),
                     session_class: None,
                     retention: None,
                     stop_sequences_named: false,

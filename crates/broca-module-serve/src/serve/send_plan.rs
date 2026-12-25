@@ -14,12 +14,13 @@ pub(super) async fn creating_plan_selection<H: ServeHandler + ?Sized>(
     params: &serde_json::Value,
     principal: Option<&BindPrincipal>,
     scope: &SendScope,
+    list_wait: &broca_module::SendListWait,
 ) -> Result<CreatingPlanSelection, ServeError> {
     if let Some(plan) = params.get("plan").filter(|plan| !plan.is_null()) {
         if matches!(handler.plan_state(session).await, PlanState::NotAdmitted) {
             let send_id = params.get("send_id").and_then(serde_json::Value::as_str);
             let repeats = handler
-                .check_creating_send_list(session, send_id, principal, scope)
+                .check_creating_send_list(session, send_id, principal, scope, list_wait)
                 .await?;
             if repeats {
                 return Ok(named_selection(plan));

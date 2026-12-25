@@ -338,6 +338,7 @@ async fn send_compacting(
     let (reply, answer) = oneshot::channel();
     commands
         .send(LineageCmd::Send {
+            list_wait: Default::default(),
             session_class: None,
             retention: None,
             stop_sequences_named: false,

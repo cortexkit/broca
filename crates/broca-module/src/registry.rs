@@ -1043,6 +1043,18 @@ impl LineageRegistry {
         self.inner.opener.send_list_check()
     }
 
+    /// Where the sends to `key` wait for their model list.
+    pub(crate) fn send_line(&self, key: &LineageKey) -> Arc<crate::send_list::SendLine> {
+        let mut lines = self.inner.send_lines.lock().unwrap();
+        if let Some(line) = lines.get(key).and_then(std::sync::Weak::upgrade) {
+            return line;
+        }
+        lines.retain(|_, line| line.strong_count() != 0);
+        let line = Arc::default();
+        lines.insert(key.clone(), Arc::downgrade(&line));
+        line
+    }
+
     pub(crate) async fn check_creating_plan_selection(
         &self,
         plan: &serde_json::Value,
@@ -1422,6 +1434,7 @@ impl LineageRegistry {
                 slots: Mutex::new(HashMap::new()),
                 cut_gates: Mutex::new(HashMap::new()),
                 change_gates: Mutex::new(HashMap::new()),
+                send_lines: Mutex::new(HashMap::new()),
                 next_gen: AtomicU64::new(1),
                 store_eligible: Mutex::new(HashMap::new()),
                 opener,
@@ -2180,6 +2193,47 @@ impl LineageRegistry {
         stop_sequences_named: bool,
         order: Option<broca_protocol::DeliveryOrder>,
     ) -> Result<crate::actor::SendOutcome, OpenError> {
+        self.route_waiting_submission(
+            Default::default(),
+            key,
+            run_id,
+            request,
+            kind,
+            send_key,
+            skip_materialization,
+            delivery,
+            plan,
+            conversation_key,
+            title,
+            retention,
+            session_class,
+            stop_sequences_named,
+            order,
+        )
+        .await
+    }
+
+    /// [`Self::route_submission_with_order`] for a send that may already have waited for its model
+    /// list. It keeps its place among the session's waiting sends until it is answered.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn route_waiting_submission(
+        &self,
+        list_wait: crate::SendListWait,
+        key: &LineageKey,
+        run_id: impl Into<Option<RunId>>,
+        request: broca_protocol::request::SubmissionRequest,
+        kind: crate::executor::RunKind,
+        send_key: crate::actor::SendKey,
+        skip_materialization: bool,
+        delivery: broca_protocol::Delivery,
+        plan: Option<crate::actor::SendPlan>,
+        conversation_key: Option<String>,
+        title: Option<String>,
+        retention: Option<u64>,
+        session_class: Option<String>,
+        stop_sequences_named: bool,
+        order: Option<broca_protocol::DeliveryOrder>,
+    ) -> Result<crate::actor::SendOutcome, OpenError> {
         use crate::actor::{LineageCmd, SendOutcome};
         let run_id = run_id.into();
         if let Some(class) = &session_class {
@@ -2267,6 +2321,10 @@ impl LineageRegistry {
                 return Err(OpenError::UnknownSession);
             }
         }
+        let list_check = self.send_list_check();
+        if list_check.is_some() {
+            list_wait.follow(self.send_line(key));
+        }
         loop {
             let handle = self
                 .actor_for_mode(key, retention, session_class.clone(), false, Some(creation))
@@ -2276,6 +2334,7 @@ impl LineageRegistry {
             let tx = handle?.tx;
             let (reply, rx) = tokio::sync::oneshot::channel();
             let cmd = LineageCmd::Send {
+                list_wait: list_wait.clone(),
                 session_class: session_class.clone(),
                 retention,
                 stop_sequences_named,
@@ -2297,6 +2356,14 @@ impl LineageRegistry {
             }
             match rx.await {
                 Ok(SendOutcome::Reopen) => continue,
+                Ok(SendOutcome::WaitsForList) => {
+                    let check = list_check
+                        .as_deref()
+                        .expect("only this check makes it wait");
+                    if let Err(at) = list_wait.wait(self, check).await {
+                        return Ok(SendOutcome::ModuleStopping(at));
+                    }
+                }
                 Ok(other) => {
                     crate::store_timing::reply_wait(key, "session.send", sent);
                     return Ok(other);
@@ -3910,6 +3977,7 @@ struct Inner {
     cut_gates: Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
     /// Serialize refresh fetches without blocking sends or the actor's running episode.
     change_gates: Mutex<HashMap<LineageKey, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+    send_lines: Mutex<HashMap<LineageKey, std::sync::Weak<crate::send_list::SendLine>>>,
     retention: std::sync::OnceLock<Arc<crate::retention::RetentionService>>,
     /// The late-results intake, which reads sessions through this registry and so is held weakly.
     late_results:

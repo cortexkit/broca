@@ -341,6 +341,7 @@ pub(super) async fn start_run_keyed(
     let (reply, send) = oneshot::channel();
     assert!(commands
         .try_send(LineageCmd::Send {
+            list_wait: Default::default(),
             session_class: None,
             retention: None,
             stop_sequences_named: false,

@@ -148,6 +148,7 @@ async fn send_with_pending_preview(
     let (reply, mut send) = oneshot::channel();
     assert!(commands
         .try_send(LineageCmd::Send {
+            list_wait: Default::default(),
             session_class: None,
             retention: None,
             stop_sequences_named: false,
@@ -939,6 +940,7 @@ async fn start_with_writer_using_shape(
     req.policy_allowed = Default::default();
     let (reply, answer) = tokio::sync::oneshot::channel();
     let command = LineageCmd::Send {
+        list_wait: Default::default(),
         session_class: None,
         retention: None,
         stop_sequences_named: false,
@@ -1143,6 +1145,7 @@ async fn preview_after_seal(read_fails: bool) {
     req.policy_allowed = Default::default();
     let (reply, answer) = oneshot::channel();
     let command = LineageCmd::Send {
+        list_wait: Default::default(),
         session_class: None,
         retention: None,
         stop_sequences_named: false,

@@ -590,6 +590,78 @@ async fn a_result_taken_at_a_sign_in_pause_names_no_uncaptured_picture() {
         .any(|part| matches!(part, ToolOutputPart::Media { .. })));
 }
 
+/// A run waits for a sign-in while a provider still holds its calls. It is cancelled once another
+/// account is signed in, and its model list is gone by then. It ends as a cancelled run with held
+/// calls does: an answer that a provider already gave is kept, the other call is closed and
+/// withdrawn, and nobody asks about the list.
+#[tokio::test]
+async fn a_cancel_at_a_sign_in_pause_closes_the_held_calls_whatever_became_of_the_list() {
+    let (scenario, source) = parked_batch().await;
+    let start = source.cut(source.records.len());
+    let paused = SIGNED_OUT_ON_RESUME
+        .scope((), Box::pin(new_source(&scenario, Some(start), vec![])))
+        .await;
+    assert!(matches!(
+        paused.records.last(),
+        Some(Record::Pause(pause)) if pause.reason == PauseReason::AuthRequired
+    ));
+
+    // The session's actor records the cancel before it resumes the run to end it.
+    let mut start = paused.cut(paused.records.len());
+    let mut session = reopen(&start).await;
+    let request = Record::CancelRequest(CancelRequest {
+        run_id: session.operations.run.as_ref().unwrap().run_id.clone(),
+        at: CancelPoint::Now,
+    });
+    session
+        .append(std::slice::from_ref(&request), true)
+        .await
+        .unwrap();
+    assert_eq!(
+        session.operations.run.as_ref().unwrap().resolution(),
+        Resolution::Paused(PauseReason::AuthRequired)
+    );
+    drop(session);
+    start.records.push(request);
+    let before = start.records.len();
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let plane = scenario.plane();
+    plane.held.deposits.lock().unwrap().push(saved_payload());
+    let signed_in = AccountScript {
+        selection: routed("another"),
+        wait: Default::default(),
+        wait_for_reset: false,
+    };
+    let resumed = new_source_with_plane(&scenario, Some(start), vec![], &plane);
+    let resumed = READY.scope(Some(ReadyScript::ListGone), Box::pin(resumed));
+    let resumed = ACCOUNT.scope(Some(signed_in), resumed);
+    let closed = TEST_CANCEL.scope(cancel, resumed).await;
+
+    let end = run_end_of(&closed);
+    assert_eq!(end.reason, RunFinishReason::Cancelled);
+    assert!(end.error.is_none(), "{end:?}");
+    // The run went past the point where its list is asked about: it took the new account.
+    assert!(closed.records[before..]
+        .iter()
+        .any(|record| matches!(record, Record::AuthRefrozen(_))));
+    assert_eq!(
+        outcome_of(&closed.records, "c1"),
+        Some(CallOutcome::Interrupted)
+    );
+    assert_eq!(
+        outcome_of(&closed.records, "c2"),
+        Some(CallOutcome::Completed)
+    );
+    assert!(closed.outcome.requests.is_empty());
+    let log = plane.log();
+    assert_no_dispatch(&log);
+    assert!(
+        log.iter().any(|entry| entry.starts_with("withdraw ")),
+        "{log:?}"
+    );
+}
+
 /// A saved result says where its call ran only when the call's provider wrote it. One that the
 /// runner wrote, for a call that never ran, says so in its record.
 #[tokio::test]

@@ -176,6 +176,7 @@ async fn first_retained_send_after_open_does_not_read_the_sealed_transcript() {
     let reads_before = backend.object_reads();
     actor
         .handle(LineageCmd::Send {
+            list_wait: Default::default(),
             session_class: None,
             retention: Some(SECONDS + 1),
             stop_sequences_named: false,

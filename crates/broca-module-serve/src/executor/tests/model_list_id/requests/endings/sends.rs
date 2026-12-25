@@ -8,13 +8,17 @@ use broca_module::serve::{SendRequest, SendResponse, ServeError};
 use broca_module_serve::catalog_refresh::PollError;
 use broca_module_serve::catalog_trust::{ListSource, SendList};
 use broca_protocol::{Delivery, DeliveryOrder};
+use tokio::sync::watch;
 
 mod retries;
 mod sign_ins;
+mod waits;
 
 /// What a refresh finds.
 #[derive(Clone)]
 enum Served {
+    /// Nothing yet: the refresh goes on until something else is served.
+    Held,
     Nothing,
     Withdrawn,
     List(Arc<CatalogCache>),
@@ -22,7 +26,9 @@ enum Served {
 
 /// The process's model list, and the Model Catalog that refreshes it.
 struct Lists {
-    served: Mutex<Served>,
+    served: watch::Sender<Served>,
+    /// The refresh that is going on or went on last, and what it found.
+    refresh: Mutex<Option<watch::Receiver<Option<Served>>>>,
     reads: AtomicU64,
     trust: std::sync::OnceLock<Arc<TestTrust>>,
 }
@@ -30,18 +36,43 @@ struct Lists {
 impl Lists {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            served: Mutex::new(Served::Nothing),
+            served: watch::channel(Served::Nothing).0,
+            refresh: Mutex::default(),
             reads: AtomicU64::new(0),
             trust: Default::default(),
         })
     }
 
     fn serve(&self, served: Served) {
-        *self.served.lock().unwrap() = served;
+        self.served.send_replace(served);
     }
 
     fn reads(&self) -> u64 {
         self.reads.load(Ordering::SeqCst)
+    }
+
+    /// One refresh serves everyone who asks while it goes on, and goes on when nobody waits for it any more.
+    fn join_refresh(self: &Arc<Self>) -> watch::Receiver<Option<Served>> {
+        let mut refresh = self.refresh.lock().unwrap();
+        if let Some(going_on) = refresh.as_ref().filter(|found| found.borrow().is_none()) {
+            return going_on.clone();
+        }
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        let (tell, found) = watch::channel(None);
+        *refresh = Some(found.clone());
+        let lists = self.clone();
+        tokio::spawn(async move {
+            let mut served = lists.served.subscribe();
+            let ready = served.wait_for(|served| !matches!(served, Served::Held));
+            let served = ready.await.unwrap().clone();
+            match &served {
+                Served::Withdrawn => lists.trust.get().unwrap().refuse_as_withdrawn(),
+                Served::List(list) => broca_catalog::install_global_catalog_cache(list.clone()),
+                Served::Held | Served::Nothing => {}
+            }
+            tell.send_replace(Some(served));
+        });
+        found
     }
 }
 
@@ -55,18 +86,13 @@ impl ListSource for Source {
     }
 
     async fn refresh(&self) -> Result<(), PollError> {
-        self.0.reads.fetch_add(1, Ordering::SeqCst);
-        let served = self.0.served.lock().unwrap().clone();
-        match served {
+        let mut found = self.0.join_refresh();
+        let found = found.wait_for(Option::is_some).await.unwrap().clone();
+        match found.unwrap() {
+            Served::Held => unreachable!(),
             Served::Nothing => Err(PollError::Transport("Model Catalog is down".into())),
-            Served::Withdrawn => {
-                self.0.trust.get().unwrap().refuse_as_withdrawn();
-                Err(PollError::Withdrawn)
-            }
-            Served::List(list) => {
-                broca_catalog::install_global_catalog_cache(list);
-                Ok(())
-            }
+            Served::Withdrawn => Err(PollError::Withdrawn),
+            Served::List(_) => Ok(()),
         }
     }
 }
@@ -87,6 +113,12 @@ async fn start(computer: &Computer, url: &str, record: CatalogTrust) -> (Broca, 
 enum How {
     Mode(Delivery),
     Ordered(&'static [&'static str]),
+}
+
+impl How {
+    fn is_interrupt(self) -> bool {
+        matches!(self, How::Mode(Delivery::Interrupt))
+    }
 }
 
 const QUEUE: How = How::Mode(Delivery::Queue);
@@ -136,6 +168,7 @@ async fn ask_model(
         }
     };
     let send = broca.registry.send(SendRequest {
+        list_wait: Default::default(),
         session_class: None,
         retention: None,
         conversation_key: None,
@@ -506,7 +539,7 @@ async fn a_first_sends_plan_is_not_checked_under_a_withdrawn_list() {
         async move {
             let scope = broca_protocol::SendScope::Unstamped;
             registry
-                .check_creating_send_list(&session(), Some(id), None, &scope)
+                .check_creating_send_list(&session(), Some(id), None, &scope, &Default::default())
                 .await
         }
     };
@@ -532,6 +565,63 @@ async fn a_first_sends_plan_is_not_checked_under_a_withdrawn_list() {
         matches!(refusal, Err(ServeError::CatalogWithdrawn(_))),
         "{refusal:?}"
     );
+    broca.stop().await;
+}
+
+/// Whether a first send repeats an earlier one can't be told while its session can't be read. That
+/// is its answer, whatever became of the list, which isn't asked about.
+#[tokio::test]
+async fn a_first_send_to_a_session_that_cannot_be_read_is_told_so_before_the_list_is_asked_about() {
+    if !run_catalog_drift_child(
+        "model_list_id::requests::endings::sends::a_first_send_to_a_session_that_cannot_be_read_is_told_so_before_the_list_is_asked_about",
+    ) {
+        return;
+    }
+    let _list = install_catalog(list(Some(A), 1111));
+    let computer = Computer::new("send-unread").await;
+    let mut model = Model::start().await;
+    let (broca, _lists) = start(&computer, &model.url, verified(A)).await;
+    assert!(is_active(
+        &ask(&broca, "known", "hello", QUEUE).await,
+        "known"
+    ));
+    model.next().await.answering().await.finish().await;
+    broca.ended("known").await;
+    broca.stop().await;
+
+    let mut folders = vec![computer.state()];
+    let mut heads = 0;
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if path.file_name().is_some_and(|name| name == "head") {
+                std::fs::write(&path, b"not a head").unwrap();
+                heads += 1;
+            }
+        }
+    }
+    assert_eq!(heads, 1);
+
+    let (broca, _lists) = start(&computer, &model.url, withdrawn()).await;
+    let checks = broca.trust.count_checks();
+    let unread = broca.registry.send_status(&session(), "first", None).await;
+    let unread = unread.unwrap_err();
+    assert!(!matches!(unread, ServeError::UnknownSend), "{unread:?}");
+    let refusal = broca
+        .registry
+        .check_creating_send_list(
+            &session(),
+            Some("first"),
+            None,
+            &broca_protocol::SendScope::Unstamped,
+            &Default::default(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(format!("{refusal:?}"), format!("{unread:?}"));
+    assert_eq!(checks.load(Ordering::SeqCst), 0);
     broca.stop().await;
 }
 
@@ -603,7 +693,13 @@ async fn a_first_send_to_a_reserved_session_is_told_so_before_the_list_is_asked_
     let scope = broca_protocol::SendScope::Unstamped;
     let refusal = broca
         .registry
-        .check_creating_send_list(&session, Some("first"), Some(&module("other")), &scope)
+        .check_creating_send_list(
+            &session,
+            Some("first"),
+            Some(&module("other")),
+            &scope,
+            &Default::default(),
+        )
         .await;
     assert!(
         matches!(refusal, Err(ServeError::ScopeRefused(_))),

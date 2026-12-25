@@ -1418,7 +1418,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     async fn dispatch_with_preview(
         &mut self,
         command: LineageCmd,
-        mut mailbox: Option<&mut Commands>,
+        mailbox: Option<&mut Commands>,
         phases: &mut send_preview::SendPhases,
     ) -> bool {
         if let LineageCmd::Send {
@@ -1453,6 +1453,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 retire
             }
             LineageCmd::Send {
+                list_wait,
                 session_class,
                 retention,
                 stop_sequences_named,
@@ -2185,16 +2186,15 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         }
                     }
                 }
-                if self.needs_send_list(&run_id, steering, order.as_ref()) {
-                    let mailbox = mailbox.as_deref_mut();
-                    if let Err(outcome) = self
-                        .check_send_list(&run_id, &mut reply, mailbox, phases)
-                        .await
-                    {
-                        phases.details.branch = Some("model_list_refusal");
-                        let _ = reply.send(outcome);
-                        return false;
-                    }
+                if let Err(outcome) =
+                    self.check_send_list(&run_id, steering, order.as_ref(), &list_wait)
+                {
+                    phases.details.branch = Some(match outcome {
+                        SendOutcome::WaitsForList => "model_list_wait",
+                        _ => "model_list_refusal",
+                    });
+                    let _ = reply.send(outcome);
+                    return false;
                 }
                 let start = Start {
                     conversation_key,
@@ -4076,7 +4076,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             submission_id: submission.0.clone(),
             failure: Some(failure),
             ended: match ended {
-                Some(reason) => Some(broca_session_store::record::QueueEnd {
+                Some(reason) => Some(QueueEnd {
                     reason: serde_json::to_value(reason).map_err(|error| error.to_string())?,
                     at_ms: (self.now_ms)(),
                 }),

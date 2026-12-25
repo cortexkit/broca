@@ -468,6 +468,8 @@ enum ReadyScript {
     Ready,
     /// The wait fails with [`READINESS_FAILED`].
     Fails,
+    /// The run's model list is gone, so no step may start.
+    ListGone,
 }
 
 /// The error a failed wait for a run's requests to be ready gives.
@@ -493,11 +495,18 @@ impl broca_session_loop::run::ModelCallReady for Readiness {
     async fn ready(&self) -> Result<(), broca_protocol::ProviderError> {
         tokio::task::yield_now().await;
         match self.script {
-            ReadyScript::Ready => {
+            ReadyScript::Ready | ReadyScript::ListGone => {
                 self.ready.store(true, std::sync::atomic::Ordering::SeqCst);
                 Ok(())
             }
             ReadyScript::Fails => Err(not_ready_error(READINESS_FAILED)),
+        }
+    }
+
+    async fn may_start_step(&self) -> Result<(), broca_protocol::ProviderError> {
+        match self.script {
+            ReadyScript::Ready | ReadyScript::Fails => Ok(()),
+            ReadyScript::ListGone => Err(not_ready_error("the model list was withdrawn")),
         }
     }
 }

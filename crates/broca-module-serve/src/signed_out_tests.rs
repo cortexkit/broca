@@ -76,7 +76,11 @@ impl broca_module_serve::account_routing::RoutingTransport for SignedOutRouting 
             if let Some(reply) = self.admissions.lock().unwrap().pop_front() {
                 return reply;
             }
-            let (account, credential, decision) = if self.replay_b.load(Ordering::SeqCst) { (B, CRED_B, "decision-b") } else { (A, CRED_A, "decision-a") };
+            let (account, credential, decision) = if self.replay_b.load(Ordering::SeqCst) {
+                (B, CRED_B, "decision-b")
+            } else {
+                (A, CRED_A, "decision-a")
+            };
             let mut reply = json!({"result": {
                 "account": {"provider":"openai","method":"chatgpt","account_id":account,"credential_id":credential},
                 "reason": {"decision_id":decision}
@@ -123,7 +127,12 @@ fn token(account: &str, expiring: bool) -> Value {
 
 type StoreSession = Session<&'static MemoryBackend>;
 type Commands = mpsc::UnboundedSender<LineageCmd>;
-type RequestCuts = std::sync::Mutex<Option<(&'static MemoryBackend, std::collections::BTreeMap<String, MemoryBackend>)>>;
+type RequestCuts = std::sync::Mutex<
+    Option<(
+        &'static MemoryBackend,
+        std::collections::BTreeMap<String, MemoryBackend>,
+    )>,
+>;
 
 struct SignedOutRig {
     root: std::path::PathBuf,
@@ -229,9 +238,13 @@ impl SignedOutRig {
                     })
                     .expect("each send names its account");
                 captured.lock().unwrap().push(account.clone());
-                captured_bodies.lock().unwrap().push(bytes[body_start..body_start + body_len].to_vec());
+                captured_bodies
+                    .lock()
+                    .unwrap()
+                    .push(bytes[body_start..body_start + body_len].to_vec());
                 if let Some((backend, cuts)) = captures.lock().unwrap().as_mut() {
-                    cuts.entry(account.clone()).or_insert_with(|| backend.power_loss());
+                    cuts.entry(account.clone())
+                        .or_insert_with(|| backend.power_loss());
                 }
                 let usage_wall = account == A && status.load(Ordering::SeqCst) == 429;
                 let limit_body = json!({"error":{"type":"usage_limit_reached","message":"usage exhausted","resets_in_seconds":reset.load(Ordering::SeqCst)}}).to_string();
@@ -414,6 +427,7 @@ async fn send_signed_out_named(
     }
     commands
         .send(LineageCmd::Send {
+            list_wait: Default::default(),
             session_class: None,
             retention: None,
             stop_sequences_named: false,
@@ -553,11 +567,16 @@ async fn signed_out_fresh_401_moves_without_pause() {
 async fn signed_out_continue_refreezes_the_output_only_for_a_marked_run() {
     for marked in [true, false] {
         let rig = SignedOutRig::new(
-            "signed-out-routed-limits", false, None,
-            vec![answer(json!({"kind":"offer", "credential_id":CRED_B, "account":B,
+            "signed-out-routed-limits",
+            false,
+            None,
+            vec![answer(
+                json!({"kind":"offer", "credential_id":CRED_B, "account":B,
                 "decision_id":"decision-b", "valid_until_ms":now_ms() + 60_000,
-                "limits":{"output_tokens":8_000,"source":{"output_tokens":{"from":"catalog"}}}}))],
-        ).await;
+                "limits":{"output_tokens":8_000,"source":{"output_tokens":{"from":"catalog"}}}}),
+            )],
+        )
+        .await;
         if marked {
             *rig.routing.admission_limits.lock().unwrap() = Some(json!({
                 "context_tokens":400_000, "output_tokens":64_000,
@@ -574,28 +593,57 @@ async fn signed_out_continue_refreezes_the_output_only_for_a_marked_run() {
         actor_idle(&commands).await;
         drop(commands);
         let session = task.await.unwrap();
-        assert_eq!(session.operations().run.as_ref().unwrap().finished,
-            Some(broca_protocol::RunFinishReason::Completed));
+        assert_eq!(
+            session.operations().run.as_ref().unwrap().finished,
+            Some(broca_protocol::RunFinishReason::Completed)
+        );
         assert_eq!(*rig.sent.lock().unwrap(), [A, A, B]);
-        let caps: Vec<_> = rig.sent_bodies.lock().unwrap().iter().map(|body| {
-            serde_json::from_slice::<Value>(body).unwrap()["max_output_tokens"].as_u64().unwrap()
-        }).collect();
-        let expected = if marked { [64_000, 64_000, 8_000] } else { [32_000; 3] };
+        let caps: Vec<_> = rig
+            .sent_bodies
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|body| {
+                serde_json::from_slice::<Value>(body).unwrap()["max_output_tokens"]
+                    .as_u64()
+                    .unwrap()
+            })
+            .collect();
+        let expected = if marked {
+            [64_000, 64_000, 8_000]
+        } else {
+            [32_000; 3]
+        };
         assert_eq!(caps, expected);
         let log = records(&session).await;
-        let change = log.iter().position(|(_, record)| matches!(record, Record::ConfigRefrozen(_)));
+        let change = log
+            .iter()
+            .position(|(_, record)| matches!(record, Record::ConfigRefrozen(_)));
         if marked {
             let next_attempt = log.iter().position(|(_, record)| matches!(record, Record::Attempt(attempt) if attempt.served_account_ref.as_deref() == Some(B))).unwrap();
             assert!(change.unwrap() < next_attempt);
         } else {
-            assert!(change.is_none(), "ignoring an offer's limits writes no config refreeze");
+            assert!(
+                change.is_none(),
+                "ignoring an offer's limits writes no config refreeze"
+            );
             let bodies = rig.sent_bodies.lock().unwrap();
-            assert_eq!(bodies[0], bodies[2], "without routed limits the move keeps the provider request bytes");
+            assert_eq!(
+                bodies[0], bodies[2],
+                "without routed limits the move keeps the provider request bytes"
+            );
         }
         drop(session);
         let reloaded = rig.reopen(backend).await;
-        let config = broca_session_loop::run::run_config_of_run(reloaded.operations().run.as_ref().unwrap(), &rig.parts).unwrap();
-        assert_eq!(config.frozen_render_config["max_output_tokens"], expected[2]);
+        let config = broca_session_loop::run::run_config_of_run(
+            reloaded.operations().run.as_ref().unwrap(),
+            &rig.parts,
+        )
+        .unwrap();
+        assert_eq!(
+            config.frozen_render_config["max_output_tokens"],
+            expected[2]
+        );
         if marked {
             let (_, cuts) = rig.request_cuts.lock().unwrap().take().unwrap();
             rig.status_a.store(200, Ordering::SeqCst);
@@ -603,8 +651,13 @@ async fn signed_out_continue_refreezes_the_output_only_for_a_marked_run() {
             for (account, index) in [(A, 0), (B, 2)] {
                 let path = rig.root.join(format!("rollback-{account}.json"));
                 let image = super::route_limits_rollback::RollbackImage::capture(
-                    &cuts[account], &rig.triple(), &rig.parts, Some(400_000), expected[index],
-                ).await;
+                    &cuts[account],
+                    &rig.triple(),
+                    &rig.parts,
+                    Some(400_000),
+                    expected[index],
+                )
+                .await;
                 std::fs::write(&path, serde_json::to_vec(&image).unwrap()).unwrap();
                 let readers = std::iter::once(std::env::current_exe().unwrap()).chain(
                     std::env::var_os("BROCA_TEST_LIMITS_OLD_READER").map(std::path::PathBuf::from),
@@ -612,12 +665,25 @@ async fn signed_out_continue_refreezes_the_output_only_for_a_marked_run() {
                 for reader in readers {
                     let before = rig.sent_bodies.lock().unwrap().len();
                     let result = tokio::process::Command::new(&reader)
-                        .args(["--exact", "executor::tests::route_limits_rollback::resume_saved_limits", "--nocapture"])
+                        .args([
+                            "--exact",
+                            "executor::tests::route_limits_rollback::resume_saved_limits",
+                            "--nocapture",
+                        ])
                         .env("BROCA_TEST_RESUME_SAVED_LIMITS", &path)
-                        .output().await.unwrap();
-                    assert!(result.status.success(), "{reader:?} failed to resume {account}: {result:?}");
+                        .output()
+                        .await
+                        .unwrap();
+                    assert!(
+                        result.status.success(),
+                        "{reader:?} failed to resume {account}: {result:?}"
+                    );
                     let requests = rig.sent_bodies.lock().unwrap();
-                    assert_eq!(&requests[before..], &[original[index].clone()], "{reader:?} used different provider request bytes");
+                    assert_eq!(
+                        &requests[before..],
+                        &[original[index].clone()],
+                        "{reader:?} used different provider request bytes"
+                    );
                 }
             }
         }
@@ -735,8 +801,11 @@ async fn signed_out_untimed_hold_reasks_only_on_keyed_retry() {
     actor_idle(&commands).await;
     assert_signed_out_question(&rig.routing, 1);
     broca_test_support::wait_until("untimed hold answer-time floor", || async {
-        (held_at.elapsed() >= Duration::from_secs(30)).then_some(()).ok_or_else(|| "hold floor has not elapsed".into())
-    }).await;
+        (held_at.elapsed() >= Duration::from_secs(30))
+            .then_some(())
+            .ok_or_else(|| "hold floor has not elapsed".into())
+    })
+    .await;
     assert_signed_out_question(&rig.routing, 1);
     send_signed_out(&commands).await;
     actor_idle(&commands).await;
@@ -822,7 +891,7 @@ async fn signed_out_actor_open_moves_a_preexisting_pause() {
         continue_gate: Default::default(),
         replay_b: Default::default(),
         admission_limits: Default::default(),
-            admissions: Default::default(),
+        admissions: Default::default(),
     });
     let mut rig = rig;
     Arc::get_mut(&mut rig.executor).unwrap().routing = Some(Arc::new(

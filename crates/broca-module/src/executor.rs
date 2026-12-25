@@ -48,10 +48,14 @@ pub enum RunKind {
 /// Decides whether a new send may be admitted under the model list this process holds now.
 #[async_trait]
 pub trait SendListCheck: Send + Sync {
+    /// How much longer the last check permits the list. `None` when it has to be checked again.
+    fn permitted_for(&self) -> Option<std::time::Duration>;
+
     /// Reads the list again first when it may not be used as it is. Refuses with
     /// [`RunError::CatalogWithdrawn`], or with [`RunError::Transient`] where a missing list is
-    /// refused, and returns within a few seconds either way.
-    async fn may_admit(&self) -> Result<(), RunError>;
+    /// refused, and answers within `left` either way. With no time left, the answer is what is
+    /// known now.
+    async fn may_admit(&self, left: std::time::Duration) -> Result<(), RunError>;
 }
 
 /// Drives ONE agentic run to a terminal under an already-held lease, emitting its

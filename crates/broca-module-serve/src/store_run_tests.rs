@@ -461,6 +461,7 @@ async fn an_idle_start_creating_send_freezes_the_same_cache_as_a_plain_send() {
         );
         commands
             .send(LineageCmd::Send {
+                list_wait: Default::default(),
                 session_class: None,
                 retention: None,
                 stop_sequences_named: false,
@@ -524,7 +525,8 @@ async fn an_idle_start_creating_send_freezes_the_same_cache_as_a_plain_send() {
 
 #[tokio::test]
 async fn a_store_run_with_unresolved_provider_url_is_refused_before_start() {
-    if !run_catalog_drift_child("a_store_run_with_unresolved_provider_url_is_refused_before_start") {
+    if !run_catalog_drift_child("a_store_run_with_unresolved_provider_url_is_refused_before_start")
+    {
         return;
     }
     let server = resume_http_fixture().await;
@@ -541,19 +543,25 @@ async fn a_store_run_with_unresolved_provider_url_is_refused_before_start() {
         "capability.tool_call": true,
     });
     let cache = Arc::new(broca_catalog::CatalogCache::empty());
-    cache.install_for_test(
-        broca_catalog::FusiformCatalogResponse {
-            trust_id: None,
-            source: "test".into(),
-            resolved_at_ms: 1,
-            catalog_version: 1,
-            models: [("deepseek/unresolved-fixture".into(), serde_json::from_value(row).unwrap())].into(),
-            withheld: vec![],
-            uncertain: vec![],
-            wire_corrections: vec![],
-        },
-        broca_catalog::CatalogSource::Fusiform,
-    ).unwrap();
+    cache
+        .install_for_test(
+            broca_catalog::FusiformCatalogResponse {
+                trust_id: None,
+                source: "test".into(),
+                resolved_at_ms: 1,
+                catalog_version: 1,
+                models: [(
+                    "deepseek/unresolved-fixture".into(),
+                    serde_json::from_value(row).unwrap(),
+                )]
+                .into(),
+                withheld: vec![],
+                uncertain: vec![],
+                wire_corrections: vec![],
+            },
+            broca_catalog::CatalogSource::Fusiform,
+        )
+        .unwrap();
     let _catalog = install_catalog(cache);
     let mut session = store_session().await;
     let parts = broca_session_loop::parts::SharedParts::new(Box::new(
@@ -563,23 +571,40 @@ async fn a_store_run_with_unresolved_provider_url_is_refused_before_start() {
     req.model = broca_protocol::request::ModelHandle::new("deepseek", "unresolved-fixture");
     req.input = vec![broca_protocol::Message::new(
         broca_protocol::Role::User,
-        vec![broca_protocol::ContentBlock::Text { text: "hello".into() }],
+        vec![broca_protocol::ContentBlock::Text {
+            text: "hello".into(),
+        }],
     )];
     use broca_module::executor::StoreRunMode;
-    let end = serve_store_run(&executor, &mut session, &parts, req.clone(), StoreRunMode::Fresh).await;
+    let end = serve_store_run(
+        &executor,
+        &mut session,
+        &parts,
+        req.clone(),
+        StoreRunMode::Fresh,
+    )
+    .await;
     let error = match end.result {
         Err(broca_module::executor::StoreRunError::Admission(error)) => error,
         other => panic!("the unresolved URL must be refused before RunStart: {other:?}"),
     };
     assert_eq!(error.admission_error_class(), ErrorClass::Permanent);
-    assert!(matches!(&error, RunError::ProviderUrlUnresolved(refusal)
-        if refusal.provider == "deepseek" && refusal.placeholder == "${FIXTURE_ACCOUNT}"), "{error}");
+    assert!(
+        matches!(&error, RunError::ProviderUrlUnresolved(refusal)
+        if refusal.provider == "deepseek" && refusal.placeholder == "${FIXTURE_ACCOUNT}"),
+        "{error}"
+    );
     let records = session.open_log_records().await.unwrap();
     assert!(
-        !records.iter().any(|(_, record)| matches!(record, broca_session_store::record::Record::RunStart(_))),
+        !records
+            .iter()
+            .any(|(_, record)| matches!(record, broca_session_store::record::Record::RunStart(_))),
         "the refusal must not write RunStart"
     );
-    assert!(server.requests.lock().unwrap().is_empty(), "the refusal must not send a request");
+    assert!(
+        server.requests.lock().unwrap().is_empty(),
+        "the refusal must not send a request"
+    );
 
     // Admission checks the selected URL, not the discarded catalog template.
     let executor = executor.with_provider_overrides(runtime_overrides(&server.url));

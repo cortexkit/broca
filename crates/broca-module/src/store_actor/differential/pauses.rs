@@ -248,6 +248,7 @@ async fn a_steer_into_a_run_paused_for_a_restart_is_stamped_by_the_retention_clo
     let (reply, answer) = tokio::sync::oneshot::channel();
     commands
         .send(crate::actor::LineageCmd::Send {
+            list_wait: Default::default(),
             session_class: None,
             retention: Some(3_600),
             stop_sequences_named: false,
