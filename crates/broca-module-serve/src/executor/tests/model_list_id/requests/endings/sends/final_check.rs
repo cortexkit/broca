@@ -202,7 +202,7 @@ pub(super) async fn start(
     start_with(computer, url, record, router, |executor| executor).await
 }
 
-async fn start_with(
+pub(super) async fn start_with(
     computer: &Computer,
     url: &str,
     record: CatalogTrust,

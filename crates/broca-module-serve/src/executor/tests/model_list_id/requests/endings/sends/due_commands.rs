@@ -5,7 +5,7 @@
 use super::due_turns::{behind_a_run, end_r1, reads, send_status, undelivered};
 use super::final_check::{runs_to_its_end, start as start_routed, stop, Router};
 use super::*;
-use broca_module::serve::{CancelResponse, RetractResponse};
+use broca_module::serve::{CancelResponse, RetractResponse, StatusResponse};
 
 async fn take_back(broca: &Broca) -> RetractResponse {
     let due = broca_protocol::SubmissionId("sub-due".into());
@@ -43,6 +43,35 @@ async fn assert_taken_back(broca: &Broca) {
 fn admissions_of_due(router: &Router) -> Vec<String> {
     let log = router.log().into_iter();
     log.filter(|line| line.ends_with(" due")).collect()
+}
+
+async fn assert_due_status_before_start(broca: &Broca) {
+    let session = session();
+    let status = broca_test_support::wait_for(
+        "session run.status while the due run is being admitted",
+        broca.registry.status(&session),
+        || "admission is still held".into(),
+    )
+    .await
+    .unwrap();
+    // The session query names the in-process run. The keyed query still sees the queued
+    // send because it reads the records, and there is no RunStart for the due run yet.
+    assert!(
+        matches!(status, StatusResponse::Active { ref run_id, .. } if run_id == "due"),
+        "{status:?}"
+    );
+    let keyed = broca
+        .registry
+        .run_status_reply(&session, RunId("due".into()));
+    assert_eq!(
+        serde_json::to_value(keyed.await.unwrap()).unwrap()["state"],
+        "pending"
+    );
+    assert!(!broca
+        .records()
+        .await
+        .iter()
+        .any(|record| { matches!(record, Record::RunStart(start) if start.run_id == "due") }));
 }
 
 /// While the list is read, the due send is a queued one like any other. Taken back, it never runs,
@@ -107,19 +136,26 @@ async fn a_due_send_taken_back_while_its_run_is_admitted_never_starts() {
         let answer = behind_a_run(&broca, &mut model).await;
         assert!(is_pending(&ask(&broca, "later", "last", QUEUE).await));
         let (asked, release) = if at_routing {
-            router.hold_next_ask()
+            let (asked, release) = router.hold_next_ask();
+            (asked, Some(release))
         } else {
-            computer.vault.hold_next_scoped_read()
+            (computer.vault.leave_next_scoped_read_unanswered(), None)
         };
         answer.finish().await;
         asked.await.unwrap();
 
         assert_eq!(broca.ended("r1").await["state"], "completed");
         assert_eq!(send_status(&broca, "due").await["state"], "pending");
+        if !at_routing {
+            assert_due_status_before_start(&broca).await;
+        }
         assert_eq!(take_back(&broca).await, RetractResponse::Retracted);
         assert_eq!(send_status(&broca, "due").await["state"], "retracted");
-        // Nobody may be waiting for the vault's answer any more.
-        let _ = release.send(());
+        if let Some(release) = release {
+            // Routing's answer may grant an account that the run must give back.
+            release.send(()).unwrap();
+        }
+        // The queue goes on even when the due run's vault read gets no answer.
         assert_eq!(runs_to_its_end(&broca, &mut model, "later").await, 1111);
         router.assert_none_live().await;
         assert_eq!(admissions_of_due(&router), ["asked due", "finished due"]);
@@ -128,6 +164,52 @@ async fn a_due_send_taken_back_while_its_run_is_admitted_never_starts() {
         assert_eq!(lists.reads(), 0);
         stop(broca).await;
     }
+}
+
+#[tokio::test]
+async fn retracting_a_due_send_before_its_first_routing_ask_skips_the_ask() {
+    use tokio::sync::Notify;
+
+    if !run_catalog_drift_child(
+        "model_list_id::requests::endings::sends::due_commands::retracting_a_due_send_before_its_first_routing_ask_skips_the_ask",
+    ) {
+        return;
+    }
+    let _list = install_catalog(list(Some(A), 1111));
+    let computer = Computer::new("due-before-routing").await;
+    let mut model = Model::start().await;
+    let router = Arc::<Router>::default();
+    let (reached, resume) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    // The actor has handed the due run to its task, but the task hasn't asked routing yet.
+    let (broca, _) = final_check::start_with(
+        &computer,
+        &model.url,
+        verified(A),
+        &router,
+        |mut executor| {
+            executor.store_admission_hold = Some(crate::executor::StoreAdmissionHold {
+                run_id: RunId("due".into()),
+                reached: reached.clone(),
+                resume: resume.clone(),
+            });
+            executor
+        },
+    )
+    .await;
+    let answer = behind_a_run(&broca, &mut model).await;
+    assert!(is_pending(&ask(&broca, "later", "last", QUEUE).await));
+    answer.finish().await;
+    broca_test_support::wait_for("the due admission task", reached.notified(), String::new).await;
+
+    assert_eq!(take_back(&broca).await, RetractResponse::Retracted);
+    assert_eq!(send_status(&broca, "due").await["state"], "retracted");
+    resume.notify_one();
+    assert_eq!(runs_to_its_end(&broca, &mut model, "later").await, 1111);
+    assert!(admissions_of_due(&router).is_empty());
+    assert_taken_back(&broca).await;
+    model.assert_no_request();
+    router.assert_none_live().await;
+    stop(broca).await;
 }
 
 /// A stop of the due send's run that comes while the run is being admitted waits for the start.

@@ -192,8 +192,22 @@ impl CapturingVaultDaemon {
     ) {
         let (arrived, request) = tokio::sync::oneshot::channel();
         let (release, resume) = tokio::sync::oneshot::channel();
-        self.record.lock().unwrap().held_read = Some(HeldScopedRead { arrived, resume });
+        self.record.lock().unwrap().held_read = Some(HeldScopedRead {
+            arrived,
+            resume: Some(resume),
+        });
         (request, release)
+    }
+
+    /// Withhold the next read's reply without blocking later requests on the connection.
+    #[cfg(feature = "test-clock")]
+    fn leave_next_scoped_read_unanswered(&self) -> tokio::sync::oneshot::Receiver<()> {
+        let (arrived, request) = tokio::sync::oneshot::channel();
+        self.record.lock().unwrap().held_read = Some(HeldScopedRead {
+            arrived,
+            resume: None,
+        });
+        request
     }
 
     /// Refuse successive scoped reads before forwarding them. Keep refusing with the last
@@ -304,7 +318,7 @@ struct StandInRecord {
 
 struct HeldScopedRead {
     arrived: tokio::sync::oneshot::Sender<()>,
-    resume: tokio::sync::oneshot::Receiver<()>,
+    resume: Option<tokio::sync::oneshot::Receiver<()>>,
 }
 
 #[derive(Clone)]
@@ -536,7 +550,16 @@ async fn serve_capturing_vault(
                     let held = record.lock().unwrap().held_read.take();
                     if let Some(held) = held {
                         let _ = held.arrived.send(());
-                        let _ = held.resume.await;
+                        if let Some(resume) = held.resume {
+                            let _ = resume.await;
+                        } else {
+                            requests
+                                .lock()
+                                .unwrap()
+                                .push((method, request["params"].clone()));
+                            record.lock().unwrap().scoped_reads += 1;
+                            continue;
+                        }
                     }
                     let mut state = record.lock().unwrap();
                     if expiry.drop_read.is_some_and(|wanted| state.scoped_reads + 1 >= wanted) {

@@ -363,7 +363,7 @@ pub(super) struct LoopExecutor {
     /// When set, a run drained from the queue signals the first `Notify` and waits on the second
     /// before its admission, so a test can act while the drain has started a run whose start
     /// isn't durable yet.
-    drain_gate: Option<(Arc<Notify>, Arc<Notify>)>,
+    pub(super) drain_gate: Option<(Arc<Notify>, Arc<Notify>)>,
     /// The planes the executor offers the session's runs.
     pub(super) planes: Planes,
     pub(super) tool_dispatches: Option<Arc<std::sync::Mutex<Vec<String>>>>,
