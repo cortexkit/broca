@@ -276,7 +276,7 @@ async fn blocked_item_spend(kind: Kind) {
         assert_eq!(rig.sent(), 2 + sends);
         assert_eq!(spent(&reopened.store), 1_100);
         drop(reopened);
-        std::fs::remove_dir_all(&rig.root).unwrap();
+        broca_test_support::remove_rig_dir(&rig.root);
     }
 }
 
@@ -325,7 +325,7 @@ async fn resumed_under_another_list(kind: Kind) {
                 "The model list changed while this run was active."
             );
         }
-        std::fs::remove_dir_all(&rig.root).unwrap();
+        broca_test_support::remove_rig_dir(&rig.root);
     }
 }
 
@@ -389,7 +389,7 @@ async fn tool_stops_with_its_list(kind: Kind) {
     assert_eq!(refusal.code, "provider_error", "{refusal:?}");
     assert!(refusal.message.contains("withdrawn"), "{refusal:?}");
     assert_eq!(refusal_spend(&refusal), Ok(RefusalSpend::NoSpend));
-    std::fs::remove_dir_all(&rig.root).unwrap();
+    broca_test_support::remove_rig_dir(&rig.root);
 }
 
 #[tokio::test]

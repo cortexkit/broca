@@ -92,7 +92,7 @@ async fn withdrawn_readmission_returns_the_paid_answer_without_sending_again() {
             .outcomes,
         before.outcomes
     );
-    std::fs::remove_dir_all(&root).unwrap();
+    broca_test_support::remove_rig_dir(&root);
 }
 
 #[tokio::test(start_paused = true)]
@@ -130,7 +130,7 @@ async fn withdrawn_replay_of_unknown_admission_returns_stored_answers() {
             .outcomes,
         before.outcomes
     );
-    std::fs::remove_dir_all(&root).unwrap();
+    broca_test_support::remove_rig_dir(&root);
 }
 
 #[tokio::test(start_paused = true)]
@@ -162,5 +162,5 @@ async fn routing_list_block_on_renewal_preserves_the_answer_and_spend() {
     check.check().await.unwrap();
     assert_eq!(trust.reads(), reads + 1);
     drop((rig, store));
-    std::fs::remove_dir_all(&root).unwrap();
+    broca_test_support::remove_rig_dir(&root);
 }

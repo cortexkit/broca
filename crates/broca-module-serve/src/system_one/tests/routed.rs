@@ -2108,7 +2108,7 @@ async fn routed_restart_retries_identical_report_after_lost_ack() {
     );
     assert!(router.calls.lock().unwrap().is_empty());
     drop(restarted);
-    std::fs::remove_dir_all(directory).unwrap();
+    broca_test_support::remove_rig_dir(directory);
 }
 
 #[tokio::test(start_paused = true)]
@@ -2503,7 +2503,7 @@ async fn routed_restart_mid_batch_reports_committed_usage_and_keeps_choice() {
     assert_eq!(router.bodies("route.report").len(), 2);
     assert_eq!(router.bodies("route.report")[1]["usage"]["input_tokens"], 7);
     drop(restarted);
-    std::fs::remove_dir_all(directory).unwrap();
+    broca_test_support::remove_rig_dir(directory);
 }
 
 #[tokio::test]
@@ -2994,7 +2994,7 @@ async fn routed_restart_after_account_failure_before_cascade_cannot_dispatch_aga
         assert_eq!(call(&recovered, &params).await.unwrap().get(), reply.get());
         assert!(router.calls.lock().unwrap().is_empty());
         drop(recovered);
-        std::fs::remove_dir_all(directory).unwrap();
+        broca_test_support::remove_rig_dir(directory);
     }
 }
 

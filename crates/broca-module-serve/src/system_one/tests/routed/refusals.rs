@@ -105,7 +105,7 @@ async fn routing_list_block_is_transient_and_evicts_only_the_cached_permission()
         .unwrap();
     assert_eq!(trust.reads(), reads + 1);
     drop((rig, store));
-    std::fs::remove_dir_all(&temp).unwrap();
+    broca_test_support::remove_rig_dir(&temp);
 }
 
 #[tokio::test(start_paused = true)]
