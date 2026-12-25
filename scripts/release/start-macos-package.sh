@@ -3,8 +3,9 @@
 # Usage: start-macos-package.sh <folder with the ZIPs> <version>
 set -euo pipefail
 packages=$1 version=$2
+source "$(dirname "$0")/../lib/exit-guard.sh"
 scratch=$(mktemp -d)
-trap 'rm -rf "$scratch"' EXIT
+trap 'broca_exit_guard rm -rf "$scratch"' EXIT
 sw_vers
 for program in ck-broca broca-session; do
   ditto -x -k "$packages/$program-darwin-arm64.zip" "$scratch"
@@ -21,3 +22,4 @@ for program in "$app/Contents/MacOS/ck-broca" "$scratch/broca-session"; do
 done
 "$app/Contents/MacOS/ck-broca" --manifest | python3 -c 'import json, sys; json.load(sys.stdin)'
 echo "ck-broca describes itself"
+BROCA_EXIT_GUARD_FINISHED=1
