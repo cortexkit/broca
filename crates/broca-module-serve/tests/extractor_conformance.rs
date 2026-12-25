@@ -200,6 +200,7 @@ impl Subject {
                 },
             }),
         );
+        broca_test_support::save_verified_model_list(&data, &state);
 
         let connection = runtime.join("subc-connection.json");
         let nonce = root.join("owner.nonce");

@@ -2309,6 +2309,7 @@ impl BrocaSubject {
             routed_accounts::seed_catalog(&state_root, &self.model_url, session)
                 .map_err(|e| fail(e.to_string()))?;
         }
+        broca_test_support::save_verified_model_list(&data_home, &state_root);
         let config_path = config_home.join("cortexkit").join("subc.jsonc");
         std::fs::create_dir_all(config_path.parent().unwrap()).map_err(|e| fail(e.to_string()))?;
         std::fs::create_dir_all(&runtime_dir).map_err(|e| fail(e.to_string()))?;

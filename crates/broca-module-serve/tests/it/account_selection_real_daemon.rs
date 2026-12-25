@@ -136,7 +136,12 @@ fn admission_identity(params: &Value) -> Value {
     ];
     members
         .into_iter()
-        .map(|member| (member.to_owned(), params.get(member).unwrap_or(&Value::Null).clone()))
+        .map(|member| {
+            (
+                member.to_owned(),
+                params.get(member).unwrap_or(&Value::Null).clone(),
+            )
+        })
         .collect::<serde_json::Map<String, Value>>()
         .into()
 }
@@ -1386,6 +1391,7 @@ impl Rig {
                     }
                 }
         });
+        broca_test_support::save_verified_model_list(&data_home, &state_root);
         modules(&root, &mut daemon_config);
         std::fs::write(
             &config_path,
@@ -3136,8 +3142,9 @@ async fn routing_decides_reports_and_never_blocks_admission_through_the_real_dae
     // 6b. A retry of the same send after a vault re-list is the same admission. The first
     // attempt's chosen credential is not served (scoped not_found), so the send is refused
     // permanently and broca re-lists; the vault's listing has changed by then. The retry sends
-    // the same admission id with a different candidate list and digest, and routing replays
-    // its decision instead of answering admission_conflict.
+    // the same admission with a different candidate list and digest, and routing gives it an
+    // account instead of answering admission_conflict. While the model list's trust is checked, a
+    // refused send also gives its admission back, so the retry asks under a second id of the run.
     rig.routing.set(RoutingMode::Choose {
         account_id: "acct-s",
         credential_id: "oauth:anthropic:spare",
@@ -3176,22 +3183,33 @@ async fn routing_decides_reports_and_never_blocks_admission_through_the_real_dae
     let frames = rig.finished("relisted").await;
     let chosen = selection(&frames);
     assert_eq!(chosen["credential_id"], "oauth:anthropic:spare");
+    let admission = chosen["account_decision"]["admission_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut admissions = vec![run_id.clone()];
+    if broca_module_serve::catalog_trust::ENFORCED {
+        assert_ne!(admission, run_id, "a released admission is not used again");
+        assert!(
+            broca_records::admission_id::is_of_run(&admission, &run_id),
+            "{admission}"
+        );
+        rig.reports(&run_id, &["run_finished"]).await;
+        admissions.push(admission.clone());
+    } else {
+        assert_eq!(admission, run_id, "the retry is the same admission");
+    }
     assert_eq!(
         chosen["account_decision"],
-        json!({ "conversation_key": session_affinity(&frames), "conversation_key_source": "session", "path": "routed", "admission_id": run_id, "decision_id": "acd-e2e", "routed_ref": routed_ref("acct-s", "oauth:anthropic:spare") })
+        json!({ "conversation_key": session_affinity(&frames), "conversation_key_source": "session", "path": "routed", "admission_id": admission, "decision_id": "acd-e2e", "routed_ref": routed_ref("acct-s", "oauth:anthropic:spare") })
     );
-    let asked: Vec<Value> = rig
-        .routing
-        .for_admission(&run_id)
-        .into_iter()
+    let asked: Vec<Value> = admissions
+        .iter()
+        .flat_map(|id| rig.routing.for_admission(id))
         .filter(|(method, ..)| method == "route.account_for")
         .map(|(_, _, params)| params)
         .collect();
-    assert_eq!(
-        asked.len(),
-        2,
-        "the retry asked again, under the same admission id"
-    );
+    assert_eq!(asked.len(), 2, "the retry asked again");
     assert_ne!(
         asked[0]["candidates"], asked[1]["candidates"],
         "the re-list changed what the retry offered"

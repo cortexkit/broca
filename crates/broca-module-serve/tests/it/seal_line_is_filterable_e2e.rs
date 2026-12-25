@@ -85,6 +85,10 @@ impl Rig {
         let config_path = config_home.join("cortexkit").join("subc.jsonc");
         std::fs::create_dir_all(config_path.parent().unwrap()).expect("create subc config dir");
         std::fs::create_dir_all(&runtime_dir).expect("create runtime dir");
+        broca_test_support::save_verified_model_list(
+            &data_home,
+            &data_home.join("cortexkit/broca"),
+        );
 
         let broca_config = config_home.join("cortexkit").join("broca.jsonc");
         std::fs::write(
