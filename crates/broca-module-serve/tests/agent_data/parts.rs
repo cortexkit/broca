@@ -22,8 +22,12 @@ use broca_session_store::{
 
 #[path = "parts/arrived.rs"]
 mod arrived;
+#[path = "parts/restored.rs"]
+mod restored;
 #[path = "parts/source.rs"]
 mod source;
+#[path = "parts/stream.rs"]
+mod stream;
 #[path = "parts/whole.rs"]
 mod whole;
 
@@ -196,6 +200,19 @@ pub(super) async fn say(
         .await
         .unwrap();
     writer.close().await.unwrap();
+}
+
+/// Puts what the rig keeps of `session` into the root of `class` instead of the durable one.
+fn keep_in(rig: &Rig, session: &BindIdentity, class: StorageClass) {
+    let [durable, other] = [StorageClass::Durable, class].map(|class| class.store_root(&rig.root));
+    copy_tree(&durable, &other);
+    for file in rig.stored(session).into_keys() {
+        if file.starts_with(&durable) {
+            std::fs::remove_file(file).unwrap();
+        }
+    }
+    let runtime = rig.registry.store_runtime().unwrap();
+    assert_eq!(runtime.class_of(session).unwrap(), Some(class));
 }
 
 /// Seals what `session` holds before its last message, as the chat's compaction does, and leaves
