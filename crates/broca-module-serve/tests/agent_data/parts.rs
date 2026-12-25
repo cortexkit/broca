@@ -29,7 +29,7 @@ mod whole;
 
 /// The module that sent the chat's messages, and so owns its sessions.
 const OWNER: &str = "prefrontal-core";
-const PHOTO: &[u8] = b"a picture nobody can open";
+pub(super) const PHOTO: &[u8] = b"a picture nobody can open";
 
 fn addr(session: &BindIdentity) -> SessionAddr {
     SessionAddr(broca_core::session_addr(session))
@@ -46,11 +46,12 @@ fn holds(rig: &Rig, session: &BindIdentity) -> bool {
 }
 
 async fn open(rig: &Rig, session: &BindIdentity) -> Session<LocalBackend> {
+    let runtime = rig.registry.store_runtime().unwrap();
     Session::load(
         store(rig),
         addr(session),
         &triple(session),
-        &deployment_key(),
+        runtime.deployment(),
     )
     .await
     .unwrap()
@@ -61,7 +62,8 @@ async fn open(rig: &Rig, session: &BindIdentity) -> Session<LocalBackend> {
 async fn begin(rig: &Rig, session: &BindIdentity) {
     let mut seeded = recorded(include_str!("fixtures/tool_turn.json"));
     let backend = store(rig);
-    let deployment = deployment_key();
+    let runtime = rig.registry.store_runtime().unwrap();
+    let deployment = runtime.deployment();
     let key = deployment.setup_key_for(deployment.new_sessions()).unwrap();
     let setup = SetupStore::new(&backend, &key);
     // The scripted provider that made the recording froze no request form. A move compares the
@@ -95,7 +97,7 @@ async fn begin(rig: &Rig, session: &BindIdentity) {
         store(rig),
         addr(session),
         triple(session),
-        &deployment,
+        deployment,
         false,
     );
     let mut writer = created.await.unwrap();
@@ -117,7 +119,13 @@ async fn first_start(session: &Session<LocalBackend>) -> RunStart {
 
 /// Adds the message `text` to `session`, with a picture when there is one, as a run that was
 /// stopped before it answered. `start` is the run it is started like.
-async fn say(rig: &Rig, session: &BindIdentity, start: &RunStart, text: &str, photo: bool) {
+pub(super) async fn say(
+    rig: &Rig,
+    session: &BindIdentity,
+    start: &RunStart,
+    text: &str,
+    photo: bool,
+) {
     let mut writer = open(rig, session).await;
     let last = writer.conversation.placed;
     let tag_base = if last < writer.first_ordinal() {
@@ -253,8 +261,9 @@ async fn go_on(rig: &Rig, session: &BindIdentity, parts: &[EarlierPart]) {
     )
     .unwrap();
     let staging = LocalBackend::new(rig.root.join("empty"));
-    let deployment = deployment_key();
-    let empty = Session::create(staging, addr(session), triple(session), &deployment, false);
+    let runtime = rig.registry.store_runtime().unwrap();
+    let deployment = runtime.deployment();
+    let empty = Session::create(staging, addr(session), triple(session), deployment, false);
     let empty = empty.await.unwrap();
     let staged = empty.stage_replacement(store(rig), 1, Some(beginning));
     staged.await.unwrap().close().await.unwrap();
@@ -275,13 +284,43 @@ async fn move_to(from: &Rig, to: &Rig, session: &BindIdentity) {
     source.call("release", release).await.unwrap();
 }
 
-fn part_ref(session: &BindIdentity) -> contract::refs::Ref {
+pub(super) fn part_ref(session: &BindIdentity) -> contract::refs::Ref {
     contract::refs::Ref::new("broca-sealed-part", locator_of(session))
 }
 
-fn session_ref(session: &BindIdentity) -> contract::refs::Ref {
+pub(super) fn session_ref(session: &BindIdentity) -> contract::refs::Ref {
     let root = session.project_root.to_string_lossy();
     contract::session_reference(&session.harness, &root, &session.session)
+}
+
+/// A chat that switched its harness once and never left its computer. It runs in `now`, and its
+/// older messages are in the part that `lived` holds.
+pub(super) struct SwitchedOnce {
+    pub(super) lived: BindIdentity,
+    pub(super) now: BindIdentity,
+    pub(super) part: EarlierPart,
+    /// The run that every later one is started like.
+    pub(super) start: RunStart,
+}
+
+pub(super) async fn switched_once(rig: &Rig) -> SwitchedOnce {
+    let [lived, now] = ["lived", "now"].map(|name| rig.session(name));
+    begin(rig, &lived).await;
+    let start = first_start(&open(rig, &lived).await).await;
+    say(rig, &lived, &start, "look at this", true).await;
+    say(rig, &lived, &start, "third", false).await;
+    let part = leave(rig, &lived).await;
+    go_on(rig, &now, std::slice::from_ref(&part)).await;
+    for text in ["third", "fourth"] {
+        say(rig, &now, &start, text, false).await;
+    }
+    whole::known(rig, &now);
+    SwitchedOnce {
+        lived,
+        now,
+        part,
+        start,
+    }
 }
 
 /// A chat that began at home, moved away, and switched its harness there twice. It runs in
