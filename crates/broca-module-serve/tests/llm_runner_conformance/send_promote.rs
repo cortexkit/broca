@@ -10,21 +10,6 @@ pub(super) fn pins() -> impl Iterator<Item = &'static str> {
     pins.filter(|_| cfg!(all(debug_assertions, feature = "test-clock")))
 }
 
-/// What the cases need. The suite skips every other case that needs more.
-pub(super) const CAPABILITIES: &[Capability] = &[
-    Capability::SendPromote,
-    Capability::Steer,
-    Capability::Queue,
-    Capability::TranscriptReads,
-    Capability::RenderedModelInput,
-    Capability::RunOps,
-    Capability::HoldToolCalls,
-    Capability::RunCancel,
-    Capability::DeliveryOrder,
-    Capability::SendStatus,
-    Capability::Retract,
-];
-
 impl BrocaSubject {
     /// The folder in which a file named like a session holds that session's queue.
     pub(super) fn held_queues(&self) -> PathBuf {
@@ -71,17 +56,16 @@ async fn the_kits_promotion_cases_pass() {
     broca_test_support::remove_rig_dir(&scratch);
     std::fs::create_dir_all(&scratch).unwrap();
     let mut subject = BrocaSubject::new(&scratch).await;
-    subject.only_send_promote = true;
     subject.process_kills_disabled = true;
     let work_dir = scratch.join("suite");
     std::fs::create_dir_all(&work_dir).unwrap();
-    let report = Box::pin(run_suite_with(&subject, &work_dir, SuiteOptions::new()))
+    let options = SuiteOptions::new().only(|case| case.starts_with("send_promote_"));
+    let report = Box::pin(run_suite_with(&subject, &work_dir, options))
         .await
         .expect("the suite set up");
     let of_promotion: Vec<_> = report
         .cases
         .iter()
-        .filter(|case| case.case.starts_with("send_promote_"))
         .map(|case| (case.case, case.outcome.clone()))
         .collect();
     println!("{of_promotion:#?}");

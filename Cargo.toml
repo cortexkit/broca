@@ -104,7 +104,7 @@ cortexkit-role-llm-runner-v1 = { package = "cortexkit-role-llm-runner", version 
 cortexkit-bus-naming = "0.5.33"
 cortexkit-bus-trait = "=0.3.1"
 cortexkit-bus-nats = "=0.5.10"
-cortexkit-role-llm-runner-conformance = "=0.19.82"
+cortexkit-role-llm-runner-conformance = "=0.19.83"
 cortexkit-usage-steps = "=0.2.13"
 # Draft 2020-12 validation of structured-output values. Default features are off so the
 # validator has no HTTP or file retriever: a schema can never make broca fetch anything.
