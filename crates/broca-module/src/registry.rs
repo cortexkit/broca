@@ -1292,10 +1292,6 @@ impl LineageRegistry {
                     Some(Entry::Opening { .. } | Entry::Closing { .. }) => {
                         return Err(OpenError::Open("session is opening or closing".into()))
                     }
-                    // A repair writes under the lease as an opening actor does, without a slot.
-                    None if self.repair_in_flight(&key) => {
-                        return Err(OpenError::Open("session is being repaired".into()))
-                    }
                     None => None,
                 }
             };
@@ -2036,7 +2032,6 @@ impl LineageRegistry {
             if self.inner.stopping.is_cancelled() {
                 return Err(OpenError::ModuleStopping);
             }
-            self.wait_for_repair(key).await?;
             // Fast path under the lock: classify the slot + claim a transition. The slow
             // open/await happens AFTER the lock is dropped.
             enum Action {

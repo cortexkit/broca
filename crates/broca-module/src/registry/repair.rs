@@ -239,7 +239,7 @@ impl LineageRegistry {
             self.check_move(key, true)?;
             let held_here = self.lease_held_here(key);
             {
-                // A move begins only under this gate, and refuses a session under repair.
+                // A move begins only under this gate, and needs the lease that the repair holds.
                 let _gate = tokio::select! {
                     _ = stop.cancelled() => return Err(OpenError::ModuleStopping),
                     gate = self.cut_gate(key).lock_owned() => gate,
