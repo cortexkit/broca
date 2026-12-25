@@ -842,8 +842,11 @@ async fn a_message_waits_for_the_repair_a_request_started() {
         send(&rig, &key, &owner(), SendScope::Unstamped).await
     };
     let repaired = async {
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
         drop(views);
+        // The repair now writes files. On a stopped clock its waiters' time would jump to its end
+        // while it does.
+        tokio::time::resume();
     };
     let (status, sent, ()) =
         Box::pin(async { tokio::join!(rig.registry.status(&key), message, repaired) }).await;
@@ -872,8 +875,11 @@ async fn a_message_waits_for_the_pass_that_repairs_its_chat() {
         send(&rig, &key, &owner(), SendScope::Unstamped).await
     };
     let repaired = async {
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
         drop(views);
+        // The repair now writes files. On a stopped clock its waiters' time would jump to its end
+        // while it does.
+        tokio::time::resume();
     };
     let (swept, sent, ()) =
         Box::pin(async { tokio::join!(rig.registry.sweep_once(now_ms()), message, repaired) })
