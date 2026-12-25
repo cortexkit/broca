@@ -10,10 +10,12 @@ use broca_module_serve::catalog_trust::{CatalogTrustReader, FrozenListId, SendLi
 use broca_protocol::error::ProviderError;
 use broca_protocol::PauseReason;
 use broca_provider::ProviderHttpClient;
+use broca_records::record::RunConfig;
 use broca_session_loop::parts::Parts;
 use broca_session_loop::run::ModelCallReady;
 use broca_session_loop::shared::ActorWriter;
 use broca_session_loop::writer::Writer as _;
+use cortexkit_role_llm_runner::errors::{causes, CATALOG_WITHDRAWN};
 
 use super::{send_start::SendStart, LiveLoopExecutor};
 
@@ -72,9 +74,16 @@ impl ModelCallReady for Refused {
         Err(self.0.clone())
     }
 
-    async fn may_resume_sign_in(&self) -> Result<(), ProviderError> {
+    async fn may_resume(&self) -> Result<(), ProviderError> {
         Err(self.0.clone())
     }
+}
+
+/// Whether `error`, for which a request may not be sent, can pass while the run waits for something
+/// else. A withdrawn or replaced list never becomes the run's own again.
+pub(super) fn is_momentary(error: &ProviderError) -> bool {
+    error.provider_code.as_deref() != Some(CATALOG_WITHDRAWN)
+        || error.cause.as_deref() == Some(causes::TRUST_RECORD_UNREADABLE)
 }
 
 pub(super) fn refused(error: ProviderError) -> Arc<dyn ModelCallReady> {
@@ -85,7 +94,16 @@ impl LiveLoopExecutor {
     /// Stop every request to a provider whose model list `reader` no longer permits.
     pub fn with_catalog_trust(mut self, reader: Arc<CatalogTrustReader>) -> Self {
         self.catalog_trust = Some(reader);
+        self.follow_list_trust();
         self
+    }
+
+    /// Routing's refusal for a withdrawn list counts like this runner's own check, so only an
+    /// executor that checks its list gives it that meaning.
+    pub(super) fn follow_list_trust(&self) {
+        if let (Some(routing), Some(reader)) = (&self.routing, &self.catalog_trust) {
+            routing.follow_list_trust(reader.clone());
+        }
     }
 
     /// Admit new sends, and queued ones when their turn comes, only under a model list that `list`
@@ -150,15 +168,21 @@ impl LiveLoopExecutor {
         writer: &ActorWriter,
         parts: &dyn Parts,
     ) -> Option<ProviderError> {
-        let reader = self
-            .catalog_trust
-            .as_ref()
-            .filter(|_| control.sender_retry)?;
+        if self.catalog_trust.is_none() || !control.sender_retry {
+            return None;
+        }
         let run = writer.operations().run.as_ref().filter(|run| {
             run.finished.is_none() && run.paused == Some(PauseReason::AuthRequired)
         })?;
         // Settings that can't be read end the resume with their own error.
         let config = broca_session_loop::run::run_config_of_run(run, parts).ok()?;
+        self.frozen_list_refusal(&config).await
+    }
+
+    /// Why a run whose settings were frozen as `config` may not send another request. Asked before
+    /// routing is asked for its account, which would be for nothing then.
+    pub(super) async fn frozen_list_refusal(&self, config: &RunConfig) -> Option<ProviderError> {
+        let reader = self.catalog_trust.as_ref()?;
         let list = FrozenListId::known(config.trust_id.as_deref());
         reader.request_check(list).check().await.err()
     }

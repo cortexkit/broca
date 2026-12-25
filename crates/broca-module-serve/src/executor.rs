@@ -7,7 +7,9 @@ use async_trait::async_trait;
 use broca_catalog::live::{AuthMode, CachePolicy};
 use broca_core::{AllowAll, OutputEvent, RunError, RunSummary};
 use broca_module::executor::{CreatingPlanSelection, RunExecutor, RunKind};
-use broca_module_serve::catalog_trust::{CatalogTrustReader, FrozenListId, SendList};
+use broca_module_serve::catalog_trust::{
+    next_request_withdrawn, CatalogTrustReader, FrozenListId, SendList,
+};
 use broca_protocol::caller::{PauseReason, RunFinishReason};
 use broca_protocol::error::{ErrorClass, ProviderError};
 use broca_protocol::{AuthRequest, BindIdentity};
@@ -48,6 +50,7 @@ use selected_service_tier::frozen_abstract_routing_tier;
 use send_start::SendStart;
 mod send_start;
 mod session_transport;
+mod settled_run;
 mod sign_in_project;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1481,6 +1484,16 @@ impl<'a> AccountMoves<'a> {
             };
             request.selection_id = id.as_str().to_owned();
         }
+        if let Some(error) = self.executor.frozen_list_refusal(wall.run_config).await {
+            // Looking whether a sign-in is back sends nothing, so it leaves the run paused. An
+            // approval that a run waits for can't bring its list back.
+            let waits_on = self.recheck_sign_in
+                || (self.recheck_spend_limit && list_check::is_momentary(&error));
+            return Err(match waits_on {
+                true => Answer::Ignored,
+                false => Answer::End(Box::new(error)),
+            });
+        }
         let deadline = *self
             .deadlines
             .lock()
@@ -1505,6 +1518,9 @@ impl<'a> AccountMoves<'a> {
             ContinueOutcome::Answered(answer) => answer,
             ContinueOutcome::NotDeclared | ContinueOutcome::NotAsked => {
                 return Err(Answer::Ignored)
+            }
+            ContinueOutcome::CatalogWithdrawn => {
+                return Err(Answer::End(Box::new(next_request_withdrawn(None))))
             }
             outcome => {
                 tracing::warn!(
@@ -2350,6 +2366,7 @@ impl LiveLoopExecutor {
     /// Ask `routing` which account each new subscription-account run uses.
     pub fn with_routing(mut self, routing: Arc<RoutingClient>) -> Self {
         self.routing = Some(routing);
+        self.follow_list_trust();
         self
     }
 
@@ -2497,8 +2514,24 @@ impl LiveLoopExecutor {
                 job.routing_serves_continuation,
             );
         let mut refused_request = None;
+        // A run that has started and may not go on under its list asks nobody for an account. It
+        // goes on with what it has, and ends before its next step. One that waits for an approval
+        // would never get there, so it ends here.
+        let list_gone = match prior_run.as_ref().filter(|_| resume_asks) {
+            Some(prior) => self.frozen_list_refusal(&prior.config).await,
+            None => None,
+        };
+        if let Some(error) = list_gone.as_ref().filter(|_| job.recheck_spend_admission) {
+            if !list_check::is_momentary(error) {
+                let cause = error.cause.clone();
+                return Err(RunError::CatalogWithdrawn(
+                    broca_core::run::CatalogWithdrawn { cause },
+                ));
+            }
+        }
         let chosen = match (job.continue_offer, job.saved_admission) {
             (Some(offer), _) => Ok(offer.clone()),
+            (None, _) if list_gone.is_some() => Ok(AccountChoice::NotApplicable),
             // A recheck whose pause saved its request asks exactly that request again.
             (None, Some(saved)) => {
                 Box::pin(self.replay_saved(job.req, saved, job.spend_budget, model_list)).await
@@ -3458,16 +3491,7 @@ impl LiveLoopExecutor {
         let tools = self.plane.as_ref();
         let held = control.provider_held_lifecycle.clone();
         let compaction_plane = control.compaction_plane.clone();
-        let cancelled_resume = matches!(
-            mode,
-            StoreRunMode::Resume
-                | StoreRunMode::RecheckSignIn
-                | StoreRunMode::ProbeSignIn
-                | StoreRunMode::RecheckSpendLimit
-        ) && control
-            .cancel
-            .as_ref()
-            .is_some_and(tokio_util::sync::CancellationToken::is_cancelled);
+        let cancelled_resume = settled_run::is_cancelled_resume(mode, &control);
         let frozen_end_flush = mode == StoreRunMode::Resume
             && writer.operations().harness_freeze.is_some()
             && writer.operations().run.as_ref().is_some_and(|run| {
@@ -3480,71 +3504,9 @@ impl LiveLoopExecutor {
         let refused = self.sign_in_retry_refusal(&control, writer, parts).await;
         let settles = cancelled_resume || frozen_end_flush || refused.is_some();
         if matches!(mode, StoreRunMode::Seal(_)) || settles {
-            // These paths only settle durable state. An end already decided before a freeze
-            // must not require fresh account admission, which could pause it for sign-in.
-            let provider = broca_core::provider::StubProvider::new(Vec::new());
-            let mut seams = store_seams(
-                &provider,
-                tools,
-                req,
-                out,
-                &control,
-                held.as_deref(),
-                if cancelled_resume {
-                    None
-                } else {
-                    compaction_plane.as_deref()
-                },
-                &now,
-                None,
-                None,
-                self.max_same_account_wait,
-            );
-            seams.model_call_ready = refused.map(list_check::refused);
-            // Routing holds a lease for a run it admitted until it hears the run end, so a
-            // seal or cancellation reports the end under the run's frozen account decision.
-            let reporter = {
-                let selection = writer
-                    .operations()
-                    .run
-                    .as_ref()
-                    .filter(|run| run.finished.is_none())
-                    .and_then(|run| {
-                        broca_session_loop::account_move::current_auth_selection(run, parts)
-                            .ok()
-                            .flatten()
-                    });
-                match (
-                    self.routing.as_ref(),
-                    selection
-                        .as_ref()
-                        .and_then(|selection| selection.account_decision.as_ref()),
-                ) {
-                    (Some(routing), Some(decision)) => {
-                        broca_module_serve::account_routing::RunReporter::start_for_decision(
-                            Arc::clone(routing),
-                            decision,
-                            req.run_id.0.clone(),
-                            None,
-                            writer.durable_head(),
-                            Some(writer.session_id()),
-                        )
-                    }
-                    _ => None,
-                }
-            };
-            let durable_head = writer.durable_head();
-            let finished = match mode {
-                StoreRunMode::Seal(cause) => {
-                    broca_session_loop::seal(writer, parts, &seams, cause).await
-                }
-                _ => Box::pin(broca_session_loop::resume(writer, parts, &seams)).await,
-            }
-            .map_err(StoreRunError::Loop)?;
-            if let Some(reporter) = reporter.filter(|_| finished.paused.is_none()) {
-                reporter.finish(durable_head.load(Ordering::Acquire), finished.reason);
-            }
-            return Ok(finished);
+            return self
+                .settle_run(req, &control, writer, parts, mode, refused, out)
+                .await;
         }
         let timing = RestartTiming::from_run(
             &req.session,
@@ -3647,8 +3609,17 @@ impl LiveLoopExecutor {
             },
             &history,
         ))
-        .await
-        .map_err(StoreRunError::Admission)?;
+        .await;
+        let admitted = match admitted {
+            // The run has started already, so it ends with this in place of its resume.
+            Err(RunError::CatalogWithdrawn(refusal)) if mode != StoreRunMode::Fresh => {
+                let refused = next_request_withdrawn(refusal.cause.as_deref());
+                return self
+                    .settle_run(req, &control, writer, parts, mode, Some(refused), out)
+                    .await;
+            }
+            admitted => admitted.map_err(StoreRunError::Admission)?,
+        };
         let EpisodeAdmission {
             fresh_episode,
             episode_context_management,

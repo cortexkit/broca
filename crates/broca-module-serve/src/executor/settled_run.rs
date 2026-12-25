@@ -1,0 +1,122 @@
+//! A run that only settles what is stored: a seal, the end a caller or a model list asked for, and
+//! an end already decided before a freeze. It calls no model and asks nobody for an account.
+
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
+use broca_core::run::RunControl;
+use broca_core::RunRequest;
+use broca_module::executor::{StoreRunError, StoreRunMode};
+use broca_protocol::error::ProviderError;
+use broca_session_loop::parts::Parts;
+use broca_session_loop::shared::ActorWriter;
+use broca_session_loop::writer::Writer as _;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use super::{epoch_millis, list_check, store_seams, LiveLoopExecutor, OutputEvent};
+
+/// Whether the run was cancelled before it could be carried on.
+pub(super) fn is_cancelled_resume(mode: StoreRunMode, control: &RunControl) -> bool {
+    let resumes = matches!(
+        mode,
+        StoreRunMode::Resume
+            | StoreRunMode::RecheckSignIn
+            | StoreRunMode::ProbeSignIn
+            | StoreRunMode::RecheckSpendLimit
+    );
+    let cancel = control.cancel.as_ref();
+    resumes && cancel.is_some_and(CancellationToken::is_cancelled)
+}
+
+impl LiveLoopExecutor {
+    /// Settles the session's unfinished run. `refused` is the error a paused run ends with in place
+    /// of its resume.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn settle_run(
+        &self,
+        req: &RunRequest,
+        control: &RunControl,
+        writer: &mut ActorWriter,
+        parts: &mut dyn Parts,
+        mode: StoreRunMode,
+        refused: Option<ProviderError>,
+        out: &mpsc::Sender<OutputEvent>,
+    ) -> Result<broca_session_loop::Finished, StoreRunError> {
+        let clock = control.clock.clone();
+        let now = || {
+            clock
+                .as_ref()
+                .map_or_else(|| epoch_millis().max(0) as u64, |clock| clock.now_ms())
+        };
+        let tools = self.plane.as_ref();
+        let held = control.provider_held_lifecycle.clone();
+        let compaction_plane = control.compaction_plane.clone();
+        let cancelled_resume = is_cancelled_resume(mode, control);
+        // These paths only settle durable state. An end already decided before a freeze
+        // must not require fresh account admission, which could pause it for sign-in.
+        let provider = broca_core::provider::StubProvider::new(Vec::new());
+        let mut seams = store_seams(
+            &provider,
+            tools,
+            req,
+            out,
+            control,
+            held.as_deref(),
+            if cancelled_resume {
+                None
+            } else {
+                compaction_plane.as_deref()
+            },
+            &now,
+            None,
+            None,
+            self.max_same_account_wait,
+        );
+        seams.model_call_ready = refused.map(list_check::refused);
+        // Routing holds a lease for a run it admitted until it hears the run end, so a
+        // seal or cancellation reports the end under the run's frozen account decision.
+        let reporter = {
+            let selection = writer
+                .operations()
+                .run
+                .as_ref()
+                .filter(|run| run.finished.is_none())
+                .and_then(|run| {
+                    broca_session_loop::account_move::current_auth_selection(run, parts)
+                        .ok()
+                        .flatten()
+                });
+            match (
+                self.routing.as_ref(),
+                selection
+                    .as_ref()
+                    .and_then(|selection| selection.account_decision.as_ref()),
+            ) {
+                (Some(routing), Some(decision)) => {
+                    broca_module_serve::account_routing::RunReporter::start_for_decision(
+                        Arc::clone(routing),
+                        decision,
+                        req.run_id.0.clone(),
+                        None,
+                        writer.durable_head(),
+                        Some(writer.session_id()),
+                    )
+                }
+                _ => None,
+            }
+        };
+        let durable_head = writer.durable_head();
+        let finished = match mode {
+            StoreRunMode::Seal(cause) => {
+                broca_session_loop::seal(writer, parts, &seams, cause).await
+            }
+            _ => Box::pin(broca_session_loop::resume(writer, parts, &seams)).await,
+        }
+        .map_err(StoreRunError::Loop)?;
+        if let Some(reporter) = reporter.filter(|_| finished.paused.is_none()) {
+            reporter.finish(durable_head.load(Ordering::Acquire), finished.reason);
+        }
+        Ok(finished)
+    }
+}

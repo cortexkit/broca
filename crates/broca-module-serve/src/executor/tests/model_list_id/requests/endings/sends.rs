@@ -14,6 +14,7 @@ mod due_commands;
 mod due_turns;
 mod final_check;
 mod retries;
+mod routing;
 mod sign_ins;
 mod waits;
 

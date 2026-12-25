@@ -38,6 +38,7 @@ use broca_session_store::record::{Fork, ForkEvent, Record};
 use broca_session_store::session::{Session, SessionError};
 
 use crate::store_actor::recorded_warm::Through;
+use broca_core::run::CatalogWithdrawn;
 use broca_records::session_storage::StorageClass;
 use cortexkit_role_llm_runner::fork_answer::{
     ForkAskReply, ForkAskRequest, ForkEffort, ForkEndReply, ForkEndRequest, ForkFinish,
@@ -87,6 +88,7 @@ pub enum ForkError {
     AccountBlocked {
         routing_code: String,
     },
+    CatalogWithdrawn(CatalogWithdrawn),
     /// The head's chat went on in another session, so nothing forks it here any more.
     SessionLeft,
     /// A store read or write failed; retrying may succeed.
@@ -108,6 +110,7 @@ impl ForkError {
             Self::Unsupported(_) => errors::FORK_UNSUPPORTED,
             Self::AccountHeld { .. } => errors::FORK_ACCOUNT_HELD,
             Self::AccountBlocked { .. } => errors::FORK_ACCOUNT_BLOCKED,
+            Self::CatalogWithdrawn(_) => errors::CATALOG_WITHDRAWN,
             Self::SessionLeft => errors::SESSION_LEFT,
             Self::Transient(_) => errors::TRANSIENT,
         }
@@ -127,6 +130,7 @@ impl ForkError {
             Self::BaseUnavailable(reason) | Self::Unsupported(reason) => reason.clone(),
             Self::AccountHeld { .. } => "the head's account is held; retry later".into(),
             Self::AccountBlocked { .. } => "routing refused the head's account".into(),
+            Self::CatalogWithdrawn(refusal) => refusal.to_string(),
             Self::SessionLeft => "this session's chat went on in another session".into(),
             Self::Transient(reason) => reason.clone(),
         }
@@ -150,6 +154,10 @@ impl ForkError {
                 Some(Value::Object(detail))
             }
             Self::AccountBlocked { routing_code } => Some(json!({ "routing_code": routing_code })),
+            Self::CatalogWithdrawn(refusal) => Some(match &refusal.cause {
+                Some(cause) => json!({ "cause": cause }),
+                None => json!({}),
+            }),
             _ => None,
         }
     }
@@ -1370,6 +1378,9 @@ impl ForkManager {
                     },
                     ForkCallRefusal::AccountBlocked { routing_code } => {
                         ForkError::AccountBlocked { routing_code }
+                    }
+                    ForkCallRefusal::CatalogWithdrawn => {
+                        ForkError::CatalogWithdrawn(CatalogWithdrawn { cause: None })
                     }
                     ForkCallRefusal::Unsupported(reason) => {
                         tracing::warn!(target: "fork", session = ?fork.key, run_id = %admission_id, error = ?reason, "the executor does not support this fork");
