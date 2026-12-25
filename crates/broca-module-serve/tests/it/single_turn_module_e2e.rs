@@ -2166,7 +2166,7 @@ async fn anthropic_oauth_run_through_the_module_sends_the_claude_code_persona() 
     );
     assert_eq!(
         header("user-agent").as_deref(),
-        Some("claude-cli/2.1.302 (external, cli)")
+        Some("claude-cli/2.1.358 (external, cli)")
     );
     assert_eq!(header("x-app").as_deref(), Some("cli"));
     assert_eq!(
@@ -2178,6 +2178,10 @@ async fn anthropic_oauth_run_through_the_module_sends_the_claude_code_persona() 
         header("x-stainless-package-version").as_deref(),
         Some("0.128.0")
     );
+    assert_eq!(
+        header("x-stainless-runtime-version").as_deref(),
+        Some("v26.12.1")
+    );
     assert!(header("x-client-request-id").is_some_and(|id| id.len() == 36));
     let betas = header("anthropic-beta").expect("anthropic-beta header");
     assert!(
@@ -2188,6 +2192,7 @@ async fn anthropic_oauth_run_through_the_module_sends_the_claude_code_persona() 
         header("x-claude-code-request-class").as_deref(),
         Some("main")
     );
+    assert_eq!(header("x-claude-1p-request-class").as_deref(), Some("main"));
 
     let body_text = std::str::from_utf8(&captured[header_end..]).expect("UTF-8 body");
     assert!(
@@ -2197,7 +2202,7 @@ async fn anthropic_oauth_run_through_the_module_sends_the_claude_code_persona() 
     let body: serde_json::Value = serde_json::from_str(body_text).expect("JSON body");
     let billing = body["system"][0]["text"].as_str().expect("system[0] text");
     assert!(
-        billing.starts_with("x-anthropic-billing-header: cc_version=2.1.302.")
+        billing.starts_with("x-anthropic-billing-header: cc_version=2.1.358.")
             && billing.contains(" cc_entrypoint=cli; cch=")
             && !billing.contains("cch=00000;"),
         "the billing block leads the system and is signed: {billing}"

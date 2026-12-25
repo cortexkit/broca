@@ -233,6 +233,9 @@ pub struct SessionReadMessage {
     pub ordinal: u64,
     pub message: Message,
     pub run: Option<crate::RunAttribution>,
+    /// The modules that changed this user message before it was stored, in the order in which
+    /// they did.
+    pub changed_by: Vec<String>,
 }
 
 /// The lifecycle vocabulary returned beside a transcript page. The names match the run-status

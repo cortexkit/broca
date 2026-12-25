@@ -262,7 +262,7 @@ async fn a_retracted_photo_send_answers_alike_and_its_bytes_stay_readable(cipher
 /// points at the bytes its queued record stored.
 #[tokio::test]
 async fn a_promoted_photo_joins_the_running_run_with_its_bytes() {
-    use crate::promote::{ask_actor, Ask};
+    use crate::promote::{route, Ask};
     use cortexkit_role_llm_runner::promote::{PromoteReply, PromoteRequest};
     let steps = vec![
         super::super::tests::read_step("a1"),
@@ -306,7 +306,7 @@ async fn a_promoted_photo_joins_the_running_run_with_its_bytes() {
         .await
         .unwrap();
     assert!(matches!(queued, SendOutcome::Pending { .. }), "{queued:?}");
-    let answer = ask_actor(&store.registry, &store.key, ask).await.unwrap();
+    let answer = route(&store.registry, &store.key, ask).await.unwrap();
     assert_eq!(answer, PromoteReply::Promoted);
     store.release_to_idle().await;
     let history = history_media(&store).await;

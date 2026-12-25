@@ -33,6 +33,7 @@ use super::{
     retry_of_queued, service_tier, warn_refusal, Start, StoreActor, READ_PLAN_RETRY,
     READ_RUN_FAILED, READ_SEND_FAILED, SAVE_SEND_FAILED,
 };
+use crate::actor::pre_user::SentWords;
 use crate::actor::{SendOutcome, StringSender};
 
 /// One ordered send waiting in the queue, read back from its records.
@@ -760,7 +761,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     pub(super) async fn admit_ordered(
         &mut self,
         start: Start,
-        order: DeliveryOrder,
+        mut order: DeliveryOrder,
         origin: OrderedOrigin,
         reply: &mut oneshot::Sender<SendOutcome>,
         mut mailbox: Option<&mut super::Commands>,
@@ -775,7 +776,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             run_id,
             one_shot,
             mut request,
-            title,
+            mut title,
             send_id,
             identity,
             manifest,
@@ -803,7 +804,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     differing: "delivery",
                 });
             }
-            return Err(retry_of_queued(
+            return Err(self.naming_vault_wait(retry_of_queued(
                 &existing,
                 request,
                 message_marks.as_ref(),
@@ -812,7 +813,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 broca_protocol::Delivery::Queue,
                 &self.parts,
                 submission_id,
-            ));
+            )));
         }
         let _ = service_tier::requested_level(&request)?;
         let joins = joins_a_run(&order);
@@ -862,9 +863,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         )?;
         let prepared = self
             .transform_input(
-                request.input.clone(),
+                SentWords::of(&mut request.input, &mut title).made_from(order.template.as_mut()),
                 broca_protocol::Delivery::Queue,
-                manifest.as_deref(),
+                // Only the session's first send brings the plan in force.
+                (manifest.as_deref()).filter(|_| self.session.operations().owner.needs_admission()),
                 None,
                 broca_core::clock::epoch_millis(),
                 (reply, mailbox, phases),

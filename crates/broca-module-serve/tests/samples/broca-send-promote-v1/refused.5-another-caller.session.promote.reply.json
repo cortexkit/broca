@@ -1,0 +1,1 @@
+{"code":"scope_owner_mismatch","message":"this session was started by 'reserved:notes-app' without a scope and accepts later sends only from that principal","detail":{"kind":"first_principal","first":"reserved:notes-app","presented_principal":"reserved:other-app"}}

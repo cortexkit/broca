@@ -196,6 +196,7 @@ fn facts(ordinal: u64, mid: &str, tag_base: u64) -> Record {
         rich_ui: None,
         reply_method: None,
         imported_display: None,
+        changed_by: Vec::new(),
         notices: Vec::new(),
         runner_tag_base: None,
         legacy_view_seq: None,

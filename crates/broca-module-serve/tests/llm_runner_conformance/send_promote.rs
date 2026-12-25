@@ -1,7 +1,14 @@
 //! The kit's cases of a queued send that is moved into the running turn (`send_promote`), against the
-//! real program behind the real daemon, with the operation asked for before a release serves it.
+//! real program behind the real daemon.
 
 use super::*;
+
+/// The verdicts of the cases in the whole suite, as the other pin files spell them. A build that
+/// can't hold a queue skips the cases.
+pub(super) fn pins() -> impl Iterator<Item = &'static str> {
+    let pins = include_str!("../golden/llm_runner_01069.applicability.txt").lines();
+    pins.filter(|_| cfg!(all(debug_assertions, feature = "test-clock")))
+}
 
 /// What the cases need. The suite skips every other case that needs more.
 pub(super) const CAPABILITIES: &[Capability] = &[
@@ -24,8 +31,10 @@ impl BrocaSubject {
         self.project_root.with_file_name("held-queues")
     }
 
+    /// Holds the queue of a promotion case. Other cases of the kit ask for a held queue too. They
+    /// get none, because their expected verdicts are the ones of a runner that can't hold one.
     pub(super) fn hold_queue(&self, session: &str) -> Result<bool, HarnessError> {
-        if !self.send_promote {
+        if !session.contains("send_promote") {
             return Ok(false);
         }
         let folder = self.held_queues();
@@ -62,7 +71,7 @@ async fn the_kits_promotion_cases_pass() {
     broca_test_support::remove_rig_dir(&scratch);
     std::fs::create_dir_all(&scratch).unwrap();
     let mut subject = BrocaSubject::new(&scratch).await;
-    subject.send_promote = true;
+    subject.only_send_promote = true;
     subject.process_kills_disabled = true;
     let work_dir = scratch.join("suite");
     std::fs::create_dir_all(&work_dir).unwrap();

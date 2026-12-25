@@ -3,28 +3,28 @@
 
 use super::*;
 
-impl Switch {
-    /// Kills broca, which the daemon then starts again. It does so three times in ten minutes and
-    /// then gives up, so no test here kills more often.
-    pub(super) fn kill(&self) {
-        #[cfg(unix)]
-        {
-            let daemon = self.rig.daemon.id().unwrap().to_string();
-            let killed = std::process::Command::new("pkill")
-                .args(["-KILL", "-P", &daemon, "-f", "ckdev-broca"])
-                .status()
-                .unwrap();
-            assert!(killed.success(), "the daemon supervises a live broca");
-        }
-        #[cfg(windows)]
-        crate::windows_supervisor::live_child(
-            &self.rig.daemon,
-            &self.rig.root.join("data-home"),
-            "broca",
-        )
-        .expect("the daemon supervises a live broca")
+/// Kills the module `id`, which the daemon then starts again. It does so three times in ten minutes
+/// and then gives up, so no test kills a module more often.
+pub(super) fn kill_module(rig: &Rig, id: &str) {
+    #[cfg(unix)]
+    {
+        let daemon = rig.daemon.id().unwrap().to_string();
+        let killed = std::process::Command::new("pkill")
+            .args(["-KILL", "-P", &daemon, "-f", &format!("ckdev-{id}")])
+            .status()
+            .unwrap();
+        assert!(killed.success(), "the daemon supervises a live {id}");
+    }
+    #[cfg(windows)]
+    crate::windows_supervisor::live_child(&rig.daemon, &rig.root.join("data-home"), id)
+        .unwrap_or_else(|error| panic!("the daemon supervises a live {id}: {error}"))
         .force_stop()
         .unwrap();
+}
+
+impl Switch {
+    pub(super) fn kill(&self) {
+        kill_module(&self.rig, "broca");
     }
 }
 

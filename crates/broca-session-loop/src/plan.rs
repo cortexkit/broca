@@ -86,6 +86,90 @@ pub fn applied_manifest(
     first_manifest(operations, parts)
 }
 
+/// The plan that was in force at step `step_id` of the run `run_id`: the one the run started with,
+/// or the last one applied inside it by then. A hook call made for that step later, such as one for
+/// a late result, names this plan, as the step's other hook calls did. `None` when the run has no
+/// plan.
+pub async fn step_manifest<W: crate::writer::Writer>(
+    writer: &W,
+    parts: &dyn Parts,
+    run_id: &str,
+    step_id: u64,
+) -> Result<Option<Arc<broca_records::record::PlanManifest>>, String> {
+    let start = writer
+        .run_start(run_id)
+        .await
+        .map_err(|error| format!("the call's run start: {error:?}"))?;
+    let Some(start) = start else {
+        return Ok(None);
+    };
+    if plan_changed(writer.operations()) {
+        let applies = writer
+            .mid_run_applies(run_id, step_id)
+            .await
+            .map_err(|error| format!("the plans applied inside the call's run: {error:?}"))?;
+        if let Some(last) = applies.last() {
+            return stored(last.manifest(), parts).map(Some);
+        }
+    }
+    crate::run::frozen_manifest(&start, parts)
+        .map_err(|error| format!("the call's run start: {error:?}"))
+}
+
+/// The member of a run start's choices that names the plan its hooks come from, when that isn't the
+/// run's own. A program that doesn't know it takes the hooks of the plan in force.
+pub(crate) const HOOKS_MANIFEST: &str = "hooks_manifest";
+
+/// The plan `start` names for its hooks; `None` when they come from the run's own.
+pub fn hooks_manifest(
+    start: &broca_session_store::record::RunStart,
+    parts: &dyn Parts,
+) -> Result<Option<Arc<broca_records::record::PlanManifest>>, String> {
+    let kept = (start.run_choices.as_ref()).and_then(|choices| choices.get(HOOKS_MANIFEST));
+    kept.map(|kept| crate::queue::kept_manifest(kept, parts))
+        .transpose()
+        .map_err(|error| format!("the plan of the run's hooks: {error}"))
+}
+
+/// The plan that the hooks of the chat's latest run come from.
+pub fn latest_hooks_manifest(
+    operations: &Operations,
+    parts: &dyn Parts,
+) -> Result<Option<Arc<broca_records::record::PlanManifest>>, String> {
+    let start = operations.run.as_ref().and_then(|run| run.start.as_ref());
+    let Some(start) = start else {
+        return applied_manifest(operations, parts);
+    };
+    if let Some(hooks) = hooks_manifest(start, parts)? {
+        return Ok(Some(hooks));
+    }
+    crate::run::frozen_manifest(start, parts)
+        .map_err(|error| format!("the latest run's start: {error:?}"))
+}
+
+/// The newest plan of the session when it isn't `applied`, so that a new run or a new message takes
+/// its hooks from there.
+pub fn newer_hooks_manifest(
+    operations: &Operations,
+    parts: &dyn Parts,
+    applied: Option<&broca_records::record::PlanManifest>,
+) -> Result<Option<Arc<broca_records::record::PlanManifest>>, String> {
+    let accepted = sender_manifest(operations, parts)?;
+    Ok(accepted.filter(|accepted| {
+        applied.is_none_or(|applied| {
+            accepted.plan != applied.plan || accepted.declarations != applied.declarations
+        })
+    }))
+}
+
+/// Whether any plan change was ever applied to the session.
+fn plan_changed(operations: &Operations) -> bool {
+    operations
+        .plan
+        .as_ref()
+        .is_some_and(|plan| plan.applied_generation != 0)
+}
+
 /// The session's initial applied plan, whether established by adoption or a run start.
 pub fn first_manifest(
     operations: &Operations,

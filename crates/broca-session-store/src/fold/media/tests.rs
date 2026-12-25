@@ -209,6 +209,7 @@ pub(crate) fn facts(ordinal: u64) -> Record {
         rich_ui: None,
         reply_method: None,
         imported_display: None,
+        changed_by: Vec::new(),
         notices: Vec::new(),
         runner_tag_base: None,
         legacy_view_seq: None,
@@ -222,6 +223,7 @@ pub(crate) fn step_start(run: &str, step: u64) -> Record {
         mid: None,
         started_at_ms: None,
         account_ref: None,
+        steers: Vec::new(),
     })
 }
 
@@ -415,6 +417,7 @@ pub(crate) fn delivery(run: &str, messages: Vec<Message>) -> Record {
         written_at_ms: None,
         tags_v1: None,
         input_listed: Some(true),
+        message: None,
     })
 }
 

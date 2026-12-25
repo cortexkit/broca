@@ -96,7 +96,7 @@ Finished {
 == control stream
 sha256:36220dad58d8525ce42c67f7cae5393991073b661de2924a34b10307c4bfb21d (4428 bytes)
 == display facts, tools, rich ui (true, false, false), page (None, None)
-sha256:e5779cb45047c3bb8881b1168369f448138d3963f8e25079d10eff755fd3aa13 (6484 bytes)
+sha256:18512315546ba08f5a6c678c63582adc70cd0574f283f3a98e088ab0b70d7083 (6750 bytes)
 == display facts, tools, rich ui (true, false, false), page (Some(1), Some(1))
 Object {
     "lineage_state": Object {
@@ -137,7 +137,7 @@ Object {
     "next_from_ordinal": Number(2),
 }
 == display facts, tools, rich ui (true, false, false), page (Some(2), Some(3))
-sha256:45d3587e4471ea3704ba5542d9e486fa65f59df71502350aea52116ec55c97be (3988 bytes)
+sha256:1639817449a10615e8ab1d7b119656c219d7b3de571c760541d05d7e1b2b4fc3 (4121 bytes)
 == display facts, tools, rich ui (false, true, false), page (None, None)
 sha256:65daa4d2e8ae0492e77fe14e2d7a8b415e61bbda97722ba7624e64739488a3b1 (5622 bytes)
 == display facts, tools, rich ui (false, true, false), page (Some(1), Some(1))
@@ -231,7 +231,7 @@ Object {
 == display facts, tools, rich ui (false, false, true), page (Some(2), Some(3))
 sha256:a1848a31c03b10ed3e53a52ac6f38757bd76fb21f91397129cef805bbe6ca946 (3106 bytes)
 == display facts, tools, rich ui (true, true, true), page (None, None)
-sha256:697e8fe2304d9917be0de083f6c864260e6f0a19a0721fb22b6b3e14377f7087 (6755 bytes)
+sha256:1ace05afa3c9cd349a04fc06db7154b7549a7b869497e06bbfcfe1295b8cd7d4 (7021 bytes)
 == display facts, tools, rich ui (true, true, true), page (Some(1), Some(1))
 Object {
     "lineage_state": Object {
@@ -282,7 +282,7 @@ Object {
     "tools_run_id": String("r1"),
 }
 == display facts, tools, rich ui (true, true, true), page (Some(2), Some(3))
-sha256:82d327894dfbeac8966df5d8c6dbdc8c2dce06fb64348dd2c2c53bb5558828f0 (4259 bytes)
+sha256:c6ca931ee343b62b8d232129fab3e23081963f2a6c393f5ee354b34db739a78f (4392 bytes)
 == the sends the session recorded
 sha256:8dafccab10a5b1041e546f7c5cf671e76d022961d8af9834de05626448a66031 (2424 bytes)
 == the sends queued

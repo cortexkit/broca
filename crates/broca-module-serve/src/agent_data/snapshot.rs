@@ -233,6 +233,7 @@ pub async fn store_snapshot(
                     mid: None,
                     started_at_ms: None,
                     account_ref: None,
+                    steers: Vec::new(),
                 }),
             ];
             use broca_session_loop::Writer as _;

@@ -2,6 +2,11 @@
 
 use super::*;
 
+/// What a warm that couldn't be sent says.
+pub(super) fn unsent(error: &reqwest::Error) -> String {
+    format!("warm request failed: {}", crate::proxy::describe(error))
+}
+
 pub(super) async fn read_warm_body_legacy(
     response: reqwest::Response,
     failed: &impl Fn(String) -> broca_core::WarmFailure,

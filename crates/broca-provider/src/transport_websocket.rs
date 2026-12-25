@@ -14,7 +14,7 @@ use std::collections::{hash_map::RandomState, HashSet};
 use std::hash::BuildHasher;
 use std::sync::{atomic::AtomicU16, Mutex, RwLock};
 use tokio::sync::oneshot;
-use tokio_tungstenite::{connect_async_tls_with_config, tungstenite::client::IntoClientRequest};
+use tokio_tungstenite::{client_async_tls_with_config, tungstenite::client::IntoClientRequest};
 use tungstenite::{
     extensions::{compression::deflate::DeflateConfig, ExtensionsConfig},
     Message,
@@ -918,9 +918,20 @@ async fn connect(
     // the transport emits only its own payload-free diagnostics outside this scope.
     crate::tls::install_crypto_provider();
     let connector = tokio_tungstenite::Connector::Rustls(crate::tls::websocket_client_config());
-    let connected = connect_async_tls_with_config(upgrade, Some(config), false, Some(connector))
-        .with_subscriber(tracing::subscriber::NoSubscriber::default())
-        .await;
+    let connected = async {
+        let host = url.host_str().unwrap_or_default();
+        let port = url.port_or_known_default().unwrap_or_default();
+        // Through the computer's proxy, or directly where none is set. This needs no deadline of its
+        // own: `Session::connection` ends the whole connect after `CONNECT_TIMEOUT`.
+        let stream = cortexkit_tls::proxy::ConnectOptions::new()
+            .proxy_tls(crate::tls::crypto_provider())
+            .connect(url.scheme(), host, port)
+            .await
+            .map_err(std::io::Error::other)?;
+        client_async_tls_with_config(upgrade, stream, Some(config), Some(connector)).await
+    }
+    .with_subscriber(tracing::subscriber::NoSubscriber::default())
+    .await;
     if let Some(observer) = &request.quota_observer {
         let headers = match &connected {
             Ok((_, response)) => Some(response.headers()),

@@ -85,7 +85,7 @@ use close_out::{
     open_batch_close_out, run_end, stale_sign_in_end, synced_closed, turn_positions,
 };
 mod call_plan;
-use call_plan::{hook_plan, plan_calls, CallPlan};
+use call_plan::{hook_plan, hook_runtime, plan_calls, CallPlan};
 mod dispatch;
 mod dispatch_records;
 mod fallback_send;
@@ -97,7 +97,7 @@ mod mid_run;
 mod offline_pause;
 mod post_hooks;
 pub use mid_run::{defers_reply_method_start, tests_mid_run_refresh};
-use post_hooks::{post_assistant, post_tool};
+use post_hooks::{output_saver, post_assistant, post_tool};
 mod model_step;
 pub(crate) use dispatch::Known;
 use dispatch::{dispatch_all, entry_guard, known_calls, tool_open_guard, DispatchPlan, Dispatched};
@@ -129,7 +129,7 @@ mod setup;
 use setup::{store_setup, Setup};
 mod ordered_sends;
 mod start_config;
-use ordered_sends::{ordered_sends, tool_batch_deliveries, OrderedSend, OrderedSendsRead};
+use ordered_sends::{ordered_sends, tool_batch_deliveries, turn_system_input, OrderedSendsRead};
 use start_config::differs_only_in_persona;
 mod tag_numbering;
 pub use start_config::{
@@ -173,6 +173,8 @@ pub struct Admission {
     /// The session's frozen plan manifest, for a session admitted with a fetch plan: the tools
     /// its providers answered with, its system text and the hooks it declares.
     pub manifest: Option<std::sync::Arc<broca_records::record::PlanManifest>>,
+    /// The plan the run's hooks come from, when it isn't `manifest` (`RunControl::hooks_manifest`).
+    pub hooks_manifest: Option<std::sync::Arc<broca_records::record::PlanManifest>>,
     /// Transport-only differences from the plan, frozen on this run rather than in shared
     /// setup parts. A resume reads these without consulting the provider again.
     pub transport: std::collections::BTreeMap<String, FrozenProviderDeclarations>,
@@ -510,22 +512,6 @@ fn global_system<W: Writer>(
         previous.as_ref().map(|previous| previous.as_slice()),
     )
     .map_err(LoopError::Refused)
-}
-
-/// Whether the run before a new one is the run start an import wrote, rather than a run's.
-fn previous_is_import(run: &broca_session_store::fold::operations::Run) -> Result<bool, LoopError> {
-    let Some(start) = run.start.as_ref() else {
-        return Ok(false);
-    };
-    let provider_options = start
-        .run_choices
-        .as_ref()
-        .and_then(|choices| choices.get("config"))
-        .and_then(|config| config.get("provider_options"));
-    Ok(broca_core::fresh_start::is_import_start(
-        &start.model,
-        provider_options.unwrap_or(&Value::Null),
-    ))
 }
 
 /// Continues the session's latest run from its last durable record, after a crash or a
@@ -1186,7 +1172,7 @@ async fn close_interrupted<W: Writer, P, T>(
 /// first ([`take_deposited`]). Each call still held then gets its close result, durable with
 /// the batch's and the run's end; its slot is released and its provider asked to withdraw it.
 /// Closing a held obligation needs neither a renderer nor model admission.
-async fn close_held_cancelled<W: Writer, P, T>(
+async fn close_held_cancelled<W: Writer, P, T: ToolPlane>(
     writer: &mut W,
     seams: &Seams<'_, P, T>,
     admission: &Admission,
@@ -1539,6 +1525,7 @@ pub fn admission_of_start(
         context_limit: start.context_limit,
         routed_limits: start.has_routed_limits(),
         manifest,
+        hooks_manifest: crate::plan::hooks_manifest(start, parts).map_err(LoopError::Parts)?,
         transport: decode(
             start
                 .run_choices
@@ -1955,17 +1942,7 @@ where
         .provider
         .defer_media_tags(frozen_render_tags(admission));
     let mut structured = structured_of(admission);
-    let hook_plan = hook_plan(admission, seams)?;
-    let hooks = hook_plan
-        .as_ref()
-        .map(|plan| broca_core::hooks::HookRuntime {
-            plan,
-            plane: seams.hook_plane.as_ref().expect("checked with the plan"),
-            bind: &seams.bind,
-            scope: admission.send.scope.as_ref(),
-            cancel: Some(&seams.cancel),
-            stop: Some(&seams.stop),
-        });
+    let mut run_hooks = hook_plan(admission, seams)?;
     let stop_when = admission.stop_when.clone();
     // A crash after every call of a batch had its result but before the batch closed: it
     // closes now.
@@ -2078,7 +2055,7 @@ where
             &unsent,
             &known,
             &manifest,
-            hooks.as_ref(),
+            hook_runtime(run_hooks.as_ref(), admission, seams).as_ref(),
             started,
             warming.as_ref(),
             changes.as_ref(),
@@ -2263,6 +2240,7 @@ where
                             mid: None,
                             started_at_ms,
                             account_ref,
+                            steers: Vec::new(),
                         });
                         if replaying_boundary {
                             // Keep the accepted messages pending until a new step can show them
@@ -2364,6 +2342,7 @@ where
                                 written_at_ms: send.written_at_ms,
                                 tags_v1: None,
                                 input_listed: Some(true),
+                                message: None,
                             }));
                         }
                         batch.extend(placed_copies(operations, &run_id));
@@ -2629,6 +2608,7 @@ where
                         compaction,
                     },
                 )?;
+                run_hooks = hook_plan(&next, seams)?;
                 changed_admission = Some(next);
                 deferred_reply_method_start = false;
             }
@@ -3288,13 +3268,16 @@ where
                 .await;
             }
         };
+        let hooks = hook_runtime(run_hooks.as_ref(), admission, seams);
         // The post-assistant hooks edit the answer's text before anything decides on it, so
         // the stop conditions, the record and the next request all see the edited answer.
         let mut step = step;
         // What streamed live, kept only when the answer can still change before it is stored.
         let streamed = (hooks.is_some() || finalizing).then(|| step.message.content.clone());
         let step_hooks = match hooks.as_ref() {
-            Some(runtime) => post_assistant(runtime, step_id, &mut step.message).await,
+            Some(runtime) => {
+                post_assistant(runtime, &admission.run_id, step_id, &mut step.message).await
+            }
             None => None,
         };
         // The finalize step's answer is the run's last: calls the model made anyway are dropped
@@ -3650,6 +3633,7 @@ async fn admit<W: Writer>(
     let Setup {
         parts: setup,
         manifest_rest,
+        hooks_manifest,
         render_identity,
     } = setup;
     let tool_names = admission
@@ -3719,6 +3703,9 @@ async fn admit<W: Writer>(
     choices.insert("config".into(), Value::Object(config));
     if !admission.transport.is_empty() {
         choices.insert("transport".into(), json!(admission.transport));
+    }
+    if let Some(hooks) = hooks_manifest {
+        choices.insert(crate::plan::HOOKS_MANIFEST.into(), hooks);
     }
     if let Some(rest) = manifest_rest {
         choices.insert("manifest".into(), rest);
@@ -4300,7 +4287,7 @@ where
         manifest,
         seams.approval,
         hooks,
-        step_id,
+        (run_id, step_id),
         &removed,
         &answered_first,
         clock_now_ms,
@@ -4603,6 +4590,7 @@ where
         run_id,
         sequential,
         hooks,
+        saver: output_saver(writer, seams, manifest).await,
         step_id,
         changes,
     };
@@ -4900,18 +4888,6 @@ fn system_after_results<P: Provider>(provider: &P) -> bool {
     provider.turn_system_possible(Some(&Message::new(Role::Tool, Vec::new())), false)
 }
 
-/// The messages a `turn_system` delivery of `send` places: its text as turn-scoped system text
-/// (`broca_core::delivery_order::system_messages`).
-fn turn_system_input(send: &OrderedSend, submission_id: &str) -> Vec<Message> {
-    broca_core::delivery_order::system_messages(&broca_core::delivery_order::OrderedSend {
-        admitted_at_ms: send.written_at_ms,
-        submission_id: broca_protocol::SubmissionId(submission_id.into()),
-        order: send.order.clone(),
-        principal: None,
-        input: send.input.clone(),
-    })
-}
-
 /// The result a call gets when the run stopped before the call was dispatched.
 const NOT_DISPATCHED: &str =
     "tool not run: the run was interrupted before this call was dispatched";
@@ -4947,16 +4923,16 @@ fn checked_result(ctx: &BatchCtx, result: &mut UncutResult) {
     result.enforce_provenance(&captured);
 }
 
-/// A model answer's text through the post-assistant hooks: each accepted edit is applied to the
-/// answer's text parts in place. Returns what the hooks did, for the step's end record, or
-/// `None` when they did nothing. The trace records the answer as the provider gave it.
-/// A batch's last record apart from the entry facts after it: what a boundary batch decided,
-/// whether the run's end, a pause or the step's start.
+/// What a boundary batch decided: the run's end, a pause or the step's start. The writer adds facts
+/// after it: those of the messages the batch placed, and those of a turn whose calls the end closed.
 fn decision(records: &[Record]) -> Option<&Record> {
-    records
-        .iter()
-        .rev()
-        .find(|record| !matches!(record, Record::EntryFacts(_)))
+    let decides = |record: &&Record| {
+        matches!(
+            record,
+            Record::RunEnd(_) | Record::Pause(_) | Record::StepStart(_)
+        )
+    };
+    records.iter().rev().find(decides)
 }
 
 pub(crate) fn run_state<W: Writer>(writer: &W) -> &broca_session_store::fold::operations::Run {

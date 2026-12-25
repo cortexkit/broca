@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Broca version to build (X.Y.Z)
+        description: Broca version (X.Y.Z). Apple receives the macOS builds for notarization; nothing is published.
         required: true
         type: string
 
@@ -65,6 +65,10 @@ jobs:
 
   build:
     needs: verify-version
+    # The check on macOS 15 downloads the package that this run has built.
+    permissions:
+      contents: read
+      actions: read
     uses: ./.github/workflows/release-build.yml
     with:
       version: ${{ inputs.version }}

@@ -378,6 +378,10 @@ crate::message! {
         /// True, and present, exactly when `message_marks` keeps the notice, as
         /// `EntryFacts::kept_notice` says.
         13 opt [must] kept_notice: bool,
+        /// Which modules changed the messages before they were stored, as the accepting record's
+        /// hooks say it (`Hooks::changed_by`): one list for each user message, which the message's
+        /// facts carry once it is placed.
+        14 opt changed_by: serde_json::Value,
     }
 }
 
@@ -908,6 +912,15 @@ crate::message! {
         /// the send waits as a plain one does and starts a turn of its own. A reader that skipped
         /// this would hold the send back until the run ends, so it is must-understand.
         12 opt [must] promoted_into: String,
+        /// When a restarting credential vault first refused the send's run (`SendWaiting`). The
+        /// five minutes that the send waits for the vault count from here. A reader that skipped
+        /// it would give the send five more, so it is must-understand.
+        13 opt [must] first_refused_ms: u64,
+        /// True, and present, while the vault is what the send waits for.
+        14 opt [must] waits_for_vault: bool,
+        /// Which modules changed the send's messages before they were stored, as
+        /// `PendingInput::changed_by` says it.
+        15 opt changed_by: serde_json::Value,
     }
 }
 
@@ -932,6 +945,12 @@ impl Pending {
     /// queued until the run ends.
     pub fn meets_boundaries_of(&self, run_id: &str) -> bool {
         self.joins_run(run_id) || (self.ordered && !self.was_promoted())
+    }
+
+    /// While the send waits for a restarting credential vault: when that first refused its run.
+    pub fn vault_wait(&self) -> Option<u64> {
+        self.first_refused_ms
+            .filter(|_| self.waits_for_vault == Some(true))
     }
 
     /// An expired ordered send can no longer be delivered, even before a drain ends it.
@@ -2033,6 +2052,11 @@ fn receipt_title(receipt: Option<&serde_json::Value>) -> Option<String> {
     receipt?.get("title")?.as_str().map(str::to_owned)
 }
 
+/// Which modules changed the messages of a send, as the hooks in its receipt say it.
+fn receipt_changed_by(receipt: Option<&serde_json::Value>) -> Option<serde_json::Value> {
+    receipt?.get("hooks")?.get("changed_by").cloned()
+}
+
 /// The string field `name` of a receipt.
 fn receipt_string(receipt: Option<&serde_json::Value>, name: &str) -> Option<String> {
     receipt?.get(name)?.as_str().map(str::to_owned)
@@ -2125,6 +2149,9 @@ impl Operations {
                     waits_for_run,
                     expires_at_ms,
                     promoted_into: None,
+                    first_refused_ms: None,
+                    waits_for_vault: None,
+                    changed_by: receipt_changed_by(receipt.as_ref()),
                 };
                 let at = if pending.interrupt {
                     self.queue
@@ -2153,6 +2180,19 @@ impl Operations {
                 self.apply_promotion(promoted);
                 None
             }
+            Record::SendWaiting(wait) => {
+                if let Some(pending) = self
+                    .queue
+                    .iter_mut()
+                    .find(|pending| pending.submission_id == wait.submission_id)
+                {
+                    pending
+                        .first_refused_ms
+                        .get_or_insert(wait.first_refused_ms);
+                    pending.waits_for_vault = wait.waiting.then_some(true);
+                }
+                None
+            }
             Record::Retraction(retraction) => Some(retraction.submission_id.as_str()),
             Record::SendEnded(ended) => Some(ended.submission_id.as_str()),
             Record::Delivery(delivery) => Some(delivery.submission_id.as_str()),
@@ -2165,7 +2205,8 @@ impl Operations {
 
     /// A promoted send joins the run it was promoted into, or starts one itself once that run has
     /// ended, and keeps its place in the queue. What only its own list said no longer holds: that it
-    /// can't start a run, and when it expires.
+    /// can't start a run, and when it expires. It no longer waits for the credential vault either:
+    /// the run it joins has its sign-in.
     fn apply_promotion(&mut self, promoted: &crate::record::SendPromoted) {
         if promoted.outcome != crate::record::PromoteOutcome::Promoted {
             return;
@@ -2178,6 +2219,7 @@ impl Operations {
             pending.promoted_into = Some(promoted.run_id.clone().unwrap_or_default());
             pending.waits_for_run = None;
             pending.expires_at_ms = None;
+            pending.waits_for_vault = None;
         }
     }
 
@@ -2402,6 +2444,7 @@ impl Operations {
                         pending.request_identity_digest.clone(),
                         pending.message_marks.clone(),
                         pending.send_id.clone(),
+                        pending.changed_by.clone(),
                     )
                 }),
             _ => None,
@@ -2950,10 +2993,11 @@ impl Operations {
                     message_marks: steer.message_marks.clone(),
                     named_speaker: crate::record::marks_name_speaker(steer.message_marks.as_ref()),
                     kept_notice: crate::record::marks_kept_notice(steer.message_marks.as_ref()),
+                    changed_by: receipt_changed_by(receipt.as_ref()),
                 });
             }
             Record::Delivery(delivery) if !delivery.input.is_empty() => {
-                let (sender, request_identity_digest, message_marks, send_id) =
+                let (sender, request_identity_digest, message_marks, send_id, changed_by) =
                     delivered_send.unwrap_or_default();
                 run.pending_steers.push(PendingInput {
                     send_id,
@@ -2975,6 +3019,7 @@ impl Operations {
                     named_speaker: crate::record::marks_name_speaker(message_marks.as_ref()),
                     kept_notice: crate::record::marks_kept_notice(message_marks.as_ref()),
                     message_marks,
+                    changed_by,
                 })
             }
             Record::BudgetFire(fire) => match fire.firing {
@@ -3004,9 +3049,13 @@ impl Operations {
                 run.end_error = (pause.error.clone()).map(|json| json.parse());
                 run.end_usage = None;
             }
-            Record::Retraction(retraction) if retraction.failure.is_some() => {
+            Record::Retraction(retraction)
+                if retraction.failure.is_some()
+                    && (retraction.ended.is_none() || run.finished.is_some()) =>
+            {
                 // A send that failed admission ends as a run of its own with no step, so the
-                // latest step's finish reason no longer describes the latest run.
+                // latest step's finish reason no longer describes the latest run. One that ended
+                // undelivered while this run was still open leaves this run the latest.
                 run.last_finish_reason = None;
             }
             _ => {}

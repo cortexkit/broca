@@ -1,4 +1,6 @@
 //! Session-change operations through the real serve loop, log writer and episode executor.
+#[path = "session_change/changed_by_samples.rs"]
+mod changed_by_samples;
 mod delivery_rig;
 #[path = "session_change/interrupt_cancel.rs"]
 mod interrupt_cancel;

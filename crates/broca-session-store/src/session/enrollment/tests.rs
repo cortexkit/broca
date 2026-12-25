@@ -192,6 +192,7 @@ fn facts(ordinal: u64, mid: String, written_at: Option<u64>) -> Record {
         rich_ui: None,
         reply_method: None,
         imported_display: None,
+        changed_by: Vec::new(),
         runner_tag_base: None,
         legacy_view_seq: None,
         notices: Vec::new(),

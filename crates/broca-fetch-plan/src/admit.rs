@@ -1655,6 +1655,7 @@ pub async fn admit(
             declaration.as_deref(),
             &step.subscriptions,
             reduction_owner,
+            &plan.user_grants,
         );
         match checked {
             Ok(_) => {}
@@ -2181,6 +2182,7 @@ mod tests {
             tool_items: Vec::new(),
             system_text_items: Vec::new(),
             compaction_item: None,
+            user_grants: Vec::new(),
             step_items: vec![crate::plan::StepItem {
                 item: Item {
                     provider: provider.into(),

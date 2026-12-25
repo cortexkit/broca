@@ -603,8 +603,8 @@ async fn run() -> Result<String, Box<dyn std::error::Error>> {
     };
     let version = ClaudeCodePersona::CURRENT_VERSION;
     assert_eq!(
-        version, "2.1.302",
-        "probe pins the Claude Code 2.1.302 persona"
+        version, "2.1.358",
+        "probe pins the Claude Code 2.1.358 persona"
     );
     let suffix = broca_provider::families::anthropic_messages::cc_version_suffix_for_transcript(
         &opts.prompt,

@@ -15,7 +15,63 @@ fn surface(id: &str, offered: &[&str], provider: &str, params: Value) -> PlanMan
         tool.module = Some(provider.into());
     }
     set_program_selection(&mut surface, provider, params);
+    hooked(&mut surface);
     surface
+}
+
+const HOOKS: &str = "a-hooks";
+
+/// Gives the plan a module that is asked about every reply.
+fn hooked(surface: &mut PlanManifest) {
+    let subscriptions = json!([{
+        "hook": "post_assistant", "ops": ["append"], "on_unavailable": "pass", "budget_ms": 30_000,
+    }]);
+    let mut definition: Value = serde_json::from_str(surface.plan.as_json_text()).unwrap();
+    let items = json!([
+        {"provider": HOOKS, "preset": "default", "params": {}, "subscriptions": subscriptions}
+    ]);
+    definition["step_transform_items"] = items.clone();
+    let composition = &mut definition["composition"];
+    composition["step_transform_items"] = items;
+    let providers = composition["providers"].as_array_mut().unwrap();
+    providers.insert(0, json!({"provider": HOOKS, "tools": []}));
+    let digest = cortexkit_role_tool_provider::catalog::composition_digest(composition).unwrap();
+    definition["composition_digest"] = json!(digest);
+    surface.composition_digest = digest;
+    surface.plan = OpaqueJson::from_json_text(definition.to_string()).unwrap();
+    surface.declarations = vec![broca_records::record::FrozenDeclaration {
+        provider: HOOKS.into(),
+        answer: OpaqueJson::from_json_text(json!({"subscriptions": subscriptions}).to_string())
+            .unwrap(),
+    }];
+}
+
+/// Keeps the step and the plan that each hook call names.
+#[derive(Default)]
+struct Named(std::sync::Mutex<Vec<(String, String)>>);
+
+#[async_trait::async_trait]
+impl broca_core::HookPlane for Named {
+    async fn hook(
+        &self,
+        _: &str,
+        _: &broca_protocol::BindIdentity,
+        _: Option<&broca_protocol::SessionScope>,
+        call: broca_core::hooks::HookCall,
+    ) -> Result<broca_core::hooks::HookAnswer, broca_core::HookUnavailable> {
+        let broca_core::hooks::Subject::PostAssistant { step_id, .. } = call.subject else {
+            panic!("the plan asks about replies only");
+        };
+        let mut named = self.0.lock().unwrap();
+        named.push((step_id, call.plan_id.expect("every call names a plan")));
+        Ok(broca_core::hooks::HookAnswer::Pass)
+    }
+}
+
+impl Named {
+    fn take(&self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.0.lock().unwrap())
+    }
 }
 
 async fn guarded<F: std::future::Future>(future: F) -> F::Output {
@@ -84,6 +140,7 @@ async fn live_applies(returning: &str, last_wording: &str) {
     );
     let mut seed = writer::claude(vec![writer::confirmed(text_step("seed", "first reply"))]);
     seed.planes.compaction = Some(Arc::new(writer::Compactor));
+    seed.planes.hooks = Some(Arc::new(Named::default()));
     let form = Arc::new(Form(true, false.into()));
     let (module, _) = module_with_form(seed, form).await;
     writer::send_limited(&module, "r1", Some(&direct)).await;
@@ -106,6 +163,8 @@ async fn live_applies(returning: &str, last_wording: &str) {
         writer::confirmed(text_step("finished", "done")),
     ]);
     exec.planes.compaction = Some(Arc::new(writer::Compactor));
+    let named = Arc::new(Named::default());
+    exec.planes.hooks = Some(named.clone());
     let gate = Arc::new(Notify::new());
     let hold = Arc::new(Hold::default());
     exec.provider.gate = Some(gate.clone());
@@ -181,6 +240,18 @@ async fn live_applies(returning: &str, last_wording: &str) {
     drop(commands);
     guarded(serving).await.unwrap();
 
+    // Each step's hook call names the plan whose tools and system text the model had there.
+    let step = |step: u64, plan: &str| (format!("run:step-{step}"), plan.to_owned());
+    assert_eq!(
+        named.take(),
+        [
+            step(1, "moved"),
+            step(2, "absent"),
+            step(3, "returned"),
+            step(4, "returned"),
+        ]
+    );
+
     let log = records(&module).await;
     let read = log
         .iter()
@@ -250,6 +321,8 @@ async fn resume_after_apply(module: &Module, prefix: &[Record], last_wording: &s
         writer::confirmed(text_step("restarted-done", "done")),
     ]);
     exec.planes.compaction = Some(Arc::new(writer::Compactor));
+    let named = Arc::new(Named::default());
+    exec.planes.hooks = Some(named.clone());
     let dispatches = Arc::new(std::sync::Mutex::new(Vec::new()));
     exec.tool_dispatches = Some(dispatches.clone());
     let exec = Arc::new(exec);
@@ -274,6 +347,8 @@ async fn resume_after_apply(module: &Module, prefix: &[Record], last_wording: &s
         "the restarted run never reached the provider: {:?}",
         &log[prefix.len()..]
     );
+    let plans: Vec<_> = named.take().into_iter().map(|(_, plan)| plan).collect();
+    assert_eq!(plans, ["returned", "returned"]);
     assert!(dispatches.lock().unwrap().is_empty());
     assert_reply(&log, "before-view", Some(MOVED));
     assert_reply(&log, "while-absent", Some(PLAIN));

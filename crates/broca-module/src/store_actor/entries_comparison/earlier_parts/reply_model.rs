@@ -1,50 +1,15 @@
-//! Which model wrote each reply of a chat that moved here and changed its model twice, and the
-//! samples of it that readers check themselves against.
-//!
-//! With `BROCA_REPLY_MODEL_SAMPLES=<folder>` in the environment, the test writes the samples.
+//! Which model wrote each reply of a chat that moved here and changed its model twice.
 
 use broca_protocol::request::ModelHandle;
 use cortexkit_role_llm_runner::display::DisplayRow;
 use cortexkit_role_llm_runner::harness_move::Entry;
 use cortexkit_role_llm_runner::read::ReadMessage;
-use sha2::{Digest as _, Sha256};
 
 use super::super::model_fallback::{refused, session_falling_back};
 use super::super::tag_read_tests::mover;
 use super::moved_in::take;
 use super::*;
 use crate::store_actor::move_in_tests::Packed;
-
-const README: &str = "\
-# `reply_model`: which model wrote a reply
-
-One synthetic chat, as Model Runner answers it. `read-request.json` holds the params of
-`session.read`, `history-request.json` those of `session.history` in its display form. Each has two
-answers, both the `result` alone, indented here:
-
-| File | |
-| --- | --- |
-| `read-with-reply-model.json` | the page once Model Runner serves `reply_model` |
-| `read-without-reply-model.json` | the same page as it is today |
-| `history-with-reply-model.json` | the display rows then |
-| `history-without-reply-model.json` | the display rows today, which are the same bytes |
-
-| Message | Reply | `reply_model` | the row's `model` |
-| --- | --- | --- | --- |
-| 2 | came with a move from another harness | `anthropic`, `claude-sonnet-5` | `anthropic/claude-sonnet-5` |
-| 4 | came with the same move, and nobody recorded its model | absent | absent |
-| 6 | Claude's | `anthropic`, `claude-opus-5` | `anthropic/claude-opus-5` |
-| 8 | after a change of the model | `openai`, `gpt-5.6` | `openai/gpt-5.6` |
-| 10 | of the fallback, after the provider refused with a content filter | `anthropic`, `claude-opus-4-8` | `anthropic/claude-opus-4-8` |
-
-Message 10 also has `model_fallback`, whose `requested` is the model that refused. `reply_model`
-names the one that answered.
-
-The replies come from a scripted provider without a clock, so their times are 1.
-
-`SHA256SUMS` covers every other file. The test `each_reply_names_the_model_that_wrote_it` in
-`broca-module` writes them all.
-";
 
 fn package() -> Vec<Entry> {
     let entry = |ordinal: u64, role: &str, words: &str, model: Option<Value>| {
@@ -98,16 +63,6 @@ async fn asks(side: &Side, run: &str, model: ModelHandle, first: bool) {
     side.assert_completed(run).await;
 }
 
-fn write(folder: &std::path::Path, files: &[(&str, String)]) {
-    std::fs::create_dir_all(folder).unwrap();
-    let mut sums = String::new();
-    for (name, text) in files {
-        std::fs::write(folder.join(name), text).unwrap();
-        sums += &format!("{:x}  {name}\n", Sha256::digest(text));
-    }
-    std::fs::write(folder.join("SHA256SUMS"), sums).unwrap();
-}
-
 #[test]
 fn each_reply_names_the_model_that_wrote_it() {
     on_a_large_stack("each_reply_names_the_model_that_wrote_it", || async {
@@ -140,8 +95,6 @@ fn each_reply_names_the_model_that_wrote_it() {
         )
         .await;
 
-        let asked_read = json!({"from_ordinal": 1, "limit": 100, "include_display_facts": true});
-        let asked_history = json!({"form": "display", "from_ordinal": 1, "limit": 100});
         let read = async |facts: bool| {
             let mut request = SessionReadRequest::new(side.key.clone(), Some(1), Some(100));
             request.include_display_facts = facts;
@@ -170,58 +123,19 @@ fn each_reply_names_the_model_that_wrote_it() {
             wrote[ordinal - 1] = Some(model.to_owned());
         }
 
-        let mut files = vec![
-            ("README.md", README.to_owned()),
-            ("read-request.json", format!("{asked_read:#}\n")),
-            ("history-request.json", format!("{asked_history:#}\n")),
-        ];
-        let mut pages = Vec::new();
-        for served in [false, true] {
-            let _served = Served::set(served);
-            let response = read(true).await;
-            let page = json!(response);
-            let expected = match served {
-                true => wrote.clone(),
-                false => vec![None; 10],
-            };
-            assert_eq!(named(&page), expected);
-            let default = json!(read(false).await).to_string();
-            let raw = shown("raw").await.to_string();
-            assert!(!default.contains("reply_model") && !raw.contains("reply_model"));
-            let rows = shown("display").await;
-            let models: Vec<_> = rows["messages"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|entry| serde_json::from_value::<DisplayRow>(entry["row"].clone()).unwrap())
-                .map(|row| row.model)
-                .collect();
-            assert_eq!(models, wrote);
-            let names = match served {
-                true => [
-                    "read-with-reply-model.json",
-                    "history-with-reply-model.json",
-                ],
-                false => [
-                    "read-without-reply-model.json",
-                    "history-without-reply-model.json",
-                ],
-            };
-            let text = serde_json::to_string_pretty(&response).unwrap();
-            files.push((names[0], text + "\n"));
-            files.push((names[1], format!("{rows:#}\n")));
-            pages.push((page, rows));
-        }
-        let fallback = &pages[1].0["messages"][9];
-        let requested = &fallback["model_fallback"]["requested"];
+        let page = json!(read(true).await);
+        assert_eq!(named(&page), wrote);
+        let default = json!(read(false).await).to_string();
+        let raw = shown("raw").await.to_string();
+        assert!(!default.contains("reply_model") && !raw.contains("reply_model"));
+        let rows = shown("display").await;
+        let rows = rows["messages"].as_array().unwrap().iter();
+        let models = rows.map(|entry| {
+            let row: DisplayRow = serde_json::from_value(entry["row"].clone()).unwrap();
+            row.model
+        });
+        assert_eq!(models.collect::<Vec<_>>(), wrote);
+        let requested = &page["messages"][9]["model_fallback"]["requested"];
         assert_eq!(requested, "anthropic/claude-fable-5-1");
-        // The member is all that differs.
-        for row in pages[1].0["messages"].as_array_mut().unwrap() {
-            row.as_object_mut().unwrap().remove("reply_model");
-        }
-        assert_eq!(pages[0], pages[1]);
-        if let Some(folder) = std::env::var_os("BROCA_REPLY_MODEL_SAMPLES") {
-            write(std::path::Path::new(&folder), &files);
-        }
     });
 }

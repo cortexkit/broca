@@ -102,6 +102,10 @@ jobs:
 
   build:
     needs: draft
+    # The check on macOS 15 downloads the package that this run has built.
+    permissions:
+      contents: read
+      actions: read
     uses: ./.github/workflows/release-build.yml
     with:
       version: ${{ inputs.version }}

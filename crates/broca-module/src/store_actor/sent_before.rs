@@ -150,7 +150,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 mid: facts.mid.clone(),
                 run_id: crate::store_import::seed_run_id(&run_id.unwrap_or_default()),
                 ended: RunFinishReason::Completed,
-                same_text: split || said.by(request),
+                same_text: split || !facts.changed_by.is_empty() || said.by(request),
             }));
         }
         Ok(None)
@@ -261,7 +261,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             mid: send.mid.clone(),
             run_id: send.run_id.clone(),
             ended: ended.unwrap_or(RunFinishReason::Completed),
-            same_text: Said::Message(&entry.message).by(request),
+            same_text: changed(&entry) || Said::Message(&entry.message).by(request),
         }))
     }
 
@@ -353,6 +353,13 @@ fn sent_in<'a>(
     }
     let own = facts.sender.as_deref()?;
     is_it(own, facts.client_message_id.as_deref()).then_some((facts, Said::Message(&entry.message)))
+}
+
+/// Whether a module changed the message before it was stored. Its words then can't be compared with
+/// those that its sender repeats.
+fn changed(entry: &StoredEntry) -> bool {
+    let facts = entry.state.facts.as_ref();
+    facts.is_some_and(|facts| !facts.changed_by.is_empty())
 }
 
 /// Whether `next` holds a further text of the message `entry`. A runner whose harness stores one

@@ -696,6 +696,7 @@ fn facts(ordinal: u64) -> Record {
         rich_ui: None,
         reply_method: None,
         imported_display: None,
+        changed_by: Vec::new(),
         runner_tag_base: Some(ordinal),
         legacy_view_seq: None,
         ordinal,
@@ -739,6 +740,7 @@ fn step_start(run: &str, step: u64) -> Record {
         mid: None,
         started_at_ms: None,
         account_ref: None,
+        steers: Vec::new(),
     })
 }
 

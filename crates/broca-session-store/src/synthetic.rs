@@ -339,6 +339,7 @@ impl Writer {
             rich_ui: None,
             reply_method: None,
             imported_display: None,
+            changed_by: Vec::new(),
             runner_tag_base: Some(self.ordinal * 2),
             legacy_view_seq: None,
             notices: Vec::new(),
@@ -477,6 +478,7 @@ impl Writer {
             mid: Some(Self::mid(assistant_ordinal)),
             started_at_ms: None,
             account_ref: None,
+            steers: Vec::new(),
         });
         let attempt = self.attempt(run_id, step_id);
         let assistant = self.assistant(run_id, step_id, content);
@@ -592,6 +594,7 @@ impl Writer {
             mid: Some(Self::mid(ordinal)),
             started_at_ms: None,
             account_ref: None,
+            steers: Vec::new(),
         });
         let attempt = self.attempt(run_id, step_id);
         let text = self.text.words(self.shape.assistant_text_bytes * 2);

@@ -8,10 +8,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use cortexkit_role_llm_runner::capabilities;
 use cortexkit_role_step_transform_provider::{
-    grant::plan_user_grants,
+    grant::{check_runner_takes_grants, plan_user_grants, UserGrant},
     subscription::{
-        check_reduction, InvalidSubscriptionDetail, OnUnavailable, Phase, Subscription,
+        check_reduction, Hook, InvalidSubscriptionDetail, OnUnavailable, Op, Phase, Subscription,
     },
 };
 use serde_json::{Map, Value};
@@ -24,6 +25,14 @@ use crate::refusal::Refusal;
 /// `prefrontal` after). Its system-text item may never be optional, regardless of the role
 /// preset.
 pub const PERSONA_PROVIDER: &str = "prefrontal-core";
+
+/// The hook groups of the runner contract that this runner serves and that change which plans it
+/// takes. A plan that needs another one is refused, because its hooks would run by rules this runner
+/// doesn't keep.
+const HOOK_GROUPS: &[&str] = &[
+    capabilities::HOOK_STRUCTURED,
+    capabilities::PRE_USER_REPLACE,
+];
 
 /// `session.send` members a send carrying a plan must not carry: the plan replaces them.
 pub const MEMBERS_REPLACED_BY_PLAN: &[&str] = &["tools", "system", "context_management"];
@@ -74,6 +83,8 @@ pub struct Plan {
     pub system_text_items: Vec<Item>,
     pub compaction_item: Option<Item>,
     pub step_items: Vec<StepItem>,
+    /// What the user allows a provider to replace on a hook.
+    pub user_grants: Vec<UserGrant>,
     /// The composition exactly as received, carried to every provider verbatim.
     pub composition: Map<String, Value>,
     pub composition_digest: String,
@@ -571,6 +582,10 @@ pub(crate) fn parse_plan_supporting_routes(
     };
     // Only the frozen compaction provider may replace the model's conversation on these hooks.
     let reduction_owner = compaction_item.as_ref().map(|item| item.provider.as_str());
+    // Only the dedicated top-level field conveys user permission. Grant-shaped data in
+    // params or composition is ordinary provider data, never an authorization source.
+    let grants = plan_user_grants(object).map_err(|_| Refusal::invalid("plan.user_grants"))?;
+    check_runner_takes_grants(&grants, HOOK_GROUPS).map_err(Refusal::invalid)?;
     let step_values = object
         .get("step_transform_items")
         .and_then(Value::as_array)
@@ -591,16 +606,27 @@ pub(crate) fn parse_plan_supporting_routes(
             })
             .collect::<Result<_, _>>()?;
         for (position, subscription) in subscriptions.iter().enumerate() {
-            if let Err(problem) = subscription
-                .check()
-                .and_then(|()| check_reduction(subscription, &item.provider, reduction_owner))
-            {
+            if let Err(problem) = subscription.check().and_then(|()| {
+                check_reduction(subscription, &item.provider, reduction_owner, &grants)
+            }) {
                 return Err(Refusal::InvalidParams {
                     detail: serde_json::to_value(InvalidSubscriptionDetail::new(
                         index, position, problem,
                     ))
                     .expect("a subscription detail is JSON"),
                 });
+            }
+            let reads_data =
+                subscription.reads_structured || subscription.ops.contains(&Op::ReplaceStructured);
+            // A hook that only reads a message. One that only reads a tool's result is served, and
+            // `pre_tool` answers by phase and never has operations.
+            let only_reads = matches!(subscription.hook, Hook::PreUser | Hook::PostAssistant)
+                && subscription.ops.is_empty();
+            let unserved = |group| !HOOK_GROUPS.contains(&group);
+            if (reads_data && unserved(capabilities::HOOK_STRUCTURED))
+                || (only_reads && unserved(capabilities::PRE_USER_REPLACE))
+            {
+                return Err(Refusal::invalid(format!("{at}.subscriptions[{position}]")));
             }
         }
         step_items.push(StepItem {
@@ -617,10 +643,6 @@ pub(crate) fn parse_plan_supporting_routes(
         "step_transform_items",
         step_items.iter().map(|i| i.item.provider.as_str()),
     )?;
-
-    // Only the dedicated top-level field conveys user permission. Grant-shaped data in
-    // params or composition is ordinary provider data, never an authorization source.
-    plan_user_grants(object).map_err(|_| Refusal::invalid("plan.user_grants"))?;
 
     let composition = object
         .get("composition")
@@ -722,6 +744,7 @@ pub(crate) fn parse_plan_supporting_routes(
         system_text_items,
         compaction_item,
         step_items,
+        user_grants: grants,
         composition,
         composition_digest: digest,
         composed,

@@ -406,6 +406,7 @@ pub(super) fn facts(ordinal: u64, mid: String, tag_base: u64, native: bool) -> R
         rich_ui: None,
         reply_method: None,
         imported_display: None,
+        changed_by: Vec::new(),
         runner_tag_base: None,
         legacy_view_seq: None,
         ordinal,
@@ -526,6 +527,7 @@ fn step(run: &str, step_id: u64) -> Record {
         mid: None,
         started_at_ms: None,
         account_ref: None,
+        steers: Vec::new(),
     })
 }
 

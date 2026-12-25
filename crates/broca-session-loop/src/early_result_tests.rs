@@ -148,7 +148,6 @@ async fn run_batch(crash: bool) -> &'static MemoryBackend {
 /// read back from.
 async fn run_batch_with_parts(crash: bool) -> (&'static MemoryBackend, MemoryParts) {
     let backend: &'static MemoryBackend = Box::leak(Box::default());
-    let bind = BindIdentity::new("/synthetic", "early", "s1");
     let mut session = Session::create(
         backend,
         SessionAddr(ADDR.into()),
@@ -161,6 +160,32 @@ async fn run_batch_with_parts(crash: bool) -> (&'static MemoryBackend, MemoryPar
     let provider = Scripted {
         steps: Mutex::new(steps()),
     };
+    let mut parts = MemoryParts::default();
+    let ended = run_early(
+        &mut session,
+        &mut parts,
+        backend,
+        &provider,
+        "early",
+        Default::default(),
+        crash,
+    )
+    .await;
+    assert_eq!(ended.is_err(), crash, "{ended:?}");
+    (backend, parts)
+}
+
+/// Runs `run_id` in the session to its end, or to the crash.
+async fn run_early(
+    session: &mut Session<&'static MemoryBackend>,
+    parts: &mut MemoryParts,
+    backend: &'static MemoryBackend,
+    provider: &Scripted,
+    run_id: &str,
+    cancel: tokio_util::sync::CancellationToken,
+    crash: bool,
+) -> Result<crate::Finished, crate::LoopError> {
+    let bind = BindIdentity::new("/synthetic", "early", "s1");
     let request: SubmissionRequest = serde_json::from_value(serde_json::json!({
         "model": {"provider_module_id": "stub", "model_id": "m"},
         "input": [{"role": "user", "content": [{"type": "text", "text": "run it and tell me"}]}],
@@ -172,21 +197,21 @@ async fn run_batch_with_parts(crash: bool) -> (&'static MemoryBackend, MemoryPar
     .unwrap();
     let mut request = broca_core::RunRequest::from_submission(
         request,
-        RunId("early".into()),
+        RunId(run_id.into()),
         bind.clone(),
         broca_protocol::SubmissionId(String::new()),
     );
     request.policy_allowed = ["bash".to_owned(), "say".to_owned()].into();
     let control = broca_core::RunControl {
-        cancel: Some(Default::default()),
+        cancel: Some(cancel.clone()),
         ..Default::default()
     };
     let now = || 1_800_000_000_000;
     let admission = crate::admit::admission(
         &mut request,
         &control,
-        &provider,
-        Writer::operations(&session),
+        provider,
+        Writer::operations(session),
         Some(now()),
     )
     .unwrap();
@@ -200,11 +225,11 @@ async fn run_batch_with_parts(crash: bool) -> (&'static MemoryBackend, MemoryPar
     let seams = Seams {
         ordered: None,
         steer_yields: None,
-        provider: &provider,
+        provider,
         tools: &tools,
         bind,
         out: None,
-        cancel: Default::default(),
+        cancel,
         stop: Default::default(),
         held: None,
         approval: &broca_core::capability::AllowAll,
@@ -225,10 +250,7 @@ async fn run_batch_with_parts(crash: bool) -> (&'static MemoryBackend, MemoryPar
         pause_for_auth_at_start: None,
         account_continue: None,
     };
-    let mut parts = MemoryParts::default();
-    let ended = crate::run::run(&mut session, &mut parts, admission, &seams).await;
-    assert_eq!(ended.is_err(), crash, "{ended:?}");
-    (backend, parts)
+    crate::run::run(session, parts, admission, &seams).await
 }
 
 async fn reload(backend: &'static MemoryBackend) -> Session<&'static MemoryBackend> {
@@ -419,6 +441,34 @@ async fn ending_a_failed_run_closes_its_open_batch_before_placing_a_steer() {
     assert!(later.is_ok(), "a later append: {later:?}");
 }
 
+/// Records that the provider holds the open call `bash-1`.
+async fn hold_bash(session: &mut Session<&'static MemoryBackend>) {
+    let batch = Writer::operations(session)
+        .run
+        .as_ref()
+        .and_then(|run| run.open_batch.clone())
+        .expect("the batch is open");
+    let position = (0..batch.calls.len())
+        .find(|position| batch.id(*position).0 == "bash-1")
+        .expect("bash is planned");
+    session
+        .append(
+            &[Record::ToolHeld(broca_session_store::record::ToolHeld {
+                batch_id: batch.batch_id.clone(),
+                tool_call_id: ToolCallId("bash-1".into()),
+                call_key: batch.key(position).expect("bash was sent").to_owned(),
+                module: "provider".into(),
+                reason: "running".into(),
+                detail_digest: None,
+                held_at_ms: 1_800_000_000_001,
+                sequential: false,
+            })],
+            true,
+        )
+        .await
+        .unwrap();
+}
+
 /// The held calls' lifecycle, logging each withdrawal.
 #[derive(Default)]
 struct Withdrawals(Mutex<Vec<String>>);
@@ -443,36 +493,68 @@ impl broca_core::tool_plane::ProviderHeldLifecycle for Withdrawals {
     }
 }
 
+/// A run that is cancelled before its first step sends nothing and ends once, also when the turn
+/// before it was cut off with a call unanswered. The end then states that turn's facts anew, right
+/// behind the run's end, and must still count as the end.
+#[tokio::test]
+async fn a_run_cancelled_at_its_start_ends_after_a_turn_that_was_cut_off() {
+    let (backend, mut parts) = run_batch_with_parts(true).await;
+    let mut session = reload(backend).await;
+    hold_bash(&mut session).await;
+    let facts = crate::run::open_run_facts(&session, &parts).await.unwrap();
+    crate::run::end_run_with_error(
+        &mut session,
+        Some(facts),
+        "early",
+        broca_protocol::RunFinishReason::Error,
+        &loop_failed(),
+        1_800_000_000_002,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let cancel = tokio_util::sync::CancellationToken::new();
+    cancel.cancel();
+    let provider = Scripted {
+        steps: Mutex::new(steps()),
+    };
+    let ended = run_early(
+        &mut session,
+        &mut parts,
+        backend,
+        &provider,
+        "next",
+        cancel,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ended.reason, broca_protocol::RunFinishReason::Cancelled);
+    assert_eq!(ended.paused, None);
+    assert_eq!(provider.steps.lock().unwrap().len(), steps().len());
+    let records = session.open_log_records().await.unwrap();
+    let end = records
+        .iter()
+        .position(|(_, record)| matches!(record, Record::RunEnd(end) if end.run_id == "next"))
+        .expect("the run's end is written");
+    let after: Vec<_> = records[end + 1..]
+        .iter()
+        .map(|(_, record)| record)
+        .collect();
+    assert!(
+        matches!(after[..], [Record::TurnFacts(_)]),
+        "only the turn's facts follow the run's end: {after:?}"
+    );
+}
+
 /// A failed run's end with a call its provider still holds: the call gets the held close
 /// result, and its provider is asked to withdraw it, since nobody will collect its late result.
 #[tokio::test]
 async fn ending_a_failed_run_withdraws_a_call_its_provider_holds() {
     let (backend, parts) = run_batch_with_parts(true).await;
     let mut session = reload(backend).await;
-    let batch = Writer::operations(&session)
-        .run
-        .as_ref()
-        .and_then(|run| run.open_batch.clone())
-        .expect("the batch is open");
-    let position = (0..batch.calls.len())
-        .find(|position| batch.id(*position).0 == "bash-1")
-        .expect("bash is planned");
-    session
-        .append(
-            &[Record::ToolHeld(broca_session_store::record::ToolHeld {
-                batch_id: batch.batch_id.clone(),
-                tool_call_id: ToolCallId("bash-1".into()),
-                call_key: batch.key(position).expect("bash was sent").to_owned(),
-                module: "provider".into(),
-                reason: "running".into(),
-                detail_digest: None,
-                held_at_ms: 1_800_000_000_001,
-                sequential: false,
-            })],
-            true,
-        )
-        .await
-        .unwrap();
+    hold_bash(&mut session).await;
     let withdrawals = Withdrawals::default();
     let facts = crate::run::open_run_facts(&session, &parts).await.unwrap();
     let ended = crate::run::end_run_with_error(

@@ -625,7 +625,7 @@ Object {
     },
 }
 == after both runs: display facts, tools, rich ui (true, false, false), page (None, None)
-sha256:cc7395d568201aa192749b4435669c526dd9a7100f7e9404723cce96b459222b (3472 bytes)
+sha256:d6ce2415026b1335dc417335039b15b9d4715587e6fb55af0552b13b0a9074bd (3738 bytes)
 == after both runs: display facts, tools, rich ui (true, false, false), page (Some(1), Some(1))
 Object {
     "lineage_state": Object {
@@ -665,7 +665,7 @@ Object {
     "next_from_ordinal": Number(2),
 }
 == after both runs: display facts, tools, rich ui (true, false, false), page (Some(2), Some(3))
-sha256:98f24f884d9d68064230903d1a44a3a75354c10d9eb058948d1cc29c943a2b50 (2766 bytes)
+sha256:ecaf56919a76e691dd3c95bbebccc0fa37d90fc1694ba6347f7a3ec1cf9cbb48 (3032 bytes)
 == after both runs: display facts, tools, rich ui (false, true, false), page (None, None)
 sha256:7b3dd9b0c3c79efbc2131b163c7c2d7bf99728c3ed92aa724327463476f8be24 (3587 bytes)
 == after both runs: display facts, tools, rich ui (false, true, false), page (Some(1), Some(1))
@@ -759,7 +759,7 @@ Object {
 == after both runs: display facts, tools, rich ui (false, false, true), page (Some(2), Some(3))
 sha256:3c332aa9946bcf62a24c61d3f95c71746fba8365d3da2b7e91662cfbd7dcb1b8 (2648 bytes)
 == after both runs: display facts, tools, rich ui (true, true, true), page (None, None)
-sha256:ee05df51527d89b139ca1416a70678c959ad366af967a87e4918251df21698a7 (3743 bytes)
+sha256:a946884a0cbf7a163de1efe93db586eaed037e661f54f6e2de94b42940aaf1f6 (4009 bytes)
 == after both runs: display facts, tools, rich ui (true, true, true), page (Some(1), Some(1))
 Object {
     "lineage_state": Object {
@@ -809,6 +809,6 @@ Object {
     "tools_run_id": String("r2"),
 }
 == after both runs: display facts, tools, rich ui (true, true, true), page (Some(2), Some(3))
-sha256:a37661bd292fcd8bbc351e5bfd3588f66f171deab7d66f090becf94b58d329bb (3037 bytes)
+sha256:52afc8b8afd57adeada92ddb299b7801b55558ac4000414f6ae47924f6e17962 (3303 bytes)
 == control stream
 sha256:9fb068c9814602b8895667e92c7c19aef369e7bc9c92416c2c76b53c354bfe52 (3047 bytes)

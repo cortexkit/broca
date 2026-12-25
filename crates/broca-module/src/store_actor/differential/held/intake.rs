@@ -238,7 +238,21 @@ impl Intake {
     }
 
     pub(super) async fn tick(&self) {
-        self.intake.tick_for_test("tools").await.unwrap();
+        self.try_tick().await.unwrap();
+    }
+
+    pub(super) async fn try_tick(&self) -> Result<(), FeedError> {
+        self.intake.tick_for_test("tools").await
+    }
+
+    /// How many acknowledgements the provider took.
+    pub(super) fn acks(&self) -> usize {
+        self.feed.acks.lock().unwrap().len()
+    }
+
+    /// Whether the provider refuses every acknowledgement from now on.
+    pub(super) fn refuse_acks(&self, refuse: bool) {
+        self.feed.refuse_ack.store(refuse, Ordering::SeqCst);
     }
 }
 

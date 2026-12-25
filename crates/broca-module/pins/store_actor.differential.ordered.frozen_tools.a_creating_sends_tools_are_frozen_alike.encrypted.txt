@@ -71,7 +71,7 @@ Active {
 == control stream
 sha256:e0452324542608961e36f359142120d42bd415eef9d4401693d77f61cd640a1f (3022 bytes)
 == display facts, tools, rich ui (true, false, false), page (None, None)
-sha256:169a51522176cfc35bf06f5f35d9c18ed50d5e6cd18c6337c2ba757299958573 (3480 bytes)
+sha256:3bcb25d2fcfa348779fe20f9dcebde033fd84b675f9b6690d88e85f1cbf55258 (3746 bytes)
 == display facts, tools, rich ui (true, false, false), page (Some(1), Some(1))
 Object {
     "lineage_state": Object {
@@ -111,7 +111,7 @@ Object {
     "next_from_ordinal": Number(2),
 }
 == display facts, tools, rich ui (true, false, false), page (Some(2), Some(3))
-sha256:d9bef742763ad69010ca0ed9af8c899ba9065db6458fae393fca56bb936ba988 (2770 bytes)
+sha256:8390372344adf489c5a721096a14322866996564f93bb0abe22a241eff3346fc (3036 bytes)
 == display facts, tools, rich ui (false, true, false), page (None, None)
 sha256:295e5219e124258a4ce20e206af1ab2d5fc19f73a024e62b8848cc4d5b2b7f3c (3595 bytes)
 == display facts, tools, rich ui (false, true, false), page (Some(1), Some(1))
@@ -205,7 +205,7 @@ Object {
 == display facts, tools, rich ui (false, false, true), page (Some(2), Some(3))
 sha256:dc2ecff6a3dce4ca5afd4950d83e179afb8c1be8af66c91d5af0b281b9249921 (2652 bytes)
 == display facts, tools, rich ui (true, true, true), page (None, None)
-sha256:745abefe71cb9a992f71c3debb93cb66b63e5df3c7195eef7e63273cf271a580 (3751 bytes)
+sha256:6edda7edf0c91eeb5ffe5b862004a5bf9a7178aa9e5cf3a0ce182487a39b17cb (4017 bytes)
 == display facts, tools, rich ui (true, true, true), page (Some(1), Some(1))
 Object {
     "lineage_state": Object {
@@ -255,7 +255,7 @@ Object {
     "tools_run_id": String("r4"),
 }
 == display facts, tools, rich ui (true, true, true), page (Some(2), Some(3))
-sha256:2837a9cadcef5b4d5c98050771880bd5f4d6711fe396ad9a589bd6299a097d7a (3041 bytes)
+sha256:716fe25edb07aa5c2a8c57a5ade721f78a4e72572e0f565ad62cb9fe23defb80 (3307 bytes)
 == the sends the session recorded
 [
     Object {

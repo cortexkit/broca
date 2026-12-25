@@ -389,7 +389,7 @@ Active {
     ),
 }
 == continued inline import: display facts, tools, rich ui (true, false, false), page (None, None)
-sha256:5e138db917265f93d67c96da50bc79a7930a0fd6e116e772d5d1164a30e91296 (4184 bytes)
+sha256:55dbbf47ce036885a9d54c4b13d64f54ee96d8a5c37db8e9f05eb14336501b0b (4317 bytes)
 == continued inline import: display facts, tools, rich ui (true, false, false), page (Some(1), Some(1))
 Object {
     "lineage_state": Object {
@@ -499,7 +499,7 @@ Object {
 == continued inline import: display facts, tools, rich ui (false, false, true), page (Some(2), Some(3))
 sha256:d81a3109726637465097d0b8debeeaed7fd511bb8c1e1abacddfda53b092975e (2636 bytes)
 == continued inline import: display facts, tools, rich ui (true, true, true), page (None, None)
-sha256:c699411e753b938cd632d7f963c9a0b44dd18f964fe3adde869bc67844818f97 (4248 bytes)
+sha256:4f9c88d9909aeb6c5d57093b51491be1ab6b655764e1fcde306e88d62e4f54cd (4381 bytes)
 == continued inline import: display facts, tools, rich ui (true, true, true), page (Some(1), Some(1))
 Object {
     "lineage_state": Object {

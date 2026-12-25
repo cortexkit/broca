@@ -87,6 +87,7 @@ fn stateful_caller_message_serializer_uses_borrowed_content() {
         joined_sends: Vec::new(),
         runner_entry: None,
         file_names: Vec::new(),
+        changed_by: Vec::new(),
         delivered_as: None,
         digest: None,
         part_digests: None,

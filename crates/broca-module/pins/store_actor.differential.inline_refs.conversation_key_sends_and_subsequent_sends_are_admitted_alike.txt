@@ -31,7 +31,7 @@ Active {
     ),
 }
 == conversation-key sends: display facts, tools, rich ui (true, false, false), page (None, None)
-sha256:26cb3b7220d66ba1344428c14830d76be1978ab42e5f99e8b0b1423ca160314f (3471 bytes)
+sha256:f9c15ec32908528871fad255b4d26c5c203af3d3939c00031a42d68652647341 (3737 bytes)
 == conversation-key sends: display facts, tools, rich ui (true, false, false), page (Some(1), Some(1))
 Object {
     "lineage_state": Object {
@@ -71,7 +71,7 @@ Object {
     "next_from_ordinal": Number(2),
 }
 == conversation-key sends: display facts, tools, rich ui (true, false, false), page (Some(2), Some(3))
-sha256:9ea122271847513cf5a3f411ab56ac5d8d0240884bb29389a370ecbafe06b2ae (2765 bytes)
+sha256:9e3f9dd680dde7d458351cee670ffbb638ad6e02ef106320f8d32ebe144d4ccd (3031 bytes)
 == conversation-key sends: display facts, tools, rich ui (false, true, false), page (None, None)
 sha256:bdc6a9c937033de216094d090bd14fa7191c10a682889f266d62fa2c4cf366c1 (3586 bytes)
 == conversation-key sends: display facts, tools, rich ui (false, true, false), page (Some(1), Some(1))
@@ -165,7 +165,7 @@ Object {
 == conversation-key sends: display facts, tools, rich ui (false, false, true), page (Some(2), Some(3))
 sha256:76c98a261a93371c73e0ab38e51627eaacd4594a6d95f6b450ec2083ad7fc482 (2647 bytes)
 == conversation-key sends: display facts, tools, rich ui (true, true, true), page (None, None)
-sha256:03becd50a9862cd7ee4662b516b7de49a3cf189904fc34df511ba995aaee6408 (3742 bytes)
+sha256:115e469ebd2d88492848789e4b0ea56c76ea5e21c5d10612461057a1a5e1b5c2 (4008 bytes)
 == conversation-key sends: display facts, tools, rich ui (true, true, true), page (Some(1), Some(1))
 Object {
     "lineage_state": Object {
@@ -215,4 +215,4 @@ Object {
     "tools_run_id": String("r2"),
 }
 == conversation-key sends: display facts, tools, rich ui (true, true, true), page (Some(2), Some(3))
-sha256:2a63a80da1a0ddda07769883d2962b213ec60df90e1e42c86f645c42cc2206fe (3036 bytes)
+sha256:083c956ca86306c3aa874095ecb7f47bfa95f9e5d8cbbce77e12344926eaa1db (3302 bytes)

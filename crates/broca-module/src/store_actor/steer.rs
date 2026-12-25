@@ -1,6 +1,7 @@
 //! Joining a new message to an active run.
 
 use super::*;
+use crate::actor::pre_user::SentWords;
 
 impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// Joins `start` to the running run as a steer. It is refused if it names a setting the run
@@ -136,33 +137,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             Ok(staged) => staged,
             Err(outcome) => return outcome,
         };
-        // The running run already has its system prompt; a steer adds conversation only.
-        let input = start
-            .request
-            .input
-            .iter()
-            .filter(|message| message.role != broca_protocol::content::Role::System)
-            .cloned()
-            .collect();
-        let manifest = match self.frozen_manifest() {
-            Ok(manifest) => manifest,
-            Err(error) => {
-                warn_refusal(
-                    &self.key,
-                    Some(&active.0),
-                    "read the active run's plan for a steer",
-                    error,
-                );
-                return SendOutcome::Error(
-                    "broca could not read this run's plan. Retrying won't help.".into(),
-                );
-            }
-        };
         let prepared = match self
             .transform_input(
-                input,
+                // The running run already has its system prompt; a steer adds conversation only.
+                SentWords::joining(&mut start.request.input, &mut start.title),
                 broca_protocol::Delivery::Steer,
-                manifest.as_deref(),
+                None,
                 None,
                 self.retention_timestamp()
                     .or_else(broca_core::clock::epoch_millis),

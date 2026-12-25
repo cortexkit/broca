@@ -144,6 +144,10 @@ pub struct RunControl {
     /// it is written as a gated frame that builds without `plan-manifest/v1` refuse to read.
     /// `None` for a session admitted without a plan, whose `RunStarted` any build reads.
     pub manifest: Option<Arc<broca_records::record::PlanManifest>>,
+    /// The plan that a fresh run's hooks come from, when it isn't `manifest`: the newest one the
+    /// session accepted, while the rest of it still waits. The run's start names it, so a resume
+    /// has the same hooks. A resume ignores this one.
+    pub hooks_manifest: Option<Arc<broca_records::record::PlanManifest>>,
     /// Replace the provider-view system text only after a recorded refresh applies. A
     /// difference between legacy transcript text and manifest metadata is not a refresh.
     pub manifest_system_override: bool,
@@ -232,6 +236,7 @@ impl Default for RunControl {
             stop_requested: None,
             accepting_drain: None,
             manifest: None,
+            hooks_manifest: None,
             manifest_system_override: false,
             applies_refresh: None,
             plan_notes: None,

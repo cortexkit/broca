@@ -33,6 +33,9 @@
 //! unit exists, so a cursor naming it still resumes, but it is marked not visible.
 
 #[cfg(test)]
+#[path = "store_control/changed_by_tests.rs"]
+mod changed_by_tests;
+#[cfg(test)]
 #[path = "store_control/reader_outcomes_tests.rs"]
 mod reader_outcomes_tests;
 
@@ -576,7 +579,9 @@ impl StoreControl {
             self.reached_checkpoint = true;
             self.restore_open_step();
         }
-        self.wait.record(record)?;
+        if !self.ends_a_send_beside_a_run(record) {
+            self.wait.record(record)?;
+        }
         let mut out = Vec::new();
         let mut units = Units { seq, out: &mut out };
         let is_input = matches!(record, Record::Input(_));
@@ -860,7 +865,11 @@ impl StoreControl {
                     .is_some_and(|run| run.run_id == cancel.run_id);
             }
             Record::Retraction(retraction) => {
-                if let Some(failure) = &retraction.failure {
+                if let Some(failure) = retraction
+                    .failure
+                    .as_ref()
+                    .filter(|_| !self.ends_a_send_beside_a_run(record))
+                {
                     let failure: broca_records::record::QueuedAdmissionFailure =
                         serde_json::from_value(failure.clone())
                             .map_err(|e| format!("a queued send's admission failure: {e}"))?;
@@ -960,6 +969,19 @@ impl StoreControl {
                 ));
             }
         }
+    }
+
+    /// Whether `record` ends a queued send undelivered while a started run is still open. A run of
+    /// its own can't be announced then: a run's start is told only once the one before it has
+    /// finished, and an error without a run id would read as the open run's. The send's own state
+    /// and its run's status say how it ended.
+    fn ends_a_send_beside_a_run(&self, record: &Record) -> bool {
+        matches!(record, Record::Retraction(retraction) if retraction.ended.is_some())
+            && self
+                .operations
+                .run
+                .as_ref()
+                .is_some_and(|run| run.finished.is_none())
     }
 
     fn reset_run(&mut self) {
@@ -1245,7 +1267,12 @@ impl StoreControl {
             match waiting {
                 Waiting::Input(message) => {
                     for unit in input_units(&mut self.input_owners, mid.to_owned(), &message) {
-                        let event = unit.event(|mid: &String| mid.clone());
+                        let mut event = unit.event(|mid: &String| mid.clone());
+                        if let LiveEvent::MessageStarted(event)
+                        | LiveEvent::MessageFinished(event) = &mut event
+                        {
+                            event.changed_by = crate::store_read::changed_by(&message, facts);
+                        }
                         units.boundary(unit.position(), event);
                     }
                 }

@@ -469,6 +469,12 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     held_runtime.publish_for_health();
     let plane =
         plane.with_provider_held_support(held_runtime.store.clone(), held_runtime.slots.clone());
+    // The plane saves the whole text of tool results that are cut, and retention removes it again.
+    let output_folder = broca_module_serve::state_root::output_folder();
+    let plane = match &output_folder {
+        Some(folder) => plane.with_output_folder(folder.clone()),
+        None => plane,
+    };
     let plane = Arc::new(plane);
     // The plane asks the daemon about a scope (`scope.describe`) over broca's own MODULE
     // connection, because the daemon answers it only on a registered module's connection. The
@@ -897,6 +903,9 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
         tool_route_health_plane.tool_routes_health(open)
     }));
     retention.set_withdraw_before_delete(held_runtime.withdraw_before_delete());
+    if let Some(folder) = output_folder {
+        retention.set_output_folder(folder);
+    }
     registry.set_retention_service(retention);
     startup.finished("session_registry_and_event_routing");
     // System One: decision models served in this process with no session. Its batch record
@@ -1626,6 +1635,10 @@ async fn start_gated(
         }
     } else {
         // A daemon without the gate: read the same file the service reads, as written.
+        if !user_file.exists() {
+            tracing::info!(target: "config", file = %user_file.display(),
+                "no settings file; Model Runner uses its defaults");
+        }
         broca_module_serve::transport_config::use_file(&user_file).map_err(ServeIoError)?;
         let settings = Settings::read(&user_file).map_err(ServeIoError)?;
         let gate = gate::Gate::ungated(ack.negotiated_ver);

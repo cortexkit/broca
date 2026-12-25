@@ -938,7 +938,8 @@ async fn fetch_chatgpt_models(
     }
     let response = request.send().await.map_err(|error| {
         failed(format!(
-            "the ChatGPT models endpoint is unreachable: {error}"
+            "the ChatGPT models endpoint is unreachable: {}",
+            crate::proxy::describe(&error)
         ))
     })?;
     let status = response.status();

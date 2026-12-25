@@ -7,6 +7,7 @@ use broca_session_store::record::{
 };
 use serde_json::json;
 
+mod delivered_message;
 mod memory_relief;
 mod undelivered;
 
@@ -154,6 +155,54 @@ async fn closed_status_projection_preserves_queued_fates_and_recorded_waits() {
         let reply = compared(&m, &send(id, id, None), state).await;
         if id == "wait" {
             assert_eq!(reply["send_awaits"], awaits);
+        }
+    }
+}
+
+/// What a closed chat's waiting send says it waits for: the vault while it does, whatever was under
+/// way when it was queued, and nothing once something else refused its run. The broca restart that
+/// its own record names is over by then.
+#[cfg(feature = "test-clock")]
+#[tokio::test]
+async fn a_closed_chats_send_says_that_it_waits_for_the_vault() {
+    use broca_session_store::record::{SendWaitReason, SendWaiting};
+    let restart = json!({
+        "party":"runner", "reason":"runner_restart", "since_ms":100, "deadline_ms":90100
+    });
+    let vault = json!({
+        "party": "runner", "reason": "credential_vault_unavailable",
+        "since_ms": 5_000, "deadline_ms": 305_000,
+    });
+    for told in [true, false] {
+        let _switches = broca_protocol::vault_wait::record_vault_wait_for_test(told);
+        let m = closed_run().await;
+        let mut records = vec![
+            ordered("wait", None),
+            queued("wait", json!({"send_awaits": restart})),
+        ];
+        for (waiting, expected) in [
+            (None, Some(&restart)),
+            (Some(true), Some(&vault)),
+            (Some(false), None),
+            (Some(true), Some(&vault)),
+        ] {
+            records.extend(waiting.map(|waiting| {
+                Record::SendWaiting(SendWaiting {
+                    submission_id: "sub-wait".into(),
+                    reason: SendWaitReason::CredentialVaultUnavailable,
+                    first_refused_ms: 5_000,
+                    waiting,
+                    at_ms: 6_000,
+                })
+            }));
+            let mut writer = m.writer().await;
+            writer.append(&records, true).await.unwrap();
+            writer.close().await.unwrap();
+            records.clear();
+            compared(&m, &run("wait"), "pending").await;
+            let reply = compared(&m, &send("wait", "wait", None), "pending").await;
+            let expected = if told { expected } else { Some(&restart) };
+            assert_eq!(reply.get("send_awaits"), expected, "{told} {waiting:?}");
         }
     }
 }
@@ -306,6 +355,7 @@ async fn closed_status_projection_checks_legacy_steer_and_the_ordered_delivery_c
                     written_at_ms: None,
                     tags_v1: None,
                     input_listed: None,
+                    message: None,
                 }),
             ],
             true,
@@ -392,6 +442,7 @@ async fn closed_status_projection_uses_the_carrier_key_only_for_legacy_tool_resu
                     written_at_ms: None,
                     tags_v1: None,
                     input_listed: None,
+                    message: None,
                 }),
             ]
         });

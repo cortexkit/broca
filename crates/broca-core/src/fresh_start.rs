@@ -114,17 +114,20 @@ pub fn written_at_ms(req: &RunRequest, now: impl FnOnce() -> Option<u64>) -> Opt
         .filter(|at| *at != 0)
 }
 
-/// The hook plan of the plan a new episode freezes, when it declares hooks. A plan the hook
+/// The hooks of a run, when the plan they come from declares any: `hooks`, or without it `plan`,
+/// the plan whose tools and system text the run has ([`crate::hooks::HookPlan::of`]). A plan the hook
 /// runtime can't read is refused, and so is one that needs hooks when no hook plane (the
 /// connection that sends hook calls to the modules providing them) is installed: the caller hears
 /// the refusal and nothing is written or sent.
 pub fn admitted_hook_plan(
+    hooks: Option<&Arc<PlanManifest>>,
     plan: Option<&Arc<PlanManifest>>,
     hook_plane_installed: bool,
 ) -> Result<Option<crate::hooks::HookPlan>, RunError> {
     let hook_plan = plan
-        .filter(|manifest| crate::hooks::has_transforms(&manifest.plan))
-        .map(|manifest| crate::hooks::HookPlan::from_manifest(manifest))
+        .map(|applied| (hooks.unwrap_or(applied), applied))
+        .filter(|(hooks, _)| crate::hooks::has_transforms(&hooks.plan))
+        .map(|(hooks, applied)| crate::hooks::HookPlan::of(hooks, applied))
         .transpose()
         .map_err(RunError::Log)?;
     if hook_plan.is_some() && !hook_plane_installed {

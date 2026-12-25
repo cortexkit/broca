@@ -75,6 +75,11 @@ pub struct Hooks {
     pub ops: Vec<HookOp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unavailable: Option<Vec<String>>,
+    /// For the input of a send: which modules that the person allowed to change messages did so,
+    /// with one list for each user message of the input, in its order. Empty when none did. It
+    /// waits here until the messages are placed, whose own facts then name the modules.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed_by: Vec<Vec<String>>,
 }
 
 // A tool's input can itself be JSON null. Keep a present null distinct from an omitted
@@ -645,6 +650,9 @@ pub enum SendEndReason {
     /// The model list was withdrawn, replaced or could not be checked when its run was due. The
     /// run's error says which. Stored only in a `Retraction`, whose one record holds that error too.
     CatalogWithdrawn,
+    /// The credential vault was restarting and didn't come back within the five minutes that the
+    /// send waits for it, so its run never started. Stored only in a `Retraction`, as above.
+    CredentialVaultUnavailable,
 }
 
 impl SendEndReason {
@@ -653,7 +661,9 @@ impl SendEndReason {
         match self {
             SendEndReason::Superseded { .. } => "superseded",
             SendEndReason::Expired => "expired",
-            SendEndReason::CatalogWithdrawn => "not_delivered",
+            SendEndReason::CatalogWithdrawn | SendEndReason::CredentialVaultUnavailable => {
+                "not_delivered"
+            }
         }
     }
 }

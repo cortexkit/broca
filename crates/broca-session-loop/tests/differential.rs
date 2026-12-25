@@ -618,7 +618,10 @@ impl HeldScript {
         self.deposits.lock().unwrap().push(ToolResult {
             tool_call_id: id.clone(),
             output: ToolOutput::Text {
-                text: format!("late result for {}", id.0).into(),
+                text: SAVES_IN
+                    .try_with(|_| long_late_result())
+                    .unwrap_or_else(|_| format!("late result for {}", id.0))
+                    .into(),
             },
             cut: None,
             provider_error_code: None,
@@ -780,6 +783,16 @@ fn batch_scope(ctx: &BatchCtx) -> String {
 
 #[async_trait]
 impl ToolPlane for Spy {
+    async fn output_saver(
+        &self,
+        bind: &broca_protocol::BindIdentity,
+        _manifest: &ToolManifest,
+    ) -> Option<broca_core::saved_output::OutputSaver> {
+        SAVES_IN
+            .try_with(|folder| folder.for_route("broca", &bind.session))
+            .ok()
+    }
+
     async fn batch_started(
         &self,
         ctx: &BatchCtx,
@@ -1233,6 +1246,17 @@ fn signed_out() -> Option<broca_protocol::ProviderError> {
 tokio::task_local! {
     /// When set, what happens as [`new_with_actions`] resumes a run that paused.
     static AT_HELD_RESUME: AtHeldResume;
+}
+
+tokio::task_local! {
+    /// When set, a held call's late result is too long for the model, and the whole text of cut
+    /// results is saved here.
+    static SAVES_IN: broca_core::saved_output::OutputFolder;
+}
+
+/// A late result under [`SAVES_IN`].
+fn long_late_result() -> String {
+    "late\n".repeat(2_500)
 }
 
 /// What happens to a paused run as [`new_with_actions`] resumes it.
@@ -7449,6 +7473,60 @@ async fn a_cancelled_held_resume_records_the_deposited_result() {
             "{at:?}: {calls:#?}"
         );
     }
+}
+
+/// A held call's result that is there when the run stops, for a sign-in or because it was cancelled,
+/// is written without another step. When it is cut, its whole text is saved like any other's.
+#[tokio::test]
+async fn a_deposited_result_that_is_cut_is_saved_whole_when_the_run_stops() {
+    let data = broca_test_support::scratch_root()
+        .join(format!("loop-saved-output-{}", std::process::id()));
+    for (at, stopped) in ["sign-in", "cancelled"].into_iter().enumerate() {
+        let data = data.join(at.to_string());
+        std::fs::create_dir_all(&data).unwrap();
+        let scenario = Scenario {
+            input: vec![user("hold it")],
+            tools: vec![tool("hold", ExecutionMode::Parallel)],
+            manifest: None,
+            stop_when: Vec::new(),
+            steps: vec![
+                answer(
+                    "a1",
+                    vec![call("c1", "hold", json!({"job": 1}))],
+                    FinishReason::ToolCalls,
+                ),
+                text_step("a2", "done"),
+            ],
+        };
+        let run = Box::pin(new_with_actions(&scenario, Vec::new(), None, false));
+        let folder = broca_core::saved_output::OutputFolder::new(&data).unwrap();
+        let ran = SAVES_IN
+            .scope(folder, async {
+                match stopped {
+                    "sign-in" => SIGNED_OUT_ON_RESUME.scope((), run).await,
+                    _ => AT_HELD_RESUME.scope(AtHeldResume::CancelBefore, run).await,
+                }
+            })
+            .await;
+        let reply = reply_of(&ran.source.records, "c1").expect("the result is written");
+        let runner = data.join("tool-outputs/broca");
+        let folders = std::fs::read_dir(&runner).unwrap_or_else(|_| panic!("{stopped}: no file"));
+        let files: Vec<_> = folders
+            .flat_map(|folder| std::fs::read_dir(folder.unwrap().path()).unwrap())
+            .map(|file| file.unwrap().path())
+            .collect();
+        let [file] = files.as_slice() else {
+            panic!("{stopped}: one result is saved: {files:?}");
+        };
+        assert_eq!(std::fs::read_to_string(file).unwrap(), long_late_result());
+        let name = file.file_name().unwrap().to_str().unwrap();
+        assert!(
+            reply.contains("The output is saved in ") && reply.contains(name),
+            "{stopped}: {}",
+            &reply[reply.len() - 300..]
+        );
+    }
+    std::fs::remove_dir_all(data).unwrap();
 }
 
 #[tokio::test]

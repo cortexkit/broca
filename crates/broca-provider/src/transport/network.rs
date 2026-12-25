@@ -5,12 +5,13 @@
 //! that time doesn't run. This file only answers the question; `network_retry` waits.
 //!
 //! The question is asked with plain TCP connections that carry no bytes, to the request's own
-//! host and to one host every installation talks to anyway, so that no new destination shows up
-//! in a person's firewall.
+//! host, or to the proxy that it goes through, and to one host every installation talks to anyway,
+//! so that no new destination shows up in a person's firewall. The second one is direct also where
+//! a proxy is set: without a byte nothing goes around it, and a laptop that left the company's
+//! network has a network although the proxy is gone.
 
 use super::*;
 use futures::stream::FuturesUnordered;
-use hyper_util::client::proxy::matcher::Matcher;
 use std::collections::HashMap;
 use tokio::net::TcpStream;
 
@@ -55,6 +56,15 @@ impl Dial for Tcp {
     }
 }
 
+/// Says which proxy, by host and port, a connection to a URL takes.
+pub(super) type ProxyOf = Box<dyn Fn(&reqwest::Url) -> Option<(String, u16)> + Send + Sync>;
+
+/// The answer for a computer without a proxy.
+#[cfg(any(test, feature = "test-clock"))]
+pub(super) fn no_proxy() -> ProxyOf {
+    Box::new(|_| None)
+}
+
 #[derive(Default)]
 struct Answers {
     /// When a host was last reached. That there is a network is true for every request.
@@ -66,7 +76,7 @@ struct Answers {
 /// The answer, shared by every request of the process.
 pub(super) struct Network {
     dial: Box<dyn Dial>,
-    proxies: Matcher,
+    proxy_of: ProxyOf,
     /// When a provider last answered a request, which needs a connection to it.
     provider_answered: std::sync::Mutex<Option<Instant>>,
     /// Locked while asking, so only one asks at a time and the others read its answer.
@@ -87,36 +97,35 @@ impl Default for Network {
         let dial = tests::Always(true);
         #[cfg(not(test))]
         let dial = Tcp;
-        Self::new(dial, Matcher::from_system())
+        Self::new(
+            dial,
+            Box::new(|url| {
+                let proxy = crate::proxy::for_url(url)?;
+                let address = proxy.address();
+                Some((address.host().to_owned(), address.port()))
+            }),
+        )
     }
 }
 
 impl Network {
-    pub(super) fn new(dial: impl Dial + 'static, proxies: Matcher) -> Self {
+    pub(super) fn new(dial: impl Dial + 'static, proxy_of: ProxyOf) -> Self {
         Self {
             dial: Box::new(dial),
-            proxies,
+            proxy_of,
             provider_answered: std::sync::Mutex::default(),
             answers: tokio::sync::Mutex::default(),
         }
     }
 
-    /// Whether a direct connection can tell why a request to `url` can't connect. It can't
-    /// when the request goes through a proxy. And a model server on this computer or in the
-    /// local network that doesn't run is no outage.
+    /// Whether the question says anything about a request to `url`. A model server on this
+    /// computer or in the local network that doesn't run is no outage.
     pub(super) fn can_tell(&self, url: &str) -> bool {
-        let proxied = url
-            .parse()
-            .is_ok_and(|url| self.proxies.intercept(&url).is_some());
-        !proxied && reqwest::Url::parse(url).is_ok_and(|url| !is_local(&url))
+        reqwest::Url::parse(url).is_ok_and(|url| !is_local(&url))
     }
 
     /// Whether there is a network, for a request to `url` that failed to connect at `failed_at`.
     pub(super) async fn is_there(&self, url: &str, failed_at: Instant) -> bool {
-        self.ask(Some(url), failed_at).await
-    }
-
-    async fn ask(&self, url: Option<&str>, failed_at: Instant) -> bool {
         if self.provider_answered_since(failed_at) {
             return true;
         }
@@ -131,13 +140,15 @@ impl Network {
         answers
             .out_of_reach
             .retain(|_, at| now < *at + ANSWER_STANDS);
-        let own = url.and_then(|url| {
-            let url = reqwest::Url::parse(url).ok()?;
-            let host = url.host_str()?.trim_matches(['[', ']']).to_owned();
-            Some((host, url.port_or_known_default()?))
+        // The host the request connects to first, which is the proxy where one is set.
+        let first = reqwest::Url::parse(url).ok().and_then(|url| {
+            (self.proxy_of)(&url).or_else(|| {
+                let host = url.host_str()?.trim_matches(['[', ']']).to_owned();
+                Some((host, url.port_or_known_default()?))
+            })
         });
         let common = (COMMON_HOST.0.to_owned(), COMMON_HOST.1);
-        let mut hosts: Vec<_> = own.into_iter().chain([common]).collect();
+        let mut hosts: Vec<_> = first.into_iter().chain([common]).collect();
         hosts.dedup();
         hosts.retain(|host| !answers.out_of_reach.contains_key(host));
         let mut dials: FuturesUnordered<_> = hosts
@@ -168,16 +179,16 @@ impl Network {
 #[async_trait]
 impl broca_core::network::NetworkCheck for Network {
     async fn is_there(&self, failed_at: Instant) -> bool {
-        // Behind a proxy a direct connection tells nothing, so there is a network, as for a
-        // request that goes through one.
-        !self.can_tell(&format!("https://{}/", COMMON_HOST.0)) || self.ask(None, failed_at).await
+        // As for a request to the common host, so that a proxy is asked where one is set.
+        let url = format!("https://{}/", COMMON_HOST.0);
+        Network::is_there(self, &url, failed_at).await
     }
 }
 
 impl ProviderHttpClient {
-    /// Shares what `other` learned about each host's certificate and about the network.
+    /// Shares what `other` learned about each host and about the network.
     pub(super) fn knowing_what(mut self, other: &Self) -> Self {
-        self.certificates = Arc::clone(&other.certificates);
+        self.refusals = Arc::clone(&other.refusals);
         self.network = Arc::clone(&other.network);
         self
     }
@@ -189,7 +200,7 @@ impl ProviderHttpClient {
 
     /// The host of `url` answered a request.
     pub(super) fn answered(&self, url: &str) {
-        self.certificates.answered(url);
+        self.refusals.answered(url);
         *self
             .network
             .provider_answered

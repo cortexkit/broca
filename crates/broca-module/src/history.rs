@@ -127,6 +127,7 @@ pub fn project(entry: &SessionReadMessage, limits: Option<&Limits>) -> DisplayRo
     row.runner_entry.clone_from(&entry.runner_entry);
     row.host_frames.clone_from(&entry.host_frames);
     row.joined_sends.clone_from(&entry.joined_sends);
+    row.changed_by.clone_from(&entry.changed_by);
     if entry.message.role == Role::Assistant {
         row.reply_method = entry.reply_method;
     }

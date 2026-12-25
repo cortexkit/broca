@@ -443,7 +443,7 @@ impl ClassifierProvider for OpenAiDecisions {
                 self.attempt_timeout.as_millis()
             )),
             Ok(Err(error)) if error.is_connect() && !error.is_timeout() => {
-                ProviderReply::Unconnected("the connection failed".into())
+                ProviderReply::Unconnected(broca_provider::proxy::why_unconnected(&error))
             }
             Ok(Err(_)) => ProviderReply::Transport("the request failed in transport".into()),
             Ok(Ok((200, _, body))) => match map_response(&request, &body) {

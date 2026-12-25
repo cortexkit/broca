@@ -3309,6 +3309,8 @@ async fn a_puller_round_reads_closed_sessions_once_without_loading_views() {
 
 #[path = "closed_read_tests.rs"]
 mod closed_read_tests;
+#[path = "ended_calls_tests.rs"]
+mod ended_calls_tests;
 
 /// A provider that answers `withdraw_pending` for each of `pending` attempts, then withdraws the
 /// call, recording when each attempt arrived.

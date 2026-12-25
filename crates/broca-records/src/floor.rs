@@ -140,6 +140,12 @@ pub const HOOKED_HELD_RESULT_FEATURE: &str = "record-fields/v19";
 /// carries: it would hold the send back, and decide a repeated request a second time.
 pub const SEND_PROMOTED_FEATURE: &str = "record-fields/v20";
 
+/// A queued send may have waited for the credential vault to come back from a restart. An older
+/// reader can't decode the record of that wait, nor the first refusal that a checkpoint keeps with
+/// the send: it would let the send wait another five minutes, and could start it after its sender
+/// was told that it no longer would.
+pub const SEND_WAITING_FEATURE: &str = "record-fields/v21";
+
 /// State roots that may hold an archive: a session made from another runner's messages. It can
 /// start at a later message than the first, answer a call on the row that made it, and carry
 /// display facts and part numbers of its own. An older reader would count its messages from 1
@@ -183,6 +189,7 @@ pub const KNOWN_FEATURES: &[&str] = &[
     HARNESS_EXPORT_FEATURE,
     HOOKED_HELD_RESULT_FEATURE,
     SEND_PROMOTED_FEATURE,
+    SEND_WAITING_FEATURE,
     SEALED_IMPORT_FEATURE,
     SEALED_IMPORT_FEATURE_V2,
     SESSION_STORAGE_FEATURE,
@@ -239,6 +246,7 @@ pub const FORMAT_FEATURES: &[&str] = &[
     SEALED_IMPORT_FEATURE_V2,
     HOOKED_HELD_RESULT_FEATURE,
     SEND_PROMOTED_FEATURE,
+    SEND_WAITING_FEATURE,
 ];
 
 /// The `sessions` format number this build reads, which `release-manifest.json` declares.

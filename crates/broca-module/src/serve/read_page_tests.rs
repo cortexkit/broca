@@ -30,6 +30,7 @@ fn message(ordinal: u64, len: usize) -> SessionReadMessage {
         joined_sends: Vec::new(),
         runner_entry: None,
         file_names: Vec::new(),
+        changed_by: Vec::new(),
         ordinal,
         mid: format!("m{ordinal}"),
         message: Message::new(

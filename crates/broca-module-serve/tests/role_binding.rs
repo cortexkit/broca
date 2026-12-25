@@ -1108,8 +1108,6 @@ fn possible_operations() -> std::collections::BTreeSet<String> {
 /// in the manifest is found without a second list to keep.
 #[tokio::test]
 async fn every_operation_management_answers_is_in_the_manifest() {
-    // broca knows this operation and says that it doesn't serve it, as llm-runner asks for.
-    let answered_as_unsupported = "session.promote";
     let manifest = broca_module_serve::manifest::manifest("broca");
     let listed: std::collections::BTreeSet<_> = manifest
         .provides
@@ -1132,7 +1130,7 @@ async fn every_operation_management_answers_is_in_the_manifest() {
         "session.fork_prepare",
         "session.send",
         "events_get",
-        answered_as_unsupported,
+        "session.promote",
     ] {
         assert!(possible.contains(name), "the source scan misses {name}");
     }
@@ -1143,10 +1141,6 @@ async fn every_operation_management_answers_is_in_the_manifest() {
         let reply = rig.request(1, name).await;
         let refused = reply.header.ty == FrameType::Error;
         if refused && body(&reply)["code"] == json!("unknown_method") {
-            continue;
-        }
-        if name == answered_as_unsupported {
-            assert!(refused && body(&reply)["code"] == json!("unsupported"));
             continue;
         }
         unlisted.push(name.clone());

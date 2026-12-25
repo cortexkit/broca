@@ -88,9 +88,20 @@ pub(super) fn of_send(
         trace.sent_at = None;
         trace.content_gaps = ContentGaps::default();
     }
-    let error = certificate::refused(&error, network_retry::provider_name(request))
+    // The proxy first: the certificate that an encrypted proxy is refused for isn't the provider's.
+    let error = proxy_error(&error)
+        .or_else(|| certificate::refused(&error, network_retry::provider_name(request)))
         .unwrap_or_else(|| transport_error(&without_endpoint(error, account_path).to_string()));
     AttemptFailure::transport(error, AttemptOutcome::ConnectFailed)
+}
+
+/// The error of a connection that failed because of this computer's proxy, transient while the step
+/// may still wait for it.
+fn proxy_error(error: &reqwest::Error) -> Option<ProviderError> {
+    let failure = crate::proxy::failure(error)?;
+    let mut error = transport_error(&failure.message);
+    error.provider_code = Some(failure.code.into());
+    Some(error)
 }
 
 pub(super) fn without_endpoint(error: reqwest::Error, account_path: bool) -> reqwest::Error {

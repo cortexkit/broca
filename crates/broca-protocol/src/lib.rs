@@ -45,6 +45,7 @@ pub mod caller;
 pub mod caller_message;
 pub mod canonical;
 pub mod content;
+pub mod delivered_message;
 mod diagnostic;
 pub mod display;
 pub mod error;
@@ -68,6 +69,7 @@ pub mod tool_name_alias;
 pub mod tool_repetition;
 pub mod tool_turn;
 pub mod usage;
+pub mod vault_wait;
 pub mod wire_node;
 
 #[cfg(test)]
@@ -130,11 +132,6 @@ pub const FORK_ANSWER_SERVED: bool = true;
 /// Whether admission accepts `plan.reply_method` and discovery advertises that support.
 pub const REPLY_METHOD_SERVED: bool = true;
 
-/// Whether `session.read` says which model wrote each reply (`reply_model`), and with it the
-/// package of a chat that moves. A reader of a package refuses a member that it doesn't know, so
-/// this stays off until every runner reads the member. Taking it in and storing it is always on.
-pub const REPLY_MODEL_SERVED: bool = false;
-
 pub mod reply_method;
 
 /// Whether admission accepts new plans with per-tool-item routing.
@@ -157,22 +154,6 @@ pub fn tool_routes_served() -> bool {
 #[cfg(all(debug_assertions, feature = "test-tool-routes"))]
 pub fn serve_tool_routes_for_test() {
     TEST_TOOL_ROUTES.store(true, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Whether this build serves `session.promote` (llm-runner `send_promote`), which moves a queued send
-/// into the running turn. Everything about the operation follows it: the answer, `role.describe`, the
-/// manifest and the client command. It is off for one release, the first that reads the record the
-/// operation writes, so that a rollback from the build that serves it finds a reader.
-pub const SEND_PROMOTE_SERVED: bool = false;
-
-/// Whether `session.promote` is served. Debug conformance rigs can ask for it with
-/// `BROCA_TEST_SEND_PROMOTE=1` before a release serves it.
-pub fn send_promote_served() -> bool {
-    #[cfg(all(debug_assertions, feature = "test-send-promote"))]
-    if std::env::var_os("BROCA_TEST_SEND_PROMOTE").is_some_and(|v| v == "1") {
-        return true;
-    }
-    SEND_PROMOTE_SERVED
 }
 
 /// `fork_idle_s`: how long a fork lives after its prepare or its last answered ask.

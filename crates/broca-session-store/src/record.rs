@@ -484,6 +484,13 @@ message! {
         /// Display metadata from the archive's source that is not stored in other fields.
         #[serde(skip_serializing_if = "Option::is_none")]
         28 opt [must] imported_display: Box<broca_protocol::json::Json>,
+        /// For a user message: the modules that the person allowed to change messages and that
+        /// changed this one before it was stored, in the order in which they did
+        /// (`cortexkit_role_llm_runner::hooked_message`). Every read of the message names them.
+        /// Empty on every other message, which then keeps the bytes it had before the field
+        /// existed. A reader that predates it shows the message without them.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        29 rep changed_by: String,
     }
 }
 
@@ -941,6 +948,26 @@ message! {
         /// which the round compares with its last step's.
         #[serde(skip_serializing_if = "Option::is_none")]
         5 opt account_ref: String,
+        /// The steers that waited when the step started, and the message each became. A steer
+        /// listed here has a receipt that names its message. The receipt of one that no step of
+        /// its run lists names the run instead: broca answered so before it recorded this, and a
+        /// receipt that was given once never changes. A reader that doesn't know the field
+        /// answers that older form.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        6 rep steers: SteerPlace,
+    }
+}
+
+message! {
+    /// What a step's start did with a steer that waited for it.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+    pub struct SteerPlace {
+        /// The seq of the `Steer` record.
+        1 req seq: u64,
+        /// The id of the message the steer became, its first one if it has several. Absent when
+        /// this start didn't place it, as when a step refused for an account limit is sent again:
+        /// the steer then waits for the next step.
+        2 opt mid: String,
     }
 }
 
@@ -2127,6 +2154,26 @@ message! {
         8 opt tags_v1: serde_json::Value,
         /// Whether the record listed `input` at all, which an empty list can't show.
         9 opt input_listed: bool,
+        /// The message the send became, which its receipt names. Absent on every delivery that
+        /// was recorded without it, whose receipt names the run instead: a receipt that was given
+        /// once never changes. A reader that doesn't know the field answers that older form.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        10 opt message: DeliveredMessage,
+    }
+}
+
+message! {
+    /// The stored message a delivered send's receipt names. It is kept with the delivery because
+    /// the message itself can go: an undo takes it out of the conversation, and the send's receipt
+    /// has to stay as it was.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+    pub struct DeliveredMessage {
+        /// The message's id, as `EntryFacts::mid` has it: the send's own message, its first one if
+        /// it has several, or for text appended to a tool result the message holding that result.
+        /// Absent only when that result's message wasn't stored yet.
+        1 opt mid: String,
+        /// For text appended to a tool result: the key of the call whose result carries it.
+        2 opt call_key: String,
     }
 }
 
@@ -2227,6 +2274,36 @@ message! {
         /// The run that was active when this was decided: the one a promoted send was moved into.
         7 opt run_id: String,
         8 req at_ms: u64,
+    }
+}
+
+crate::values! {
+    /// What a queued send whose run was refused before its start waits for.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum SendWaitReason {
+        /// The credential vault was restarting, so the request for the run's sign-in never
+        /// reached it.
+        1 CredentialVaultUnavailable,
+    }
+}
+
+message! {
+    /// Whether a queued send waits for something that refused its run before the start. The first
+    /// one is written before anybody is told about the wait, and another one each time the send
+    /// starts or stops waiting for it, so that a restart finds the wait as it was. A send that
+    /// left the queue has none any more: its start or its end is the last word.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+    pub struct SendWaiting {
+        1 req submission_id: String,
+        2 req reason: SendWaitReason,
+        /// When this first refused the send's run. The wait's deadline counts from here, whatever
+        /// else the send waited for since, so every record of a send repeats the first one's time.
+        3 req first_refused_ms: u64,
+        /// False when something else refused the run after that. The send then goes on by that
+        /// refusal's own rule, and the deadline doesn't end it.
+        4 req waiting: bool,
+        5 req at_ms: u64,
     }
 }
 
@@ -2729,6 +2806,7 @@ records! {
         113 HarnessHeldResult shared,
         114 HarnessExported,
         115 SendPromoted,
+        116 SendWaiting,
     }
 }
 
@@ -2760,6 +2838,8 @@ pub fn marks_kept_notice(marks: Option<&serde_json::Value>) -> Option<bool> {
 mod promotion_tests;
 #[cfg(test)]
 mod render_identity_tests;
+#[cfg(test)]
+mod send_waiting_tests;
 #[cfg(test)]
 mod speaker_name_tests;
 #[cfg(test)]

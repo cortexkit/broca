@@ -186,6 +186,10 @@ Object {
             "part_keys": Array [
                 String("m1#0"),
             ],
+            "reply_model": Object {
+                "model": String("m"),
+                "provider": String("stub"),
+            },
             "role": String("assistant"),
             "run": Object {
                 "episode": String("r1"),
@@ -265,6 +269,10 @@ Object {
             "part_keys": Array [
                 String("m1#0"),
             ],
+            "reply_model": Object {
+                "model": String("m"),
+                "provider": String("stub"),
+            },
             "role": String("assistant"),
             "run": Object {
                 "episode": String("r1"),
@@ -514,7 +522,7 @@ Object {
     ],
 }
 == display facts, tools, rich ui (true, true, true), page (None, None)
-sha256:9ca7733fc074c4fe95176400c11043d5244830440ffe3db1f02a55a457d7635a (2162 bytes)
+sha256:9799b3b039cf44bd40e025c78c32868425fa26f062e04d3a01ec26b54de47b85 (2295 bytes)
 == display facts, tools, rich ui (true, true, true), page (Some(1), Some(1))
 Object {
     "lineage_state": Object {
@@ -594,6 +602,10 @@ Object {
             "part_keys": Array [
                 String("m1#0"),
             ],
+            "reply_model": Object {
+                "model": String("m"),
+                "provider": String("stub"),
+            },
             "role": String("assistant"),
             "run": Object {
                 "episode": String("r1"),

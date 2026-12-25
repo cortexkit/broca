@@ -182,12 +182,13 @@ pub fn provider_held_close_result(
 
 /// The subject a pre-tool hook sees for `call` in `phase`.
 pub fn pre_tool_subject(
+    run_id: &str,
     step_id: StepId,
     call: &ToolCall,
     phase: cortexkit_role_step_transform_provider::subscription::Phase,
 ) -> crate::hooks::Subject {
     crate::hooks::Subject::PreTool {
-        step_id: step_id.0.to_string(),
+        step_id: crate::hooks::step_name(run_id, step_id.0),
         phase,
         tool: call.tool_name.clone(),
         tool_call_id: call.tool_call_id.0.clone(),

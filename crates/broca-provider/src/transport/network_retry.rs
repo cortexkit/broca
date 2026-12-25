@@ -1,6 +1,8 @@
 //! A separate retry clock for model requests that could not be sent at all.
 
+use super::certificate::{HostRefusals, Refusal};
 use super::*;
+use cortexkit_tls::Fault;
 
 // Give a provider that can't be reached time to come back. The first failure fixes the cutoff:
 // no retry may start at or after it, but a send already in progress can finish. Time in which
@@ -10,11 +12,11 @@ const NETWORK_RETRY_WINDOW: Duration = Duration::from_secs(30 * 60);
 pub(super) const NETWORK_RETRY_CAP: Duration = Duration::from_secs(60);
 
 pub(super) struct NetworkRetry {
-    certificates: Arc<certificate::HostCertificates>,
+    refusals: Arc<HostRefusals>,
     network: Arc<network::Network>,
-    /// Since when the host's certificate has been refused, and for how long the step waits for
-    /// it when that is shorter than an outage. A failure of another kind starts it afresh.
-    refused_certificate: Option<(RetryMark, Option<Duration>)>,
+    /// What refuses the connection, since when, and for how long the step waits for it when that is
+    /// shorter than an outage. A failure of another kind or cause starts it afresh.
+    refused: Option<(Refusal, RetryMark, Option<Duration>)>,
     first_failure: Option<RetryMark>,
     next_delay: Option<Duration>,
     pending_error: Option<ProviderError>,
@@ -31,9 +33,9 @@ pub(super) fn is_unconnectable(failure: &AttemptFailure, trace: &AttemptTrace) -
 impl NetworkRetry {
     pub(super) fn new(client: &ProviderHttpClient) -> Self {
         Self {
-            certificates: Arc::clone(&client.certificates),
+            refusals: Arc::clone(&client.refusals),
             network: Arc::clone(&client.network),
-            refused_certificate: None,
+            refused: None,
             first_failure: None,
             next_delay: None,
             pending_error: None,
@@ -63,11 +65,12 @@ impl NetworkRetry {
             self.first_failure = Some(failed_at);
             log_wait(request, "waiting for the network");
         }
-        if !certificate::is_refused(&error) {
-            self.refused_certificate = None;
-        } else if self.refused_certificate.is_none() {
-            let window = self.certificates.window(&request.url);
-            self.refused_certificate = Some((failed_at, window));
+        let refusal = Refusal::of(&error);
+        if refusal.as_ref() != self.refused.as_ref().map(|(refusal, ..)| refusal) {
+            self.refused = refusal.map(|refusal| {
+                let window = self.refusals.window(&request.url, &refusal);
+                (refusal, failed_at, window)
+            });
         }
         let use_codex = codex_retry::applies(request.family);
         let first_delay = if use_codex {
@@ -75,9 +78,9 @@ impl NetworkRetry {
         } else {
             attempt_policy::BASE_RETRY_DELAY
         };
-        // A refused certificate was shown by something that could be reached.
+        // Whatever refused the connection could be reached.
         if backoff.seal.waits_out_outages()
-            && !certificate::is_refused(&error)
+            && self.refused.is_none()
             && self.network.can_tell(&request.url)
         {
             match self.wait_out_outage(backoff, request, failed_at).await {
@@ -175,16 +178,14 @@ impl NetworkRetry {
         let mut error = self.pending_error.take()?;
         self.report_exit(request, "network wait expired");
         record_decision("wall_exhausted", "network_wait_expired");
-        if certificate::is_refused(&error) {
-            self.certificates.gave_up(&request.url);
+        if let Some(refusal) = Refusal::of(&error) {
+            self.refusals.gave_up(&request.url, refusal);
             error.class = ErrorClass::Permanent;
             return Some(error);
         }
-        error.class = ErrorClass::Transient;
-        error.provider_code = Some("connection_failed".into());
-        error.message = format!(
-            "connection failed after waiting for the network: {}",
-            error.message
+        name_connect_failure(
+            &mut error,
+            "connection failed after waiting for the network",
         );
         Some(error)
     }
@@ -198,8 +199,8 @@ impl NetworkRetry {
             window.saturating_sub(since.map_or(Duration::ZERO, |start| clock.elapsed_since(start)))
         };
         let outage = left(NETWORK_RETRY_WINDOW, self.first_failure);
-        match self.refused_certificate {
-            Some((since, Some(window))) => outage.min(left(window, Some(since))),
+        match self.refused {
+            Some((_, since, Some(window))) => outage.min(left(window, Some(since))),
             _ => outage,
         }
     }
@@ -210,6 +211,17 @@ impl NetworkRetry {
             log_wait(request, event);
         }
     }
+}
+
+/// The error of a step that ends because no connection could be made, after what `reason` says. An
+/// error that names the proxy keeps its code and its sentence.
+pub(super) fn name_connect_failure(error: &mut ProviderError, reason: &str) {
+    error.class = ErrorClass::Transient;
+    if error.provider_code.as_deref() == Some(Fault::ProxyUnreachable.as_str()) {
+        return;
+    }
+    error.provider_code = Some("connection_failed".into());
+    error.message = format!("{reason}: {}", error.message);
 }
 
 fn provider_of(request: &PreparedHttpRequest) -> Option<&str> {

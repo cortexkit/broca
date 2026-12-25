@@ -1223,9 +1223,21 @@ fn page_message(
         written_at: facts.written_at_ms,
         completed_at,
         ordinal,
+        changed_by: changed_by(&message, facts),
         message,
         run,
     })
+}
+
+/// The modules that changed `message` before it was stored. Only a person's message has any.
+pub(crate) fn changed_by(
+    message: &broca_protocol::Message,
+    facts: &broca_session_store::record::EntryFacts,
+) -> Vec<String> {
+    match message.role {
+        Role::User => facts.changed_by.clone(),
+        _ => Vec::new(),
+    }
 }
 
 /// How a delivered send reached the message, from its entry facts.

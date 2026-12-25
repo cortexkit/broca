@@ -1,3 +1,4 @@
+use super::super::certificate::Refusal;
 use super::*;
 use base64::Engine as _;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -105,7 +106,7 @@ async fn an_untrusted_certificate_ends_the_step_after_two_minutes_and_the_next_a
 async fn a_host_that_answered_before_waits_out_an_outage() {
     let url = untrusted_server();
     let mut provider = provider_at(&url, WireFamilyId::OpenAiChat);
-    provider.client.certificates.answered(&url);
+    provider.client.refusals.answered(&url);
     let waits = use_virtual_retry_waits(&mut provider);
     provider.retry_clock.virtual_wait_overhead = Some(Duration::ZERO);
     let (error, _) = step(&provider).await;
@@ -159,22 +160,31 @@ fn the_http1_client_shares_what_is_known_of_a_host() {
     let shared = build_provider_http_client();
     let escape = shared.http1_escape();
     let url = "https://api.example.com/v1";
-    escape.certificates.answered(url);
-    assert_eq!(shared.certificates.window(url), None);
-    shared.certificates.gave_up(url);
-    assert_eq!(escape.certificates.window(url), Some(Duration::ZERO));
+    escape.refusals.answered(url);
+    assert_eq!(shared.refusals.window(url, &Refusal::Certificate), None);
+    shared.refusals.gave_up(url, Refusal::Certificate);
+    assert_eq!(
+        escape.refusals.window(url, &Refusal::Certificate),
+        Some(Duration::ZERO)
+    );
 }
 
 /// A provider's socket and its HTTPS requests are the same host, with the port written out or
 /// not. Another port is another host.
 #[test]
 fn a_socket_and_https_are_the_same_host() {
-    let known = super::super::certificate::HostCertificates::default();
+    let known = super::super::certificate::HostRefusals::default();
     known.answered("wss://chatgpt.com/backend-api/codex/responses");
-    assert_eq!(known.window("https://chatgpt.com/other"), None);
-    assert_eq!(known.window("https://chatgpt.com:443/other"), None);
     assert_eq!(
-        known.window("https://chatgpt.com:8443/other"),
+        known.window("https://chatgpt.com/other", &Refusal::Certificate),
+        None
+    );
+    assert_eq!(
+        known.window("https://chatgpt.com:443/other", &Refusal::Certificate),
+        None
+    );
+    assert_eq!(
+        known.window("https://chatgpt.com:8443/other", &Refusal::Certificate),
         Some(Duration::from_secs(120))
     );
 }

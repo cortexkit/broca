@@ -1047,19 +1047,28 @@ class WorkflowGraph(unittest.TestCase):
                         self.assertEqual(permissions.get('actions'), 'read', name)
         self.assertEqual(consumers, {('ci.yml', name) for name in (
             'integration', 'linux-deploy', 'production-features', 'unit',
-        )} | {('release.yml', 'verify-assets'), ('release.yml', 'publish')})
+        )} | {('release.yml', 'verify-assets'), ('release.yml', 'publish'),
+              ('release-build.yml', 'starts-on-macos-15')})
 
     def test_release_downloads_each_platform_artifact_into_the_shared_asset_directory(self):
         jobs = self.workflow('release.yml')['jobs']
         build = self.workflow(Path(jobs['build']['uses']).name)['jobs']['build']
         platforms = [row['platform'] for row in build['strategy']['matrix']['include']]
-        verify = next(step['run'] for step in jobs['verify-assets']['steps']
-                      if 'scripts/download-ci-artifact.py' in step.get('run', ''))
+        steps = jobs['verify-assets']['steps']
+        download, = [i for i, step in enumerate(steps)
+                     if 'scripts/download-ci-artifact.py' in step.get('run', '')]
+        verify = steps[download]['run']
         loop = re.search(r'^for platform in (.+); do$', verify, re.MULTILINE)
         if loop is None:
             self.fail(f'No release platform download loop in: {verify}')
         self.assertCountEqual(loop[1].split(), platforms)
         self.assertIn('python3 -B scripts/download-ci-artifact.py "release-$platform" assets', verify)
+        # The release job must verify the assembled ZIPs before handing an inventory to publish.
+        check, = [i for i, step in enumerate(steps) if step.get('run') == 'bash scripts/release/github-assets.sh verify']
+        inventory, = [i for i, step in enumerate(steps) if step.get('with', {}).get('name') == 'verified-inventory']
+        self.assertLess(download, check)
+        self.assertLess(check, inventory)
+        self.assertEqual(steps[inventory]['with']['path'], 'verified-assets/inventory.txt')
         publish = next(step['run'] for step in jobs['publish']['steps']
                        if 'scripts/download-ci-artifact.py' in step.get('run', ''))
         self.assertEqual(shlex.split(publish)[3:], ['verified-inventory', 'verified-assets'])

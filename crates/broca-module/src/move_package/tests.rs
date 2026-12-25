@@ -68,7 +68,10 @@ pub(crate) async fn check<B: SessionBackend>(
     let whole = whole.unwrap();
     whole.check().unwrap();
     let (header, entries) = read(&whole, 1_000);
-    assert_eq!(entries, to_package(exported).unwrap());
+    assert_eq!(
+        entries,
+        to_package(&as_exported(exported.to_vec())).unwrap()
+    );
     assert_eq!(
         header["through"]["mid"],
         json(&exported.last().unwrap().entry.mid)
@@ -128,7 +131,10 @@ pub(crate) async fn check<B: SessionBackend>(
         .iter()
         .position(|message| message.entry.ordinal > border.ordinal);
     let expected = &exported[after.unwrap_or(exported.len())..];
-    assert_eq!(entries, to_package(expected).unwrap());
+    assert_eq!(
+        entries,
+        to_package(&as_exported(expected.to_vec())).unwrap()
+    );
     if expected.is_empty() {
         assert_eq!(header["through"]["mid"], json(&border.mid));
     }

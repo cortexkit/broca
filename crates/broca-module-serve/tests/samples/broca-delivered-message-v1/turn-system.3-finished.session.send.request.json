@@ -1,0 +1,1 @@
+{"method":"session.send","params":{"delivery":["turn_system"],"model":{"model":"fake","provider":"fake"},"send_id":"joins","template":{"digest":"e4cf775c7d83aaaa8afd57ca970b2857d69a7938e324348ccc5df7346d704c71","id":"reminder","slots":{}}}}

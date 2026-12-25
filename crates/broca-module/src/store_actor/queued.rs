@@ -2,6 +2,7 @@
 //! answering a retry of one still queued.
 
 use super::*;
+use crate::actor::pre_user::SentWords;
 use cortexkit_role_llm_runner::awaits::RunAwaits;
 
 // An end-to-end estimate after the drain deadline, covering the daemon's forwarding grace,
@@ -70,7 +71,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 .or_else(broca_core::clock::epoch_millis);
             let prepared = self
                 .transform_input(
-                    start.request.input.clone(),
+                    SentWords::of(&mut start.request.input, &mut start.title),
                     delivery,
                     start.manifest.as_deref(),
                     start.scope.as_ref(),
@@ -82,7 +83,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 .map_err(|outcome| {
                     warn_refusal(&self.key, Some(&start.run_id.0), "input preparation failed", &outcome);
                     match outcome {
-                        SendOutcome::Error(_) => outcome,
+                        SendOutcome::Error(_) | SendOutcome::PreUserUnavailable { .. } => outcome,
                         SendOutcome::ModuleStopping(_) => SendOutcome::Error("broca is stopping and could not accept your message. Try again after it restarts.".into()),
                         SendOutcome::Transient(message) => SendOutcome::Error(message),
                         _ => SendOutcome::Error("broca could not accept your message. Retrying won't help.".into()),
@@ -234,31 +235,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             Ok(staged) => staged,
             Err(outcome) => return outcome,
         };
-        let manifest = match self.frozen_manifest() {
-            Ok(manifest) => manifest,
-            Err(error) => {
-                warn_refusal(
-                    &self.key,
-                    Some(&start.run_id.0),
-                    "read the session's plan for a queued send",
-                    error,
-                );
-                return SendOutcome::Error(
-                    "broca could not read this session's plan. Retrying won't help.".into(),
-                );
-            }
-        };
         let first_deferred =
             self.is_accepting_drain() && self.session.operations().owner.needs_admission();
         let prepared = match self
             .transform_input(
-                start.request.input.clone(),
+                SentWords::of(&mut start.request.input, &mut start.title),
                 delivery,
-                if first_deferred {
-                    start.manifest.as_deref()
-                } else {
-                    manifest.as_deref()
-                },
+                start.manifest.as_deref().filter(|_| first_deferred),
                 if first_deferred {
                     start.scope.as_ref()
                 } else {
@@ -325,7 +308,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             }
             Ok(None) => {}
         }
-        Some(retry_of_queued(
+        Some(self.naming_vault_wait(retry_of_queued(
             &existing,
             start.request.clone(),
             start.message_marks.as_ref(),
@@ -334,7 +317,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             delivery,
             &self.parts,
             submission_id,
-        ))
+        )))
     }
 
     /// Writes the queued record of `start`, whose input its transforms left as `prepared` and

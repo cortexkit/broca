@@ -76,6 +76,7 @@ async fn append_round(
             mid: None,
             started_at_ms: Some(REFUSED_AT - 1),
             account_ref: None,
+            steers: Vec::new(),
         })
     };
     let step_end = |step_id, reason, schedule| {

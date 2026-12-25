@@ -140,7 +140,6 @@ async fn an_imported_persons_message_names_no_model() {
         .import(imported(&store, "seed", messages))
         .await;
     imported.unwrap();
-    let _served = crate::store_read::reply_model::tests::Served::set(true);
     let mut request = crate::serve::SessionReadRequest::new(store.key.clone(), Some(1), None);
     request.include_display_facts = true;
     let page = store.registry.read(request).await.unwrap();

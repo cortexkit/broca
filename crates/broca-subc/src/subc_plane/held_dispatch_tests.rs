@@ -16,6 +16,7 @@ mod dropped_media_tests;
 #[path = "tests/call_yield_tests.rs"]
 mod call_yield_tests;
 
+mod hook_data;
 mod program_only;
 
 struct Rig {
@@ -34,6 +35,8 @@ struct Rig {
     releases: Mutex<Vec<HeldRelease>>,
     waits: AtomicUsize,
     fail_sync: AtomicBool,
+    /// Whether a person's steer had the call handed back.
+    person_yield: AtomicBool,
     block_registration: AtomicBool,
     registering: tokio::sync::Notify,
     release_registration: tokio::sync::Notify,
@@ -64,6 +67,7 @@ impl Rig {
             releases: Mutex::default(),
             waits: AtomicUsize::new(0),
             fail_sync: AtomicBool::new(false),
+            person_yield: AtomicBool::new(false),
             block_registration: AtomicBool::new(false),
             registering: tokio::sync::Notify::new(),
             opened_declaring: Mutex::new(Vec::new()),
@@ -91,6 +95,9 @@ impl ToolPlaneConnection for Rig {
     fn consumer_module_id(&self) -> Option<&str> {
         self.identity.then_some("broca")
     }
+    fn took_steer_yield(&self, _: &str) -> bool {
+        self.person_yield.load(Ordering::SeqCst)
+    }
     async fn catalog_list(&self) -> Result<Arc<Vec<CatalogEntry>>, ConnError> {
         let mut entry = CatalogEntry::new("provider", Vec::new(), Vec::new()).with_ready(true);
         if self.provides_role.load(Ordering::SeqCst) {
@@ -101,7 +108,11 @@ impl ToolPlaneConnection for Rig {
                 .unwrap(),
             );
         }
-        Ok(Arc::new(vec![entry]))
+        // AFT lets the chat's own harness on its routes, for its notices about background work.
+        let mut aft = CatalogEntry::new("aft", Vec::new(), Vec::new()).with_ready(true);
+        let provides = json!({"provides": ["tool-provider/v1", "scope-background-tasks/v1"]});
+        aft.capabilities = Some(serde_json::from_value(provides).unwrap());
+        Ok(Arc::new(vec![entry, aft]))
     }
     async fn route_open(
         &self,

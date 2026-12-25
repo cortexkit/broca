@@ -94,7 +94,8 @@ impl Event {
             | Self::AccountLimit(_)
             | Self::SpendLimit
             | Self::QueuedSend
-            | Self::RestartRetry => None,
+            | Self::RestartRetry
+            | Self::VaultDeadline => None,
         }
     }
 }

@@ -275,6 +275,7 @@ fn one_of_each() -> Vec<Record> {
             mid: Some("gabc.4".into()),
             started_at_ms: None,
             account_ref: None,
+            steers: Vec::new(),
         }),
         Record::StepEnd(StepEnd {
             run_id: "run-1".into(),

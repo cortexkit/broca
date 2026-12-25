@@ -179,7 +179,7 @@ Active {
     ],
 ]
 == display facts, tools, rich ui (true, false, false), page (None, None)
-sha256:9759b97e77a546a683beb5d7c3b9897f22d892a487bc0ab9ecd337639e36d9bc (2620 bytes)
+sha256:7b2a80a3c91c05b92ef157fac745dd738244f7872f07fc1b60c3c3f3af861e89 (2753 bytes)
 == display facts, tools, rich ui (true, false, false), page (Some(1), Some(1))
 Object {
     "lineage_state": Object {
@@ -272,6 +272,10 @@ Object {
             "part_keys": Array [
                 String("m2#0"),
             ],
+            "reply_model": Object {
+                "model": String("m"),
+                "provider": String("stub"),
+            },
             "role": String("assistant"),
             "run": Object {
                 "episode": String("r1"),
@@ -435,7 +439,7 @@ Object {
     ],
 }
 == display facts, tools, rich ui (true, true, true), page (None, None)
-sha256:e25b8ad62eaeb8fbf702519e12b5e864a93c5a17ccab33a4e4d714b4b349a90c (2891 bytes)
+sha256:8b841d36e159601483732e8f7a4cf8e61d375c98e2a360fef33fe1b0fa1357ba (3024 bytes)
 == display facts, tools, rich ui (true, true, true), page (Some(1), Some(1))
 Object {
     "lineage_state": Object {
@@ -485,4 +489,4 @@ Object {
     "tools_run_id": String("r1"),
 }
 == display facts, tools, rich ui (true, true, true), page (Some(2), Some(3))
-sha256:9ce28532632a1d4e4fc7c3e66e8beff2607238ffb9e4711f1407b0df23dc4460 (2170 bytes)
+sha256:34b150afff6ac08d40732fad2fec0c9bcee093abda89745358d11e893b5de543 (2303 bytes)

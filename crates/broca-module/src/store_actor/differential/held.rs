@@ -152,6 +152,15 @@ impl ToolPlane for HoldingTools {
         }
         Ok(())
     }
+    async fn output_saver(
+        &self,
+        bind: &BindIdentity,
+        manifest: &broca_core::ToolManifest,
+    ) -> Option<broca_core::saved_output::OutputSaver> {
+        let folder = self.4.get()?.output_folder()?;
+        manifest.output_reader()?;
+        Some(folder.for_route("broca", &bind.session))
+    }
     fn dispatch_target(&self, _: &BatchCtx, _: &ToolCallId) -> Option<String> {
         Some("tools".into())
     }
@@ -229,7 +238,7 @@ impl ToolPlane for HoldingTools {
         if let Some(script) = self.4.get() {
             script.note_dispatch(call, key.as_ref().map(|key| key.call_key));
             if let Some(answer) = script.answer(ctx, call).await {
-                return answer;
+                return script.with_data(answer);
             }
         }
         if self.1.load(Ordering::SeqCst) {
@@ -345,6 +354,13 @@ impl RunExecutor for HeldExecutor {
     fn hook_plane(&self) -> Option<Arc<dyn broca_core::HookPlane>> {
         let script = self.tools.4.get().map(|script| script.clone() as _);
         script.or_else(|| self.hooks.get().cloned())
+    }
+    async fn output_saver(
+        &self,
+        bind: &BindIdentity,
+        manifest: &broca_core::ToolManifest,
+    ) -> Option<broca_core::saved_output::OutputSaver> {
+        self.tools.output_saver(bind, manifest).await
     }
     async fn execute_on_store(
         &self,

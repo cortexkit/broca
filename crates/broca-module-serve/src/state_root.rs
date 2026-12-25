@@ -124,6 +124,18 @@ pub fn resolve_state_root() -> Result<PathBuf, StateRootError> {
     resolve_state_root_with(|key| std::env::var_os(key)).map(follow_link)
 }
 
+/// The folder in which the whole text of cut tool results is saved. The tools that open the files
+/// look in the data home as well, so `BROCA_STATE_ROOT` doesn't move it. `None` when no absolute data
+/// home is set: then nothing is saved.
+pub fn output_folder() -> Option<broca_core::saved_output::OutputFolder> {
+    let (data_home, _) = data_home_with(&|key| std::env::var_os(key))?;
+    broca_core::saved_output::OutputFolder::new(data_home.join("cortexkit"))
+        .map_err(|error| {
+            tracing::warn!(target: "saved_output", %error, "no whole tool output will be saved");
+        })
+        .ok()
+}
+
 /// The folder `root` leads to when it is a junction or a symbolic link on Windows, or when it
 /// doesn't exist yet and the nearest folder above it is one. Otherwise `root` as it is. A link that
 /// leads nowhere stays as it is, too, so that the start refuses it instead of making an empty

@@ -81,7 +81,7 @@ sha256:7a3e701bd93c5014471a8983760052b3ab73e4125a68c3ff34d82b0266c2a980 (2502 by
     },
 ]
 == display facts, tools, rich ui (true, false, false), page (None, None)
-sha256:60aaa95349238caaf7ff60998f03bbf5b697861e164b4cc4e3c2408b9e74d324 (3476 bytes)
+sha256:269fed1ae4ce2ec93ac784905f0daa48be25a82ccb8329c13e969f719a8f51bd (3742 bytes)
 == display facts, tools, rich ui (true, false, false), page (Some(1), Some(1))
 Object {
     "lineage_state": Object {
@@ -121,7 +121,7 @@ Object {
     "next_from_ordinal": Number(2),
 }
 == display facts, tools, rich ui (true, false, false), page (Some(2), Some(3))
-sha256:0c3a73232594da8d5c492ce87ed41cc014e2111091f351de727e565af704c0cb (2770 bytes)
+sha256:e4f164aa94bb94703cce18f7f2eb4b086d9ff01756ded642a7ff5cefd0b0dde2 (3036 bytes)
 == display facts, tools, rich ui (false, true, false), page (None, None)
 sha256:94316c800409f077bbcc36d5be2c80c8417dbf7ce53646d40f0e85f65768fcb8 (3591 bytes)
 == display facts, tools, rich ui (false, true, false), page (Some(1), Some(1))
@@ -215,7 +215,7 @@ Object {
 == display facts, tools, rich ui (false, false, true), page (Some(2), Some(3))
 sha256:ba6745dc96574da97d8e4acdfc73035f0600e9841d9d62ae47ea5905277f645a (2652 bytes)
 == display facts, tools, rich ui (true, true, true), page (None, None)
-sha256:7cc6a4b6067e210bff01024eceddc2481f8ef7fa705b026360c7a3eac4874927 (3747 bytes)
+sha256:f5f621522c4a6ab342df8f913111c76f8fd75faba7a612918373b00722787627 (4013 bytes)
 == display facts, tools, rich ui (true, true, true), page (Some(1), Some(1))
 Object {
     "lineage_state": Object {
@@ -265,4 +265,4 @@ Object {
     "tools_run_id": String("r1"),
 }
 == display facts, tools, rich ui (true, true, true), page (Some(2), Some(3))
-sha256:6bd38f7abe1964a878c9370dbb74c9938cd00415c6b06a0dd8c870aaa66d5a2c (3041 bytes)
+sha256:52c0db498db92807bf19fed44a56313dfed44acea5244d3ca9b6d2845a7a8cf4 (3307 bytes)

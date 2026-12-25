@@ -560,6 +560,7 @@ async fn display_facts_opt_in_preserves_default_and_matches_stored_times() {
             "completed_at",
             "created_at",
             "reasoning_summaries",
+            "reply_model",
         ] {
             entry.remove(fact);
         }

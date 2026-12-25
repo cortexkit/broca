@@ -97,7 +97,6 @@ async fn a_reply_served_without_display_facts_names_no_model() {
         }
     }
     let session = session(batches).await;
-    let _served = ServedModel::set(true);
     let newest = Served::of(&session).newest;
     let parts = MemoryParts::default();
     let exported = neutral_messages(&session, &parts, 0, newest, &unread()).await;

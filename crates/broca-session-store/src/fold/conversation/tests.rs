@@ -303,6 +303,7 @@ fn ledger_records_and_misplaced_records_refuse() {
         mid: None,
         started_at_ms: None,
         account_ref: None,
+        steers: Vec::new(),
     });
     assert_eq!(
         fold(&[ledger], false).unwrap_err(),
@@ -459,6 +460,7 @@ fn facts(ordinal: u64, tag_base: u64) -> Record {
         rich_ui: None,
         reply_method: None,
         imported_display: None,
+        changed_by: Vec::new(),
         runner_tag_base: None,
         legacy_view_seq: None,
         ordinal,

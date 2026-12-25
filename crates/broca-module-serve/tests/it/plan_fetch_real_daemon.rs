@@ -60,6 +60,52 @@ struct Seen {
     refuse_catalog: bool,
 }
 
+/// The answer of provider `id` to `tool.catalog`: the tools that the request's composition names
+/// for it.
+pub(super) fn catalog(id: &str, arguments: &Value) -> Value {
+    let composition = &arguments["composition"];
+    let digest = cortexkit_role_tool_provider::catalog::composition_digest(composition).unwrap();
+    let mut tools: Vec<Value> = composition["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["provider"] == id)
+        .map(|entry| entry["tools"].as_array().unwrap().clone())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|tool| {
+            let schema = json!({"type": "object"});
+            json!({
+                "name": tool["name"],
+                "schema_digest": cortexkit_role_tool_provider::catalog::schema_digest(&schema).unwrap(),
+                "semantics": 1,
+                "capabilities": tool["capabilities"],
+                "description": format!("{} {}", id, tool["name"].as_str().unwrap()),
+                "input_schema": schema,
+            })
+        })
+        .collect();
+    if arguments.get("preset").is_none() {
+        tools.clear();
+    }
+    let mut answer = json!({
+        "generation": "1",
+        "catalog_digest": sha256_hex(id.as_bytes()),
+        "composition_digest": digest,
+        "tools": tools,
+    });
+    if arguments.get("system_text").is_some() {
+        let text = format!("{} over subc {digest}", id);
+        answer["system_text"] = json!({
+            "text": text,
+            "item_digest": sha256_hex(text.as_bytes()),
+            "preflight_digest": "preflight",
+            "composition_digest": digest,
+        });
+    }
+    answer
+}
+
 /// A provider serving the v1 catalog for module `id`, answering from the request's composition.
 struct StandIn {
     id: &'static str,
@@ -67,51 +113,6 @@ struct StandIn {
 }
 
 impl StandIn {
-    fn catalog(&self, arguments: &Value) -> Value {
-        let composition = &arguments["composition"];
-        let digest =
-            cortexkit_role_tool_provider::catalog::composition_digest(composition).unwrap();
-        let mut tools: Vec<Value> = composition["providers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|entry| entry["provider"] == self.id)
-            .map(|entry| entry["tools"].as_array().unwrap().clone())
-            .unwrap_or_default()
-            .into_iter()
-            .map(|tool| {
-                let schema = json!({"type": "object"});
-                json!({
-                    "name": tool["name"],
-                    "schema_digest": cortexkit_role_tool_provider::catalog::schema_digest(&schema).unwrap(),
-                    "semantics": 1,
-                    "capabilities": tool["capabilities"],
-                    "description": format!("{} {}", self.id, tool["name"].as_str().unwrap()),
-                    "input_schema": schema,
-                })
-            })
-            .collect();
-        if arguments.get("preset").is_none() {
-            tools.clear();
-        }
-        let mut answer = json!({
-            "generation": "1",
-            "catalog_digest": sha256_hex(self.id.as_bytes()),
-            "composition_digest": digest,
-            "tools": tools,
-        });
-        if arguments.get("system_text").is_some() {
-            let text = format!("{} over subc {digest}", self.id);
-            answer["system_text"] = json!({
-                "text": text,
-                "item_digest": sha256_hex(text.as_bytes()),
-                "preflight_digest": "preflight",
-                "composition_digest": digest,
-            });
-        }
-        answer
-    }
-
     fn declare(&self, arguments: &Value) -> Value {
         let subscriptions = arguments["composition"]["step_transform_items"]
             .as_array()
@@ -154,7 +155,7 @@ impl subc_client_rs::ModuleHandler for StandIn {
                         message: "optional catalog unavailable".into(),
                     };
                 }
-                self.catalog(&request["arguments"])
+                catalog(self.id, &request["arguments"])
             }
             "transform.declare" => self.declare(&request["arguments"]),
             other => {
@@ -183,7 +184,7 @@ impl subc_client_rs::ModuleHandler for StandIn {
 /// A stand-in declares the tool-provider role and also advertises `tool-provider/v1` in its
 /// capabilities, as every live provider does: broca declares the role on its routes only to a
 /// module that advertises it.
-fn stand_in_manifest(id: &str) -> subc_protocol::manifest::ModuleManifest {
+pub(super) fn stand_in_manifest(id: &str) -> subc_protocol::manifest::ModuleManifest {
     use subc_protocol::manifest::{
         CapabilityDeclarations, Concurrency, ExecutionMode, IdentityScope, ProviderRole, Tool,
     };

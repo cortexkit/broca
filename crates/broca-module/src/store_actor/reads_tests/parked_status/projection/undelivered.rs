@@ -5,13 +5,54 @@ use super::*;
 use crate::store_control::StoreControl;
 use broca_session_store::record::QueueEnd;
 
+/// The contract's case of a send that got no sign-in from a restarting credential vault. The
+/// contract records its two replies in files of their own; the head repeats them.
+fn vault_case() -> Value {
+    let case = |file: &str, list: &str, wanted: &dyn Fn(&Value) -> bool| -> Value {
+        let vectors = cortexkit_role_llm_runner::vectors::file(file).unwrap();
+        let vectors: Value = serde_json::from_str(vectors).unwrap();
+        let cases = vectors[list].as_array().unwrap();
+        cases.iter().find(|case| wanted(case)).unwrap().clone()
+    };
+    let code = "credential_vault_unavailable";
+    let send = case("send-status.json", "replies", &|case| {
+        case["reply"]["reason"] == code
+    });
+    let run = case("run-result.json", "answers", &|case| {
+        case["answer"]["error"]["class"] == code
+    });
+    let result = &run["answer"];
+    let mut status = result.clone();
+    let mut head = result.clone();
+    status.as_object_mut().unwrap().remove("run_id");
+    head.as_object_mut().unwrap().remove("error");
+    json!({
+        "send_status": send["reply"],
+        "status": status,
+        "result": result,
+        "head": head,
+        "last_run_error": {
+            "class": code, "provider_code": code, "cause": result["error"]["cause"],
+        },
+    })
+}
+
+/// The error of `case` as the log stores it: a missing vault as a transient one.
+fn stored_error(case: &Value) -> Value {
+    let mut error = case["status"]["error"].clone();
+    if error["class"] == "credential_vault_unavailable" {
+        error["class"] = json!("transient");
+    }
+    error
+}
+
 /// The contract's cases whose send never started its run.
 fn cases() -> Vec<Value> {
     let vectors: Value = serde_json::from_str(
         cortexkit_role_llm_runner::vectors::file("catalog-withdrawn.json").unwrap(),
     )
     .unwrap();
-    let cases: Vec<Value> = vectors["runs"]
+    let mut cases: Vec<Value> = vectors["runs"]
         .as_array()
         .unwrap()
         .iter()
@@ -19,6 +60,7 @@ fn cases() -> Vec<Value> {
         .cloned()
         .collect();
     assert_eq!(cases.len(), 2);
+    cases.push(vault_case());
     cases
 }
 
@@ -33,7 +75,7 @@ fn records(case: &Value, ended: bool) -> [Record; 2] {
         queued(id, json!({})),
         Record::Retraction(Retraction {
             submission_id: format!("sub-{id}"),
-            failure: Some(json!({"run_id": id, "error": case["status"]["error"]})),
+            failure: Some(json!({"run_id": id, "error": stored_error(case)})),
             ended: ended.then(|| QueueEnd {
                 reason: json!({"kind": case["send_status"]["reason"]}),
                 at_ms: case["status"]["awaits"]["since_ms"].as_u64().unwrap(),
@@ -228,6 +270,59 @@ async fn a_refused_send_without_an_end_keeps_its_answers() {
         }
         assert_eq!(lineage(&m).await, before.1);
     }
+}
+
+/// A send can end undelivered while another send's run is still open. That run stays the latest
+/// one, with its own wait and its last step's finish reason, and the control stream says nothing:
+/// it announces no run before the open one has finished.
+#[test]
+fn an_undelivered_send_beside_an_open_run_leaves_that_run_alone() {
+    use broca_session_store::fold::operations::Operations;
+    use broca_session_store::synthetic::{Runs, Shape};
+    let mut runs = Runs::new(&Shape::production(3), 0);
+    let mut batches = runs.start("open");
+    batches.extend(runs.tool_step("open", 1, 1));
+    batches.extend(runs.finish("open", 2));
+    let records: Vec<Record> = batches.concat();
+    let end = records
+        .iter()
+        .rposition(|record| matches!(record, Record::RunEnd(_)))
+        .unwrap();
+    let case = &cases()[2];
+    let [queued, retraction] = self::records(case, true);
+    let mut control = StoreControl::default();
+    let mut alone = StoreControl::default();
+    let mut operations = Operations::default();
+    let mut seq = 0;
+    for record in records[..end].iter().chain([&queued]) {
+        seq += 1;
+        control.project(seq, record, None).unwrap();
+        alone.project(seq, record, None).unwrap();
+        if record.stream() == broca_session_store::record::Stream::Ledger {
+            operations.apply(record).unwrap();
+        }
+    }
+    let open = operations.run.clone().unwrap();
+    assert!(open.finished.is_none() && open.last_finish_reason.is_some());
+    assert!(control
+        .project(seq + 1, &retraction, None)
+        .unwrap()
+        .is_empty());
+    operations.apply(&retraction).unwrap();
+    assert_eq!(operations.run.as_ref().unwrap(), &open);
+    assert!(operations.queue.is_empty());
+    assert!(crate::store_read::latest_undelivered(&operations).is_none());
+
+    let units = |control: &mut StoreControl| -> Vec<Value> {
+        let units = control.project(seq + 2, &records[end], None).unwrap();
+        let units = units.into_iter().filter_map(|unit| unit.unit);
+        units
+            .map(|unit| serde_json::to_value(unit).unwrap())
+            .collect()
+    };
+    let ended = units(&mut control);
+    assert!(!ended.is_empty());
+    assert_eq!(ended, units(&mut alone));
 }
 
 /// The control stream ends the run with its error, and says since when it waits on its caller

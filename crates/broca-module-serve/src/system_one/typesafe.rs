@@ -124,11 +124,12 @@ impl ClassifierProvider for TypeSafe {
                 self.attempt_timeout.as_millis()
             )),
             // The URL is the public endpoint and carries no secret, but the error text is
-            // reduced to its kind anyway so nothing request-specific reaches a reply.
+            // reduced to its kind anyway so nothing request-specific reaches a reply. A failure
+            // of this computer's proxy names the proxy.
             // A connect error comes from the connector, before any request byte is written.
             // A connect that timed out stays a transport failure, like every timeout.
             Ok(Err(error)) if error.is_connect() && !error.is_timeout() => {
-                ProviderReply::Unconnected("the connection failed".to_owned())
+                ProviderReply::Unconnected(broca_provider::proxy::why_unconnected(&error))
             }
             Ok(Err(error)) => ProviderReply::Transport(if error.is_timeout() {
                 "the request timed out".to_owned()

@@ -136,6 +136,7 @@ fn legacy_entry_facts() -> EntryFacts {
         kept_notice: None,
         reply_method: Some("say".into()),
         imported_display: None,
+        changed_by: Vec::new(),
     }
 }
 

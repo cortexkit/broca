@@ -62,6 +62,7 @@ pub use replay::RunAttribution;
 pub mod network;
 pub mod resume;
 pub mod run;
+pub mod saved_output;
 pub mod saved_reset_wait;
 pub mod scope_admission;
 pub mod session_refs;

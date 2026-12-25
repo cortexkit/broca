@@ -26,10 +26,9 @@ pub(super) fn is_session_read(method: &str) -> bool {
     ) || method == cortexkit_role_llm_runner::ops::SESSION_MEDIA_READ
 }
 
-/// Whether `method` moves a queued send into the running turn, and this build serves that.
+/// Whether `method` moves a queued send into the running turn.
 pub(super) fn promotes(method: &str) -> bool {
     method == cortexkit_role_llm_runner::ops::SESSION_PROMOTE
-        && broca_protocol::send_promote_served()
 }
 
 /// Refuses `method` on a session that is moving, moved away or was left.

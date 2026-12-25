@@ -1,0 +1,100 @@
+{
+  "composition": {
+    "providers": [
+      {
+        "provider": "aft",
+        "tools": [
+          {
+            "capabilities": [],
+            "name": "bash"
+          },
+          {
+            "capabilities": [],
+            "name": "read"
+          }
+        ]
+      },
+      {
+        "provider": "key-guard",
+        "tools": []
+      }
+    ],
+    "step_transform_items": [
+      {
+        "params": {},
+        "preset": "worker",
+        "provider": "key-guard",
+        "subscriptions": [
+          {
+            "budget_ms": 500,
+            "hook": "pre_user",
+            "on_unavailable": "refuse",
+            "ops": [
+              "replace"
+            ]
+          },
+          {
+            "budget_ms": 500,
+            "hook": "post_tool",
+            "on_unavailable": "refuse",
+            "ops": [
+              "replace",
+              "replace_structured"
+            ],
+            "reads_structured": true
+          }
+        ]
+      }
+    ]
+  },
+  "composition_digest": "73e660d8bdfc92b3449411002b80fcd8c86176364a2f26ffce68e256e24db447",
+  "step_transform_items": [
+    {
+      "params": {},
+      "preset": "worker",
+      "provider": "key-guard",
+      "subscriptions": [
+        {
+          "budget_ms": 500,
+          "hook": "pre_user",
+          "on_unavailable": "refuse",
+          "ops": [
+            "replace"
+          ]
+        },
+        {
+          "budget_ms": 500,
+          "hook": "post_tool",
+          "on_unavailable": "refuse",
+          "ops": [
+            "replace",
+            "replace_structured"
+          ],
+          "reads_structured": true
+        }
+      ]
+    }
+  ],
+  "system_text_items": [],
+  "tool_items": [
+    {
+      "params": {},
+      "preset": "worker",
+      "provider": "aft"
+    }
+  ],
+  "user_grants": [
+    {
+      "hook": "pre_user",
+      "module": "key-guard"
+    },
+    {
+      "hook": "post_tool",
+      "module": "key-guard",
+      "tools": [
+        "bash",
+        "read"
+      ]
+    }
+  ]
+}

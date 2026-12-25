@@ -41,7 +41,7 @@ struct TlsServer {
     observed: Arc<Mutex<Vec<Observed>>>,
 }
 
-fn server_config(
+pub(super) fn server_config(
     cert_b64: &str,
     key_b64: &str,
     alpn: Vec<Vec<u8>>,
@@ -75,7 +75,7 @@ fn server_config(
     Arc::new(config)
 }
 
-fn read_head<S: Read>(stream: &mut S) -> Option<String> {
+pub(super) fn read_head<S: Read>(stream: &mut S) -> Option<String> {
     let mut head = Vec::new();
     let mut byte = [0u8; 1];
     while head.len() < 16 * 1024 {
@@ -122,56 +122,51 @@ fn serve_connection(
         .map(|group| group.name());
     let server_name = tls.server_name().map(str::to_owned);
 
-    let head = {
-        let mut stream = rustls::Stream::new(&mut tls, &mut tcp);
-        match mode {
-            ServeMode::Http => match read_head(&mut stream) {
-                Some(head) => {
-                    let _ = stream.write_all(
-                        b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok",
-                    );
-                    let _ = stream.flush();
-                    Some(head)
-                }
-                None => None,
-            },
-            ServeMode::WebSocket => answer_websocket_upgrade(&mut stream),
-        }
+    let mut stream = rustls::Stream::new(&mut tls, &mut tcp);
+    let Some(request_head) = read_head(&mut stream) else {
+        return;
     };
+    let answer = match mode {
+        ServeMode::Http => {
+            b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok".to_vec()
+        }
+        ServeMode::WebSocket => match websocket_answer(&request_head) {
+            Some(answer) => answer,
+            None => return,
+        },
+    };
+    // Noted before the answer: the client may close as soon as it has what it needs, and then
+    // every later write here can fail.
+    observed.lock().unwrap().push(Observed {
+        handshake_kind,
+        alpn,
+        group,
+        server_name,
+        request_head,
+    });
+    let _ = stream.write_all(&answer);
+    let _ = stream.flush();
     tls.send_close_notify();
-    while tls.wants_write() {
-        let _ = tls.write_tls(&mut tcp);
-    }
+    // What a closed connection doesn't take stays wanted, so an error has to end this.
+    while tls.wants_write() && tls.write_tls(&mut tcp).is_ok() {}
     let _ = tcp.shutdown(Shutdown::Both);
-    if let Some(request_head) = head {
-        observed.lock().unwrap().push(Observed {
-            handshake_kind,
-            alpn,
-            group,
-            server_name,
-            request_head,
-        });
-    }
 }
 
-fn answer_websocket_upgrade<S: Read + Write>(stream: &mut S) -> Option<String> {
-    let head = read_head(stream)?;
+/// The accepted upgrade for a request with this head, and one text frame after it.
+fn websocket_answer(head: &str) -> Option<Vec<u8>> {
     let key = head.lines().find_map(|line| {
         let (name, value) = line.split_once(':')?;
         name.eq_ignore_ascii_case("sec-websocket-key")
             .then(|| value.trim().to_owned())
     })?;
     let accept = tungstenite::handshake::derive_accept_key(key.as_bytes());
-    let response = format!(
+    let mut answer = format!(
         "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: {accept}\r\n\r\n"
-    );
-    stream.write_all(response.as_bytes()).ok()?;
+    )
+    .into_bytes();
     // One unmasked server text frame ("tls-ok") goes over the upgraded socket too.
-    stream
-        .write_all(&[0x81, 6, b't', b'l', b's', b'-', b'o', b'k'])
-        .ok()?;
-    stream.flush().ok()?;
-    Some(head)
+    answer.extend([0x81, 6, b't', b'l', b's', b'-', b'o', b'k']);
+    Some(answer)
 }
 
 fn start_tls_server(
@@ -529,24 +524,48 @@ fn run_in_child(case: &str, ssl_cert_file_contents: Option<&str>, nonexistent_fi
         )
         .expect("write test root PEM");
     }
+    run_child(
+        CHILD_TEST_NAME,
+        &[
+            (CHILD_CASE_ENV, std::ffi::OsStr::new(case)),
+            ("SSL_CERT_FILE", cert_path.as_os_str()),
+        ],
+    );
+    if !nonexistent_file {
+        let _ = std::fs::remove_file(&cert_path);
+    }
+}
+
+/// Runs the test `name` of this binary in a process of its own that has `variables` and none of
+/// this one's proxy settings. The variables' values name the case in a failure.
+pub(in crate::transport) fn run_child(name: &str, variables: &[(&str, &std::ffi::OsStr)]) {
+    let scratch = broca_test_support::scratch_root();
+    let case = variables[0].1.to_string_lossy();
+    let started = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    let unique = format!("{case}-{}", started.as_nanos());
     let stdout_path = scratch.join(format!("{unique}.stdout"));
     let stderr_path = scratch.join(format!("{unique}.stderr"));
     let stdout_file = File::create(&stdout_path).expect("create child stdout file");
     let stderr_file = File::create(&stderr_path).expect("create child stderr file");
 
     let mut command = Command::new(std::env::current_exe().expect("current test binary"));
+    for proxy in ["http_proxy", "https_proxy", "all_proxy", "no_proxy"] {
+        command
+            .env_remove(proxy)
+            .env_remove(proxy.to_ascii_uppercase());
+    }
     command
         .arg("--exact")
-        .arg(CHILD_TEST_NAME)
+        .arg(name)
         .arg("--nocapture")
         .arg("--test-threads=1")
-        .env(CHILD_CASE_ENV, case)
-        .env("SSL_CERT_FILE", &cert_path)
         .env_remove("SSL_CERT_DIR")
-        .env("NO_PROXY", "localhost,127.0.0.1")
+        .envs(variables.iter().copied())
         .stdout(Stdio::from(stdout_file))
         .stderr(Stdio::from(stderr_file));
-    let mut child = command.spawn().expect("spawn TLS test child process");
+    let mut child = command.spawn().expect("spawn the test's child process");
     let deadline = std::time::Instant::now() + broca_test_support::EVENT_HANG_GUARD;
     let mut timed_out = true;
     while std::time::Instant::now() < deadline {
@@ -564,11 +583,8 @@ fn run_in_child(case: &str, ssl_cert_file_contents: Option<&str>, nonexistent_fi
     let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
     let _ = std::fs::remove_file(&stdout_path);
     let _ = std::fs::remove_file(&stderr_path);
-    if !nonexistent_file {
-        let _ = std::fs::remove_file(&cert_path);
-    }
     assert!(
-        !timed_out && status.success(),
+        !timed_out && status.success() && stdout.contains("1 passed"),
         "child case {case} failed (timed_out={timed_out}, status={status})\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
 }

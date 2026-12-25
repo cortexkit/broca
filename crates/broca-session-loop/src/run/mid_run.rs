@@ -495,7 +495,11 @@ impl State {
                 .map(|tool| tool.name.clone()),
         );
         admission.tools = Arc::clone(tools);
-        admission.manifest = Some(Arc::clone(&apply.manifest));
+        // A run keeps the hooks it started with when another plan comes into force inside it.
+        let started_with = admission.manifest.replace(Arc::clone(&apply.manifest));
+        if admission.hooks_manifest.is_none() {
+            admission.hooks_manifest = started_with;
+        }
         if let Some(system) = &apply.system {
             admission.global_system = Arc::clone(system);
         }
@@ -525,6 +529,47 @@ mod tests {
             fallback.is_none(),
             "a discarded fallback projection could still be resent"
         );
+    }
+
+    /// Only a plan with the same hooks applies inside a run today (`tools_and_system_only` in the
+    /// session's actor). Whatever is let in later, the run has the hooks it started with, and what
+    /// another plan adds waits for the next run.
+    #[test]
+    fn a_plan_that_applies_inside_a_run_brings_no_hooks() {
+        let plan = |identity: &str| -> Arc<PlanManifest> {
+            let manifest = json!({
+                "plan": "{}", "plan_identity": identity, "composition_digest": "", "tools": [],
+                "fetches": [], "system_text": "", "system_digest": "", "join_version": 1,
+                "role_versions": {},
+            });
+            Arc::new(serde_json::from_value(manifest).unwrap())
+        };
+        let apply = |step: u64, identity: &str| Applied {
+            step,
+            apply_seq: step,
+            was_sent: false,
+            started_at_ms: None,
+            account_ref: None,
+            manifest: plan(identity),
+            system: None,
+            boundary: StepBoundary {
+                ordinal: 1,
+                mid: "m1".into(),
+            },
+        };
+        let replay = Replay(vec![apply(2, "second"), apply(3, "third")].into());
+        // `None`: the run's hooks are its own plan's.
+        for (named, hooks) in [(None, "first"), (Some("waiting"), "waiting")] {
+            let mut admission = crate::run::start_config::tests::admission();
+            admission.manifest = Some(plan("first"));
+            admission.hooks_manifest = named.map(plan);
+            replay.overlay(&mut admission, 3);
+            let identity = |plan: &Option<Arc<PlanManifest>>| {
+                plan.as_ref().map(|plan| plan.plan_identity.clone())
+            };
+            assert_eq!(identity(&admission.manifest).as_deref(), Some("third"));
+            assert_eq!(identity(&admission.hooks_manifest).as_deref(), Some(hooks));
+        }
     }
 
     #[test]

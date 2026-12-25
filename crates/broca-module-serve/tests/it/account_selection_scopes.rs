@@ -80,25 +80,26 @@ pub(super) fn declare_routing_scope_capabilities(manifest: &mut ModuleManifest) 
 }
 
 pub(super) fn add_scope_owner(root: &Path, config: &mut Value) {
+    let scopes = json!([{
+        "ref": REFERENCE, "scope_epoch": EPOCH, "kind": "head",
+        "attributes": {"agent_id": AGENT},
+        "carriers": [{"principal": {"kind": "reserved", "module_id": "broca"}}]
+    }]);
+    add_scope_owner_as(root, config, OWNER, &scopes);
+}
+
+/// Adds the supervised module `owner`, which owns `scopes`.
+pub(super) fn add_scope_owner_as(root: &Path, config: &mut Value, owner: &str, scopes: &Value) {
     let stub = sibling_bin("fake-aft-stub", "FAKE_AFT_STUB_BIN");
     assert!(stub.is_file(), "scope owner stub is missing: {stub:?}");
     let sync_path = root.join("owner-scopes.json");
-    std::fs::write(
-        &sync_path,
-        json!([{
-            "ref": REFERENCE, "scope_epoch": EPOCH, "kind": "head",
-            "attributes": {"agent_id": AGENT},
-            "carriers": [{"principal": {"kind": "reserved", "module_id": "broca"}}]
-        }])
-        .to_string(),
-    )
-    .unwrap();
-    config["scope_authority_owners"] = json!([OWNER]);
+    std::fs::write(&sync_path, scopes.to_string()).unwrap();
+    config["scope_authority_owners"] = json!([owner]);
     config["modules"]["broca"]["reserved"] = json!(true);
-    config["modules"][OWNER] = json!({
+    config["modules"][owner] = json!({
         "program": stub, "args": [], "enabled": true, "reserved": true,
         "env": {
-            "FAKE_AFT_MODULE_ID": OWNER,
+            "FAKE_AFT_MODULE_ID": owner,
             "FAKE_AFT_SCOPE_SYNC_PATH": sync_path,
             "FAKE_AFT_EVENTS_PATH": root.join("owner-events.jsonl"),
             "FAKE_AFT_LAUNCH_NONCE_PATH": root.join("owner.nonce"),
@@ -108,6 +109,11 @@ pub(super) fn add_scope_owner(root: &Path, config: &mut Value) {
 
 /// A connection of the module that owns the rig's scope, once the daemon has taken the scope in.
 pub(super) async fn connect_owner(rig: &Rig) -> SubcConnection {
+    connect_owner_as(rig, OWNER).await
+}
+
+/// [`connect_owner`] for the scope owner `owner`.
+pub(super) async fn connect_owner_as(rig: &Rig, owner: &str) -> SubcConnection {
     let nonce = broca_test_support::wait_until("owner synced and published its nonce", || async {
         let events =
             std::fs::read_to_string(rig.root.join("owner-events.jsonl")).unwrap_or_default();
@@ -129,7 +135,7 @@ pub(super) async fn connect_owner(rig: &Rig) -> SubcConnection {
         std::fs::read_to_string(rig.root.join("owner.nonce")).map_err(|error| error.to_string())
     })
     .await;
-    connect_module(rig, OWNER, nonce.trim()).await
+    connect_module(rig, owner, nonce.trim()).await
 }
 
 /// A connection that the daemon attests as the supervised module `id`, by the nonce it gave it.

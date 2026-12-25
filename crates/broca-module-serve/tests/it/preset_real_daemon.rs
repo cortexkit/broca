@@ -268,11 +268,12 @@ pub(super) async fn dispatch(
     match result {
         DispatchResult::Completed(result) => {
             let call = broca_core::PostToolCall {
+                run_id: "run",
                 step_id: 1,
                 tool: &call.tool_name,
                 call_key: "",
             };
-            result.settle(None, call).await.result
+            result.settle(None, None, call).await.result
         }
         other => panic!("call not completed: {other:?}"),
     }

@@ -239,6 +239,7 @@ pub fn small_record(input: &mut Input<'_>) -> Record {
             mid: None,
             started_at_ms: None,
             account_ref: None,
+            steers: Vec::new(),
         }),
         1 => Record::Marker(Marker {
             view_version: input.number(),
