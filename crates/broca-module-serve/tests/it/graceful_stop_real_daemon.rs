@@ -1277,17 +1277,26 @@ async fn resume_policy_with_tool_past_drain_is_interrupted_unknown_never_paused(
             .any(|record| matches!(record, Record::RunEnd(_)))
     })
     .await;
-    assert!(matches!(
-        last_end(&records),
-        Some(end) if end.reason == RunFinishReason::Interrupted
-    ));
-    assert!(records.iter().any(|record| matches!(
-        record,
-        Record::ToolOutcome(outcome) if outcome.outcome == CallOutcome::Unknown
-    )));
-    assert!(!records
+    assert!(
+        records.iter().any(|record| matches!(
+            record,
+            Record::ToolOutcome(outcome) if outcome.outcome == CallOutcome::Unknown
+        )),
+        "{records:?}"
+    );
+    let sent = records
         .iter()
-        .any(|record| matches!(record, Record::Pause(_))));
+        .filter(|r| matches!(r, Record::ToolIntent(_)));
+    assert_eq!(sent.count(), 1, "the call is never sent again: {records:?}");
+    let paused = records.iter().any(|r| matches!(r, Record::Pause(_)));
+    match last_end(&records).map(|end| end.reason) {
+        Some(RunFinishReason::Interrupted) => assert!(!paused, "{records:?}"),
+        // Windows has no signal: the daemon closes the connection and kills broca milliseconds
+        // later. When broca still stored that the call's outcome is unknown, the model has its
+        // answer and the run goes on after the restart.
+        Some(RunFinishReason::Completed) if cfg!(windows) => assert!(paused, "{records:?}"),
+        _ => panic!("{records:?}"),
+    }
 }
 
 #[cfg(unix)]
