@@ -3163,22 +3163,29 @@ database starts no scan, reads no session and gains no writes; boot adds only a 
 of the rebuild fence. An unreadable session keeps the rebuild fence pinned until a rescan
 succeeds.
 
-After a held run's cancel seal is synced, `tool.withdraw` is sent on the original provider's
-tool route with its frozen scope, under broca's carrier identity. The cancellation outcome
-does not wait for withdrawal. A private SQLite outbox retains registrations independently of
-intake pruning and records attempts and replies, so recovery retries the seal-to-send crash
-gap without reopening or dispatching the call. Transport failures and transient route refusals
-have at most three attempts across process restarts while that outbox is retained; a database
-loss/rebuild does not reconstruct prior attempt counts. Final answers and terminal route
-refusals do not retry. Provider answers are idempotent under tool-provider 0.13.2 contract §5,
+After a held run's cancel seal is synced, broca first opens the original provider's tool route
+for `tool.withdraw` with the call's frozen scope, under broca's carrier identity. Only if the
+daemon refuses that open with `scope_not_live` or `scope_ended` does broca check for a live later
+epoch of the same owner and scope ref, keeping any frozen run, flow and agent identity. If it
+finds one, it opens a route once under that epoch for the same withdrawal. A provider reply
+does not trigger this fallback, and neither the call nor its stored epoch changes. The
+cancellation outcome does not wait for withdrawal. A private SQLite outbox retains registrations
+independently of intake pruning and records attempts and replies, so recovery retries the
+seal-to-send crash gap without reopening or dispatching the call. Transport failures and
+transient route refusals have at most three attempts in a retry cycle; a later startup can ask
+a failed withdrawal again with a fresh budget. A database rebuild cannot recover prior attempt
+counts. Final answers and terminal route refusals end the current retry cycle. Providers that
+implement tool-provider before 0.15.43 refuse a later epoch with `withdraw_not_permitted`.
+That refusal and an `unknown_call` answer are final even across a restart; broca logs either
+reply at a later epoch. Provider answers are idempotent under tool-provider 0.15.43 contract §5,
 including the ambiguous send-to-record crash gap. Recovery may resend an outstanding withdrawal
 for an already-durably-cancelled call. Neither shutdown nor restart creates a withdrawal intent
 by itself, and a call that completed before its sibling was cancelled is not withdrawn. The
 registry's stop signal suppresses new withdrawal attempts and retries during drain; an earlier
 request may already have reached the provider. Health exposes pending/failed withdrawals and
-their refusal codes. Route refusals `scope_not_live` and `scope_ended` mean withdrawal is
-impossible under the original scope, not that the held call was cancelled or its outcome is
-known. They count in `provider_held.withdrawals.scope_gone`, not `failed`, and do not degrade
+their refusal codes. Route refusals `scope_not_live` and `scope_ended` with no usable later route
+mean no withdrawal was confirmed, not that the held call was cancelled or its outcome is known.
+They count in `provider_held.withdrawals.scope_gone`, not `failed`, and do not degrade
 health; `scope_gone_details` retains at most ten diagnostics with the same `code`, `answer`
 and `reason` fields as `failure_details`. All other refusals and errors still count as failures.
 After a cancelled call's terminal is durable, a later result is only receipted and acked as a
@@ -3208,9 +3215,10 @@ operator deletes a session, broca sends `tool.withdraw` for every call a provide
 in it: a held call with no completed terminal, one its run cancelled included. Nobody can
 collect a result once the session is gone, so the provider is asked to stop work that would
 only be thrown away. Each withdrawal carries the identity read from the session's plan while
-its ledger still says whose call it is. A call already withdrawn, or never registered for
-withdrawal, is not asked again. Deletion doesn't wait for the answers. A withdrawal the
-provider asks to repeat is retried after the deletion with that same identity, and an attempted
+its ledger still says whose call it is, and can follow a later epoch by the same rule.
+A call already withdrawn, or never registered for withdrawal, is not asked again. Deletion waits
+only for the first bounded attempt. A withdrawal the provider asks to repeat is retried after
+the deletion with that same identity, and an attempted
 withdrawal of a deleted session that can't be repeated any more counts in
 `provider_held.withdrawals.scope_gone`, not `failed`.
 

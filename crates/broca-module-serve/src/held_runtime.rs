@@ -158,7 +158,13 @@ impl WithdrawTransport for FeedRoutes {
         cortexkit_role_tool_provider::withdraw::WithdrawVerdict,
         serde_json::Value,
     ) {
-        broca_subc::late_results::withdraw_held_call(&self.conn, call, session_identity).await
+        broca_subc::late_results::withdraw_held_call(
+            &self.conn,
+            self.scope_describer.as_ref(),
+            call,
+            session_identity,
+        )
+        .await
     }
 }
 

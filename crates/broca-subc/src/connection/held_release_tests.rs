@@ -11,6 +11,8 @@ const FED: &str = "fed:0123456789abcdef0123456789abcdef:aft";
 
 #[path = "held_release_scope_tests.rs"]
 mod scope_tests;
+#[path = "held_withdrawal_scope_tests.rs"]
+mod withdrawal_scope_tests;
 
 fn rig(carrier: bool) -> (SubcConnection, InProcessModuleEnd) {
     let (mut conn, _, daemon) = SubcConnection::in_process_for_test(1, 1);
