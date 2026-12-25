@@ -1,5 +1,4 @@
 use broca_protocol::content::{ContentBlock, Message, Role, ToolCall};
-use broca_protocol::delivered_message::record_delivered_message_for_test;
 use broca_protocol::ToolCallId;
 use broca_session_store::fold::operations::{PendingInput, Run};
 use broca_session_store::record::{Assistant, Delivery, Input, StepStart};
@@ -180,8 +179,7 @@ fn a_step_records_which_message_each_send_became() {
         start(),
     ];
     let operations = running(&[5, 6]);
-    record_delivered_message_for_test(true);
-    let records = written(batch.clone(), &operations);
+    let records = written(batch, &operations);
     let ids = ids(&records);
     assert_eq!(ids.len(), 5);
     let place = |seq, mid: Option<&String>| SteerPlace {
@@ -201,11 +199,45 @@ fn a_step_records_which_message_each_send_became() {
     // A step sent again after an account limit takes no waiting message.
     let again = written(vec![start()], &operations);
     assert_eq!(started(&again).steers, [place(5, None), place(6, None)]);
+}
 
-    record_delivered_message_for_test(false);
-    let records = written(batch, &operations);
-    assert!(started(&records).steers.is_empty());
-    assert_eq!(recorded(&records), &None);
+/// A delivery recorded without its message and a step start that lists no steer are the record
+/// form an earlier build wrote. They keep that form in the stored bytes, which is what makes
+/// their receipts name the run.
+#[test]
+fn an_old_record_form_keeps_no_message_in_its_stored_bytes() {
+    let operations = running(&[5]);
+    let batch = vec![
+        delivery("sub-queued", None),
+        copy(Placement::Delivered, 20, Some("sub-queued")),
+        copy(Placement::Steer, 5, None),
+        start(),
+    ];
+    let mut written_batch = written(batch, &operations);
+    assert!(recorded(&written_batch).is_some());
+    assert!(!started(&written_batch).steers.is_empty());
+
+    for record in &mut written_batch {
+        match record {
+            Record::Delivery(delivery) => delivery.message = None,
+            Record::StepStart(start) => start.steers.clear(),
+            _ => {}
+        }
+    }
+    let delivery_bytes = delivery("sub-queued", None).encode_body();
+    for record in &written_batch {
+        if !matches!(record, Record::Delivery(_) | Record::StepStart(_)) {
+            continue;
+        }
+        let body = record.encode_body();
+        let decoded = Record::decode(record.kind(), &body).unwrap();
+        assert_eq!(decoded.encode_body(), body);
+        if matches!(record, Record::Delivery(_)) {
+            assert_eq!(body, delivery_bytes, "the old delivery's stored bytes");
+        }
+    }
+    assert_eq!(recorded(&written_batch), &None);
+    assert!(started(&written_batch).steers.is_empty());
 }
 
 /// A send that rode on a result whose message still waits for other results records no message id.
@@ -234,7 +266,6 @@ fn a_ride_ahead_of_its_results_message_records_no_id() {
         pruned: Vec::new(),
         fallback_reasoning: Vec::new(),
     });
-    record_delivered_message_for_test(true);
     let batch = vec![calls, delivery("sub-ride", Some("call"))];
     let records = written(batch, &running(&[]));
     let waiting = DeliveredMessage {

@@ -2361,7 +2361,8 @@ impl RunStatusResponse {
 ///
 /// - while the send is queued: `{"state": "pending"}`;
 /// - once it was delivered into a run that was already going (as a steer, say): that run's
-///   whole status, plus `delivered: {as: "step", ref: <that run's id>}`;
+///   status, plus `delivered: {as: "step", ref}` naming the stored message (or the run's id on a
+///   delivery recorded without its message);
 /// - once it started its own run: that run's status, which is an ordinary run status;
 /// - once it ended undelivered: `{"state": "superseded"}`, `{"state": "expired"}` or
 ///   `{"state": "retracted"}`, for good.
@@ -2372,7 +2373,7 @@ pub enum RunStatusReply {
         #[serde(flatten)]
         status: Box<RunStatusResponse>,
         /// Set only when the asked id is a queued send delivered into another run: `status`
-        /// is then that run's, and `ref` names it.
+        /// is then that run's, and `ref` names the message (or that run on an old delivery).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         delivered: Option<cortexkit_role_llm_runner::send::Delivered>,
     },

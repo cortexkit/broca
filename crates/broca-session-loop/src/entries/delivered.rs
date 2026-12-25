@@ -2,6 +2,11 @@
 //! delivers it: a queued send's `Delivery`, and for a steer the `StepStart` that places it. The
 //! send's receipt names that message (see `DeliveredMessage`).
 //!
+//! Every new delivery records its message here. A delivery recorded without it (by a build from
+//! before deliveries recorded it, or an imported log) carries no `Delivery.message` and no steer
+//! on its step's `StepStart.steers`, and its receipt names the run it joined. A receipt keeps the
+//! form its record gave it.
+//!
 //! A message's id is known only once its batch is whole, so the batch is noted while it is built
 //! and the ids are filled in at its end.
 
@@ -13,7 +18,7 @@ use broca_session_store::fold::conversation::Conversation;
 use broca_session_store::fold::operations::Operations;
 use broca_session_store::record::{DeliveredMessage, Placement, Record, SteerPlace};
 
-/// What a batch places for the sends it delivers. `None` where deliveries record no message.
+/// What a batch places for the sends it delivers, so each delivery records the message it became.
 pub(super) struct Delivering {
     /// The messages that came from a send, in the order they are placed.
     placed: Vec<PlacedSend>,
@@ -30,11 +35,11 @@ struct PlacedSend {
 }
 
 impl Delivering {
-    pub(super) fn new() -> Option<Self> {
-        broca_protocol::delivered_message::delivered_message_recorded().then(|| Self {
+    pub(super) fn new() -> Self {
+        Self {
             placed: Vec::new(),
             rides: Vec::new(),
-        })
+        }
     }
 
     /// Notes that `record` placed the message `ordinal`.

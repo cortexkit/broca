@@ -74,15 +74,40 @@ fn started_runs(records: &[Record]) -> Vec<String> {
         .collect()
 }
 
-fn step_receipt(run_id: &str) -> serde_json::Value {
-    serde_json::json!({"as": "step", "ref": run_id})
+fn step_receipt(mid: &str) -> serde_json::Value {
+    serde_json::json!({"as": "step", "ref": mid})
+}
+
+/// The `mid` that `session.read` serves for the user message whose text is `text`.
+async fn row_mid(rig: &mut Rig, text: &str) -> String {
+    let read = result(
+        &rig.request(
+            7,
+            serde_json::json!({"method": "session.read", "params": {}}),
+        )
+        .await,
+    );
+    read["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| {
+            entry["message"]["content"]
+                .as_array()
+                .is_some_and(|blocks| blocks.iter().any(|b| b["text"] == text))
+        })
+        .unwrap_or_else(|| panic!("no row for {text} in {read}"))["mid"]
+        .as_str()
+        .unwrap()
+        .to_owned()
 }
 
 /// An ordered send queued behind a running run and delivered into it as a steer never becomes a
 /// run of its own. Its run id answers `pending` while it waits, then the run it joined (with a
-/// `step` receipt naming that run), on the live session and after a restart alike. `run.cancel`
-/// on the id cancels nothing: the run it joined goes on. A re-send of its `send_id` answers the
-/// joined run with the same receipt, after the restart too.
+/// `step` receipt naming the stored message, and nothing naming the joined run), on the live
+/// session and after a restart alike. `run.cancel` on the id cancels nothing: the run it joined
+/// goes on. A re-send of its `send_id` answers the joined run with the same receipt, after the
+/// restart too.
 #[tokio::test]
 async fn a_send_delivered_as_a_steer_answers_the_run_it_joined_across_a_restart() {
     let mut rig = Rig::start_with_idle_ttl("provisional-steer", IDLE_TTL).await;
@@ -142,7 +167,8 @@ async fn a_send_delivered_as_a_steer_answers_the_run_it_joined_across_a_restart(
     .await
     .expect("the durable delivery is answered");
     assert_eq!(live["state"], "active", "{live}");
-    assert_eq!(live["delivered"], step_receipt(&joined), "{live}");
+    let mid = row_mid(&mut rig, "also this").await;
+    assert_eq!(live["delivered"], step_receipt(&mid), "{live}");
     let active_status = rig
         .request(
             7,
@@ -160,8 +186,13 @@ async fn a_send_delivered_as_a_steer_answers_the_run_it_joined_across_a_restart(
     let active_reply = result(&active_status);
     assert_eq!(active_reply["state"], "active");
     assert_eq!(active_reply["run_id"], joined);
-    assert_eq!(active_reply["delivered"], step_receipt(&joined));
-    pin_resend(&active_status, "send_status.active_step.json", &joined);
+    assert_eq!(active_reply["delivered"], step_receipt(&mid));
+    pin_resend_with_mid(
+        &active_status,
+        "send_status.active_step.json",
+        &joined,
+        &mid,
+    );
 
     // Cancelling the send's run id cancels nothing: the send is part of another run now.
     assert_eq!(rig.cancel(&provisional).await, "not_active");
@@ -190,7 +221,7 @@ async fn a_send_delivered_as_a_steer_answers_the_run_it_joined_across_a_restart(
     .expect("the joined run's status settles");
     let ended_live = run_status(&mut rig, &provisional).await;
     let mut expected = result(&joined_status);
-    expected["delivered"] = step_receipt(&joined);
+    expected["delivered"] = step_receipt(&mid);
     assert_eq!(
         result(&ended_live),
         expected,
@@ -208,10 +239,11 @@ async fn a_send_delivered_as_a_steer_answers_the_run_it_joined_across_a_restart(
 
     // Closed session: nothing has reopened the actor yet.
     let restarted = run_status(&mut rig, &provisional).await;
-    assert_golden(
+    assert_golden_with_mid(
         &restarted,
         "run_status.provisional_delivered_steer.json",
         &joined,
+        &mid,
     );
     assert_eq!(result(&restarted), expected);
 
@@ -221,9 +253,9 @@ async fn a_send_delivered_as_a_steer_answers_the_run_it_joined_across_a_restart(
             serde_json::json!({"method": "send.status", "params": {"send_id": "note"}}),
         )
         .await;
-    pin_resend(&status_frame, "send_status.step.json", &joined);
+    pin_resend_with_mid(&status_frame, "send_status.step.json", &joined, &mid);
     // The re-send after the restart answers the run the send joined, with the
-    // `step` receipt, never `pending`.
+    // `step` receipt naming the message, never `pending`.
     let resent_frame = rig
         .send_with("note", "also this", None, steer_or_idle_start())
         .await;
@@ -231,15 +263,16 @@ async fn a_send_delivered_as_a_steer_answers_the_run_it_joined_across_a_restart(
         resent_frame.body, status_frame.body,
         "send.status is the same bytes as a re-send"
     );
-    pin_resend(
+    pin_resend_with_mid(
         &resent_frame,
         "send_reply.ordered_resend_step.json",
         &joined,
+        &mid,
     );
     let resent = result(&resent_frame);
     assert_eq!(resent["state"], "finished", "{resent}");
     assert_eq!(resent["run_id"], joined.as_str(), "{resent}");
-    assert_eq!(resent["delivered"], step_receipt(&joined), "{resent}");
+    assert_eq!(resent["delivered"], step_receipt(&mid), "{resent}");
 
     // The re-send reopened the session's actor: the live path answers the same bytes.
     let reopened = run_status(&mut rig, &provisional).await;
@@ -529,18 +562,25 @@ fn capture_plain_send_replies(label: &str, replies: &[Frame; 3]) {
 }
 
 /// Pins a re-send or send-status reply from the real serve path, with
-/// `@RUN_ID@` standing for the run the receipt names. `BROCA_UPDATE_GOLDEN` writes them.
+/// `@RUN_ID@` standing for the run the reply names. `BROCA_UPDATE_GOLDEN` writes them.
 fn pin_resend(frame: &Frame, file: &str, run_id: &str) {
+    pin_resend_with_mid(frame, file, run_id, "");
+}
+
+/// [`pin_resend`] for a reply whose `delivered` names a step: `@MID@` stands for the message
+/// id in `ref`.
+fn pin_resend_with_mid(frame: &Frame, file: &str, run_id: &str, mid: &str) {
     if std::env::var_os("BROCA_UPDATE_GOLDEN").is_some() {
-        let body = String::from_utf8(frame.body.to_vec()).expect("UTF-8 reply");
-        let body = if run_id.is_empty() {
-            body
-        } else {
-            body.replace(run_id, "@RUN_ID@")
-        };
+        let mut body = String::from_utf8(frame.body.to_vec()).expect("UTF-8 reply");
+        if !run_id.is_empty() {
+            body = body.replace(run_id, "@RUN_ID@");
+        }
+        if !mid.is_empty() {
+            body = body.replace(mid, "@MID@");
+        }
         std::fs::write(golden_path(file), body).expect("write the re-send golden");
     }
-    assert_golden(frame, file, run_id);
+    assert_golden_with_mid(frame, file, run_id, mid);
 }
 
 /// A queued send that ends undelivered answers its terminal send state for good: `retracted`
