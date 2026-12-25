@@ -16,6 +16,9 @@ use super::*;
 use crate::held_slots::{HeldIntake, HeldIntakeDecision, LateNotice, LateSettlement, SlotDelivery};
 use crate::late_results_puller::{HeldDelivery, HeldDeliveryOutcome, NoticeOutcome, YieldedCall};
 
+mod data;
+mod saved;
+
 const KEY: &str = "sk-live-0123456789-tail-of-the-key";
 /// The pieces a cut could leave of [`KEY`].
 const PIECES: [&str; 2] = ["sk-live", "tail-of-the-key"];
@@ -39,10 +42,30 @@ pub(crate) struct PostTool {
     /// While set, it is asked and never answers.
     stuck: AtomicBool,
     asked: Notify,
+    /// The data that the provider sends beside the text of each result, which the plan's hook then
+    /// reads.
+    data: Mutex<Option<Value>>,
+    /// The data it was told of, for each result it was asked about.
+    told: Mutex<Vec<Option<Value>>>,
+    /// The data folder in which the whole text of cut results is saved.
+    outputs: Mutex<Option<broca_core::saved_output::OutputFolder>>,
 }
 
 impl PostTool {
-    pub(super) async fn answer(&self, blocks: Vec<String>) -> HookAnswer {
+    pub(super) fn data(&self) -> Option<Value> {
+        self.data.lock().unwrap().clone()
+    }
+
+    pub(super) fn output_folder(&self) -> Option<broca_core::saved_output::OutputFolder> {
+        self.outputs.lock().unwrap().clone()
+    }
+
+    pub(super) async fn answer(
+        &self,
+        blocks: Vec<String>,
+        data: Option<serde_json::Map<String, Value>>,
+    ) -> HookAnswer {
+        self.told.lock().unwrap().push(data.map(Value::Object));
         self.seen.lock().unwrap().push(blocks.clone());
         self.asked.notify_one();
         if self.stuck.load(Ordering::SeqCst) {
@@ -64,11 +87,17 @@ impl PostTool {
     }
 }
 
-/// A plan whose hook provider is asked about every result of `read` and may replace it.
-fn masked_plan() -> SendPlan {
-    let subscriptions = json!([{"hook": "post_tool", "tools": ["read"],
+/// A plan whose hook provider is asked about every result of `read` and may replace it, with its
+/// data when `reads_data` is set. `read` can also open the files with the whole text of cut results.
+fn masked_plan(reads_data: bool) -> SendPlan {
+    let mut subscriptions = json!([{"hook": "post_tool", "tools": ["read"],
         "ops": ["append", "replace"], "on_unavailable": "refuse", "budget_ms": 30_000}]);
+    if reads_data {
+        subscriptions[0]["ops"] = json!(["append", "replace", "replace_structured"]);
+        subscriptions[0]["reads_structured"] = true.into();
+    }
     let mut plan = super::super::super::refresh::plan("do work", &["read"], None, None);
+    plan["composition"]["providers"][0]["tools"][0]["capabilities"] = json!(["output.read/v1"]);
     plan["senders"] = json!([{"module": "tools", "idle_start": true}]);
     plan["step_transform_items"] = json!([
         {"provider": "hooks", "preset": "default", "params": {}, "subscriptions": subscriptions}
@@ -171,6 +200,7 @@ impl Masked {
             text: long_text().into(),
         }));
         let answer = late.clone();
+        let script = side.executor.tools.4.get().unwrap().clone();
         let mapped = move |id: &ToolCallId, _: &LateEntry| {
             Some(UncutResult::from(ToolResult {
                 tool_call_id: id.clone(),
@@ -180,6 +210,7 @@ impl Masked {
                 refused: false,
                 is_error: false,
             }))
+            .map(|result| result.with_data(script.post_tool.data()))
         };
         let delivery = SlotDelivery::new(
             side.executor.slots.clone(),
@@ -201,7 +232,12 @@ impl Masked {
     }
 
     async fn send(&self) {
+        self.send_with(|_| {}).await;
+    }
+
+    async fn send_with(&self, change: impl FnOnce(&mut SubmissionRequest)) {
         let mut request = planned_request(json!([{"type": "step_count", "n": 9}]));
+        change(&mut request);
         request.principal = Some(owner());
         let sent = self
             .side
@@ -214,7 +250,7 @@ impl Masked {
                 SendKey::Minted,
                 false,
                 broca_protocol::Delivery::Queue,
-                Some(masked_plan()),
+                Some(masked_plan(self.hook().data().is_some())),
                 None,
                 None,
                 None,

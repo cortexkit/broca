@@ -7,7 +7,9 @@
 //!
 //! So an answer is an [`UncutResult`] from the moment it arrives. No record, event or message takes
 //! one, and it doesn't show its text. [`UncutResult::settle`] is the only way to a [`ToolResult`]:
-//! it runs the hooks on the whole text and then cuts what they return.
+//! it runs the hooks on the whole text and then cuts what they return. The shared crate's
+//! [`HookedResult`] keeps the text while the hooks change it and makes the cut. This module puts an
+//! answer into that form and back.
 
 use std::sync::Arc;
 
@@ -15,11 +17,17 @@ use broca_protocol::{
     content::{MediaRef, ResultCut, ToolOutputPart},
     ToolCallId, ToolOutput, ToolResult,
 };
-use cortexkit_role_llm_runner::{errors::tool_result_reasons::OUTCOME_UNKNOWN, tool_result_limit};
+use cortexkit_role_llm_runner::{
+    errors::tool_result_reasons::OUTCOME_UNKNOWN,
+    saved_output,
+    tool_result_limit::{self, HookedResult},
+};
 use cortexkit_role_step_transform_provider::answer::Operation;
-use cortexkit_role_tool_provider::result::{self as provider_result, ContentPart};
+use cortexkit_role_tool_provider::result::{self as provider_result, ContentPart, ImageContent};
+use serde_json::{Map, Value};
 
-use crate::hooks::{ChainOutput, HookRuntime, Subject, ToolTexts, Trace};
+use crate::hooks::{HookRuntime, Subject};
+use crate::saved_output::OutputSaver;
 
 /// A tool's answer that its hooks haven't seen and that may be over the model's limits.
 #[derive(Clone)]
@@ -29,20 +37,16 @@ pub struct UncutResult(Arc<Answer>);
 struct Answer {
     /// All the text the runner has of the answer.
     whole: Mapped,
-    /// What is left of `whole` within the model's limits, when it is over them.
-    over: Option<OverLimits>,
+    /// For an answer over the model's limits: what fits of it, with the cut's note and counts. The
+    /// chat keeps this when no hook changes the answer.
+    cut: Option<ToolResult>,
+    /// The data that the provider sent beside the text for programs (`structuredContent`). Only the
+    /// hooks that ask for it get it. It is never stored, shown or sent to a model.
+    data: Option<Map<String, Value>>,
     /// What an older version cut off before it saved the answer, so `whole` ends early.
     gone: Option<ResultCut>,
     /// The runner wrote the result, because the provider gave no answer it could use.
     by_runner: bool,
-}
-
-#[derive(Clone)]
-struct OverLimits {
-    /// The part of the answer that fits, without the cut's note.
-    kept: Mapped,
-    /// `kept` with the cut's note and counts: what the chat keeps when no hook changes the answer.
-    stored: ToolResult,
 }
 
 /// A provider's answer in the runner's form.
@@ -64,17 +68,24 @@ impl From<ToolResult> for Mapped {
 }
 
 impl Mapped {
-    /// The texts a hook sees, in order: each text part of its own, or the one text of an answer
-    /// without parts.
-    fn texts(&self) -> Vec<String> {
+    /// The answer as the shared crate cuts it: each text part of its own, or the one text of an
+    /// answer without parts. An empty picture stands for every other part and names its position,
+    /// so that the part comes back to where it stood ([`with_content`]).
+    fn content(&self) -> Vec<ContentPart> {
         match &self.result.output {
             ToolOutput::Parts { parts } => parts
                 .iter()
                 .enumerate()
-                .filter_map(|(at, part)| self.text(at, part))
-                .map(str::to_owned)
+                .map(|(at, part)| match self.text(at, part) {
+                    Some(text) => ContentPart::text(text),
+                    None => {
+                        let mut stand_in = ImageContent::new("", "", 0, 0);
+                        stand_in.id = Some(at.to_string());
+                        ContentPart::image(stand_in)
+                    }
+                })
                 .collect(),
-            output => vec![output.model_text()],
+            output => vec![ContentPart::text(output.model_text())],
         }
     }
 
@@ -117,7 +128,7 @@ pub struct SettledResult {
     /// Which operations the hooks applied and which hooks were unavailable. Never the text from
     /// before the hooks.
     pub hooks: Option<Box<broca_records::record::Hooks>>,
-    /// A hook replaced text of the answer or the answer is withheld, so nothing else that its
+    /// A hook changed text of the answer with a `replace` or the answer is withheld, so nothing else that its
     /// provider sent with it may be kept either.
     pub taken_out: bool,
 }
@@ -128,7 +139,7 @@ impl std::fmt::Debug for UncutResult {
         f.debug_struct("UncutResult")
             .field("tool_call_id", self.tool_call_id())
             .field("is_error", &self.is_error())
-            .field("over_limits", &self.0.over.is_some())
+            .field("over_limits", &self.0.cut.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -138,63 +149,59 @@ impl std::fmt::Debug for UncutResult {
 impl From<ToolResult> for UncutResult {
     fn from(result: ToolResult) -> Self {
         let mut answer = Answer {
-            over: None,
+            cut: None,
+            data: None,
             gone: result.cut,
             by_runner: false,
             whole: result.into(),
         };
         if let Some(cut) = answer.gone {
-            let stored = answer.whole.result.clone();
-            answer.whole = without_note(&stored, &cut).into();
-            let kept = answer.whole.clone();
-            answer.over = Some(OverLimits { kept, stored });
+            let whole = without_note(&answer.whole.result, &cut);
+            answer.cut = Some(std::mem::replace(&mut answer.whole.result, whole));
         } else {
-            answer.over = cut_to_limits(&answer.whole.result);
+            answer.cut = cut_to_limits(&answer.whole);
         }
         Self(Arc::new(answer))
     }
 }
 
 impl UncutResult {
-    /// An answer that its mapper measured and found within the limits. Text the runner put around
-    /// it doesn't count.
-    pub fn within_limits(whole: impl Into<Mapped>) -> Self {
+    fn new(whole: impl Into<Mapped>, cut: Option<ToolResult>, by_runner: bool) -> Self {
         Self(Arc::new(Answer {
             whole: whole.into(),
-            over: None,
+            cut,
+            data: None,
             gone: None,
-            by_runner: false,
+            by_runner,
         }))
     }
 
+    /// An answer that its mapper measured and found within the limits. Text the runner put around
+    /// it doesn't count.
+    pub fn within_limits(whole: impl Into<Mapped>) -> Self {
+        Self::new(whole, None, false)
+    }
+
     /// An answer over the limits that its mapper cut by the rules for its own form: `whole` is all
-    /// of it, `kept` what fits, and `stored` is `kept` with the note and the counts.
-    pub fn over_limits(
-        whole: impl Into<Mapped>,
-        kept: impl Into<Mapped>,
-        stored: ToolResult,
-    ) -> Self {
+    /// of it, `stored` what fits, with the note and the counts.
+    pub fn over_limits(whole: impl Into<Mapped>, stored: ToolResult) -> Self {
         debug_assert!(stored.cut.is_some());
-        Self(Arc::new(Answer {
-            whole: whole.into(),
-            over: Some(OverLimits {
-                kept: kept.into(),
-                stored,
-            }),
-            gone: None,
-            by_runner: false,
-        }))
+        Self::new(whole, Some(stored), false)
     }
 
     /// A result the runner wrote itself, for a call without a usable answer. Hooks see only what a
     /// provider wrote, so none is asked about it, and it is short enough not to be cut.
     pub fn by_runner(result: ToolResult) -> Self {
-        Self(Arc::new(Answer {
-            whole: result.into(),
-            over: None,
-            gone: None,
-            by_runner: true,
-        }))
+        Self::new(result, None, true)
+    }
+
+    /// The same answer with the data that its provider sent beside the text, for the hooks that ask
+    /// for it. Such data is always an object; anything else isn't taken.
+    pub fn with_data(mut self, data: Option<Value>) -> Self {
+        if let Some(Value::Object(data)) = data {
+            Arc::make_mut(&mut self.0).data = Some(data);
+        }
+        self
     }
 
     /// Whether the hooks subscribed for the call's tool are to be asked about the result. The text
@@ -282,160 +289,174 @@ impl UncutResult {
     fn change(&mut self, mut change: impl FnMut(&mut Mapped)) {
         let answer = Arc::make_mut(&mut self.0);
         change(&mut answer.whole);
-        if let Some(over) = &mut answer.over {
-            change(&mut over.kept);
-            let mut stored = Mapped::from(over.stored.clone());
-            change(&mut stored);
-            over.stored = stored.result;
+        if let Some(stored) = &mut answer.cut {
+            let mut changed = Mapped::from(stored.clone());
+            change(&mut changed);
+            *stored = changed.result;
         }
     }
 
     /// The result as the chat keeps it: through the `post_tool` hooks subscribed for its tool, then
-    /// cut to the model's limits. Without such a hook it is only cut.
+    /// cut to the model's limits. Without such a hook it is only cut. With `saver`, the whole text
+    /// of a cut result, as the hooks left it, goes into a file that the cut's note names.
     pub async fn settle(
         self,
         hooks: Option<&HookRuntime<'_>>,
+        saver: Option<&OutputSaver>,
         call: PostToolCall<'_>,
     ) -> SettledResult {
-        let answer = &*self.0;
+        let answer = &self.0;
         let subscribed =
             hooks.filter(|runtime| self.is_for_hooks() && runtime.asks_post_tool(call.tool));
-        let Some(runtime) = subscribed else {
-            return SettledResult {
-                result: answer.stored().clone(),
-                reason: None,
-                hooks: None,
-                taken_out: false,
-            };
+        let mut trace = None;
+        let mut changed = None;
+        if let Some(runtime) = subscribed {
+            let subject = Subject::post_tool(
+                crate::hooks::step_name(call.run_id, call.step_id),
+                call.tool,
+                self.tool_call_id().0.clone(),
+                Vec::new(),
+                self.is_error(),
+            )
+            .with_call_key(call.call_key);
+            let output = runtime
+                .post_tool_chain(subject, answer.for_hooks(), answer.gone)
+                .await;
+            trace = output.trace.without_subject();
+            if let Some((provider, _, _)) = &output.refusal {
+                return answer.withheld(provider, trace);
+            }
+            let result = output
+                .tool_result
+                .expect("a post-tool chain keeps its result");
+            let added =
+                |op: &Operation| matches!(op, Operation::Prepend { .. } | Operation::Append { .. });
+            // Without a change to its text the answer is cut as it is without hooks. But no hook
+            // could judge text beyond the bound of a hook call, so such text must not stay.
+            let bounded =
+                matches!(&output.subject, Subject::PostTool { cut, .. } if *cut != answer.gone);
+            if bounded || result.replaced() || output.operations.iter().any(added) {
+                changed = Some(result);
+            }
+        }
+        let (result, taken_out) = match saver.filter(|_| changed.is_some() || answer.cut.is_some())
+        {
+            // Writing the file blocks on the disk.
+            Some(saver) => {
+                let (answer, saver) = (answer.clone(), saver.clone());
+                let call_key = call.call_key.to_owned();
+                tokio::task::spawn_blocking(move || {
+                    answer.finish(changed, Some((&saver, &call_key)))
+                })
+                .await
+                .unwrap_or_else(|stopped| std::panic::resume_unwind(stopped.into_panic()))
+            }
+            None => answer.finish(changed, None),
         };
-        let subject = Subject::post_tool(
-            crate::hooks::step_name(call.run_id, call.step_id),
-            call.tool,
-            self.tool_call_id().0.clone(),
-            answer.whole.texts(),
-            self.is_error(),
-        )
-        .with_call_key(call.call_key);
-        let output = runtime
-            .post_tool_chain(subject, Trace::default(), answer.gone)
-            .await;
-        answer.after_hooks(output)
+        SettledResult {
+            result,
+            reason: None,
+            hooks: trace,
+            taken_out,
+        }
     }
 }
 
 impl Answer {
     /// What the chat keeps when no hook changes the answer.
     fn stored(&self) -> &ToolResult {
-        self.over
-            .as_ref()
-            .map_or(&self.whole.result, |over| &over.stored)
+        self.cut.as_ref().unwrap_or(&self.whole.result)
     }
 
-    fn after_hooks(&self, output: ChainOutput) -> SettledResult {
-        let hooks = output.trace.without_subject();
-        let stored = self.stored();
-        if let Some((provider, _, _)) = &output.refusal {
-            return SettledResult {
-                result: ToolResult {
-                    output: ToolOutput::error(format!(
-                        "post_tool_unavailable: {provider}; the call executed, but its result is withheld"
-                    )),
-                    is_error: true,
-                    cut: None,
-                    tool_call_id: stored.tool_call_id.clone(),
-                    provider_error_code: stored.provider_error_code.clone(),
-                    refused: false,
-                },
-                reason: Some("post_tool_unavailable".into()),
-                hooks,
-                taken_out: true,
-            };
-        }
-        let changed = !output.operations.is_empty();
-        let taken_out =
-            (output.operations.iter()).any(|op| matches!(op, Operation::Replace { .. }));
-        let (Subject::PostTool { blocks, .. }, Some(texts)) = (output.subject, output.tool_texts)
-        else {
-            unreachable!("a post-tool chain keeps its subject");
-        };
-        // Without a change the answer is cut as it is without hooks. But no hook could judge text
-        // beyond the bound of a hook call, so such text must not stay. The cut alone doesn't see to
-        // that: the runner's own words, such as its notices about files, don't count toward it, and
-        // with many of them it keeps more than a hook call holds.
-        let own: Vec<&str> = blocks.iter().map(String::as_str).collect();
-        let unseen = texts.left_out.is_some() && !self.saw_all_kept(&own, &texts);
-        let result = if changed || unseen {
-            self.with_texts(&blocks, &texts)
-        } else {
-            stored.clone()
-        };
+    fn for_hooks(&self) -> HookedResult {
+        let mut reply = provider_result::ToolResult::new(self.whole.content());
+        reply.is_error = Some(self.whole.result.is_error);
+        reply.structured_content = self.data.clone();
+        HookedResult::new(reply)
+    }
+
+    /// What the chat keeps when a hook had to answer and couldn't.
+    fn withheld(
+        &self,
+        provider: &str,
+        hooks: Option<Box<broca_records::record::Hooks>>,
+    ) -> SettledResult {
         SettledResult {
-            result,
-            reason: None,
+            result: ToolResult {
+                output: ToolOutput::error(format!(
+                    "post_tool_unavailable: {provider}; the call executed, but its result is withheld"
+                )),
+                is_error: true,
+                cut: None,
+                tool_call_id: self.whole.result.tool_call_id.clone(),
+                provider_error_code: self.stored().provider_error_code.clone(),
+                refused: false,
+            },
+            reason: Some("post_tool_unavailable".into()),
             hooks,
-            taken_out,
+            taken_out: true,
         }
     }
 
-    /// The answer with the texts the hooks left, cut to the model's limits. What hooks added stands
-    /// before and after what is left of its own part, and every other part stays where it is.
-    fn with_texts(&self, blocks: &[String], texts: &ToolTexts) -> ToolResult {
-        let split: Vec<_> = (texts.parts.iter().zip(blocks))
-            .map(|(text, block)| text.split(block))
-            .collect();
-        let own: Vec<&str> = split.iter().map(|(_, own, _)| *own).collect();
-        let (kept, cut) = self.kept_texts(&own, texts);
-        // Per text part of the whole answer, what stands there now; `None` once it is cut away.
-        let count = texts.parts.last().map_or(0, |text| text.index + 1);
-        let mut left: Vec<Option<String>> = vec![None; count];
-        for ((text, (before, _, after)), kept) in texts.parts.iter().zip(&split).zip(kept) {
-            if kept.is_some() || text.has_additions() {
-                let kept = kept.unwrap_or_default();
-                left[text.index] = Some([before, kept.as_str(), after].concat());
+    /// The answer within the model's limits, and whether a hook replaced text of it. `changed` is
+    /// what the hooks made of it, absent when its text is still the tool's own.
+    fn finish(
+        &self,
+        changed: Option<HookedResult>,
+        save: Option<(&OutputSaver, &str)>,
+    ) -> (ToolResult, bool) {
+        // The end of an answer that an older version cut is gone, so its whole text can't be saved.
+        let save = save.filter(|_| self.gone.is_none());
+        let unchanged = changed.is_none();
+        if unchanged && save.is_none() {
+            return (self.stored().clone(), false);
+        }
+        let hooked = changed.unwrap_or_else(|| self.for_hooks());
+        let mut long_lines = false;
+        let finished = match save {
+            Some((saver, call_key)) => hooked.finish_saving(|text| {
+                long_lines = saved_output::has_long_line(text);
+                saver.save(call_key, text)
+            }),
+            None => hooked.finish(),
+        };
+        if unchanged {
+            let mut stored = self.stored().clone();
+            if let (Some(cut), Some(saved)) = (&stored.cut, finished.saved) {
+                let note =
+                    tool_result_limit::cut_note_saved(cut, &saved.path, saved.until, long_lines);
+                change_note(&mut stored.output, cut, &note);
             }
+            return (stored, false);
         }
         let whole = &self.whole.result;
+        let content = finished.result.content;
         let mut code = self.stored().provider_error_code.clone();
-        let output = match &whole.output {
-            ToolOutput::Parts { parts } => {
-                let mut left = left.into_iter();
-                let mut parts: Vec<_> = parts
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(at, part)| match self.whole.text(at, part) {
-                        Some(_) => left
-                            .next()
-                            .flatten()
-                            .map(|text| ToolOutputPart::Text { text: text.into() }),
-                        None => Some(part.clone()),
-                    })
-                    .collect();
-                if let Some(cut) = &cut {
-                    parts.push(note_part(&parts, cut));
-                }
-                ToolOutput::Parts { parts }
+        let mut output = match &whole.output {
+            // The hooks saw the error as the model sees it, with its code among the text.
+            ToolOutput::Error { code: named, .. } => {
+                code = code.or_else(|| named.clone());
+                ToolOutput::error(joined(content))
             }
-            output => {
-                let mut text = left.pop().flatten().unwrap_or_default();
-                if let Some(cut) = &cut {
-                    push_note(&mut text, cut);
-                }
-                match output {
-                    // The hooks saw the error as the model sees it, with its code among the text.
-                    ToolOutput::Error { code: named, .. } => {
-                        code = code.or_else(|| named.clone());
-                        ToolOutput::error(text)
-                    }
-                    ToolOutput::Denied { .. } if text.starts_with("denied: ") => {
-                        ToolOutput::Denied {
-                            reason: text["denied: ".len()..].into(),
-                        }
-                    }
-                    _ => ToolOutput::Text { text: text.into() },
+            ToolOutput::Denied { .. } => {
+                let text = joined(content);
+                match text.strip_prefix("denied: ") {
+                    Some(reason) => ToolOutput::Denied {
+                        reason: reason.into(),
+                    },
+                    None => ToolOutput::Text { text: text.into() },
                 }
             }
+            output => with_content(output, content),
         };
-        ToolResult {
+        let cut = add_cuts(self.gone, finished.cut);
+        if let (Some(_), Some(all)) = (self.gone, &cut) {
+            match &finished.cut {
+                Some(own) => change_note(&mut output, own, &tool_result_limit::cut_note(all)),
+                None => push_note(&mut output, all),
+            }
+        }
+        let result = ToolResult {
             tool_call_id: whole.tool_call_id.clone(),
             output,
             is_error: whole.is_error,
@@ -443,53 +464,12 @@ impl Answer {
             provider_error_code: code,
             // No hook is asked about a refused call (`UncutResult::is_for_hooks`).
             refused: false,
-        }
-    }
-
-    /// Whether the last hook saw all the text that the cut keeps without hooks. `own` is the text
-    /// that is left of each part, without the hooks' additions.
-    fn saw_all_kept(&self, own: &[&str], texts: &ToolTexts) -> bool {
-        let kept = self.over.as_ref().map_or(&self.whole, |over| &over.kept);
-        kept.texts().iter().enumerate().all(|(at, kept)| {
-            (texts.parts.iter().zip(own))
-                .any(|(text, own)| text.index == at && own.len() >= kept.len())
-        })
-    }
-
-    /// What stays within the model's limits of `own`, the texts without the hooks' additions, and
-    /// what was left out of the answer altogether. `None` stands for a text that is cut away.
-    fn kept_texts(
-        &self,
-        own: &[&str],
-        texts: &ToolTexts,
-    ) -> (Vec<Option<String>>, Option<ResultCut>) {
-        let all = || own.iter().map(|text| Some((*text).to_owned())).collect();
-        let replaced = texts.parts.iter().any(|text| text.replaced);
-        // The tool's own text is cut as it is without hooks, unless a hook already got less.
-        if !replaced && self.saw_all_kept(own, texts) {
-            let Some(over) = &self.over else {
-                return (all(), None);
-            };
-            let mut kept = over.kept.texts().into_iter().map(Some).collect::<Vec<_>>();
-            let count = texts.parts.last().map_or(0, |text| text.index + 1);
-            kept.resize(kept.len().max(count), None);
-            let kept = texts.parts.iter().map(|text| kept[text.index].take());
-            return (kept.collect(), over.stored.cut);
-        }
-        match kept_lengths(own) {
-            Some((lengths, cut)) => (
-                lengths
-                    .into_iter()
-                    .zip(own)
-                    .map(|(kept, text)| kept.map(|kept| text[..kept].to_owned()))
-                    .collect(),
-                add_cuts(texts.left_out, Some(cut)),
-            ),
-            None => (all(), texts.left_out),
-        }
+        };
+        (result, finished.replaced)
     }
 }
 
+/// What two cuts of one text left out together.
 pub(crate) fn add_cuts(first: Option<ResultCut>, second: Option<ResultCut>) -> Option<ResultCut> {
     match (first, second) {
         (Some(first), Some(second)) => Some(ResultCut::new(
@@ -500,36 +480,122 @@ pub(crate) fn add_cuts(first: Option<ResultCut>, second: Option<ResultCut>) -> O
     }
 }
 
-/// Puts the cut's note after `text`, on a line of its own.
-fn push_note(text: &mut String, cut: &ResultCut) {
-    if !text.is_empty() && !text.ends_with('\n') {
-        text.push('\n');
+/// The text of a result that is one text: what is kept of it and then the cut's note.
+fn joined(content: Vec<ContentPart>) -> String {
+    let texts = content.into_iter().filter_map(|part| match part {
+        ContentPart::Text { text } => Some(text),
+        _ => None,
+    });
+    texts.collect()
+}
+
+/// `output` with the texts of `content`, which was made from it by [`Mapped::content`].
+fn with_content(output: &ToolOutput, content: Vec<ContentPart>) -> ToolOutput {
+    let mut output = output.clone();
+    match &mut output {
+        ToolOutput::Parts { parts } => {
+            let own = std::mem::take(parts);
+            parts.extend(content.into_iter().filter_map(|part| match part {
+                ContentPart::Text { text } => Some(ToolOutputPart::Text { text: text.into() }),
+                ContentPart::Image(image) => own.get(image.id?.parse::<usize>().ok()?).cloned(),
+                _ => None,
+            }));
+        }
+        ToolOutput::Error { message, .. } => *message = joined(content),
+        output => {
+            *output = ToolOutput::Text {
+                text: joined(content).into(),
+            }
+        }
     }
-    text.push_str(&tool_result_limit::cut_note(cut));
+    output
+}
+
+/// Where the note of `cut` starts in `text`. The note may name a file in which the whole text was
+/// saved.
+fn note_start(text: &str, cut: &ResultCut) -> Option<usize> {
+    let note = tool_result_limit::cut_note(cut);
+    text.rfind(note.strip_suffix(']').unwrap_or(&note))
+}
+
+/// Puts `note` in the place of the note of `cut` in `output`.
+fn change_note(output: &mut ToolOutput, cut: &ResultCut, note: &str) {
+    let old = tool_result_limit::cut_note(cut);
+    let change = |text: &str| {
+        let at = text.rfind(&old)?;
+        Some([&text[..at], note, &text[at + old.len()..]].concat())
+    };
+    match output {
+        ToolOutput::Text { text } => {
+            if let Some(changed) = change(text.as_str()) {
+                *text = changed.into();
+            }
+        }
+        ToolOutput::Error { message, .. } => {
+            if let Some(changed) = change(message) {
+                *message = changed;
+            }
+        }
+        ToolOutput::Parts { parts } => {
+            for part in parts.iter_mut().rev() {
+                if let ToolOutputPart::Text { text } = part {
+                    if let Some(changed) = change(text.as_str()) {
+                        *text = changed.into();
+                        return;
+                    }
+                }
+            }
+        }
+        ToolOutput::Json { .. } | ToolOutput::Denied { .. } => {}
+    }
+}
+
+/// Puts the note of `cut` at the end of `output`, on a line of its own.
+fn push_note(output: &mut ToolOutput, cut: &ResultCut) {
+    let after = |text: &str| {
+        let line_end = if text.is_empty() || text.ends_with('\n') {
+            ""
+        } else {
+            "\n"
+        };
+        format!("{line_end}{}", tool_result_limit::cut_note(cut))
+    };
+    match output {
+        ToolOutput::Text { text } => *text = format!("{text}{}", after(text.as_str())).into(),
+        ToolOutput::Error { message, .. } => *message += &after(message),
+        ToolOutput::Parts { parts } => {
+            let last = parts.iter().rev().find_map(|part| match part {
+                ToolOutputPart::Text { text } => Some(text.as_str()),
+                ToolOutputPart::Media { .. } => None,
+            });
+            let text = after(last.unwrap_or_default()).into();
+            parts.push(ToolOutputPart::Text { text });
+        }
+        ToolOutput::Json { .. } | ToolOutput::Denied { .. } => {}
+    }
 }
 
 /// `result` without the note of the cut it was stored with. A line end before the note stays: the
 /// result doesn't say whether the cut put it there.
 fn without_note(result: &ToolResult, cut: &ResultCut) -> ToolResult {
-    let note = tool_result_limit::cut_note(cut);
     let mut kept = ToolResult {
         cut: None,
         ..result.clone()
     };
     match &mut kept.output {
         ToolOutput::Text { text } => {
-            if let Some(before) = text.as_str().strip_suffix(&note) {
-                *text = before.to_owned().into();
+            if let Some(at) = note_start(text.as_str(), cut) {
+                *text = text.as_str()[..at].to_owned().into();
             }
         }
         ToolOutput::Error { message, .. } => {
-            if message.ends_with(&note) {
-                message.truncate(message.len() - note.len());
+            if let Some(at) = note_start(message, cut) {
+                message.truncate(at);
             }
         }
         ToolOutput::Parts { parts } => {
             if matches!(parts.last(), Some(ToolOutputPart::Text { text })
-                if text.as_str().trim_start_matches('\n') == note)
+                if note_start(text.as_str(), cut).is_some_and(|at| text.as_str()[..at].trim_start_matches('\n').is_empty()))
             {
                 parts.pop();
             }
@@ -539,123 +605,23 @@ fn without_note(result: &ToolResult, cut: &ResultCut) -> ToolResult {
     kept
 }
 
-/// Cuts a result by the runner's rules when it is over the model's limits. Media don't count and
-/// stay where they are. A denial is the runner's own short text, and JSON isn't cut.
-fn cut_to_limits(result: &ToolResult) -> Option<OverLimits> {
-    let (kept, stored, cut) = match &result.output {
-        ToolOutput::Text { text } => {
-            let (kept, cut) = over_limits(text.as_str())?;
-            let mut stored = kept.clone();
-            push_note(&mut stored, &cut);
-            let text = |text: String| ToolOutput::Text { text: text.into() };
-            (text(kept), text(stored), cut)
-        }
-        ToolOutput::Error { message, .. } => {
-            let (kept, cut) = over_limits(message)?;
-            let mut stored = kept.clone();
-            push_note(&mut stored, &cut);
-            let error = |text: String| {
-                let mut output = result.output.clone();
-                if let ToolOutput::Error { message, .. } = &mut output {
-                    *message = text;
-                }
-                output
-            };
-            (error(kept), error(stored), cut)
-        }
-        ToolOutput::Parts { parts } => {
-            let (kept, cut) = cut_parts(parts)?;
-            let mut stored = kept.clone();
-            stored.push(note_part(&kept, &cut));
-            (
-                ToolOutput::Parts { parts: kept },
-                ToolOutput::Parts { parts: stored },
-                cut,
-            )
-        }
+/// What the chat keeps of a result over the model's limits, by the runner's rules; `None` for one
+/// within them. Media don't count and stay where they are. A denial is the runner's own short text,
+/// and JSON isn't cut.
+fn cut_to_limits(whole: &Mapped) -> Option<ToolResult> {
+    let result = &whole.result;
+    let content = match &result.output {
+        // Its code and detail stay beside the message and aren't cut.
+        ToolOutput::Error { message, .. } => vec![ContentPart::text(message)],
         ToolOutput::Json { .. } | ToolOutput::Denied { .. } => return None,
+        ToolOutput::Text { .. } | ToolOutput::Parts { .. } => whole.content(),
     };
-    let with = |output, cut| ToolResult {
-        tool_call_id: result.tool_call_id.clone(),
-        output,
-        cut,
-        provider_error_code: result.provider_error_code.clone(),
-        refused: result.refused,
-        is_error: result.is_error,
-    };
-    Some(OverLimits {
-        kept: with(kept, None).into(),
-        stored: with(stored, Some(cut)),
+    let finished = HookedResult::new(provider_result::ToolResult::new(content)).finish();
+    Some(ToolResult {
+        cut: Some(finished.cut?),
+        output: with_content(&result.output, finished.result.content),
+        ..result.clone()
     })
-}
-
-/// What fits of a text over the limits, and what was left out; `None` for one within them.
-fn over_limits(text: &str) -> Option<(String, ResultCut)> {
-    if text.len() <= tool_result_limit::MAX_MODEL_VISIBLE_BYTES
-        && provider_result::text_lines(text) <= tool_result_limit::MAX_MODEL_VISIBLE_LINES
-    {
-        return None;
-    }
-    let mut kept = text.to_owned();
-    let cut = tool_result_limit::cut_refusal(&mut kept)?;
-    kept.truncate(text.len() - cut.bytes_omitted);
-    Some((kept, cut))
-}
-
-/// The cut's note as a part of its own, which starts a line after the last text of `kept`.
-fn note_part(kept: &[ToolOutputPart], cut: &ResultCut) -> ToolOutputPart {
-    let mid_line = kept
-        .iter()
-        .rev()
-        .find_map(|part| match part {
-            ToolOutputPart::Text { text } => Some(!text.as_str().ends_with('\n')),
-            ToolOutputPart::Media { .. } => None,
-        })
-        .unwrap_or(false);
-    let line_end = if mid_line { "\n" } else { "" };
-    ToolOutputPart::Text {
-        text: format!("{line_end}{}", tool_result_limit::cut_note(cut)).into(),
-    }
-}
-
-fn cut_parts(parts: &[ToolOutputPart]) -> Option<(Vec<ToolOutputPart>, ResultCut)> {
-    let texts: Vec<&str> = parts
-        .iter()
-        .filter_map(|part| match part {
-            ToolOutputPart::Text { text } => Some(text.as_str()),
-            ToolOutputPart::Media { .. } => None,
-        })
-        .collect();
-    let (lengths, cut) = kept_lengths(&texts)?;
-    let mut lengths = lengths.into_iter();
-    let kept = parts
-        .iter()
-        .filter_map(|part| match part {
-            ToolOutputPart::Media { .. } => Some(part.clone()),
-            ToolOutputPart::Text { text } => {
-                lengths.next().flatten().map(|kept| ToolOutputPart::Text {
-                    text: text.as_str()[..kept].to_owned().into(),
-                })
-            }
-        })
-        .collect();
-    Some((kept, cut))
-}
-
-/// How many bytes stay of each of a result's text parts, by the cut's rules for several parts, and
-/// what is left out; `None` for a part of which nothing stays. `None` altogether within the limits.
-fn kept_lengths(texts: &[&str]) -> Option<(Vec<Option<usize>>, ResultCut)> {
-    let cut = tool_result_limit::cut(&mut provider_result::ToolResult::new(
-        texts.iter().copied().map(ContentPart::text).collect(),
-    ))?;
-    let mut left = texts.iter().map(|text| text.len()).sum::<usize>() - cut.bytes_omitted;
-    let kept = texts.iter().map(|text| {
-        let within = left > 0;
-        let kept = left.min(text.len());
-        left -= kept;
-        within.then_some(kept)
-    });
-    Some((kept.collect(), cut))
 }
 
 #[cfg(test)]

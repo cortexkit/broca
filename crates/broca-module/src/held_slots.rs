@@ -728,7 +728,7 @@ mod tests {
             tool: "ask",
             call_key: "lin:4",
         };
-        futures::executor::block_on(result.settle(None, call)).result
+        futures::executor::block_on(result.settle(None, None, call)).result
     }
 
     fn ctx() -> BatchCtx {

@@ -830,6 +830,17 @@ pub trait ToolPlane: Send + Sync {
         Vec::new()
     }
 
+    /// Saves the whole text of the results of `bind`'s calls that are cut, where the tool that
+    /// `manifest` names for it ([`ToolManifest::output_reader`]) opens it. `None` when no tool can,
+    /// or when this plane saves nothing.
+    async fn output_saver(
+        &self,
+        _bind: &BindIdentity,
+        _manifest: &ToolManifest,
+    ) -> Option<crate::saved_output::OutputSaver> {
+        None
+    }
+
     /// Prepare routing state for this batch before dispatch starts. `calls` is
     /// the full set in this batch, and `manifest` is the immutable tool manifest captured when
     /// the run was admitted. On `Err` the loop synthesizes `is_error` results for every

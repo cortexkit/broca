@@ -97,7 +97,7 @@ mod mid_run;
 mod offline_pause;
 mod post_hooks;
 pub use mid_run::{defers_reply_method_start, tests_mid_run_refresh};
-use post_hooks::{post_assistant, post_tool};
+use post_hooks::{output_saver, post_assistant, post_tool};
 mod model_step;
 pub(crate) use dispatch::Known;
 use dispatch::{dispatch_all, entry_guard, known_calls, tool_open_guard, DispatchPlan, Dispatched};
@@ -1172,7 +1172,7 @@ async fn close_interrupted<W: Writer, P, T>(
 /// first ([`take_deposited`]). Each call still held then gets its close result, durable with
 /// the batch's and the run's end; its slot is released and its provider asked to withdraw it.
 /// Closing a held obligation needs neither a renderer nor model admission.
-async fn close_held_cancelled<W: Writer, P, T>(
+async fn close_held_cancelled<W: Writer, P, T: ToolPlane>(
     writer: &mut W,
     seams: &Seams<'_, P, T>,
     admission: &Admission,
@@ -4588,6 +4588,7 @@ where
         run_id,
         sequential,
         hooks,
+        saver: output_saver(writer, seams, manifest).await,
         step_id,
         changes,
     };

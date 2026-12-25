@@ -65,6 +65,8 @@ pub struct ToolManifest {
     compaction_provider: Option<String>,
     /// Hook routes bind the session's own identity; tools at those same modules must agree.
     hook_providers: HashSet<String>,
+    /// The provider of a tool that opens the files in which the runner saves cut results.
+    output_reader: Option<String>,
 }
 
 impl ToolManifest {
@@ -94,6 +96,7 @@ impl ToolManifest {
             fetched_providers: HashSet::new(),
             compaction_provider: None,
             hook_providers: HashSet::new(),
+            output_reader: None,
         }
     }
 
@@ -112,6 +115,7 @@ impl ToolManifest {
             .flatten()
             .filter_map(|item| item["provider"].as_str().map(str::to_owned))
             .collect();
+        self.output_reader = self.find_output_reader(&plan);
         if let Some(items) = plan["tool_items"].as_array() {
             for item in items {
                 if let (Some(provider), Some(routes)) =
@@ -169,6 +173,36 @@ impl ToolManifest {
             }
         }
         Ok(self)
+    }
+
+    /// The provider of an offered tool with the tag `output.read/v1` whose calls run on this
+    /// computer. A provider on another computer (`fed:`) couldn't open the runner's files.
+    fn find_output_reader(&self, plan: &serde_json::Value) -> Option<String> {
+        // The composition names the tags of each tool that the plan composer saw; admission
+        // checked them against the provider's catalog.
+        let providers = plan["composition"]["providers"].as_array()?;
+        providers.iter().find_map(|item| {
+            let provider = item["provider"].as_str()?;
+            let opens = |tool: &serde_json::Value| {
+                let tagged = tool["capabilities"].as_array().is_some_and(|tags| {
+                    let tag = cortexkit_role_tool_provider::OUTPUT_READ_TOOL_TAG;
+                    tags.iter().any(|named| named == tag)
+                });
+                let offered = tool["name"].as_str().and_then(|name| self.get(name));
+                tagged
+                    && offered
+                        .and_then(|tool| tool.module.as_deref())
+                        .is_some_and(|module| broca_protocol::same_module(module, provider))
+            };
+            let here = !provider.starts_with("fed:");
+            (here && item["tools"].as_array()?.iter().any(opens)).then(|| provider.to_owned())
+        })
+    }
+
+    /// The provider that can open the runner's saved outputs for this session, if the plan offers
+    /// one ([`crate::saved_output`]).
+    pub fn output_reader(&self) -> Option<&str> {
+        self.output_reader.as_deref()
     }
 
     /// Apply a run's recorded transport facts without changing schema pins or request inputs.
@@ -383,6 +417,37 @@ mod tests {
         );
         assert!(loaded.provider_reply("other", "read").is_none());
         assert!(loaded.provider_reply("selected", "unselected").is_none());
+    }
+
+    /// A saved output is worth writing only for a tool that this chat offers and that runs here.
+    #[test]
+    fn the_output_reader_is_an_offered_tool_that_runs_on_this_computer() {
+        let reader = |provider: &str, tag: &str, offered: &str| {
+            let tool = json!({"name": offered, "description": "", "input_schema": {},
+                "module": provider, "execution_mode": "parallel"});
+            let plan = json!({"composition": {"providers": [
+                {"provider": "text", "tools": []},
+                {"provider": provider, "tools": [{"name": "open", "capabilities": ["code.read/v1", tag]}]},
+            ]}});
+            let manifest: broca_records::record::PlanManifest = serde_json::from_value(json!({
+                "plan": plan.to_string(), "plan_identity": "", "composition_digest": "",
+                "fetches": [], "tools": [tool], "system_text": "", "system_digest": "",
+                "join_version": 1, "role_versions": {}
+            }))
+            .unwrap();
+            ToolManifest::from_tools(manifest.tools.to_vec())
+                .with_plan_manifest(&manifest)
+                .unwrap()
+                .output_reader()
+                .map(str::to_owned)
+        };
+        assert_eq!(
+            reader("aft", "output.read/v1", "open").as_deref(),
+            Some("aft")
+        );
+        assert_eq!(reader("aft", "other/v1", "open"), None);
+        assert_eq!(reader("aft", "output.read/v1", "another"), None);
+        assert_eq!(reader("fed:0123:aft", "output.read/v1", "open"), None);
     }
 
     #[test]

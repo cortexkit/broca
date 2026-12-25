@@ -407,6 +407,13 @@ pub const RETENTION_MAX_DAYS: u32 = 3650;
 /// would otherwise leave its session forever.
 pub const MAX_UNRELEASED_HOLD_MS: u64 = 86_400_000;
 
+/// Whether `role.describe` names the group `hook_structured`. Model Runner serves it: a `post_tool`
+/// hook that reads a tool's structured data gets the data and may replace it, and a plan with such a
+/// hook is taken. Naming the group waits for the runner contract's test kit, which refuses a declared
+/// group whose cases a runner doesn't run, and whose cases expect the runner to store the data. Model
+/// Runner stores none of it.
+const HOOK_STRUCTURED_DECLARED: bool = false;
+
 /// Discovery follows all installed writers through one capability calculation. Decoding
 /// compaction, retention or hook records alone does not promise to execute those writers.
 pub fn broca_role_describe_with_writers(
@@ -453,6 +460,8 @@ pub fn broca_role_describe_with_writers(
         cortexkit_role_llm_runner::capabilities::MESSAGE_MARKS,
         cortexkit_role_llm_runner::capabilities::CALL_IDENTITY,
         cortexkit_role_llm_runner::capabilities::OUTPUT_REFS,
+        // The whole text of a cut result goes into a file, when a tool of the plan can open it.
+        cortexkit_role_llm_runner::capabilities::SAVED_OUTPUT,
         "run_ops",
         cortexkit_role_llm_runner::capabilities::RUN_STATUS,
         cortexkit_role_llm_runner::capabilities::STEP_LIVENESS,
@@ -616,6 +625,9 @@ pub fn broca_role_describe_with_writers(
     }
     if hook_writer {
         capabilities.push(cortexkit_role_llm_runner::capabilities::ORDERED_HOOK_PHASES.into());
+        if HOOK_STRUCTURED_DECLARED {
+            capabilities.push(cortexkit_role_llm_runner::capabilities::HOOK_STRUCTURED.into());
+        }
         // Every hook call names the plan in force at its step.
         capabilities.push(cortexkit_role_llm_runner::capabilities::HOOK_PLAN_ID.into());
         // A refreshed plan says which hooks there are from its acceptance on, and a run that is
@@ -1976,7 +1988,7 @@ mod pinned_reply_bytes {
     const SEND_REPLY_PENDING_SHA256: &str =
         "64757351eb175035f70b80cb349f0ecc17f83549bd912d17a739a5351f628772";
     const ROLE_DESCRIBE_SHA256: &str =
-        "f03e0e440848d338defb15a7d4711d1ca3426b64cdc8df498c4a0d6c0eb575a1";
+        "d71b8da6ef6491232709317b125a1188c00b1eb8c8f3c448ffc7ab377cec629c";
     const RUN_TOOL_CALLS_PAGE_SHA256: &str =
         "6978763bd48c30edffbf61a4b4a0966d7efdfc146b94023f4a36cca4bda0881d";
     const DELIVERED_STEP_SHA256: &str =

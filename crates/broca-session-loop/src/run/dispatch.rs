@@ -228,6 +228,8 @@ pub(super) struct DispatchPlan<'p> {
     pub(super) run_id: &'p str,
     pub(super) sequential: bool,
     pub(super) hooks: Option<&'p broca_core::hooks::HookRuntime<'p>>,
+    /// Saves the whole text of a result that is cut, when a tool of the plan can open it.
+    pub(super) saver: Option<broca_core::saved_output::OutputSaver>,
     pub(super) step_id: u64,
     /// Tells the compaction provider once a held call's result is durable.
     pub(super) changes: Option<&'p crate::compaction::Changes<'p>>,
@@ -864,6 +866,7 @@ async fn routed_result(
     let answered = target_answered(&result);
     let mut resolved = post_tool(
         plan.hooks,
+        plan.saver.as_ref(),
         plan.run_id,
         plan.step_id,
         call,

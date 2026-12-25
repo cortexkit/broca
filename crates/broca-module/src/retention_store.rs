@@ -1112,6 +1112,10 @@ impl RetentionService {
             &state_root.join("session-store-moves/streams").join(&addr.0),
         )
         .map_err(|error| error.to_string())?;
+        // So do the files that hold the whole text of its cut tool results.
+        if let Some(outputs) = self.outputs.get() {
+            outputs.forget(key);
+        }
         Session::delete(backend, addr, version)
             .await
             .map_err(described)?;

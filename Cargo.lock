@@ -1383,9 +1383,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-lease"
-version = "0.1.9"
+version = "0.1.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8214f0a773b860cf07b233d779fa4adbe920c5f46d9faebe95b8bb8c29da6f5d"
+checksum = "0d51aca4058eff48b2b5a35493903f1e4fb743c381136fcdc125058f527c7ae8"
 dependencies = [
  "fs2",
  "libc",
@@ -1595,6 +1595,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ef98865b7142f91eadf36ce84a003a0bc614bf03193c5c868a966d3b5ff8d3b6"
 dependencies = [
  "base64",
+ "cortexkit-lease",
  "cortexkit-rich-ui-syntax 0.4.0",
  "cortexkit-role-budget",
  "cortexkit-role-tool-provider",
