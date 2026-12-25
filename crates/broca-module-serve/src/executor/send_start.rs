@@ -155,7 +155,8 @@ fn decided_again() -> RunError {
     RunError::Transient("the model list can't be used for this run any more".into())
 }
 
-/// Why the run of a send that has ended doesn't start. Nobody hears this: the send has its end.
+/// Why the run of a send that has ended doesn't start. The caller never gets this error, because
+/// the session already holds how the send ended.
 fn ended() -> RunError {
     RunError::Transient("the queued send ended before its run started".into())
 }
