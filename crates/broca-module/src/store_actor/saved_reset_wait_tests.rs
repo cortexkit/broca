@@ -30,6 +30,8 @@ pub(super) struct Routed {
     pub(super) network: Arc<std::sync::atomic::AtomicBool>,
     /// While set, every run asked for gets its answer only once this is notified.
     pub(super) hold: Mutex<Option<Arc<Notify>>>,
+    /// What sends ask about their model list; nothing by default.
+    pub(super) list: Mutex<Option<Arc<dyn crate::executor::SendListCheck>>>,
 }
 
 /// Says whether there is a network as its test decides.
@@ -53,6 +55,10 @@ impl Routed {
 impl RunExecutor for Routed {
     fn network_check(&self) -> Option<Arc<dyn broca_core::network::NetworkCheck>> {
         Some(Arc::new(Switched(Arc::clone(&self.network))))
+    }
+
+    fn send_list_check(&self) -> Option<Arc<dyn crate::executor::SendListCheck>> {
+        self.list.lock().unwrap().clone()
     }
 
     async fn execute_on_store(
@@ -157,6 +163,7 @@ impl Fixture {
             asked: Mutex::default(),
             network: Arc::new(true.into()),
             hold: Mutex::default(),
+            list: Mutex::default(),
         });
         let addr = SessionAddr(ADDR.into());
         let session = if reopen {

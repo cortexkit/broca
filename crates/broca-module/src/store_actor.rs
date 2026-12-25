@@ -4832,6 +4832,8 @@ mod class_tests;
 mod collect_tests;
 #[cfg(test)]
 mod differential;
+#[cfg(all(test, feature = "test-clock"))]
+mod due_turn_tests;
 #[cfg(test)]
 mod entries_comparison;
 #[cfg(test)]

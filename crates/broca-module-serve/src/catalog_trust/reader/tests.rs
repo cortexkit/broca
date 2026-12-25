@@ -423,6 +423,52 @@ fn stall() -> (impl Fn() -> io::Result<()>, Arc<Notify>, mpsc::Sender<()>) {
     (gate, started, release)
 }
 
+/// A queued send whose turn has come may wait longer than this for a new list, but not for the
+/// record of a withdrawal: three seconds after it asked, the withdrawal is its answer.
+#[tokio::test]
+async fn a_withdrawal_that_cannot_be_saved_answers_a_due_turn_after_three_seconds() {
+    use broca_module::executor::SendListCheck as _;
+
+    struct Installed;
+
+    #[async_trait::async_trait]
+    impl send_list::ListSource for Installed {
+        fn installed(&self) -> Option<Option<String>> {
+            Some(Some(ID_A.into()))
+        }
+
+        async fn refresh(&self) -> Result<(), crate::catalog_refresh::PollError> {
+            panic!("a withdrawn list is not read again")
+        }
+    }
+
+    let mut disk = DiskStore::new(root("trust-due-turn"));
+    let (stall, staged, release) = stall();
+    disk.before_publish = Box::new(move |save| match save.remembered_withdrawal {
+        true => stall(),
+        false => Ok(()),
+    });
+    let withdrawn = record(CatalogTrustState::Withdrawn, ID_A);
+    let r = CatalogTrustReader::already_marked(disk, Instant::now, move |_| {
+        ready(TrustObservation::Record(withdrawn.clone()))
+    });
+    let list = SendList::new(r, Installed);
+    let asked = Instant::now();
+    let answer = list.may_admit(broca_module::DUE_TURN_LIST_LIMIT).await;
+    let took = asked.elapsed();
+    let withdrawal = broca_core::run::CatalogWithdrawn { cause: None };
+    assert!(
+        matches!(&answer, Err(broca_core::RunError::CatalogWithdrawn(answer)) if *answer == withdrawal),
+        "{answer:?}"
+    );
+    assert!(
+        took >= SAVE_BUDGET && took < SAVE_BUDGET + Duration::from_secs(3),
+        "{took:?}"
+    );
+    wait_for("the withdrawal's write", staged.notified(), String::new).await;
+    release.send(()).unwrap();
+}
+
 #[tokio::test]
 async fn delayed_verified_write_cannot_replace_a_newer_saved_withdrawal() {
     let disk_root = root("trust-old-write-refusal");
