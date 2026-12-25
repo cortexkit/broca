@@ -413,12 +413,13 @@ pub fn kill_and_reap_tree(child: &mut tokio::process::Child) {
 /// a second panic would abort the test binary; otherwise it fails the test.
 ///
 /// Windows refuses to remove a file that is still open. A task that a test dropped can take a
-/// moment to close its database, so there the removal is tried for up to five seconds.
+/// moment to close its database, and a module only ends once it sees that its daemon is gone, so
+/// there the removal is tried for up to thirty seconds.
 pub fn remove_rig_dir(dir: impl AsRef<std::path::Path>) {
     let dir = dir.as_ref();
     let mut removed = std::fs::remove_dir_all(dir);
     if cfg!(windows) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while removed
             .as_ref()
             .is_err_and(|error| error.kind() != std::io::ErrorKind::NotFound)
