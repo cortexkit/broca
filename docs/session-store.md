@@ -192,8 +192,9 @@ several sends into one) and `live_id` (the id under which a message was streamed
 named it). A build that doesn't know the name refuses the session.
 
 Which modules changed a person's message before it was stored is an optional field of the message's
-`EntryFacts` (`changed_by`), for own messages and for those that came along. It needs no name in
-the state root or the session head: an older build shows the message without it. While a message waits for its place, the names
+`EntryFacts` (`changed_by`), for own messages and for those that came along. It needs no
+format name in the state root or the session head, because an older build can still read the chat:
+it only doesn't say who changed the message. While a message waits for its place, the names
 stand in the hooks of its record (`changed_by`) and in the optional member `changed_by` of a waiting
 send or steer in a checkpoint.
 

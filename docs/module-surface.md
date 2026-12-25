@@ -3595,8 +3595,8 @@ principal and the scope that the daemon stamped on the route.
   runner has to know to go on with the chat, for broca's own store and for each store of the chat's
   earlier parts, including those that the move itself adds. It is absent while the head of one
   earlier part can't be read. A freeze with `sealed` answers the same as `sealed.formats`, and is
-  refused `transient` while they can't be told. While a run still goes on, it can add a name between
-  two such answers.
+  refused `transient` while they can't be told. A run that still goes on can write a newer format,
+  so the next answer can have one name more.
 - While a chat is frozen, `session.send` is refused `session_moving` and reads are answered. What
   the chat had accepted before runs to its end.
 - An export stores only a receipt. Each page is cut from a package made again from the frozen

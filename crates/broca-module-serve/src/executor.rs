@@ -3318,8 +3318,9 @@ impl LiveLoopExecutor {
         // method-qualified vault credential id.
         control.max_same_account_wait = self.max_same_account_wait;
         control.account_limit_pause = self.max_same_account_wait.enabled();
-        // A session's run brings its own hook plane, which checks before each call what the newest
-        // accepted plan still allows. Only a run without one gets the plain plane.
+        // The run's own hook plane, if it brings one, asks before each hook whether the session's
+        // newest accepted plan still allows it, so a hook that the person took away stops at once.
+        // A run without one gets the plain plane, which doesn't ask.
         control.hook_plane = control.hook_plane.or_else(|| self.hook_plane());
         // Module subscribers source ordinary AssistantMessage/ToolCall/ToolResult units from
         // the durable log projector. The actor's live-output task discards those same units,
