@@ -479,17 +479,18 @@ async fn a_repeated_ask_gets_only_what_is_left_of_routings_time() {
     let (asked, answer) = router.hold_next_ask();
     let send = asking(&broca, "slow", QUEUE);
     asked.await.unwrap();
-    let began = Instant::now();
     tokio::time::sleep(Duration::from_millis(1000)).await;
     broca_catalog::install_global_catalog_cache(list(Some(B), 2222));
     turn(&broca.trust, Some(verified(B)));
     let (asked, _never) = router.hold_next_ask();
     answer.send(()).unwrap();
     asked.await.unwrap();
+    let asked_again = Instant::now();
     let error = refused(send.await.unwrap());
     assert_eq!(error["code"], "routing_unavailable", "{error}");
-    let took = began.elapsed();
-    assert!(took < Duration::from_millis(2400), "{took:?}");
+    // At most half a second is left. An ask with a time of its own would take a second and a half.
+    let took = asked_again.elapsed();
+    assert!(took < Duration::from_millis(1400), "{took:?}");
     router.assert_none_live().await;
     model.assert_no_request();
 

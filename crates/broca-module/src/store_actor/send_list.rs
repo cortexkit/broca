@@ -39,7 +39,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let starts = order.is_none_or(broca_protocol::DeliveryOrder::starts_runs);
         let needs_list = starts && !joins;
         match wait.turn(&*check, needs_list) {
-            Turn::Now => Ok(Some(wait).filter(|_| needs_list)),
+            Turn::Now => Ok(needs_list.then_some(wait)),
             Turn::AfterWait => Err(SendOutcome::WaitsForList),
             Turn::Refused(error) => {
                 // A session opened only for this send goes away with it.
@@ -63,6 +63,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     }
 
     /// [`Self::transform_input`], once for each send, however often its list has to be checked.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn transform_send(
         &mut self,
         wait: Option<&SendListWait>,
