@@ -46,19 +46,27 @@ impl SubcToolPlane {
         cancel: &CancellationToken,
         guard: &ToolOpenGuard,
         upgrade: Option<Instant>,
-    ) -> ScopeReading {
+        held: Option<&ScopeStamp>,
+    ) -> ScopeNow {
+        let question = |until| ScopeQuestion {
+            scope,
+            cancel,
+            until,
+            wait: ScopeWait::UntilGone { guard },
+            held,
+        };
         match upgrade {
-            None => self.read_scope(scope, cancel, guard.deadline, true).await,
+            None => self.read_scope(question(guard.deadline)).await,
             Some(upgrade) => {
                 let until = guard
                     .deadline
                     .map_or(upgrade, |deadline| deadline.min(upgrade));
-                tokio::time::timeout_at(until, self.read_scope(scope, cancel, Some(until), true))
+                tokio::time::timeout_at(until, self.read_scope(question(Some(until))))
                     .await
                     .unwrap_or_else(|_| {
-                        ScopeReading::Unverifiable(
+                        ScopeNow::Read(ScopeReading::Unverifiable(
                             "scope read did not finish before the daemon upgrade deadline".into(),
-                        )
+                        ))
                     })
             }
         }

@@ -13431,10 +13431,15 @@ fn run_end_of(source: &Source) -> &broca_session_store::record::RunEnd {
         .expect("the run ends")
 }
 
-fn assert_scope_end(source: &Source, reason: &str) {
+/// The run ended because its scope is gone. Which of the plane's reasons said so stands with
+/// the calls that weren't sent.
+fn assert_scope_end(source: &Source) {
     let end = run_end_of(source);
-    assert_eq!(end.reason, RunFinishReason::Interrupted);
-    assert_eq!(end.interrupt_reason.as_deref(), Some(reason));
+    assert_eq!(end.reason, RunFinishReason::Error);
+    assert_eq!(end.interrupt_reason, None);
+    let error: serde_json::Value = end.error.as_ref().expect("the run's error").parse();
+    assert_eq!(error["class"], "permanent", "{error}");
+    assert_eq!(error["provider_code"], "scope_ended", "{error}");
     assert_eq!(
         source.outcome.requests.len(),
         1,
@@ -13498,7 +13503,7 @@ fn assert_scope_result(source: &Source, id: &str, text: &str, sent: bool) {
 #[tokio::test]
 async fn scope_end_before_batch_closes_every_call_and_stops_the_run() {
     let source = scoped_calls(&["scope_gone", "read"], ExecutionMode::Parallel).await;
-    assert_scope_end(&source, "scope_ended");
+    assert_scope_end(&source);
     assert_scope_result(&source, "c1", "scope_ended", false);
     assert_scope_result(&source, "c2", "scope_ended", false);
     assert!(!source
@@ -13511,7 +13516,7 @@ async fn scope_end_before_batch_closes_every_call_and_stops_the_run() {
 #[tokio::test]
 async fn scope_end_refused_at_route_open_closes_every_call_and_stops_the_run() {
     let source = scoped_calls(&["scope_open_refused", "read"], ExecutionMode::Parallel).await;
-    assert_scope_end(&source, "scope_not_live");
+    assert_scope_end(&source);
     assert_scope_result(&source, "c1", "scope_not_live", false);
     assert_scope_result(&source, "c2", "scope_not_live", false);
     assert!(!source
@@ -13521,37 +13526,42 @@ async fn scope_end_refused_at_route_open_closes_every_call_and_stops_the_run() {
         .any(|entry| entry.contains("dispatch_guarded")));
 }
 
+/// The plane gives up a call that it hasn't sent only once it has waited for the scope, so the
+/// run ends there and sends nothing more.
 #[tokio::test]
-async fn scope_end_mid_batch_settles_sent_and_unsent_calls_without_another_request() {
-    for (first, sent) in [("drained", false), ("drained_sent", true)] {
-        let source = scoped_calls(&[first, "read"], ExecutionMode::Sequential).await;
-        assert_scope_end(&source, "scope_ended");
-        assert_scope_result(
-            &source,
-            "c1",
-            if sent { "may have run" } else { "scope_ended" },
-            sent,
-        );
-        assert_scope_result(&source, "c2", "scope_ended", false);
-        assert!(source
+async fn scope_end_mid_batch_closes_the_unsent_calls_without_another_request() {
+    let source = scoped_calls(&["drained", "read"], ExecutionMode::Sequential).await;
+    assert_scope_end(&source);
+    assert_scope_result(&source, "c1", "scope_ended", false);
+    assert_scope_result(&source, "c2", "scope_ended", false);
+    let dispatched = |id: &str| {
+        let sent = format!("dispatch_guarded {id}");
+        source
             .outcome
             .calls
             .iter()
-            .any(|entry| entry.contains("dispatch_guarded c1")));
-        assert!(!source
-            .outcome
-            .calls
-            .iter()
-            .any(|entry| entry.contains("dispatch_guarded c2")));
-    }
+            .any(|entry| entry.contains(&sent))
+    };
+    assert!(dispatched("c1") && !dispatched("c2"));
+}
+
+/// A route that closed under a call on its way says only what became of that call. The scope may
+/// come back, and a run that gets by without another route never needs it: the later calls and
+/// the next request go out, and the run completes.
+#[tokio::test]
+async fn a_sent_call_whose_scope_ended_does_not_end_the_run() {
+    let source = scoped_calls(&["drained_sent", "read"], ExecutionMode::Sequential).await;
+    assert_eq!(run_end_of(&source).reason, RunFinishReason::Completed);
+    assert_eq!(source.outcome.requests.len(), 2);
+    assert_scope_result(&source, "c1", "may have run", true);
 }
 
 #[tokio::test]
 async fn scope_end_mid_batch_closes_and_withdraws_an_unanswered_held_call() {
-    let source = scoped_calls(&["hold", "drained_sent"], ExecutionMode::Parallel).await;
-    assert_scope_end(&source, "scope_ended");
+    let source = scoped_calls(&["hold", "drained"], ExecutionMode::Parallel).await;
+    assert_scope_end(&source);
     assert_scope_result(&source, "c1", "may have run", true);
-    assert_scope_result(&source, "c2", "may have run", true);
+    assert_scope_result(&source, "c2", "scope_ended", false);
     assert!(
         source
             .outcome

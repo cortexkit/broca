@@ -114,6 +114,9 @@ impl SubcToolPlane {
                 cancel,
                 None,
                 &guard,
+                // Routing is asked before a run exists, or beside one that can do without an
+                // answer, and always within a budget far shorter than the wait for an ended scope.
+                ScopeWait::Unsynced,
                 |selector, hold| async move {
                     retry_route_open_with_scope_hold(
                         retry,

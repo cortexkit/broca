@@ -121,7 +121,9 @@ use stops::{
     append_end, closing_places, finish, finish_idle, hard_stop, name_resumed_from,
     pause_before_batch, stop_before_batch, stopped_batch, stopped_batch_in,
 };
+mod scope_end;
 mod sealing;
+use scope_end::{finish_scope_ended, is_stopping};
 mod submit;
 pub use sealing::{continues_after_cut, seal, RESTART_RESENDS};
 use submit::{pending_submit, submitted, PendingSubmit};
@@ -2073,7 +2075,8 @@ where
         {
             BatchOutcome::Closed => {}
             BatchOutcome::ScopeEnded { reason, closed } => {
-                return finish_scope_ended(writer, seams, &admission.run_id, reason, &closed).await;
+                return finish_scope_ended(writer, seams, &admission.run_id, &reason, &closed)
+                    .await;
             }
             BatchOutcome::Held(finished) | BatchOutcome::Stopped(finished) => return Ok(finished),
             BatchOutcome::Cancelled(closed) => {
@@ -3590,7 +3593,8 @@ where
         {
             BatchOutcome::Closed => {}
             BatchOutcome::ScopeEnded { reason, closed } => {
-                return finish_scope_ended(writer, seams, &admission.run_id, reason, &closed).await;
+                return finish_scope_ended(writer, seams, &admission.run_id, &reason, &closed)
+                    .await;
             }
             BatchOutcome::Held(finished) | BatchOutcome::Stopped(finished) => return Ok(finished),
             BatchOutcome::Cancelled(closed) => {
@@ -4096,7 +4100,8 @@ use broca_core::account_limit_pause::FailedAccountLimitAttempt;
 enum BatchOutcome {
     /// Every call has a durable outcome; the run proceeds to its next step boundary.
     Closed,
-    /// The run's scope ended. The batch has closed and the run cannot start another step.
+    /// The run's scope ended and stayed so while the batch waited for it. The batch has closed
+    /// and the run cannot start another step.
     ScopeEnded {
         reason: String,
         closed: Vec<ProviderHeldReply>,
@@ -4158,9 +4163,24 @@ where
     // The plane learns of the batch first, so it can say where each call goes; the intents then
     // record that, with each call's key, before anything is sent. A plane that refuses the batch
     // leaves every call unsent, with a terminal saying why.
+    let is_held = |call: &ToolCall| {
+        known
+            .iter()
+            .any(|known| known.id == call.tool_call_id && known.held.is_some())
+    };
+    // Late results need no route, so they are taken whatever has become of the run's scope.
+    let sends_nothing = calls
+        .iter()
+        .all(is_held)
+        .then(|| guard.clone().sending_nothing());
     let refusal = seams
         .tools
-        .batch_started_guarded(&ctx, planned, manifest, guard)
+        .batch_started_guarded(
+            &ctx,
+            planned,
+            manifest,
+            sends_nothing.as_ref().unwrap_or(guard),
+        )
         .await
         .err();
     use broca_core::tool_plane::ToolPlaneError;
@@ -4172,6 +4192,14 @@ where
             .and_then(ToolPlaneError::ended_scope_reason)
             .map(str::to_owned)
     });
+    // A stop or a drain that cut the plane's wait short leaves a resumed batch as it is, on the
+    // calls that providers hold; a new batch pauses below, before any of it is written.
+    if refusal.is_some() && scope_end.is_none() && calls.iter().any(is_held) && is_stopping(seams) {
+        let reason = PauseReason::ToolHeld;
+        return pause(writer, seams, run_id, reason, None, None, Some(&ctx))
+            .await
+            .map(BatchOutcome::Stopped);
+    }
     let drained = scope_end
         .as_ref()
         .map(|reason| ToolPlaneError::ScopeDrained {
@@ -4308,7 +4336,8 @@ where
             &mut |conversation, operations, first_seq| {
                 // Routing and hooks can await. Check again at the barrier that commits
                 // this batch to dispatch, before writing any new call intent.
-                if known.is_empty() && seams.is_accepting_drain() {
+                let cut_short = refusal.is_some() && is_stopping(seams);
+                if known.is_empty() && (seams.is_accepting_drain() || cut_short) {
                     deferred = true;
                     return Vec::new();
                 }
@@ -4683,30 +4712,6 @@ where
         return Ok(BatchOutcome::Cancelled(closed));
     }
     Ok(BatchOutcome::Closed)
-}
-
-/// The host scope ended, so stop after recording its batch's results and before another model step.
-async fn finish_scope_ended<W: Writer, P, T>(
-    writer: &mut W,
-    seams: &Seams<'_, P, T>,
-    run_id: &str,
-    scope_end: String,
-    closed: &[ProviderHeldReply],
-) -> Result<Finished, LoopError> {
-    let reason = if seams.cancel.is_cancelled() {
-        RunFinishReason::Cancelled
-    } else {
-        RunFinishReason::Interrupted
-    };
-    let mut end = run_end(writer, run_id, reason, (seams.now_ms)());
-    if let Record::RunEnd(end) = &mut end {
-        if reason == RunFinishReason::Interrupted {
-            end.interrupt_reason = Some(scope_end);
-        }
-    }
-    append_end(writer, run_id, vec![end]).await?;
-    withdraw(seams, closed).await;
-    Ok(finished(writer, reason))
 }
 
 /// A call that was never sent: its no-dispatch result in the transcript and its reason in

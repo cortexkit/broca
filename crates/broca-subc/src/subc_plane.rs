@@ -65,8 +65,11 @@ pub use scope_reading::current_stamp;
 mod run_transport;
 pub(crate) use run_transport::keep_admitted as keep_admitted_transport;
 mod scope_reading;
-use scope_reading::{describe_either_owner, followable_later_epoch, read_describe, EPOCH_MOVED};
+use scope_reading::{describe_either_owner, followable_later_epoch, read_describe};
 pub(crate) use scope_reading::{followed_scope_selector, scope_folder};
+mod scope_wait;
+pub use scope_wait::SCOPE_END_WAIT;
+use scope_wait::{ScopeNow, ScopeQuestion, ScopeReads, ScopeWait};
 mod scoped_management;
 pub use scoped_management::{ScopedManagementRoute, ScopedRouteOpenError};
 mod tool_refusals;
@@ -124,7 +127,8 @@ const MAX_STAMP_BRACKET_ATTEMPTS: usize = 3;
 /// route was opened under (a newer session reused the ref, so ours ended).
 pub const SCOPE_ENDED: &str = "scope_ended";
 /// `scope.describe` says the scope is not live and its owner has synced since the daemon started,
-/// so the owner's full set no longer holds it: the scope is gone.
+/// so the owner's full set no longer holds it, or the owner is no module of the daemon and will
+/// never sync: the scope is gone.
 pub const SCOPE_NOT_LIVE_REASON: &str = SCOPE_NOT_LIVE;
 /// `scope.describe` says the scope is live but its parent link has ended.
 pub const SCOPE_PARENT_ENDED: &str = "scope_parent_ended";
@@ -155,6 +159,14 @@ enum ScopeReading {
 /// narrowed delegation, a parent link now confirmed) is for the provider to judge afresh.
 fn may_resend_under(original: &ScopeStamp, current: &ScopeStamp) -> bool {
     original.scope_epoch == current.scope_epoch && same_agent(original, current)
+}
+
+/// [`may_resend_under`] for a call of which nothing has left broca (`sent` false): it also goes
+/// out under a later epoch, which a route open follows only for the same scope and identity.
+/// One whose request left, even when the daemon says that it reached nobody, keeps its epoch.
+fn may_send_under(sent: bool, original: &ScopeStamp, current: &ScopeStamp) -> bool {
+    may_resend_under(original, current)
+        || !sent && current.scope_epoch > original.scope_epoch && same_agent(original, current)
 }
 
 /// Whether two stamps name the same agent. With `follows_frozen_identity` (in
@@ -306,9 +318,10 @@ impl RouteKey {
 /// What one run has learned that holds for the rest of its calls.
 #[derive(Clone, Debug)]
 enum RunScopeLatch {
-    /// A route open proved the run's scope ended. A later run is judged afresh.
+    /// A route open found the run's scope gone for the whole [`SCOPE_END_WAIT`]. A later run is
+    /// judged afresh.
     Refused { code: String, detail: String },
-    /// A scope describe proved the run's scope ended after its route closed.
+    /// The same, found after the run's route closed.
     Drained { reason: String },
 }
 
@@ -845,6 +858,11 @@ pub struct SubcToolPlane {
     /// How long to wait for a scope's owner to sync before the scope counts as unverifiable:
     /// [`SCOPE_SYNC_HOLD`], except where a test shortens it.
     scope_sync_hold: Duration,
+    /// How long a run waits for its ended scope: [`SCOPE_END_WAIT`], except where a test
+    /// shortens it.
+    scope_end_wait: Duration,
+    /// The scopes being asked about now, so that calls waiting on one scope wait together.
+    scope_reads: ScopeReads,
     /// Reads a scope's current state (`scope.describe`) over broca's module connection, once the
     /// serve loop has registered one; see [`Self::set_scope_describer`].
     describer: Mutex<Option<Arc<dyn ScopeDescriber>>>,
@@ -1221,6 +1239,14 @@ impl SubcToolPlane {
         self
     }
 
+    /// Shorten the wait for an ended scope, as above.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn with_scope_end_wait_for_test(mut self, wait: Duration) -> Self {
+        self.scope_end_wait = wait;
+        self
+    }
+
     /// Install the intake and the waiting lifecycle. The declarations a batch routes and
     /// decodes by come from that batch's frozen plan manifest (`ToolManifest`), so installing
     /// this pair is all a tool plane needs: it never consults a live catalog.
@@ -1490,6 +1516,8 @@ impl SubcToolPlane {
             batch_handles: Mutex::new(HashMap::new()),
             run_latches: Mutex::new(HashMap::new()),
             scope_sync_hold: SCOPE_SYNC_HOLD,
+            scope_end_wait: SCOPE_END_WAIT,
+            scope_reads: ScopeReads::default(),
             describer: Mutex::new(None),
             resend_turns: Mutex::new(HashMap::new()),
         }
@@ -1716,10 +1744,11 @@ impl SubcToolPlane {
     /// Called at batch start, when no call of `ctx`'s run is in flight. If a route the session
     /// had cached under the run's scope has closed since the last batch, ask the daemon for the
     /// scope's current state (`scope.describe`); the close itself says nothing about why.
-    /// - The scope or its parent is gone: the rest of the run's calls stop. The reason is
-    ///   returned and latched for the run.
-    /// - The scope is live, or its state cannot be told: ordinary route loss. The closed routes
-    ///   are forgotten, the batch re-opens, and that open checks the scope again.
+    /// - The scope or its parent is gone, and stays so for [`SCOPE_END_WAIT`]: the rest of the
+    ///   run's calls stop. The reason is returned and latched for the run.
+    /// - The scope is live, at a later epoch too, or its state cannot be told: ordinary route
+    ///   loss. The closed routes are forgotten, the batch re-opens, and that open checks the
+    ///   scope again.
     async fn gone_since_last_batch(&self, ctx: &BatchCtx, guard: &ToolOpenGuard) -> Option<String> {
         let scope = ctx.scope.as_ref()?;
         let session = Self::session_key(&ctx.bind);
@@ -1736,6 +1765,7 @@ impl SubcToolPlane {
         if closed.is_empty() {
             return None;
         }
+        let held = self.held_stamp_at_run_epoch(&ctx.bind, scope);
         for (module_id, handle) in &closed {
             self.forget_route(ctx, module_id, *handle);
         }
@@ -1743,15 +1773,21 @@ impl SubcToolPlane {
         // session close; the batch's opens then see the interrupted run.
         let lifecycle = self.capture_session_lifecycle_token(&ctx.bind);
         let wait = WaitCancel::link(&lifecycle, guard);
-        match self
-            .read_scope(scope, wait.token(), guard.deadline, true)
-            .await
-        {
-            ScopeReading::Gone { reason, .. } => {
+        let now = self
+            .read_scope(ScopeQuestion {
+                scope,
+                cancel: wait.token(),
+                until: guard.deadline,
+                wait: ScopeWait::UntilGone { guard },
+                held: held.as_ref(),
+            })
+            .await;
+        match now {
+            ScopeNow::Read(ScopeReading::Gone { reason, .. }) => {
                 self.latch_gone(ctx, reason);
                 Some(reason.to_owned())
             }
-            ScopeReading::Live(_) | ScopeReading::NotSynced | ScopeReading::Unverifiable(_) => None,
+            _ => None,
         }
     }
 
@@ -1795,101 +1831,21 @@ impl SubcToolPlane {
             .and_then(|route| route.stamp.clone())
     }
 
-    /// Ask the daemon, over broca's module connection, what state `scope` is in now, read
-    /// against the epoch it was frozen at. With `hold`, an owner that has not synced since the
-    /// daemon started is waited for, with backoff, inside [`SCOPE_SYNC_HOLD`], as a
-    /// `scope_not_synced` open is; past the hold, or without `hold`, that is "can't tell".
-    /// The hold also ends at `until` when that comes first. `cancel` ends the wait between
-    /// describes at once (a describe already in flight finishes or reaches its own timeout
-    /// first): the caller passes the session close, linked with the run's cancel and stop when
-    /// the reading is for a call not yet sent, so a stopped run never sits out the hold. A hold
-    /// that ends early reads as "can't tell"; callers that hold a run guard check it to report
-    /// the call as stopped before send.
-    async fn read_scope(
-        &self,
-        scope: &SessionScope,
-        cancel: &CancellationToken,
-        until: Option<Instant>,
-        hold: bool,
-    ) -> ScopeReading {
-        self.read_scope_or_later(scope, cancel, until, hold)
-            .await
-            .unwrap_or(ScopeReading::Gone {
-                reason: SCOPE_ENDED,
-                diagnostic: EPOCH_MOVED,
-            })
-    }
-
-    /// [`Self::read_scope`], except that a scope the daemon describes live at a later epoch
-    /// that the run may follow ([`followable_later_epoch`]) comes back as `Err` with the live
-    /// stamp, where `read_scope` reads it as ended. Only a route open follows it: a call
-    /// already composed under one stamp is never re-sent under another epoch.
-    async fn read_scope_or_later(
-        &self,
-        scope: &SessionScope,
-        cancel: &CancellationToken,
-        until: Option<Instant>,
-        hold: bool,
-    ) -> Result<ScopeReading, Box<ScopeStamp>> {
-        let Some(describer) = self.describer.lock().unwrap().clone() else {
-            return Ok(ScopeReading::Unverifiable(
-                "broca has no module connection to ask the daemon about the scope".into(),
-            ));
-        };
-        let owner = match owner_principal(scope) {
-            Ok(owner) => owner,
-            Err(detail) => return Ok(ScopeReading::Unverifiable(detail)),
-        };
-        let hold_end = Instant::now() + self.scope_sync_hold;
-        let deadline = until.map_or(hold_end, |until| until.min(hold_end));
-        let mut attempt = 0u32;
-        loop {
-            let reading = match describe_either_owner(&*describer, &owner, &scope.scope_ref).await {
-                Ok(answer) => {
-                    if let Some(live) = followable_later_epoch(scope, &owner, &answer) {
-                        return Err(Box::new(live));
-                    }
-                    read_describe(scope.scope_epoch, &answer)
-                }
-                Err(error) => ScopeReading::Unverifiable(format!("scope.describe failed: {error}")),
-            };
-            if !matches!(reading, ScopeReading::NotSynced) {
-                return Ok(reading);
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if !hold || remaining.is_zero() {
-                return Ok(ScopeReading::Unverifiable(
-                    "the scope's owner has not synced since the daemon started".into(),
-                ));
-            }
-            attempt += 1;
-            let wait = ROUTE_OPEN_RETRY_INTERVAL
-                .saturating_mul(1 << attempt.min(5))
-                .min(SCOPE_SYNC_HOLD_MAX_INTERVAL)
-                .min(remaining);
-            tokio::select! {
-                _ = cancel.cancelled() => {
-                    return Ok(ScopeReading::Unverifiable("the wait ended during the hold".into()));
-                }
-                _ = sleep(wait) => {}
-            }
-        }
-    }
-
     /// What to do with a call in flight but not yet sent whose route, `closed`, is gone or
     /// unusable (closed by the daemon, refused as stale, or draining for a module reload).
     ///
     /// The scope's CURRENT state decides, read with `scope.describe` when the route closes. The
     /// daemon's `route.closed` push is not used: it names a module and a reason but not the
     /// route, so it cannot say which of several routes to one module closed for which reason.
-    /// - the scope or its parent is gone: `route_drained` naming what describe said, never
-    ///   re-dispatched; the run closes its batch and stops;
+    /// - the scope or its parent is gone, and stays so for [`SCOPE_END_WAIT`]: `route_drained`
+    ///   naming what describe said, never re-dispatched; the run closes its batch and ends;
     /// - it cannot be told: `route_drained` as `scope_unverifiable`, never re-sent, because a
     ///   re-send needs a positive match;
     /// - the scope is live: re-open, and send on the new route only if its stamp has the same
     ///   `scope_epoch` and the same agent as `composed_under`, the stamp of the route the call
-    ///   was composed under. Otherwise `route_drained` as `scope_agent_changed`, or as the
-    ///   refusal the re-open met.
+    ///   was composed under, or a later epoch when nothing of the call has left broca (`sent`
+    ///   false; see [`may_send_under`]). Otherwise `route_drained` as `scope_agent_changed`, or
+    ///   as the refusal the re-open met.
     ///
     /// `earlier` are the calls re-opening on the same route that this call must not send
     /// ahead of (see [`SubcToolPlane::begin_resend_turn`]); the send waits until they finish.
@@ -1901,7 +1857,7 @@ impl SubcToolPlane {
         module_id: &str,
         closed: RouteHandle,
         composed_under: Option<ScopeStamp>,
-        patience: RouteOpenPatience,
+        sent: bool,
         guard: &ToolOpenGuard,
         fence_key: FenceKey,
         key: Option<broca_core::tool_plane::DispatchKey<'_>>,
@@ -1929,12 +1885,13 @@ impl SubcToolPlane {
                 };
             }
         }
-        let mut reading = self
-            .read_scope_after_cut(scope, wait.token(), guard, upgrade)
+        let held = composed_under.as_ref();
+        let mut now = self
+            .read_scope_after_cut(scope, wait.token(), guard, upgrade, held)
             .await;
         let unknown = matches!(
-            reading,
-            ScopeReading::Unverifiable(_) | ScopeReading::NotSynced
+            now,
+            ScopeNow::Read(ScopeReading::Unverifiable(_) | ScopeReading::NotSynced)
         );
         if upgrade.is_none() && (unknown || composed_under.is_none()) && !guard.interrupted() {
             upgrade = daemon_upgrade::possible_scope_upgrade(guard, wait.token()).await;
@@ -1947,27 +1904,30 @@ impl SubcToolPlane {
                     };
                 }
                 if unknown {
-                    reading = self
-                        .read_scope_after_cut(scope, wait.token(), guard, upgrade)
+                    now = self
+                        .read_scope_after_cut(scope, wait.token(), guard, upgrade, held)
                         .await;
                 }
             }
         }
-        match reading {
-            ScopeReading::Gone { reason, .. } => {
+        match now {
+            ScopeNow::Read(ScopeReading::Gone { reason, .. }) => {
                 self.latch_gone(ctx, reason);
                 return drained(reason);
             }
-            ScopeReading::Unverifiable(_) | ScopeReading::NotSynced if guard.interrupted() => {
+            ScopeNow::Stopped => return self.stopped_before_send(ctx, call),
+            ScopeNow::Read(ScopeReading::Unverifiable(_) | ScopeReading::NotSynced)
+                if guard.interrupted() =>
+            {
                 return self.stopped_before_send(ctx, call);
             }
-            ScopeReading::Unverifiable(_) | ScopeReading::NotSynced => {
+            ScopeNow::Read(ScopeReading::Unverifiable(_) | ScopeReading::NotSynced) => {
                 if upgrade.is_some() {
                     return daemon_upgrade::unverified_scope();
                 }
                 return drained(SCOPE_UNVERIFIABLE);
             }
-            ScopeReading::Live(_) => {}
+            ScopeNow::Read(ScopeReading::Live(_)) | ScopeNow::Later(_) => {}
         }
         let Some(composed_under) = composed_under else {
             if upgrade.is_some() {
@@ -1983,7 +1943,7 @@ impl SubcToolPlane {
                 &lifecycle,
                 guard.deadline,
                 guard,
-                patience,
+                TOOL_DISPATCH_PATIENCE,
                 self.frozen_contract(ctx, module_id).route_shape(),
             )
             .await
@@ -2029,7 +1989,7 @@ impl SubcToolPlane {
         let fresh_stamp = self.cached_stamp(&ctx.bind, Some(scope), module_id, fresh);
         if !fresh_stamp
             .as_ref()
-            .is_some_and(|current| may_resend_under(&composed_under, current))
+            .is_some_and(|current| may_send_under(sent, &composed_under, current))
         {
             // Unlike the closed route forgotten above, this one is live: both describes around
             // its open saw the new agent. Close it so the daemon frees the channel instead of
@@ -2041,6 +2001,8 @@ impl SubcToolPlane {
             }
             return drained(SCOPE_AGENT_CHANGED);
         }
+        // From here the call is composed under the route it goes out on.
+        let composed_under = fresh_stamp;
         if guard.interrupted() {
             return self.stopped_before_send(ctx, call);
         }
@@ -2080,7 +2042,7 @@ impl SubcToolPlane {
             module_id,
             fence_key,
             fresh,
-            Some(composed_under),
+            composed_under,
             outcome,
             key,
             _permit,
@@ -2492,7 +2454,7 @@ impl SubcToolPlane {
                 self.remove_batch_call_route(ctx, &call.tool_call_id);
                 // The request was sent, and its scoped route closed while it was in flight. The
                 // outcome is unknown whatever the scope's state. Asking the daemon about the
-                // scope names why and refuses dispatch for future batches under a dead scope.
+                // scope only names why.
                 if let Some(drained) = self
                     .sent_call_route_closed(ctx, module_id, sent_on, composed_under.as_ref())
                     .await
@@ -2522,7 +2484,8 @@ impl SubcToolPlane {
 
     /// For a scoped call that was sent when its route closed under it: the result naming why,
     /// from the scope's current state. `None` when the route is still open (a timeout, not a
-    /// close) or the call is unscoped, leaving the ordinary unknown-outcome handling.
+    /// close) or the call is unscoped, leaving the ordinary unknown-outcome handling. A scope
+    /// that is gone now doesn't end the run here: the run waits for it once it needs a route.
     async fn sent_call_route_closed(
         &self,
         ctx: &BatchCtx,
@@ -2540,21 +2503,26 @@ impl SubcToolPlane {
             return None;
         }
         let lifecycle = self.capture_session_lifecycle_token(&ctx.bind);
-        // Do not wait for an unsynced owner here: the call's outcome is already decided, and
-        // waiting would only delay reporting it.
-        let reason = match self.read_scope(scope, &lifecycle, None, false).await {
-            ScopeReading::Gone { reason, .. } => {
-                self.latch_gone(ctx, reason);
-                reason
-            }
-            ScopeReading::Live(current)
-                if composed_under.is_some_and(|original| !may_resend_under(original, &current)) =>
-            {
-                SCOPE_AGENT_CHANGED
-            }
-            ScopeReading::Live(_) | ScopeReading::NotSynced | ScopeReading::Unverifiable(_) => {
-                return None
-            }
+        // Do not wait here: the call's outcome is already decided, and waiting would only delay
+        // reporting it.
+        let now = self
+            .read_scope(ScopeQuestion {
+                scope,
+                cancel: &lifecycle,
+                until: None,
+                wait: ScopeWait::No,
+                held: None,
+            })
+            .await;
+        let changed = |current: &ScopeStamp| {
+            composed_under.is_some_and(|original| !may_resend_under(original, current))
+        };
+        let reason = match now {
+            ScopeNow::Read(ScopeReading::Gone { reason, .. }) => reason,
+            // The epoch that the call was sent under has ended.
+            ScopeNow::Later(current) if changed(&current) => SCOPE_ENDED,
+            ScopeNow::Read(ScopeReading::Live(current)) if changed(&current) => SCOPE_AGENT_CHANGED,
+            _ => return None,
         };
         self.forget_route(ctx, module_id, sent_on);
         Some(DispatchResult::ScopeDrained {
@@ -2855,6 +2823,12 @@ impl SubcToolPlane {
             cancel,
             retry_deadline,
             guard,
+            // Only a run's tool call waits for an ended scope: a route opened ahead of need
+            // can be opened again.
+            match patience.waits_out_outage {
+                true => ScopeWait::UntilGone { guard },
+                false => ScopeWait::Unsynced,
+            },
             |selector, hold| async move {
                 let attempt = || {
                     policy.log_retained();
@@ -2895,23 +2869,11 @@ impl SubcToolPlane {
         .map(|(handle, stamp)| (handle, Some(stamp)))
     }
 
-    /// Whether a route this plane holds for `bind`'s session under `scope`, stamped at the
-    /// run's epoch, names another agent than `live`, the stamp of a later epoch the run would
-    /// follow. A plane holding no such stamp (none was opened at that epoch since this broca
-    /// started, as after a move to another computer) leaves the agent check to
-    /// [`follows_frozen_identity`].
-    fn held_stamp_names_another_agent(
-        &self,
-        bind: &BindIdentity,
-        scope: &SessionScope,
-        live: &ScopeStamp,
-    ) -> bool {
-        self.held_stamp_at_run_epoch(bind, scope)
-            .is_some_and(|held| !same_agent(&held, live))
-    }
-
     /// The stamp of a route this plane holds for `bind`'s session under `scope`, stamped at
-    /// the run's own epoch, if it holds one.
+    /// the run's own epoch, if it holds one: a later epoch that names another agent than it
+    /// isn't followed. A plane holding none (none was opened at that epoch since this broca
+    /// started, as after a move to another computer) leaves the agent check to
+    /// `follows_frozen_identity`.
     fn held_stamp_at_run_epoch(
         &self,
         bind: &BindIdentity,
@@ -2928,7 +2890,8 @@ impl SubcToolPlane {
     }
 
     /// Confirm the same frozen scope on both sides of a scoped route open. Management and tool
-    /// routes use the same checks; the caller supplies the target-specific retry policy.
+    /// routes use the same checks; the caller supplies the target-specific retry policy, and
+    /// with `wait` which answers about the scope the open waits out before it is refused.
     #[allow(clippy::too_many_arguments)]
     async fn open_confirmed_scope<F, Fut>(
         &self,
@@ -2938,6 +2901,7 @@ impl SubcToolPlane {
         cancel: &CancellationToken,
         retry_deadline: Option<Instant>,
         guard: &ToolOpenGuard,
+        wait: ScopeWait<'_>,
         open: F,
     ) -> Result<(RouteHandle, ScopeStamp), RouteEnsureError>
     where
@@ -2945,11 +2909,16 @@ impl SubcToolPlane {
         Fut: std::future::Future<Output = Result<RouteHandle, RouteOpenError>>,
     {
         let cancelled = || {
-            RouteEnsureError::Plane(ToolPlaneError::Unavailable(if guard.interrupted() {
-                "run cancelled or stopped during route open".into()
-            } else {
-                "session closed during route open".into()
-            }))
+            let drained = guard
+                .drain_token()
+                .is_some_and(|drain| drain.is_cancelled());
+            RouteEnsureError::Plane(ToolPlaneError::Unavailable(
+                if guard.interrupted() || drained {
+                    "run cancelled or stopped during route open".into()
+                } else {
+                    "session closed during route open".into()
+                },
+            ))
         };
         if self.direct_carrier_scope.is_some() {
             return Err(RouteEnsureError::Plane(ToolPlaneError::ScopeRefused {
@@ -2963,11 +2932,13 @@ impl SubcToolPlane {
         // comes first. Inside a run there is no caller deadline, so the hold alone bounds it; a
         // session close, run cancel or stop ends it at once through the linked `cancel`. The
         // same token ends the scope-sync waits of the describes that bracket the open; a
-        // describe already in flight finishes or times out first.
-        let hold_cap = Instant::now() + self.scope_sync_hold;
-        let hold = ScopeHold {
-            deadline: retry_deadline.map_or(hold_cap, |caller| caller.min(hold_cap)),
-            max_interval: SCOPE_SYNC_HOLD_MAX_INTERVAL,
+        // describe in flight is abandoned.
+        let hold = || {
+            let hold_cap = Instant::now() + self.scope_sync_hold;
+            ScopeHold {
+                deadline: retry_deadline.map_or(hold_cap, |caller| caller.min(hold_cap)),
+                max_interval: SCOPE_SYNC_HOLD_MAX_INTERVAL,
+            }
         };
         let refused = |code: &str, detail: String| {
             RouteEnsureError::Plane(ToolPlaneError::ScopeRefused {
@@ -2980,43 +2951,46 @@ impl SubcToolPlane {
         // route was not bound under. Only a pair that agrees on epoch and agent is recorded; a
         // pair that disagrees means the route may have been bound under either, so it is
         // closed and opened again.
+        //
+        // An open that finds the scope gone (the daemon refuses it, or the second describe says so)
+        // asks again too when it waits for ended scopes: only the describe before an open, which
+        // does the waiting, can say that the scope is gone for good.
+        let waits_for_gone = matches!(wait, ScopeWait::UntilGone { .. });
+        let held = self.held_stamp_at_run_epoch(bind, scope);
         for _ in 0..MAX_STAMP_BRACKET_ATTEMPTS {
             // A scope its owner re-synced at a later epoch (same owner and ref) is followed: the
             // route opens under the live epoch instead of being refused as ended. The run's
             // recorded scope is left alone; the owner's next send reopens the session there.
-            let (before, open_scope) = match self
-                .read_scope_or_later(scope, cancel, guard.deadline, true)
-                .await
-            {
-                Ok(reading) => (reading, std::borrow::Cow::Borrowed(scope)),
-                Err(live) if self.held_stamp_names_another_agent(bind, scope, &live) => {
-                    return Err(refused(
-                        SCOPE_ENDED,
-                        format!("scope.describe: {EPOCH_MOVED}"),
-                    ))
+            let now = self
+                .read_scope(ScopeQuestion {
+                    scope,
+                    cancel,
+                    until: guard.deadline,
+                    wait,
+                    held: held.as_ref(),
+                })
+                .await;
+            let (before, open_scope) = match now {
+                ScopeNow::Read(ScopeReading::Live(stamp)) => {
+                    (stamp, std::borrow::Cow::Borrowed(scope))
                 }
-                Err(live) => {
+                ScopeNow::Later(live) => {
                     let mut followed = scope.clone();
                     followed.scope_epoch = live.scope_epoch;
-                    (ScopeReading::Live(live), std::borrow::Cow::Owned(followed))
+                    (live, std::borrow::Cow::Owned(followed))
                 }
-            };
-            let before = match before {
-                ScopeReading::Live(stamp) => stamp,
-                ScopeReading::Gone { reason, diagnostic } => {
+                ScopeNow::Read(ScopeReading::Gone { reason, diagnostic }) => {
                     return Err(refused(reason, format!("scope.describe: {diagnostic}")))
                 }
-                // The run was cancelled or stopped while the describe held: nothing is open yet.
-                ScopeReading::NotSynced | ScopeReading::Unverifiable(_) if guard.interrupted() => {
-                    return Err(cancelled())
-                }
-                ScopeReading::NotSynced => {
+                // The run or its session was stopped while the describe held: nothing is open yet.
+                ScopeNow::Stopped => return Err(cancelled()),
+                ScopeNow::Read(ScopeReading::NotSynced) => {
                     return Err(refused(
                         SCOPE_UNVERIFIABLE,
                         "the scope's owner has not synced since the daemon started".into(),
                     ))
                 }
-                ScopeReading::Unverifiable(detail) => {
+                ScopeNow::Read(ScopeReading::Unverifiable(detail)) => {
                     return Err(refused(
                         SCOPE_UNVERIFIABLE,
                         format!("could not confirm the scope before the open: {detail}"),
@@ -3029,20 +3003,32 @@ impl SubcToolPlane {
                 frozen_scope_selector(&open_scope)
                     .map_err(|detail| refused(SCOPE_UNVERIFIABLE, detail))?
             };
-            let handle = open(open_selector, hold)
-                .await
-                .map_err(|error| match error {
-                    RouteOpenError::Conn(ConnError::Rejected(message)) => {
-                        scoped_open_refusal(message, self.scope_sync_hold)
-                    }
-                    RouteOpenError::Conn(error) => RouteEnsureError::Connection(error),
-                    RouteOpenError::Cancelled => cancelled(),
-                })?;
-            match self
-                .read_scope(&open_scope, cancel, guard.deadline, true)
-                .await
-            {
-                ScopeReading::Live(after) if may_resend_under(&before, &after) => {
+            let handle = match open(open_selector, hold()).await {
+                Ok(handle) => handle,
+                Err(RouteOpenError::Conn(ConnError::Rejected(message)))
+                    if waits_for_gone && scope_has_ended(message.code()) =>
+                {
+                    continue
+                }
+                Err(RouteOpenError::Conn(ConnError::Rejected(message))) => {
+                    return Err(scoped_open_refusal(message, self.scope_sync_hold))
+                }
+                Err(RouteOpenError::Conn(error)) => {
+                    return Err(RouteEnsureError::Connection(error))
+                }
+                Err(RouteOpenError::Cancelled) => return Err(cancelled()),
+            };
+            let after = self
+                .read_scope(ScopeQuestion {
+                    scope: &open_scope,
+                    cancel,
+                    until: guard.deadline,
+                    wait: ScopeWait::Unsynced,
+                    held: None,
+                })
+                .await;
+            let refusal = match after {
+                ScopeNow::Read(ScopeReading::Live(after)) if may_resend_under(&before, &after) => {
                     if open_scope.scope_epoch != scope.scope_epoch {
                         tracing::info!(target: "broca.tool_routes",
                             session = %broca_core::session_addr(bind), module = module_id,
@@ -3051,42 +3037,35 @@ impl SubcToolPlane {
                     }
                     return Ok((handle, *after));
                 }
-                // The run was cancelled or stopped while the describe held: the route opened
+                // The scope's stamp changed while the route was opening, so the route may be
+                // bound under either the earlier or the later stamp. Close it and retry.
+                ScopeNow::Read(ScopeReading::Live(_)) | ScopeNow::Later(_) => None,
+                ScopeNow::Read(ScopeReading::Gone { .. }) if waits_for_gone => None,
+                // The run or its session was stopped while the describe held: the route opened
                 // but carries nothing, so close it.
-                ScopeReading::NotSynced | ScopeReading::Unverifiable(_) if guard.interrupted() => {
-                    let _ = self.closer.close(handle).await;
-                    return Err(cancelled());
+                ScopeNow::Stopped => Some(cancelled()),
+                ScopeNow::Read(ScopeReading::Gone { reason, diagnostic }) => {
+                    Some(refused(reason, format!("scope.describe: {diagnostic}")))
                 }
-                ScopeReading::Live(_) => {
-                    // The scope's stamp changed while the route was opening, so the route may
-                    // be bound under either the earlier or the later stamp. Close it and retry.
-                    let _ = self.closer.close(handle).await;
-                }
-                ScopeReading::Gone { reason, diagnostic } => {
-                    let _ = self.closer.close(handle).await;
-                    return Err(refused(reason, format!("scope.describe: {diagnostic}")));
-                }
-                ScopeReading::NotSynced => {
-                    let _ = self.closer.close(handle).await;
-                    return Err(refused(
-                        SCOPE_UNVERIFIABLE,
-                        "the scope's owner has not synced since the daemon started".into(),
-                    ));
-                }
-                ScopeReading::Unverifiable(detail) => {
-                    let _ = self.closer.close(handle).await;
-                    return Err(refused(
-                        SCOPE_UNVERIFIABLE,
-                        format!("could not confirm the scope after the open: {detail}"),
-                    ));
-                }
+                ScopeNow::Read(ScopeReading::NotSynced) => Some(refused(
+                    SCOPE_UNVERIFIABLE,
+                    "the scope's owner has not synced since the daemon started".into(),
+                )),
+                ScopeNow::Read(ScopeReading::Unverifiable(detail)) => Some(refused(
+                    SCOPE_UNVERIFIABLE,
+                    format!("could not confirm the scope after the open: {detail}"),
+                )),
+            };
+            let _ = self.closer.close(handle).await;
+            if let Some(refusal) = refusal {
+                return Err(refusal);
             }
         }
         Err(refused(
             SCOPE_UNVERIFIABLE,
             format!(
-                "the scope's stamp changed during each of {MAX_STAMP_BRACKET_ATTEMPTS} opens, so \
-                 no route's stamp could be confirmed"
+                "the scope changed during each of {MAX_STAMP_BRACKET_ATTEMPTS} opens, so no \
+                 route's stamp could be confirmed"
             ),
         ))
     }
@@ -3434,8 +3413,10 @@ impl SubcToolPlane {
             if let Some(latch) = self.run_latch(ctx) {
                 return Err(latch.into_plane_error());
             }
-            if let Some(reason) = self.gone_since_last_batch(ctx, guard).await {
-                return Err(ToolPlaneError::ScopeDrained { reason });
+            if !guard.sends_nothing() {
+                if let Some(reason) = self.gone_since_last_batch(ctx, guard).await {
+                    return Err(ToolPlaneError::ScopeDrained { reason });
+                }
             }
         }
         let mut catalog = self.catalog_snapshot().await?;
@@ -3481,6 +3462,9 @@ impl SubcToolPlane {
             .lock()
             .unwrap()
             .insert(Self::batch_route_key(ctx), resolved);
+        if guard.sends_nothing() {
+            return Ok(());
+        }
 
         let route_results = join_all(
             modules
@@ -3692,7 +3676,7 @@ impl SubcToolPlane {
                             &module_id,
                             handle,
                             Some(stamp),
-                            TOOL_DISPATCH_PATIENCE,
+                            false,
                             guard,
                             fence_key,
                             key,
@@ -3780,7 +3764,7 @@ impl SubcToolPlane {
                         &module_id,
                         route_handle,
                         composed_under,
-                        TOOL_DISPATCH_PATIENCE,
+                        false,
                         guard,
                         fence_key,
                         key,
@@ -3800,7 +3784,7 @@ impl SubcToolPlane {
             let compatible = composed_under
                 .as_ref()
                 .zip(current.as_ref())
-                .is_some_and(|(original, actual)| may_resend_under(original, actual));
+                .is_some_and(|(original, actual)| may_send_under(false, original, actual));
             if !compatible {
                 if composed_under.is_none() || current.is_none() {
                     let lifecycle = self.capture_session_lifecycle_token(&ctx.bind);
@@ -3817,7 +3801,7 @@ impl SubcToolPlane {
                                 &module_id,
                                 route_handle,
                                 composed_under,
-                                TOOL_DISPATCH_PATIENCE,
+                                false,
                                 guard,
                                 fence_key,
                                 key,
@@ -3922,7 +3906,7 @@ impl SubcToolPlane {
                     &module_id,
                     route_handle,
                     composed_under,
-                    TOOL_DISPATCH_PATIENCE,
+                    true,
                     guard,
                     fence_key,
                     key,

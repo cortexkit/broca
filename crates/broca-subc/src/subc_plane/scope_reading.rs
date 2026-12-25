@@ -76,9 +76,10 @@ pub(super) fn read_describe(opened_epoch: u64, answer: &DescribedScope) -> Scope
             reason: SCOPE_NOT_LIVE_REASON,
             diagnostic: "scope is not live after owner sync",
         },
-        ScopeStatus::NotLive if !answer.owner_configured => ScopeReading::Unverifiable(
-            "the scope's owner is not a configured module, so it will never sync".into(),
-        ),
+        ScopeStatus::NotLive if !answer.owner_configured => ScopeReading::Gone {
+            reason: SCOPE_NOT_LIVE_REASON,
+            diagnostic: "the scope's owner is not a configured module, so it will never sync",
+        },
         ScopeStatus::NotLive => ScopeReading::NotSynced,
         ScopeStatus::Live => {
             let Some(stamp) = &answer.stamp else {
