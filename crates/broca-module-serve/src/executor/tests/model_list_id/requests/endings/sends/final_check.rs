@@ -12,8 +12,55 @@ mod queued;
 mod recorded;
 mod refusals;
 
-/// Routing as its contract describes it: the same admission id with the same request gets the first
-/// answer again, and with another request it is refused.
+/// The members of a `route.account_for` request that routing compares for an admission id on a
+/// request with `caller`. Neither `candidates` nor `view_digest` is among them.
+const ADMISSION_MEMBERS: [&str; 14] = [
+    "provider",
+    "model",
+    "affinity_model",
+    "conversation_key",
+    "mode",
+    "expected_pin",
+    "requested_account",
+    "preferred_existing_account",
+    "pool",
+    "parent_conversation_key",
+    "service_tier",
+    "warm_credential",
+    "fork_of",
+    "head_turn",
+];
+
+/// Whether routing takes `next` for the admission `first` already has: for a request with
+/// `caller` only when no compared member changed, and with `caller` left out only when the whole
+/// request is the same.
+pub(super) fn same_admission(first: &Value, next: &Value) -> bool {
+    if first.get("caller").is_none_or(Value::is_null)
+        || next.get("caller").is_none_or(Value::is_null)
+    {
+        return first == next;
+    }
+    ADMISSION_MEMBERS.iter().all(|member| {
+        first.get(*member).unwrap_or(&Value::Null) == next.get(*member).unwrap_or(&Value::Null)
+    })
+}
+
+/// A send of `text` whose `service_tier_level` is `level` (`None` leaves it out), which
+/// `route.account_for` carries as `service_tier`.
+pub(super) fn at_level(text: &str, level: Option<&str>) -> broca_protocol::SubmissionRequest {
+    let mut request: broca_protocol::SubmissionRequest = serde_json::from_value(json!({
+        "model": {"provider_module_id": "deepseek", "model_id": "listed"},
+        "input": [{"role": "user", "content": [{"type": "text", "text": text}]}],
+        "auth": {"method": "apikey"},
+    }))
+    .unwrap();
+    request.service_tier_level = level.map(str::to_owned);
+    request
+}
+
+/// Routing as its contract describes it: an admission id with `caller` gets its first grant again
+/// when no member of `ADMISSION_MEMBERS` changed, and `admission_conflict` when one did. Without
+/// `caller` any changed request is refused.
 #[derive(Default)]
 pub(super) struct Router(Mutex<Accounts>);
 
@@ -54,6 +101,10 @@ impl RoutingTransport for Router {
     }
 
     async fn observe_backoff_supported(&self) -> Result<bool, String> {
+        Ok(true)
+    }
+
+    async fn service_tier_supported(&self) -> Result<bool, String> {
         Ok(true)
     }
 
@@ -99,7 +150,7 @@ impl RoutingTransport for Router {
         let refuse = |error: Value| Ok(Err(serde_json::to_vec(&error).unwrap()));
         let known = accounts.granted.iter().find(|granted| granted.id == id);
         let account = match known {
-            Some(granted) if granted.request == *params => granted.account.clone(),
+            Some(granted) if same_admission(&granted.request, params) => granted.account.clone(),
             Some(_) => return refuse(json!({"code": "admission_conflict", "detail": {}})),
             None => {
                 if let Some(refusal) = accounts.refusals.pop_front() {
@@ -119,10 +170,13 @@ impl RoutingTransport for Router {
             }
         };
         let method = account.split(':').next().unwrap();
-        let answer = json!({"result": {"account": {
+        let mut answer = json!({"result": {"account": {
             "provider": params["provider"], "account_id": account, "credential_id": account,
             "method": method,
         }, "reason": {"decision_id": "decision"}}});
+        if let Some(tier) = params.get("service_tier").filter(|tier| !tier.is_null()) {
+            answer["result"]["service_tier_chosen"] = tier.clone();
+        }
         Ok(Ok(serde_json::to_vec(&answer).unwrap()))
     }
 }
@@ -577,8 +631,9 @@ async fn a_repeated_ask_gets_only_what_is_left_of_routings_time() {
 }
 
 /// After a restart nobody remembers that an admission was released, so the send asks under its run
-/// id again. Its request has changed since, and routing refuses it. The send asks once more under a
-/// new id, and is not refused for good.
+/// id again. A member that routing compares (`service_tier` here, `standard` now where the first ask
+/// named none) has changed since, and routing refuses it `admission_conflict`. The send gives the
+/// earlier admission back and asks once more under a new id, and is not refused for good.
 #[tokio::test]
 async fn a_send_repeated_after_a_restart_asks_under_a_new_id_when_routing_knows_the_old_one() {
     if !run_catalog_drift_child(
@@ -587,7 +642,7 @@ async fn a_send_repeated_after_a_restart_asks_under_a_new_id_when_routing_knows_
         return;
     }
     let _list = install_catalog(list(Some(A), 1111));
-    let mut computer = Computer::new("final-restart").await;
+    let computer = Computer::new("final-restart").await;
     let mut model = Model::start().await;
     let router = Arc::<Router>::default();
     let (broca, _lists) = start(&computer, &model.url, verified(A), &router).await;
@@ -600,13 +655,12 @@ async fn a_send_repeated_after_a_restart_asks_under_a_new_id_when_routing_knows_
     router.assert_none_live().await;
     stop(broca).await;
 
-    computer.sign_ins = two_keys();
     let (broca, _lists) = start(&computer, &model.url, verified(A), &router).await;
     turn(&broca.trust, Some(verified(A)));
-    let again = ask(&broca, "again", "again", QUEUE).await;
+    let again = ask_for(&broca, "again", at_level("again", Some("standard")), QUEUE).await;
     assert!(is_active(&again, "again"), "{again:?}");
     router
-        .assert_only_live(&broca, "again", "apikey:key-a")
+        .assert_only_live(&broca, "again", "apikey:deepseek")
         .await;
     let new = router.live()[0].0.clone();
     // The earlier admission is given back beside the new ask, which doesn't wait for that.

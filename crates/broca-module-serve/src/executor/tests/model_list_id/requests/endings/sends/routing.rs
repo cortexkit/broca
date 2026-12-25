@@ -200,7 +200,7 @@ async fn ask_claude(broca: &Broca, id: &str) {
 }
 
 /// Answers with a call of a tool that the run doesn't have, so its next step is due at once.
-async fn calls_a_tool(request: Request) {
+pub(super) async fn calls_a_tool(request: Request) {
     let event = |event: Value| {
         format!(
             "event: {}\ndata: {event}\n\n",

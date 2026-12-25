@@ -29,8 +29,9 @@ fn exchange(request: &str, reply: &str) -> String {
 /// The spending service. It keeps one hold for each request id, as its contract says.
 #[derive(Default)]
 struct Tracker {
-    /// The keys that a plan covers. A run on one of them is never asked about.
-    covered: BTreeSet<String>,
+    /// Paid keys on which no limit applies: while it holds nothing for `request_id`, it allows
+    /// the run on one without placing a hold.
+    holdless: BTreeSet<String>,
     holds: Mutex<BTreeMap<String, String>>,
     log: Mutex<Vec<String>>,
 }
@@ -48,18 +49,10 @@ impl Tracker {
         self.log.lock().unwrap().push(exchange(&request, &reply));
     }
 
-    /// The exchanges about `run`, up to its last question.
-    fn about(&self, run: &str) -> Vec<String> {
-        let log = self.log.lock().unwrap();
-        let hold_ids: Vec<String> = {
-            let holds = self.holds.lock().unwrap();
-            let of_run = holds.iter().filter(|(id, _)| is_of(id, run));
-            of_run.map(|(_, hold)| format!("\"{hold}\"")).collect()
-        };
-        log.iter()
-            .filter(|line| hold_ids.iter().any(|hold| line.contains(hold)))
-            .cloned()
-            .collect()
+    /// Every exchange of this scenario's run: this tracker serves no other run, and an
+    /// `allow` without a hold names no `hold_id`.
+    fn about(&self, _: &str) -> Vec<String> {
+        self.log.lock().unwrap().clone()
     }
 }
 
@@ -69,8 +62,8 @@ fn is_of(admission_id: &str, run: &str) -> bool {
 
 #[async_trait::async_trait]
 impl BudgetOwner for Tracker {
-    fn needs_check(&self, selection: &broca_core::AuthSelection) -> bool {
-        !self.covered.contains(&selection.credential_id)
+    fn needs_check(&self, _: &broca_core::AuthSelection) -> bool {
+        true
     }
     fn bound(&self) -> Duration {
         Duration::from_secs(30)
@@ -92,7 +85,22 @@ impl BudgetOwner for Tracker {
     ) -> BudgetReply {
         let hold = match &request.hold_id {
             Some(hold) => hold.clone(),
-            None => self.hold(&request.request_id),
+            None => {
+                let existing = self.holds.lock().unwrap().get(&request.request_id).cloned();
+                if let Some(hold) = existing {
+                    hold
+                } else if request
+                    .credential_id
+                    .as_deref()
+                    .is_some_and(|id| self.holdless.contains(id))
+                {
+                    let verdict = Verdict::allow();
+                    self.note("budget.verdict", request, &verdict);
+                    return BudgetReply::answer(verdict);
+                } else {
+                    self.hold(&request.request_id)
+                }
+            }
         };
         let verdict = Verdict::allow_with_hold(hold, now() + HOUR_MS);
         self.note("budget.verdict", request, &verdict);
@@ -106,11 +114,16 @@ impl BudgetOwner for Tracker {
 }
 
 /// Routing, with the answers that its contract names. On a paid key it asks the spending service
-/// for the run's hold under the admission id first.
+/// for the run's hold under the admission id first, unless this run gets none at admission.
 struct Desk {
     tracker: Arc<Tracker>,
     /// The key that every admission gets.
     account: &'static str,
+    /// The key that a `continue` offer moves the run to.
+    moves_to: &'static str,
+    /// Whether an admission's reply names a hold. `moved` has none, because the spending service
+    /// gave routing no hold at the admission, so the first hold is placed at the move.
+    hold_at_admission: bool,
     granted: Mutex<BTreeMap<String, (Value, Value)>>,
     log: Mutex<Vec<(String, String)>>,
     /// A conflict it answered, until it has heard the end of that admission.
@@ -121,10 +134,17 @@ struct Desk {
 }
 
 impl Desk {
-    fn new(tracker: &Arc<Tracker>, account: &'static str) -> Arc<Self> {
+    fn new(
+        tracker: &Arc<Tracker>,
+        account: &'static str,
+        moves_to: &'static str,
+        hold_at_admission: bool,
+    ) -> Arc<Self> {
         Arc::new(Self {
             tracker: tracker.clone(),
             account,
+            moves_to,
+            hold_at_admission,
             granted: Mutex::default(),
             log: Mutex::default(),
             conflict: Mutex::default(),
@@ -144,17 +164,17 @@ impl Desk {
     fn answer(&self, params: &Value) -> Result<Value, Value> {
         let id = params["admission_id"].as_str().unwrap();
         if params["mode"] == "continue" {
-            let offer = json!({"kind": "offer", "credential_id": "apikey:example-paid",
-                "account": "apikey:example-paid", "decision_id": "example-decision-moved",
+            assert_ne!(self.moves_to, self.account);
+            let offer = json!({"kind": "offer", "credential_id": self.moves_to,
+                "account": self.moves_to, "decision_id": "example-decision-moved",
                 "valid_until_ms": now() + HOUR_MS});
-            assert!(!self.tracker.covered.contains("apikey:example-paid"));
             self.tracker.hold(id);
             serde_json::from_value::<ContinueAnswer>(offer.clone()).unwrap();
             return Ok(offer);
         }
         let mut granted = self.granted.lock().unwrap();
         if let Some((request, answer)) = granted.get(id) {
-            if request == params {
+            if same_admission(request, params) {
                 return Ok(answer.clone());
             }
             *self.conflict.lock().unwrap() = Some(id.into());
@@ -172,9 +192,12 @@ impl Desk {
             "reason": {"code": "headroom", "decision_id": decision,
                 "policy_version": "example-policy", "quota_age_band": "fresh"},
         });
-        if !self.tracker.covered.contains(self.account) {
+        if self.hold_at_admission {
             answer["budget_hold"] =
                 json!({"hold_id": self.tracker.hold(id), "expires_at_ms": now() + HOUR_MS});
+        }
+        if let Some(tier) = params.get("service_tier").filter(|tier| !tier.is_null()) {
+            answer["service_tier_chosen"] = tier.clone();
         }
         serde_json::from_value::<AccountForAnswer>(answer.clone()).unwrap();
         granted.insert(id.into(), (params.clone(), answer.clone()));
@@ -211,6 +234,10 @@ impl Desk {
 impl RoutingTransport for Desk {
     async fn capability(&self, _: &str) -> CapabilitySupport {
         CapabilitySupport::Declared
+    }
+
+    async fn service_tier_supported(&self) -> Result<bool, String> {
+        Ok(true)
     }
 
     async fn request(&self, body: Vec<u8>) -> RoutingReply {
@@ -441,7 +468,7 @@ async fn record_asked_again() {
     usage_export(&mut computer);
     let mut model = Model::start().await;
     let tracker = Arc::<Tracker>::default();
-    let desk = Desk::new(&tracker, "apikey:example-paid");
+    let desk = Desk::new(&tracker, "apikey:example-paid", "apikey:example-paid", true);
     let broca = started_with(&computer, &model, verified(A), &desk).await;
     sent_while_the_list_changes(&broca, &computer, "deepseek", list(Some(B), 2222)).await;
     model.next().await.calling_a_tool().await.finish().await;
@@ -477,8 +504,9 @@ async fn record_asked_again() {
     stop(broca).await;
 }
 
-/// The limit that the first key's plan sets for five hours, as Anthropic reports one.
-async fn refuse_at_the_plans_limit(mut request: Request) {
+/// A key's usage window limit, reported as an Anthropic 429 that classifies as an account limit
+/// with a five-hour window, so broca asks routing to continue on another key.
+async fn refuse_at_a_limit(mut request: Request) {
     let body = r#"{"type":"error","error":{"type":"rate_limit_error","message":"limit reached"}}"#;
     let answer = format!(
         "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\n\
@@ -492,18 +520,23 @@ async fn refuse_at_the_plans_limit(mut request: Request) {
     request.stream.shutdown().await.unwrap();
 }
 
-/// A run that was admitted twice starts on a key that a plan covers, and moves to a paid one when
-/// the plan's limit is reached.
+/// A run that was admitted twice starts on paid key A, on which no limit applies, so it has no
+/// hold. A's own key limit is reached (a rate or usage limit upstream of the spending limit), and
+/// routing moves the run to paid key B, on which a spending limit applies, and places the first
+/// hold there under the admission id the run started with. Broca asks nothing more for the moved
+/// step; on step 2 it finds routing's hold by that admission id and extends it.
 async fn record_moved() {
+    const PAID_A: &str = "apikey:example-paid-a";
+    const PAID_B: &str = "apikey:example-paid-b";
     let messages = |id, output| list_of(Some(id), "anthropic", "@ai-sdk/anthropic", output);
     let _list = install_catalog(messages(A, 1111));
     let mut computer = Computer::new("recorded-moved").await;
     computer.sign_ins = listed_credentials([
-        ("apikey:anthropic:plan", "apikey:example-plan"),
-        ("apikey:anthropic:paid", "apikey:example-paid"),
+        ("apikey:anthropic:a", PAID_A),
+        ("apikey:anthropic:b", PAID_B),
     ]);
     // A run can move only when the vault names the account of its key.
-    for key in ["apikey:example-plan", "apikey:example-paid"] {
+    for key in [PAID_A, PAID_B] {
         let reply = json!({"result": {"payload": stand_in_token(1).into_bytes(),
             "record_version": 1, "credential_id": key, "account_id": key,
             "hosts": ["127.0.0.1"]}});
@@ -513,45 +546,54 @@ async fn record_moved() {
     usage_export(&mut computer);
     let mut model = Model::start().await;
     let tracker = Arc::new(Tracker {
-        covered: ["apikey:example-plan".to_owned()].into(),
+        holdless: [PAID_A.to_owned()].into(),
         ..Default::default()
     });
-    let desk = Desk::new(&tracker, "apikey:example-plan");
+    let desk = Desk::new(&tracker, PAID_A, PAID_B, false);
     let broca = started_with(&computer, &model, verified(A), &desk).await;
     sent_while_the_list_changes(&broca, &computer, "anthropic", messages(B, 2222)).await;
-    refuse_at_the_plans_limit(model.next().await).await;
+    refuse_at_a_limit(model.next().await).await;
+    // Step 1 on paid key B calls a tool the run doesn't have, so broca answers it at once and
+    // goes on to step 2 on key B.
+    super::super::routing::calls_a_tool(model.next().await).await;
     let answer = sites::success("/messages");
     model.next().await.open(answer).await.finish().await;
     assert_eq!(broca.ended(RUN).await["state"], "completed");
     let spending = up_to_the_last_question(&tracker);
     assert_eq!(
         subjects(&spending, &desk.second()),
-        [SECOND, "example-run:step-1"]
+        [SECOND, SECOND, "example-run:step-2"],
+        "{spending:#?}"
     );
     save("moved", &desk, &spending, &computer).await;
     stop(broca).await;
 }
 
-/// Routing's first answer gets lost, so the send is refused for the moment. The vault's list of
-/// keys changes before the same send comes again, and routing knows its id with another request.
+/// Routing's first answer gets lost, so the send is refused for the moment. A member that routing
+/// compares changes before the same send comes again: its service level, which was omitted first
+/// and is `standard` now. Routing refuses that id `admission_conflict`, not a second grant. A
+/// changed `candidates` or `view_digest` alone would get the first grant again.
 async fn record_conflict() {
     let _list = install_catalog(list(Some(A), 1111));
     let mut computer = Computer::new("recorded-conflict").await;
     usage_export(&mut computer);
     let mut model = Model::start().await;
     let tracker = Arc::<Tracker>::default();
-    let desk = Desk::new(&tracker, "apikey:deepseek");
+    let desk = Desk::new(&tracker, "apikey:deepseek", "apikey:deepseek", true);
     let broca = started_with(&computer, &model, verified(A), &desk).await;
     desk.loses_an_answer.store(true, Ordering::SeqCst);
     let lost = refused(ask(&broca, RUN, "hello", QUEUE).await);
     assert_eq!(lost["code"], "routing_unavailable", "{lost}");
-    queued::list_again(&computer, "changed");
-    let sent = ask(&broca, RUN, "hello", QUEUE).await;
+    let sent = ask_for(&broca, RUN, at_level("hello", Some("standard")), QUEUE).await;
     assert!(is_active(&sent, RUN), "{sent:?}");
     model.next().await.answering().await.finish().await;
     assert_eq!(broca.ended(RUN).await["state"], "completed");
     let spending = up_to_the_last_question(&tracker);
-    assert_eq!(subjects(&spending, &desk.second()), ["example-run:step-1"]);
+    assert_eq!(
+        subjects(&spending, &desk.second()),
+        ["example-run:step-1"],
+        "{spending:#?}"
+    );
     save("conflict", &desk, &spending, &computer).await;
     stop(broca).await;
 }

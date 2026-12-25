@@ -88,20 +88,31 @@ async fn a_run_ended_without_the_loop_gives_its_hold_back_by_the_second_admissio
     assert_released(&fixture);
 }
 
-/// The run starts on a key that a plan covers, so nobody places a hold. Once it moves to a paid
-/// key, routing places one under the id that the run was admitted under, and the run's own first
-/// question has to find that one.
+/// A move between two paid keys, where the first key's spending service places no hold because no
+/// limit applies on it, and routing places the hold at the move under the id the run started with.
+/// Broca asks nothing more for the moved step, and gives that one hold back by the second admission
+/// id, whether it looks the hold up in this process or after a restart.
 #[tokio::test]
-async fn a_move_to_a_paid_key_opens_the_hold_under_the_second_admission() {
+async fn a_move_between_paid_keys_keeps_the_hold_lookup_under_the_second_admission() {
     for restarted in [false, true] {
         let name = format!("second-admission-moves-{restarted}");
-        let replies = vec![held(), held()];
-        let mut fixture = Fixture::admitted_under(SECOND, &name, Lane::Continuation, replies).await;
+        let unlimited = || BudgetReply::answer(Verdict::allow());
+        let mut fixture =
+            Fixture::admitted_under(SECOND, &name, Lane::Continuation, vec![unlimited()]).await;
         let budget = fixture.executor.budget.clone();
-        budget.plan_covered.store(true, Ordering::SeqCst);
         fixture.start().await;
-        assert_eq!(asked(&fixture), Vec::<String>::new());
-        budget.plan_covered.store(false, Ordering::SeqCst);
+        assert_eq!(fixture.count_sends(), 1);
+        assert_eq!(asked(&fixture), [SECOND.to_owned()]);
+        {
+            let requests = budget.requests.lock().unwrap();
+            assert_eq!(
+                requests[0].credential_id.as_deref(),
+                Some("credential-first-sign-in")
+            );
+            assert_eq!(requests[0].est_cost_nanos, 0);
+            assert_eq!(requests[0].hold_id, None);
+        }
+        budget.release_lookups.lock().unwrap().push_back(held());
         if restarted {
             fixture = fixture.reopen().await;
             fixture.tick(START).await;
@@ -109,14 +120,7 @@ async fn a_move_to_a_paid_key_opens_the_hold_under_the_second_admission() {
             fixture.tick(START + 60_000).await;
         }
         assert_eq!(fixture.count_sends(), 2);
-        assert_eq!(
-            asked(&fixture),
-            [SECOND.to_owned(), format!("{RUN}:step-1")]
-        );
-        let requests = budget.requests.lock().unwrap();
-        let paid_by = requests[0].credential_id.as_deref();
-        assert_eq!(paid_by, Some("credential-next-sign-in"));
-        drop(requests);
+        assert_eq!(asked(&fixture), [SECOND.to_owned(), SECOND.to_owned()]);
         assert_released(&fixture);
     }
 }

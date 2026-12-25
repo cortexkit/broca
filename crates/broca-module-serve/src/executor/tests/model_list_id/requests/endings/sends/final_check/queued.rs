@@ -3,7 +3,8 @@
 use super::*;
 
 /// What the vault lists from now on: the same key, in a listing that is told apart from any
-/// earlier one by `view`. Routing's request names the view, so it isn't the same request again.
+/// earlier one by `view`. The view only tells two vault listings apart: routing does not compare
+/// `candidates` or `view_digest` for a request with `caller`, so it isn't a conflict to routing.
 pub(super) fn list_again(computer: &Computer, view: &str) {
     let key = json!({"id": "apikey:deepseek", "type": "apikey", "categories": ["llm"],
         "serves": [], "state": "active", "record_version": 1, "operations": ["read"],
