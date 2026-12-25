@@ -509,7 +509,15 @@ async fn the_expiry_check_of_a_long_chat_reads_no_message() {
 
 /// Removes the sealed transcript segments of the session `key`, and says how many there were.
 pub(super) fn remove_messages(rig: &Rig, key: &BindIdentity) -> usize {
-    let mut folders = vec![rig.ephemeral().join("objects").join(addr(key).0)];
+    remove_messages_in(rig, CLASS, key)
+}
+
+/// [`remove_messages`] of a session in the root of `class`.
+pub(super) fn remove_messages_in(rig: &Rig, class: StorageClass, key: &BindIdentity) -> usize {
+    let mut folders = vec![class
+        .store_root(&rig.root)
+        .join("objects")
+        .join(addr(key).0)];
     let mut removed = 0;
     while let Some(folder) = folders.pop() {
         for entry in std::fs::read_dir(folder).unwrap() {
