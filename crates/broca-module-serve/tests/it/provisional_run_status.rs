@@ -428,6 +428,72 @@ fn capture_immediate_turn_replies(kind: &str, replies: &[(&str, &Frame)]) {
     }
 }
 
+/// A message that interrupts a turn is queued first and starts a turn of its own once the other one
+/// has ended. Its receipt then names that turn, whatever the interrupted turn was doing.
+#[tokio::test]
+async fn an_interrupt_during_a_turn_reports_its_own_turn_across_reopen() {
+    for kind in ["interrupt-in-text", "interrupt-in-tool"] {
+        interrupt_during_a_turn(kind, kind == "interrupt-in-tool").await;
+    }
+}
+
+async fn interrupt_during_a_turn(kind: &str, in_tool: bool) {
+    const SEND_ID: &str = "interrupts";
+    const PROMPT: &str = "do this instead";
+    let status = || json!({"method": "session.send_status", "params": {"send_id": SEND_ID}});
+    let delivery = json!({"delivery": "interrupt"});
+    let mut rig = Rig::start_with_idle_ttl(&format!("receipt-{kind}"), IDLE_TTL).await;
+    if in_tool {
+        rig.script.push(&[Step::Call("call-1"), Step::Text("done")]);
+        rig.script.hold_tool(true);
+    } else {
+        rig.script
+            .push(&[Step::Text("cut off"), Step::Text("done")]);
+        rig.script.hold_stream(true);
+    }
+    let first = run_id_of(&rig.send("first", "a long task", None).await);
+    rig.wait_entered().await;
+
+    rig.script.hold_model(true);
+    let initial = rig.send_with(SEND_ID, PROMPT, None, delivery.clone()).await;
+    let own_run = provisional_run_id(&initial);
+    rig.script.hold_stream(false);
+    rig.script.hold_tool(false);
+    rig.wait_entered().await;
+    let turn = json!({"as": "turn", "ref": own_run});
+    let active = rig.request(7, status()).await;
+    let active_retry = rig.send_with(SEND_ID, PROMPT, None, delivery.clone()).await;
+    assert_eq!(result(&active)["state"], "active", "{kind}");
+    assert_eq!(result(&active)["run_id"], own_run, "{kind}");
+    assert_eq!(result(&active)["delivered"], turn, "{kind}");
+    assert_eq!(active_retry.body, active.body, "{kind}");
+
+    rig.script.hold_model(false);
+    rig.wait_for_finished(2).await;
+    rig.wait_idle().await;
+    let finished = rig.request(7, status()).await;
+    assert_eq!(result(&finished)["state"], "finished", "{kind}");
+    assert_eq!(result(&finished)["run_id"], own_run, "{kind}");
+    assert_eq!(result(&finished)["delivered"], turn, "{kind}");
+    rig.wait_closed().await;
+    assert_eq!(started_runs(&rig.records().await), [first, own_run]);
+
+    rig = rig.restart().await;
+    let restarted = rig.request(7, status()).await;
+    assert_eq!(restarted.body, finished.body, "{kind}");
+    rig.finish().await;
+    capture_immediate_turn_replies(
+        kind,
+        &[
+            ("initial.session.send", &initial),
+            ("active.session.send_status", &active),
+            ("active.session.send", &active_retry),
+            ("finished.session.send_status", &finished),
+            ("restarted.session.send_status", &restarted),
+        ],
+    );
+}
+
 #[tokio::test]
 async fn a_plain_queued_send_reports_its_own_turn_across_reopen() {
     let mut rig = Rig::start_with_idle_ttl("plain-queued-turn", IDLE_TTL).await;
