@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use broca_core::hooks::{HookPlan, HookRuntime, Subject, Trace};
 use broca_protocol::content::{ContentBlock, Message, Role};
+use cortexkit_role_llm_runner::delivery_order::TemplateUse;
 use cortexkit_role_llm_runner::hooked_message::HookedMessage;
 use cortexkit_role_step_transform_provider::answer::{apply_to_message, AnswerProblem};
 
@@ -28,6 +29,7 @@ pub(crate) struct PreparedInput {
 pub(crate) struct SentWords<'a> {
     input: &'a mut Vec<Message>,
     title: &'a mut Option<String>,
+    template: Option<&'a mut TemplateUse>,
     joins: bool,
 }
 
@@ -36,8 +38,15 @@ impl<'a> SentWords<'a> {
         Self {
             input,
             title,
+            template: None,
             joins: false,
         }
+    }
+
+    /// The template that the messages were made from, whose values hold the same words.
+    pub fn made_from(mut self, template: Option<&'a mut TemplateUse>) -> Self {
+        self.template = template;
+        self
     }
 
     /// The words of a send that joins a run, which keeps its system prompt: only the other messages
@@ -71,6 +80,9 @@ impl<'a> SentWords<'a> {
         if changed {
             self.title
                 .take_if(|title| !title_may_stay(title, &before, &after));
+            if let Some(template) = self.template {
+                broca_core::admission::digest_slots(&mut template.slots);
+            }
         }
         changed
     }
@@ -306,6 +318,35 @@ mod tests {
         ] {
             assert!(!stays(title), "{title}");
         }
+    }
+
+    /// `original` says that a module changed the message after the ones that the person allowed. When
+    /// only those changed it, the run that takes the queued send must not claim that there was
+    /// another text.
+    #[test]
+    fn a_queued_message_has_an_original_only_when_a_later_module_changed_it() {
+        let input = [Message::new(
+            Role::User,
+            vec![ContentBlock::Text {
+                text: "my key is [x]".into(),
+            }],
+        )];
+        let started = |changed_by: serde_json::Value, last: Option<&str>| {
+            let mut hooks = serde_json::json!({"ops": []});
+            if !changed_by.is_null() {
+                hooks["changed_by"] = changed_by;
+            }
+            let mut hooks: broca_records::record::Hooks = serde_json::from_value(hooks).unwrap();
+            hooks.final_value = last.map(|last| serde_json::json!(last));
+            let run = drained_hooks(Some(Box::new(hooks)), &input).unwrap();
+            (run.original, run.final_value)
+        };
+        let stored = Some(serde_json::json!(input));
+        let by_key_guard = serde_json::json!([["key-guard"]]);
+        assert_eq!(started(by_key_guard.clone(), None), (None, None));
+        let last = Some(serde_json::json!("noted"));
+        assert_eq!(started(by_key_guard, Some("noted")), (stored.clone(), last));
+        assert_eq!(started(serde_json::Value::Null, None), (stored, None));
     }
 
     #[test]

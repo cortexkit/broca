@@ -94,6 +94,10 @@ anywhere:
   steered message has the new text as its input, the same as the start of a run.
 - An app often makes a title from the first words of a message. When one of the title's words is
   gone from the message, the title is dropped, too.
+- Broca makes the text of a send with a template from the values in its slots. When a module changed
+  that text, the stored order holds a digest of the values in their place
+  (`admission::digest_slots`). Nothing reads the values after the text is made, except to compare a
+  repeated send, and that compares the digest.
 - When a module with a grant can't be used under `on_unavailable: "refuse"`, some messages may still
   hold what it would have taken out. The send is refused with `pre_user_unavailable` and nothing of
   it is stored. (When another module refuses, a run starts and ends with that error.)
