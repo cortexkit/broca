@@ -1,7 +1,7 @@
-PASS pre_user_replace_everywhere
-PASS pre_user_replace_queued
-PASS pre_user_replace_steer
-PASS pre_user_replace_restart
+PASS_WITH_INAPPLICABLE_RULE pre_user_replace_everywhere: this adapter gives no view of session.entries, so the kit didn't search it for text from before the hooks
+PASS_WITH_INAPPLICABLE_RULE pre_user_replace_queued: this adapter gives no view of session.entries, so the kit didn't search it for text from before the hooks
+PASS_WITH_INAPPLICABLE_RULE pre_user_replace_steer: this adapter gives no view of session.entries, so the kit didn't search it for text from before the hooks
+PASS_WITH_INAPPLICABLE_RULE pre_user_replace_restart: this adapter gives no view of session.entries, so the kit didn't search it for text from before the hooks
 N/A pre_user_replace_reduction_owner: the adapter supplies no scripted step-transform providers (install_step_hooks)
 PASS pre_user_replace_ungranted_plan
 PASS pre_user_replace_ungranted_answer
@@ -9,7 +9,7 @@ N/A pre_user_replace_picture: the adapter can't bring in a message with a pictur
 PASS hooks_at_acceptance_removed
 PASS hooks_at_acceptance_added
 PASS hooks_at_acceptance_run_removed
-PASS hooks_at_acceptance_run_removed_restart
+PASS_WITH_INAPPLICABLE_RULE hooks_at_acceptance_run_removed_restart: the run didn't go on after the restart, so it made no call that a hook could see
 PASS hooks_at_acceptance_run_added
 PASS hooks_at_acceptance_run_grant_removed
 PASS hooks_at_acceptance_run_ops_narrowed

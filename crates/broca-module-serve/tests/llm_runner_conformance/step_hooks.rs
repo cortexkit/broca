@@ -60,7 +60,8 @@ enum Script {
 #[derive(Clone)]
 struct Provider {
     module: String,
-    declaration: Declaration,
+    /// Shared with the module that serves it, which declares what was installed last.
+    declaration: Arc<Mutex<Declaration>>,
     subscriptions: Vec<Subscription>,
     grants: Value,
     script: Script,
@@ -78,7 +79,7 @@ impl From<&ScriptedPostToolHook> for Provider {
         .with_tools(declared.tools.clone().unwrap_or_default());
         Self {
             module: hook.module().into(),
-            declaration: Declaration::new(vec![declared]),
+            declaration: Arc::new(Mutex::new(Declaration::new(vec![declared]))),
             subscriptions: vec![planned],
             grants: json!([hook.grant()]),
             script: Script::PostTool(hook.clone()),
@@ -90,7 +91,7 @@ impl From<&ScriptedHookProvider> for Provider {
     fn from(provider: &ScriptedHookProvider) -> Self {
         Self {
             module: provider.module().into(),
-            declaration: provider.declaration(),
+            declaration: Arc::new(Mutex::new(provider.declaration())),
             subscriptions: provider.subscriptions(),
             grants: json!(provider.grants()),
             script: Script::Any(provider.clone()),
@@ -118,7 +119,7 @@ impl subc_client_rs::ModuleHandler for Handler {
                     "ops": ["role.describe", "transform.declare", "transform.hook"]}],
                 "implementation_version": "conformance", "capabilities": [],
             }),
-            Some("transform.declare") => json!(self.0.declaration),
+            Some("transform.declare") => json!(*self.0.declaration.lock().unwrap()),
             Some("transform.hook") => {
                 let params = request["params"].clone();
                 let reply = match &self.0.script {
@@ -190,8 +191,18 @@ async fn install(
     for provider in &providers {
         let known = {
             let mut state = shared.step_hooks.lock().unwrap();
-            let module = provider.module.clone();
-            state.providers.insert(module, provider.clone()).is_some()
+            let mut provider = provider.clone();
+            let served = state.providers.get(&provider.module);
+            let served = served.map(|served| served.declaration.clone());
+            if let Some(served) = &served {
+                served
+                    .lock()
+                    .unwrap()
+                    .clone_from(&provider.declaration.lock().unwrap());
+                provider.declaration = served.clone();
+            }
+            state.providers.insert(provider.module.clone(), provider);
+            served.is_some()
         };
         if !known {
             let task = serve(&connection_file, provider.clone()).await?;

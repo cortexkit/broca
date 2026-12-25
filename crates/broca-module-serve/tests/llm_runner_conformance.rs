@@ -5076,6 +5076,13 @@ impl LlmRunnerSubject for BrocaSubject {
         step_hooks::install_any(&self.shared, session, providers).await
     }
 
+    async fn kill_runner(&self, handle: &Live) -> Result<bool, HarnessError> {
+        if self.process_kills_disabled || skip_crash_kills() {
+            return Ok(false);
+        }
+        Ok(handle.stop(true))
+    }
+
     fn step_hooks_refresh_plan(
         &self,
         session: &str,
@@ -6121,6 +6128,11 @@ fn conformance_call_outcomes_declares_and_pins_all_cases() {
     assert_eq!(pins, cases);
 }
 
+const NEEDS_KILL_RUNNER: [&str; 2] = [
+    "pre_user_replace_restart",
+    "hooks_at_acceptance_run_removed_restart",
+];
+
 fn check_native_case_pins(
     cases: &[cortexkit_role_llm_runner_conformance::CaseReport],
     no_crash_kills: bool,
@@ -6133,6 +6145,12 @@ fn check_native_case_pins(
         if no_crash_kills && name == "plan_mid_run_apply_restart" {
             expected = CaseOutcome::Inapplicable {
                 reason: "adapter does not opt into plan mid-run apply restart".into(),
+            };
+        }
+        // The kit asks the adapter itself to kill the runner in these two.
+        if no_crash_kills && NEEDS_KILL_RUNNER.contains(&name) {
+            expected = CaseOutcome::Inapplicable {
+                reason: "the adapter can't kill the runner (kill_runner)".into(),
             };
         }
         match cases.iter().find(|case| case.case == name) {
@@ -6323,6 +6341,14 @@ fn mid_run_restart_pin_requires_the_exact_no_kill_outcome() {
         .unwrap_err()
         .contains(CASE));
 
+    // Without kills, two more cases can't run. Their pins aren't what this test is about.
+    for case in &mut cases {
+        if NEEDS_KILL_RUNNER.contains(&case.case) {
+            case.outcome = CaseOutcome::Inapplicable {
+                reason: "the adapter can't kill the runner (kill_runner)".into(),
+            };
+        }
+    }
     cases[index].outcome = CaseOutcome::Inapplicable {
         reason: "adapter does not opt into plan mid-run apply restart".into(),
     };
