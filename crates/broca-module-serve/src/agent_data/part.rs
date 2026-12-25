@@ -76,8 +76,11 @@ impl Driver {
             return Err(not_held(locator));
         }
         let named = store::named_only(kind, locator, &session);
+        // Another cut that holds the part fills the same stream, and what it sent must stay. It
+        // sends under this lock, so none of it can come between the check and what follows.
+        let address = broca_core::session_addr(&session);
+        let _stream = self.streams.lock(&self.part_stream(&address)).await;
         let step = contract::step::Step::None;
-        // Checked again with the session locked. Here it saves reading a whole part for nothing.
         check_not_held(&self.root, cut, &named, Op::Prepare, step)?;
         if runtime.class_of(&session).map_err(unavailable)? == Some(StorageClass::Ephemeral) {
             return Err(refusal(
@@ -87,9 +90,7 @@ impl Driver {
             ));
         }
         let bytes = export(&runtime, &session).await?;
-        let address = broca_core::session_addr(&session);
-        let stream = contract::stream_ref(kind.name(), locator);
-        let hold = self.planned_hold(&stream, &address, cut, &bytes).await?;
+        let hold = self.planned_hold(&named.stream_ref(), cut, &bytes).await?;
         Ok(PlannedSession {
             end_offset: hold.end_offset,
             digest: hold.digest.clone(),

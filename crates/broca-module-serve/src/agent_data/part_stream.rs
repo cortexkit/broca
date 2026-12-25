@@ -195,21 +195,17 @@ impl Driver {
         })
     }
 
-    /// The hold that `cut` would take on the part in the session at `address`, to send `copy`
-    /// after everything that the door has of `stream`. What an earlier move left there is
-    /// discarded first when the door allows it, so that no reader gets it again.
+    /// The hold that `cut` would take on a part to send `copy` after everything that the door has
+    /// of `stream`. What an earlier move left there is discarded first when the door allows it, so
+    /// that no reader gets it again. The caller has the stream's lock, and no other cut holds the
+    /// part.
     pub(super) async fn planned_hold(
         &self,
         stream: &str,
-        address: &str,
         cut: &str,
         copy: &[u8],
     ) -> Result<Hold, ErrorBody> {
-        let _stream = self.streams.lock(&self.part_stream(address)).await;
-        // Another cut that took the part since then sends its copy to the same stream.
-        let held = hold::read_hold(&self.root, address).map_err(unavailable)?;
-        let discards = held.is_none_or(|hold| hold.cut_id == cut);
-        let mut running = self.door_end(stream, discards).await?;
+        let mut running = self.door_end(stream).await?;
         let (from_offset, midstate) = (running.len(), running.state());
         running.update(copy);
         Ok(Hold {
@@ -222,14 +218,14 @@ impl Driver {
     }
 
     /// The lock name of the stream of the part in the session at `address`.
-    fn part_stream(&self, address: &str) -> PathBuf {
+    pub(super) fn part_stream(&self, address: &str) -> PathBuf {
         self.root
             .join("session-store-moves/part-copies")
             .join(address)
     }
 
     /// The digest state at the end of what the door has of `stream`.
-    async fn door_end(&self, stream: &str, discards: bool) -> Result<RunningDigest, ErrorBody> {
+    async fn door_end(&self, stream: &str) -> Result<RunningDigest, ErrorBody> {
         let end = self
             .door
             .durable_offset(stream)
@@ -239,7 +235,7 @@ impl Driver {
             return Ok(RunningDigest::new());
         }
         let mut door = self.door.digest(stream, end).await.map_err(unavailable)?;
-        if door.floor < end && discards {
+        if door.floor < end {
             match self.door.discard(stream).await {
                 Ok(_) => door = self.door.digest(stream, end).await.map_err(unavailable)?,
                 Err(error) => tracing::info!(stream, %error,

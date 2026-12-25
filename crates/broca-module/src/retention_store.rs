@@ -1258,15 +1258,12 @@ pub(crate) fn has_work(operations: &Operations) -> bool {
 }
 
 /// Checks the machine-move fence before loading the view. A retained moved head refuses new
-/// sessions at the same address, so the old session cannot run on both computers.
+/// sessions at the same address, so the old session cannot run on both computers. A part that a
+/// move holds is a session that was left, and is kept as one.
 fn machine_residence_blocks_deletion(
     runtime: &StoreRuntime,
     key: &BindIdentity,
 ) -> Result<Option<&'static str>, String> {
-    let held = runtime.part_held_by(&SessionAddr(broca_core::session_addr(key)));
-    if held.map_err(|error| error.to_string())?.is_some() {
-        return Ok(Some("a move to another computer is copying the session"));
-    }
     match runtime.check_move(key, true) {
         Ok(()) => Ok(None),
         Err(crate::registry::OpenError::SessionMoving { .. }) => {
