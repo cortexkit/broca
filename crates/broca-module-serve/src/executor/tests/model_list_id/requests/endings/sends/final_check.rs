@@ -646,7 +646,8 @@ async fn start_metered(
     start_with(computer, &model.url, verified(A), router, metered).await
 }
 
-/// The same refusal of an ask under the run id starts the run paused, and it waits for the approval.
+/// Routing refuses an ask under the run id at a spending limit. The run starts paused and waits for
+/// the approval.
 #[tokio::test]
 async fn a_spending_limit_under_the_run_id_pauses_the_run() {
     if !run_catalog_drift_child(

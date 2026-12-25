@@ -128,7 +128,8 @@ struct Executor {
     rechecks: AtomicUsize,
     /// Routing keeps refusing the continuation at its spending limit on every check.
     hold_continuation: std::sync::atomic::AtomicBool,
-    /// Routing answers a continuation on every check that the run's model list is withdrawn.
+    /// Asked for another account, routing says on every check that the run's model list is
+    /// withdrawn.
     list_withdrawn: std::sync::atomic::AtomicBool,
     recheck_waited: Mutex<Option<bool>>,
     walls: Mutex<Vec<(u64, u64, Option<u64>)>>,

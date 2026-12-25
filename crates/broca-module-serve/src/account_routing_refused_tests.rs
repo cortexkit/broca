@@ -172,9 +172,9 @@ async fn only_an_ordinary_spend_refusal_keeps_its_request() {
     }
 }
 
-/// A pause keeps a refused request only if it was made under the run id. The record's own check
-/// would refuse any other one, too, but would report the broken request as an error. A request under
-/// a new id isn't broken, so it's never offered to the pause.
+/// A pause keeps a refused request only if it was made under the run id. `RoutingAdmission` checks
+/// that when the pause is recorded, and the runner then logs an error, because a request that can't
+/// be kept is a fault there. A request under a new id is no fault, so it isn't kept to begin with.
 #[tokio::test]
 async fn a_request_under_a_new_admission_id_is_not_kept() {
     let router = Router::new(true, refusal(SPEND_LIMIT_REACHED));
