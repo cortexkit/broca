@@ -104,7 +104,7 @@ async fn a_message_that_a_module_changed_says_so_after_the_move() {
     for harness in HARNESSES {
         let packed = sample_of("thalamus-changed-by-v1", harness, json!({}));
         let (actor, _) = taken_in(packed, None).await;
-        let [messages, _] = shown(*actor.session.backend()).await;
+        let [messages, _] = shown(actor.session.backend()).await;
         let messages = messages.as_array().unwrap().iter();
         let changed: Vec<_> = messages
             .filter(|message| message.get("changed_by").is_some())
