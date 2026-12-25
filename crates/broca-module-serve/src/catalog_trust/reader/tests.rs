@@ -758,6 +758,89 @@ async fn pending_after_an_unsaved_verified_record_keeps_the_saved_withdrawal() {
     assert_eq!(r.check().await.decision, TrustDecision::Withdrawn);
 }
 
+#[tokio::test]
+async fn pending_overtakes_a_stalled_withdrawal_before_the_send_deadline() {
+    use crate::catalog_trust::{FrozenListId, ListSource, SendList};
+    use broca_core::RunError;
+    use broca_module::executor::SendListCheck;
+    use cortexkit_role_llm_runner::errors::causes::MODEL_LIST_REPLACED;
+
+    struct Installed;
+
+    #[async_trait::async_trait]
+    impl ListSource for Installed {
+        fn installed(&self) -> Option<Option<String>> {
+            Some(Some(ID_A.into()))
+        }
+
+        async fn refresh(&self) -> Result<(), crate::catalog_refresh::PollError> {
+            panic!("pending must not refresh the installed copy");
+        }
+    }
+
+    let disk_root = root("trust-pending-during-withdrawal");
+    let clock = Clock::new();
+    let mut disk = DiskStore::new(disk_root.clone());
+    let (stall_withdrawal, staged, release) = stall();
+    disk.before_publish = Box::new(move |save| match &save.last_trust {
+        LastTrust::WithdrawalRefusal if save.process_open => stall_withdrawal(),
+        _ => Ok(()),
+    });
+    let (reader, source) = scripted(disk, &clock, TrustObservation::Legacy);
+    reader.note_withdrawal();
+    wait_for("withdrawal write to stall", staged.notified(), String::new).await;
+
+    let list = SendList::new(reader.clone(), Installed);
+    let marked = reader.request_check(FrozenListId::known(Some(ID_A)));
+    let unmarked = reader.request_check(FrozenListId::known(None));
+    let mut work = Box::pin(async {
+        tokio::join!(
+            list.may_admit(SAVE_BUDGET),
+            marked.check(),
+            unmarked.check()
+        )
+    });
+    assert!(poll!(work.as_mut()).is_pending());
+    *source.lock().unwrap() =
+        TrustObservation::Record(record(CatalogTrustState::FirstReleasePending, ID_B));
+    // Let the already waiting checks read again on expiry. There is no new caller to wake them.
+    clock.advance(1_000);
+    tokio::time::pause();
+    tokio::time::advance(CHECK_WINDOW).await;
+    tokio::time::resume();
+    let (send, marked, unmarked) =
+        wait_for("pending to decide the waiting work", work, String::new).await;
+    assert!(
+        matches!(send, Err(RunError::WaitingCantHelp(_))),
+        "{send:?}"
+    );
+    assert_eq!(
+        marked.unwrap_err().cause.as_deref(),
+        Some(MODEL_LIST_REPLACED)
+    );
+    assert_eq!(
+        unmarked.unwrap_err(),
+        broca_module::serve::admission_refusal::no_catalog_error()
+    );
+    assert!(
+        !held_on_disk(&disk_root),
+        "the withdrawal write is still stalled"
+    );
+
+    release.send(()).unwrap();
+    saved(&reader).await;
+    let persisted = on_disk(&disk_root);
+    assert!(persisted.remembered_withdrawal);
+    assert_eq!(persisted.last_trust, LastTrust::WithdrawalRefusal);
+    *source.lock().unwrap() = TrustObservation::Legacy;
+    clock.advance(1_000);
+    assert_eq!(reader.check().await.decision, TrustDecision::Withdrawn);
+    stop(reader).await;
+    let reopened = fixed(&disk_root, &clock, TrustObservation::Legacy);
+    assert_eq!(reopened.check().await.decision, TrustDecision::Withdrawn);
+    stop(reopened).await;
+}
+
 /// A request's first permission is overtaken by a withdrawal after two seconds, and that
 /// withdrawal can't be saved. The repeated check waits for the save only until three seconds
 /// after the first check began, not for three seconds of its own.

@@ -15,7 +15,16 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 mod forks;
+mod pending;
 mod sends;
+
+/// Optionally write the synthetic replies for reviewers; assertions never read the captures.
+fn capture_pending(name: &str, body: &Value) {
+    if let Some(dir) = std::env::var_os("BROCA_PENDING_SAMPLE_DIR") {
+        let body = serde_json::to_string_pretty(body).unwrap();
+        std::fs::write(PathBuf::from(dir).join(format!("{name}.json")), body + "\n").unwrap();
+    }
+}
 
 /// The model. It hands each request to the test, which answers it.
 struct Model {
@@ -432,21 +441,25 @@ fn journal(records: &[Record], run: &str) -> Journal {
 /// caller: since the time the end was recorded, and with no time to retry at.
 fn assert_ended_with(answers: &Value, error: &Value, since_ms: u64) {
     let awaits = json!({"party": "caller", "since_ms": since_ms});
+    assert_ending_answers(answers, error, &awaits);
+}
+
+fn assert_ending_answers(answers: &Value, error: &Value, awaits: &Value) {
     for reply in ["status", "result"] {
         assert_eq!(answers[reply]["state"], "error", "{answers}");
         assert_eq!(&answers[reply]["error"], error, "{answers}");
-        assert_eq!(answers[reply]["awaits"], awaits, "{answers}");
+        assert_eq!(&answers[reply]["awaits"], awaits, "{answers}");
     }
     let mut summary = error.clone();
     summary.as_object_mut().unwrap().remove("message").unwrap();
     assert_eq!(answers["last_run_error"], summary, "{answers}");
-    assert_eq!(answers["last_run_state"]["awaits"], awaits, "{answers}");
+    assert_eq!(&answers["last_run_state"]["awaits"], awaits, "{answers}");
     let [.., failed, finished] = answers["units"].as_array().unwrap().as_slice() else {
         panic!("{answers}");
     };
     assert_eq!(&failed[1]["error"], error, "{answers}");
-    assert_eq!(failed[1]["awaits"], awaits, "{answers}");
-    assert_eq!(finished[1]["awaits"], awaits, "{answers}");
+    assert_eq!(&failed[1]["awaits"], awaits, "{answers}");
+    assert_eq!(&finished[1]["awaits"], awaits, "{answers}");
 }
 
 /// The usage of one answer, as [`sites::chat`] reports it.

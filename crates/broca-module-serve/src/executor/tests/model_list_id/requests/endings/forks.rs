@@ -162,6 +162,98 @@ fn assert_block(error: ForkError, cause: Option<&str>) {
 }
 
 #[tokio::test]
+async fn pending_refuses_new_fork_asks_but_keeps_answers_and_ask_keys() {
+    if !run_catalog_drift_child(
+        "model_list_id::requests::endings::forks::pending_refuses_new_fork_asks_but_keeps_answers_and_ask_keys",
+    ) {
+        return;
+    }
+    for remembered in [false, true] {
+        for id in [Some(A), None] {
+            let _list = install_catalog(list(id, 1111));
+            let label = format!("pending-fork-{remembered}-{}", id.is_some());
+            let computer = Computer::new(&label).await;
+            let mut model = Model::start().await;
+            let broca = computer
+                .start(&model.url, record(CatalogTrustState::Verified, A, 0))
+                .await;
+            serve_head(&broca, &mut model, "head-a", 1111).await;
+            let head = broca.records().await;
+            let answered = prepare(&broca).await;
+            let saved = answer_ask(&broca, &mut model, &answered, "answered", 1111).await;
+            let saved = serde_json::to_value(saved).unwrap();
+            let unused = prepare(&broca).await;
+            if remembered {
+                remember_withdrawal(&broca.trust).await;
+            }
+            turn(&broca.trust, Some(pending_after_reset()));
+            let reads = broca.trust.reads();
+            let replay = ask(&broca, &answered, "answered", "question")
+                .await
+                .unwrap();
+            assert_eq!(serde_json::to_value(replay).unwrap(), saved);
+            assert_eq!(broca.trust.reads(), reads);
+
+            for question in ["first", "different content"] {
+                let error = ask(&broca, &unused, "free", question).await.unwrap_err();
+                if id.is_some() {
+                    assert!(error.message().contains("Prepare a new base"));
+                    if !remembered && question == "first" {
+                        capture_pending(
+                            "fork-ask",
+                            &json!({
+                                "code": error.code(), "message": error.message(), "detail": error.detail(),
+                            }),
+                        );
+                    }
+                    assert_block(error, Some("model_list_replaced"));
+                } else {
+                    assert_eq!(error.code(), "transient");
+                    assert_eq!(error.detail(), None);
+                }
+            }
+            let records = fork_records(&broca, &unused).await;
+            assert_eq!(
+                records
+                    .iter()
+                    .filter(|r| r.event == ForkEvent::AskRefused)
+                    .count(),
+                2
+            );
+            assert!(records
+                .iter()
+                .all(|r| r.answer.is_none() && r.usage.is_none()));
+            assert_eq!(broca.records().await, head);
+            model.assert_no_request();
+
+            assert_downgrade_after_reset(&broca.trust, remembered).await;
+            if remembered {
+                assert_block(
+                    ask(&broca, &unused, "free", "legacy").await.unwrap_err(),
+                    None,
+                );
+                turn(
+                    &broca.trust,
+                    Some(record(CatalogTrustState::Verified, B, 0)),
+                );
+            }
+            if id.is_some() {
+                assert_block(
+                    ask(&broca, &unused, "free", "use old base")
+                        .await
+                        .unwrap_err(),
+                    Some("model_list_replaced"),
+                );
+                model.assert_no_request();
+            } else {
+                answer_ask(&broca, &mut model, &unused, "free", 1111).await;
+            }
+            broca.stop().await;
+        }
+    }
+}
+
+#[tokio::test]
 async fn fork_trust_replays_answers_but_new_asks_need_a_current_served_base() {
     if !run_catalog_drift_child(
         "model_list_id::requests::endings::forks::fork_trust_replays_answers_but_new_asks_need_a_current_served_base",

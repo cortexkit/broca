@@ -18,6 +18,64 @@ mod routing;
 mod sign_ins;
 mod waits;
 
+#[tokio::test]
+async fn pending_leaves_new_send_keys_free_even_with_a_saved_list() {
+    if !run_catalog_drift_child(
+        "model_list_id::requests::endings::sends::pending_leaves_new_send_keys_free_even_with_a_saved_list",
+    ) {
+        return;
+    }
+    for remembered in [false, true] {
+        let _list = install_catalog(list(Some(A), 1111));
+        let computer = Computer::new(&format!("pending-new-{remembered}")).await;
+        let mut model = Model::start().await;
+        let (broca, lists) = start(&computer, &model.url, verified(A)).await;
+        broca.start_run("r1", "hello").await;
+        final_check::runs_to_its_end(&broca, &mut model, "r1").await;
+        let before = broca.records().await;
+        if remembered {
+            remember_withdrawal(&broca.trust).await;
+        }
+        turn(&broca.trust, Some(pending_after_reset()));
+        let refusal = ask(&broca, "free", "nothing sent", QUEUE).await;
+        if !remembered {
+            let wire = admission_refusal(refusal.as_ref().unwrap_err()).unwrap();
+            capture_pending("new-send", &serde_json::to_value(wire).unwrap());
+        }
+        let answer = refused(refusal);
+        assert_eq!(
+            answer,
+            json!({"code": "transient", "detail": {"class": "transient"}})
+        );
+        assert_eq!(lists.reads(), 0);
+        assert_eq!(broca.records().await, before);
+        model.assert_no_request();
+
+        let _legacy = install_catalog(list(None, 2222));
+        assert_downgrade_after_reset(&broca.trust, remembered).await;
+        if remembered {
+            let answer = refused(ask(&broca, "free", "still nothing", QUEUE).await);
+            assert_eq!(answer, json!({"code": "catalog_withdrawn", "detail": {}}));
+            assert_eq!(broca.records().await, before);
+            model.assert_no_request();
+            turn(
+                &broca.trust,
+                Some(record(CatalogTrustState::Verified, B, 0)),
+            );
+        }
+        assert!(is_active(
+            &ask(&broca, "free", "different content", QUEUE).await,
+            "free"
+        ));
+        assert_eq!(
+            final_check::runs_to_its_end(&broca, &mut model, "free").await,
+            2222
+        );
+        assert_eq!(journal(&broca.records().await, "free").trust_id, None);
+        broca.stop().await;
+    }
+}
+
 /// What a refresh finds.
 #[derive(Clone)]
 enum Served {
