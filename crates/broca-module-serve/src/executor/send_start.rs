@@ -9,11 +9,12 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use broca_core::RunError;
+use broca_core::run::{CatalogWithdrawn, RunError};
 use broca_module::{AccountTime, SendListWait};
 use broca_module_serve::account_routing::{AccountChoice, RoutingClient, ADMISSION_BUDGET};
 use broca_module_serve::catalog_trust::SendList;
 use broca_subc::VaultError;
+use cortexkit_role_llm_runner::errors::causes;
 use tokio::time::{timeout, Instant};
 
 use super::{vault_outcome_to_decision, AdmissionList, AuthDecision};
@@ -105,14 +106,19 @@ impl SendStart {
         answer
     }
 
-    /// The run was refused before its start. Gives back its account, waiting for routing to hear
-    /// of it only within the send's time for routing, and has the send decided again if the
-    /// refusal came from a list that may not be used any more.
-    pub(super) async fn refused(&self, list: &AdmissionList, routing: Option<&Arc<RoutingClient>>) {
-        let id = list.pinned().map(|list| list.trust_id());
-        if id.is_some_and(|id| self.lists.permits_now(id) == Some(false)) {
-            self.wait.decide_again();
-        }
+    /// The run was refused before its start. Has the send decided again if the refusal came from a
+    /// list that may not be used any more, and gives back the run's account, waiting for routing
+    /// to hear of it only within the send's time for routing. Returns what the sender is answered
+    /// in place of the run's refusal, if anything.
+    pub(super) async fn refused(
+        &self,
+        list: &AdmissionList,
+        routing: Option<&Arc<RoutingClient>>,
+    ) -> Option<RunError> {
+        let answer = match list.pinned() {
+            Some(list) if !self.wait.is_undecided() => self.judge_refusal(list.trust_id()).await,
+            _ => None,
+        };
         let admitted = self.admitted.lock().unwrap().take();
         if let (Some(routing), Some(admission_id)) = (routing, admitted) {
             let began = Instant::now();
@@ -120,6 +126,35 @@ impl SendStart {
             let _ = timeout(self.routing_left(), released).await;
             self.add_time(began.elapsed(), Duration::ZERO);
         }
+        answer
+    }
+
+    /// Has the send decided again, unless the list `id` that its run was refused under may still
+    /// be used: then the run's refusal is the send's answer. The last check has often expired by
+    /// now, because routing and the vault took longer than it lasts, so the list is checked again
+    /// if needed.
+    ///
+    /// A check without an answer says nothing about the list. Once the send may not wait for its
+    /// list any longer, it is refused for that, with the returned error: deciding it again could
+    /// go on in circles.
+    async fn judge_refusal(&self, id: Option<&str>) -> Option<RunError> {
+        let permitted = match self.lists.permits_now(id) {
+            Some(permitted) => permitted,
+            None => {
+                let check = |left| self.lists.permits(id, left);
+                self.wait.check_again(check).await
+            }
+        };
+        if permitted {
+            return None;
+        }
+        if self.wait.is_out_of_time() && self.lists.permits_now(id).is_none() {
+            return Some(RunError::CatalogWithdrawn(CatalogWithdrawn {
+                cause: Some(causes::TRUST_RECORD_UNREADABLE.into()),
+            }));
+        }
+        self.wait.decide_again();
+        None
     }
 }
 
