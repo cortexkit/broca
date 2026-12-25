@@ -38,9 +38,13 @@ fn starting(
     source: impl Observe + 'static,
 ) -> Arc<CatalogTrustReader> {
     let loaded = disk.load();
+    let hold = clock.hold.clone();
     let clock = clock.clone();
-    let reader = CatalogTrustReader::new(Arc::new(disk), loaded, move || clock.now());
+    let mut reader = CatalogTrustReader::new(Arc::new(disk), loaded, move || clock.now());
     reader.install_source(source);
+    Arc::get_mut(&mut reader)
+        .expect("a new reader is not shared yet")
+        .clock_hold = hold;
     reader
 }
 
@@ -152,6 +156,86 @@ async fn no_source_is_read_and_nothing_decided_until_the_marker_is_durable() {
         assert!(r.is_current(&permitted));
         assert_eq!(reads.load(Ordering::Relaxed), 1);
     }
+}
+
+#[tokio::test]
+async fn a_replaced_saved_list_reads_nothing_before_the_open_marker_is_durable() {
+    let disk_root = root("trust-list-replaced-marker-held");
+    confirm_legacy_and_crash(&disk_root).await;
+
+    let (stall_marker, marker_staged, release_marker) = stall();
+    let hold_marker = Arc::new(AtomicBool::new(true));
+    let mut disk = DiskStore::new(disk_root.clone());
+    disk.before_publish = Box::new({
+        let hold_marker = hold_marker.clone();
+        move |_| {
+            if hold_marker.load(Ordering::SeqCst) {
+                stall_marker()?;
+            }
+            Ok(())
+        }
+    });
+    let reads = Arc::new(AtomicUsize::new(0));
+    let clock = Clock::new();
+    let r = starting(disk, &clock, {
+        let reads = reads.clone();
+        move |_| {
+            reads.fetch_add(1, Ordering::SeqCst);
+            ready(TrustObservation::Record(record(
+                CatalogTrustState::Verified,
+                ID_A,
+            )))
+        }
+    });
+    r.follow_saved_list(|| Some(Some(ID_A.to_owned())));
+    wait_for(
+        "the process-open write to stall",
+        marker_staged.notified(),
+        String::new,
+    )
+    .await;
+
+    {
+        let state = r.state.lock().unwrap();
+        assert!(state.saved.verification_required);
+        assert!(state
+            .open_revision
+            .is_some_and(|open| open > r.writer.durable_revision()));
+    }
+    let generation = r.state.lock().unwrap().generation;
+
+    // A replaced saved list asks for a read directly, without `check_by`'s wait for the marker.
+    r.saved_list_replaced();
+    assert_eq!(
+        r.state.lock().unwrap().generation,
+        generation,
+        "a read began"
+    );
+    assert!(r.state.lock().unwrap().flight.is_none());
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        reads.load(Ordering::SeqCst),
+        0,
+        "trust was read before the marker was durable"
+    );
+
+    // Once the marker is durable the same call does read and lifts the requirement.
+    hold_marker.store(false, Ordering::SeqCst);
+    release_marker.send(()).unwrap();
+    saved(&r).await;
+    r.saved_list_replaced();
+    at_least(&reads, 1).await;
+    wait_until("the requirement to be met on disk", || {
+        ready(if on_disk(&disk_root).verification_required {
+            Err("still required".to_owned())
+        } else {
+            Ok(())
+        })
+    })
+    .await;
+    stop(r).await;
 }
 
 #[tokio::test]

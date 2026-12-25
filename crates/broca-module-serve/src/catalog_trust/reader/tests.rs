@@ -41,6 +41,7 @@ fn root(name: &str) -> PathBuf {
 struct Clock {
     origin: Instant,
     ms: Arc<AtomicU64>,
+    hold: Arc<ClockHold>,
 }
 
 impl Clock {
@@ -48,6 +49,10 @@ impl Clock {
         Self {
             origin: Instant::now(),
             ms: Default::default(),
+            hold: Arc::new(ClockHold {
+                held: AtomicBool::new(true),
+                wakes: watch::channel(()).0,
+            }),
         }
     }
 
@@ -57,6 +62,7 @@ impl Clock {
 
     fn advance(&self, ms: u64) {
         self.ms.fetch_add(ms, Ordering::Relaxed);
+        self.hold.wakes.send_replace(());
     }
 }
 
@@ -76,8 +82,13 @@ fn reader(
     clock: &Clock,
     source: impl Observe + 'static,
 ) -> Arc<CatalogTrustReader> {
+    let hold = clock.hold.clone();
     let clock = clock.clone();
-    CatalogTrustReader::already_marked(disk, move || clock.now(), source)
+    let mut r = CatalogTrustReader::already_marked(disk, move || clock.now(), source);
+    Arc::get_mut(&mut r)
+        .expect("a new reader is not shared yet")
+        .clock_hold = hold;
+    r
 }
 
 /// End the process as an ordinary clean shutdown does. Dropping a reader instead stands for a
@@ -450,23 +461,28 @@ async fn a_withdrawal_that_cannot_be_saved_answers_a_due_turn_after_three_second
         false => Ok(()),
     });
     let withdrawn = record(CatalogTrustState::Withdrawn, ID_A);
-    let r = CatalogTrustReader::already_marked(disk, Instant::now, move |_| {
+    let clock = Clock::new();
+    let r = reader(disk, &clock, move |_| {
         ready(TrustObservation::Record(withdrawn.clone()))
     });
     let list = SendList::new(r, Installed);
-    let asked = Instant::now();
-    let answer = list.may_admit(broca_module::DUE_TURN_LIST_LIMIT).await;
-    let took = asked.elapsed();
+    let answer =
+        tokio::spawn(async move { list.may_admit(broca_module::DUE_TURN_LIST_LIMIT).await });
+    wait_for("the withdrawal's write", staged.notified(), String::new).await;
+    assert!(
+        !answer.is_finished(),
+        "the due turn answered before its save budget"
+    );
+    // The write is still held; only moving the clock to the budget may end the wait.
+    clock.advance(SAVE_BUDGET.as_millis() as u64);
+    let answer = wait_for("the due turn's save budget", answer, String::new)
+        .await
+        .unwrap();
     let withdrawal = broca_core::run::CatalogWithdrawn { cause: None };
     assert!(
         matches!(&answer, Err(broca_core::RunError::CatalogWithdrawn(answer)) if *answer == withdrawal),
         "{answer:?}"
     );
-    assert!(
-        took >= SAVE_BUDGET && took < SAVE_BUDGET + Duration::from_secs(3),
-        "{took:?}"
-    );
-    wait_for("the withdrawal's write", staged.notified(), String::new).await;
     release.send(()).unwrap();
 }
 
@@ -780,14 +796,29 @@ async fn pending_overtakes_a_stalled_withdrawal_before_the_send_deadline() {
     }
 
     let disk_root = root("trust-pending-during-withdrawal");
-    let clock = Clock::new();
     let mut disk = DiskStore::new(disk_root.clone());
     let (stall_withdrawal, staged, release) = stall();
     disk.before_publish = Box::new(move |save| match &save.last_trust {
         LastTrust::WithdrawalRefusal if save.process_open => stall_withdrawal(),
         _ => Ok(()),
     });
-    let (reader, source) = scripted(disk, &clock, TrustObservation::Legacy);
+    let source = Arc::new(Mutex::new(TrustObservation::Legacy));
+    let reads = Arc::new(AtomicUsize::new(0));
+    // The reader reads tokio's own clock, so pausing it holds the clock for both `now` and
+    // `sleep_until` without any real timer running out.
+    let reader = CatalogTrustReader::already_marked(
+        disk,
+        Instant::now,
+        TestSource({
+            let (source, reads) = (source.clone(), reads.clone());
+            move || {
+                reads.fetch_add(1, Ordering::SeqCst);
+                source.lock().unwrap().clone()
+            }
+        }),
+    );
+    tokio::time::pause();
+    let started_at = Instant::now();
     reader.note_withdrawal();
     wait_for("withdrawal write to stall", staged.notified(), String::new).await;
 
@@ -802,15 +833,31 @@ async fn pending_overtakes_a_stalled_withdrawal_before_the_send_deadline() {
         )
     });
     assert!(poll!(work.as_mut()).is_pending());
+    let reads_before_expiry = reads.load(Ordering::SeqCst);
     *source.lock().unwrap() =
         TrustObservation::Record(record(CatalogTrustState::FirstReleasePending, ID_B));
-    // Let the already waiting checks read again on expiry. There is no new caller to wake them.
-    clock.advance(1_000);
-    tokio::time::pause();
-    tokio::time::advance(CHECK_WINDOW).await;
+    // Let the already waiting checks read again on expiry, with no other wake at all: no new
+    // observation, no save and no move of the clock past the timer that must fire on expiry.
+    tokio::time::advance(CHECK_WINDOW + Duration::from_millis(1)).await;
+    let mut answered = None;
+    for _ in 0..100 {
+        if let std::task::Poll::Ready(value) = poll!(work.as_mut()) {
+            answered = Some(value);
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
     tokio::time::resume();
     let (send, marked, unmarked) =
-        wait_for("pending to decide the waiting work", work, String::new).await;
+        answered.expect("the waiting checks did not read again on expiry before their deadline");
+    assert_eq!(
+        Instant::now(),
+        started_at + CHECK_WINDOW + Duration::from_millis(1)
+    );
+    assert!(
+        reads.load(Ordering::SeqCst) > reads_before_expiry,
+        "no new read"
+    );
     assert!(
         matches!(send, Err(RunError::WaitingCantHelp(_))),
         "{send:?}"
@@ -834,10 +881,10 @@ async fn pending_overtakes_a_stalled_withdrawal_before_the_send_deadline() {
     assert!(persisted.remembered_withdrawal);
     assert_eq!(persisted.last_trust, LastTrust::WithdrawalRefusal);
     *source.lock().unwrap() = TrustObservation::Legacy;
-    clock.advance(1_000);
+    reader.forget_result();
     assert_eq!(reader.check().await.decision, TrustDecision::Withdrawn);
     stop(reader).await;
-    let reopened = fixed(&disk_root, &clock, TrustObservation::Legacy);
+    let reopened = fixed(&disk_root, &Clock::new(), TrustObservation::Legacy);
     assert_eq!(reopened.check().await.decision, TrustDecision::Withdrawn);
     stop(reopened).await;
 }

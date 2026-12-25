@@ -432,16 +432,18 @@ async fn a_send_that_waits_for_its_list_hears_at_once_that_the_program_stops() {
         let send = asking(&broca, "waits", "again", QUEUE);
         reads(&lists, 1).await;
 
-        let began = Instant::now();
-        let (stopped, answer) = tokio::join!(broca.registry.stop_and_seal(), send);
-        let took = began.elapsed();
+        let (stopped, answer) = broca_test_support::wait_for(
+            "the program to stop and answer the waiting send",
+            tokio::join!(broca.registry.stop_and_seal(), send),
+            String::new,
+        )
+        .await;
         assert!(stopped);
         let answer = answer.unwrap();
         assert!(
             matches!(answer, Err(ServeError::ModuleStopping(_))),
             "{answer:?}"
         );
-        assert!(took < Duration::from_secs(2), "{took:?}");
         assert_eq!(
             broca.registry.session_written(&session()).unwrap(),
             exists,

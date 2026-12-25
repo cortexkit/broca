@@ -176,19 +176,23 @@ async fn a_fork_refuses_a_new_question_while_the_withdrawal_write_is_stalled() {
     let head = broca.records().await;
     let fork = prepare(&broca).await;
     let (staged, release) = hold_withdrawal(&broca.trust);
+    broca.trust.hold_clock();
     reread(&broca.trust, withdrawn());
-    let reply = tokio::time::timeout(Duration::from_millis(3_500), async {
-        tokio::join!(
-            ask(&broca, &fork, "free", "nothing sent"),
-            staged.notified()
-        )
-        .0
-    })
-    .await
-    .unwrap();
+    let mut asked = Box::pin(ask(&broca, &fork, "free", "nothing sent"));
+    tokio::select! {
+        biased;
+        reply = &mut asked => panic!("the fork answered before the withdrawal write stalled: {reply:?}"),
+        () = broca_test_support::wait_for("the stalled withdrawal write", staged.notified(), String::new) => {},
+    }
+    assert!(futures::poll!(asked.as_mut()).is_pending());
+    broca.trust.advance_past_save_budget();
+    let reply =
+        broca_test_support::wait_for("the fork refusal at its save budget", asked, String::new)
+            .await;
     assert_block(reply.unwrap_err(), None);
     assert_eq!(broca.records().await, head);
     model.assert_no_request();
+    broca.trust.release_clock();
     release.send(()).unwrap();
     broca.trust.before_save(|_| Ok(()));
     reread(&broca.trust, verified(A));

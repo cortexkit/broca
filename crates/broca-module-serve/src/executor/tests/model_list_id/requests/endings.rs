@@ -484,14 +484,30 @@ async fn a_started_run_ends_while_the_withdrawal_write_is_stalled() {
     broca.start_run("r1", "hello").await;
     let answer = model.next().await.calling_a_tool().await;
     let (staged, release) = hold_withdrawal(&broca.trust);
+    broca.trust.hold_clock();
     reread(&broca.trust, withdrawn());
-    let live = tokio::time::timeout(Duration::from_millis(3_500), async {
-        answer.finish().await;
-        staged.notified().await;
-        broca.answers("r1").await
-    })
-    .await
-    .unwrap();
+    answer.finish().await;
+    broca_test_support::wait_for(
+        "the stalled withdrawal write",
+        staged.notified(),
+        String::new,
+    )
+    .await;
+    assert!(
+        !broca
+            .records()
+            .await
+            .iter()
+            .any(|record| matches!(record, Record::RunEnd(end) if end.run_id == "r1")),
+        "the run ended before its save budget"
+    );
+    broca.trust.advance_past_save_budget();
+    let live = broca_test_support::wait_for(
+        "the started run to end at its save budget",
+        broca.answers("r1"),
+        String::new,
+    )
+    .await;
     assert_one_answers_usage(&live["status"]);
     let seen = journal(&broca.records().await, "r1");
     assert_ended_with(&live, &sampled(None), seen.ended_at_ms.unwrap());
@@ -500,6 +516,7 @@ async fn a_started_run_ends_while_the_withdrawal_write_is_stalled() {
         (1, 1, vec![Some(200)])
     );
     model.assert_no_request();
+    broca.trust.release_clock();
     release.send(()).unwrap();
     broca.trust.before_save(|_| Ok(()));
     broca.stop().await;
