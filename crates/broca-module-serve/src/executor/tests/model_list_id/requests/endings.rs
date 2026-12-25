@@ -470,6 +470,41 @@ fn assert_one_answers_usage(status: &Value) {
     assert_eq!(usage["output_tokens"], 1, "{status}");
 }
 
+#[tokio::test]
+async fn a_started_run_ends_while_the_withdrawal_write_is_stalled() {
+    if !run_catalog_drift_child(
+        "model_list_id::requests::endings::a_started_run_ends_while_the_withdrawal_write_is_stalled",
+    ) {
+        return;
+    }
+    let _list = install_catalog(list(Some(A), 1111));
+    let computer = Computer::new("withdrawal-write-stalled-started").await;
+    let mut model = Model::start().await;
+    let broca = computer.start(&model.url, verified(A)).await;
+    broca.start_run("r1", "hello").await;
+    let answer = model.next().await.calling_a_tool().await;
+    let (staged, release) = hold_withdrawal(&broca.trust);
+    reread(&broca.trust, withdrawn());
+    let live = tokio::time::timeout(Duration::from_millis(3_500), async {
+        answer.finish().await;
+        staged.notified().await;
+        broca.answers("r1").await
+    })
+    .await
+    .unwrap();
+    assert_one_answers_usage(&live["status"]);
+    let seen = journal(&broca.records().await, "r1");
+    assert_ended_with(&live, &sampled(None), seen.ended_at_ms.unwrap());
+    assert_eq!(
+        (seen.steps_started, seen.steps_ended, seen.attempts),
+        (1, 1, vec![Some(200)])
+    );
+    model.assert_no_request();
+    release.send(()).unwrap();
+    broca.trust.before_save(|_| Ok(()));
+    broca.stop().await;
+}
+
 /// The model list stops being usable while the first answer is still coming in. The answer is
 /// kept and paid for, the request after it is never made, and every surface gives the reason:
 /// live, to a subscriber that comes back with a cursor from before the end, and after a restart.

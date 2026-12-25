@@ -69,7 +69,7 @@ struct Save {
     value: SavedTrust,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-clock"))]
 type BeforePublish = dyn Fn(&SavedTrust) -> io::Result<()> + Send + Sync;
 
 pub(super) struct DiskStore {
@@ -77,10 +77,10 @@ pub(super) struct DiskStore {
     // Only writers acquire this mutex, so checking trust never waits behind a disk sync.
     publish: Mutex<()>,
     wanted: AtomicU64,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-clock"))]
     pub before_publish: Box<BeforePublish>,
     /// Runs once the new file is in place but not yet synced.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-clock"))]
     pub before_dir_sync: Box<BeforePublish>,
 }
 
@@ -90,9 +90,9 @@ impl DiskStore {
             root,
             publish: Mutex::new(()),
             wanted: AtomicU64::new(0),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-clock"))]
             before_publish: Box::new(|_| Ok(())),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-clock"))]
             before_dir_sync: Box::new(|_| Ok(())),
         }
     }
@@ -127,14 +127,14 @@ impl DiskStore {
             file.write_all(&bytes)?;
             durable::sync(&file)?;
             drop(file);
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-clock"))]
             (self.before_publish)(&save.value)?;
             let _publishing = self.publish.lock().unwrap();
             if self.wanted.load(Ordering::Acquire) != save.revision {
                 return Ok(false);
             }
             fs_ops::rename(&temp, self.root.join(FILE))?;
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-clock"))]
             (self.before_dir_sync)(&save.value)?;
             durable::sync_dir(&self.root)?;
             // Confirm before releasing the publication slot, so an observation after this

@@ -4767,7 +4767,7 @@ impl RunExecutor for LiveLoopExecutor {
             resolution.method,
             selection.and_then(|selection| selection.account_ref.as_deref()),
             resolution.account_id.as_deref(),
-            self.run_client(FrozenListId::known(config.trust_id.as_deref())),
+            self.warm_client(FrozenListId::known(config.trust_id.as_deref())),
             &self.clock,
             broca_module_serve::usage_observe::observer(
                 provider_id,

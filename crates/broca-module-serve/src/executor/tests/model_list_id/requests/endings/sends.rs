@@ -17,6 +17,7 @@ mod retries;
 mod routing;
 mod sign_ins;
 mod waits;
+mod withdrawal_wait;
 
 #[tokio::test]
 async fn pending_leaves_new_send_keys_free_even_with_a_saved_list() {

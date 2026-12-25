@@ -2,6 +2,7 @@ use super::*;
 
 mod decisions;
 mod process_open;
+mod withdrawal_wait;
 
 use std::future::{ready, Future};
 use std::io::Write as _;

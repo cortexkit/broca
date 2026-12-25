@@ -219,4 +219,4 @@ pub(crate) use reader::TrustCheck;
 pub use send_check::{next_request_withdrawn, ForkListCheck, FrozenListId};
 pub use send_list::{ListSource, SendList};
 #[cfg(any(test, feature = "test-clock"))]
-pub use test_trust::TestTrust;
+pub use test_trust::{TestTrust, TestTrustSave};

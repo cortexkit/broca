@@ -36,6 +36,16 @@ impl CatalogTrustReader {
         Arc::new(RequestCheck {
             reader: self.clone(),
             list,
+            wait_for_save: true,
+        })
+    }
+
+    /// Warms are optional: do not wait for a withdrawal or its replacement to reach disk.
+    pub fn warm_check(self: &Arc<Self>, list: FrozenListId) -> Arc<dyn BeforeAttempt> {
+        Arc::new(RequestCheck {
+            reader: self.clone(),
+            list,
+            wait_for_save: false,
         })
     }
 
@@ -55,10 +65,19 @@ impl CatalogTrustReader {
     pub(super) async fn judge_by(
         self: &Arc<Self>,
         deadline: Instant,
+        data_use: impl FnMut(&TrustDecision) -> DataUse,
+    ) -> (TrustDecision, DataUse) {
+        self.judge(deadline, true, data_use).await
+    }
+
+    async fn judge(
+        self: &Arc<Self>,
+        deadline: Instant,
+        wait_for_save: bool,
         mut data_use: impl FnMut(&TrustDecision) -> DataUse,
     ) -> (TrustDecision, DataUse) {
         loop {
-            let check = self.check_by(deadline).await;
+            let check = self.check_by(deadline, wait_for_save).await;
             #[cfg(any(test, feature = "test-clock"))]
             if let Some(on_answer) = self.on_answer.lock().unwrap().as_mut() {
                 on_answer(self);
@@ -78,6 +97,7 @@ impl CatalogTrustReader {
 struct RequestCheck {
     reader: Arc<CatalogTrustReader>,
     list: FrozenListId,
+    wait_for_save: bool,
 }
 
 #[async_trait::async_trait]
@@ -89,9 +109,19 @@ impl BeforeAttempt for RequestCheck {
                 causes::TRUST_RECORD_UNREADABLE,
             )));
         };
-        frozen_refusal(&self.reader, id.as_deref(), self.reader.now() + SAVE_BUDGET)
-            .await
-            .map_or(Ok(()), Err)
+        let budget = if self.wait_for_save {
+            SAVE_BUDGET
+        } else {
+            CHECK_WINDOW
+        };
+        frozen_refusal(
+            &self.reader,
+            id.as_deref(),
+            self.reader.now() + budget,
+            self.wait_for_save,
+        )
+        .await
+        .map_or(Ok(()), Err)
     }
 }
 
@@ -99,10 +129,11 @@ async fn frozen_refusal(
     reader: &Arc<CatalogTrustReader>,
     id: Option<&str>,
     deadline: Instant,
+    wait_for_save: bool,
 ) -> Option<ProviderError> {
     let data = CatalogData::Frozen(id);
     match reader
-        .judge_by(deadline, |decision| decision.data_use(data))
+        .judge(deadline, wait_for_save, |decision| decision.data_use(data))
         .await
         .1
     {
@@ -137,8 +168,13 @@ impl BeforeAttempt for ForkListCheck {
             reader: &self.reader,
             started: self.reader.now(),
         };
-        let refusal =
-            frozen_refusal(&self.reader, self.id.as_deref(), wait.started + *wait.left).await;
+        let refusal = frozen_refusal(
+            &self.reader,
+            self.id.as_deref(),
+            wait.started + *wait.left,
+            true,
+        )
+        .await;
         *self.refusal.lock().unwrap() = refusal.clone();
         refusal.map_or(Ok(()), Err)
     }

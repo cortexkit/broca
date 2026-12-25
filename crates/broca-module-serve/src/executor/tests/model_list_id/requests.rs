@@ -4,7 +4,7 @@
 use super::*;
 use broca_core::provider::StepRuntime;
 use broca_core::run::{AttemptHook, PhysicalSend};
-use broca_module_serve::catalog_trust::{FrozenListId, TestTrust};
+use broca_module_serve::catalog_trust::{FrozenListId, TestTrust, TestTrustSave};
 use broca_records::record::{AttemptEnvelope, AttemptId, AttemptSent, BillingAttemptOutcome};
 use fusiform_protocol::{CatalogTrust, CatalogTrustFormat, CatalogTrustState};
 use std::io::Write as _;
@@ -34,6 +34,39 @@ fn trust(name: &str, record: CatalogTrust) -> Arc<TestTrust> {
 fn turn(trust: &TestTrust, next: Option<CatalogTrust>) {
     trust.answer(next);
     trust.expire_permission();
+}
+
+fn reread(trust: &TestTrust, next: CatalogTrust) {
+    trust.answer(Some(next));
+    trust.forget_permission();
+}
+
+fn hold_write() -> (
+    impl Fn() -> std::io::Result<()> + Send + Sync,
+    Arc<tokio::sync::Notify>,
+    std::sync::mpsc::Sender<()>,
+) {
+    let (release, wait) = std::sync::mpsc::channel();
+    let wait = Mutex::new(wait);
+    let staged = Arc::new(tokio::sync::Notify::new());
+    let announce = staged.clone();
+    let hold = move || {
+        announce.notify_one();
+        wait.lock()
+            .unwrap()
+            .recv_timeout(broca_test_support::EVENT_HANG_GUARD)
+            .map_err(std::io::Error::other)
+    };
+    (hold, staged, release)
+}
+
+fn hold_withdrawal(trust: &TestTrust) -> (Arc<tokio::sync::Notify>, std::sync::mpsc::Sender<()>) {
+    let (hold, staged, release) = hold_write();
+    trust.before_save(move |kind| match kind {
+        TestTrustSave::Withdrawal => hold(),
+        _ => Ok(()),
+    });
+    (staged, release)
 }
 
 fn withdrawn() -> CatalogTrust {

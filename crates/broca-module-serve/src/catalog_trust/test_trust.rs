@@ -3,37 +3,127 @@
 
 use super::*;
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use super::store::DiskStore;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+/// Distinguishes a withdrawal write from the verified write that can end its hold.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TestTrustSave {
+    Withdrawal,
+    Verified,
+    Other,
+}
+
+type WriteHook = dyn Fn(TestTrustSave) -> io::Result<()> + Send + Sync;
 
 pub struct TestTrust {
     pub reader: Arc<CatalogTrustReader>,
     answer: Arc<Mutex<TrustObservation>>,
     ahead_ms: Arc<AtomicU64>,
     reads: Arc<AtomicUsize>,
+    writes: Arc<AtomicUsize>,
+    before_write: Arc<Mutex<Option<Arc<WriteHook>>>>,
 }
 
 impl TestTrust {
     /// Opens the state saved under `state_root`. Every read finds `record` until
     /// [`Self::answer`] changes it.
     pub fn open(state_root: &Path, record: CatalogTrust) -> Self {
+        Self::with_disk(DiskStore::new(state_root.to_owned()), record, None)
+    }
+
+    /// Starts with the real process-open write still to do. Fails that write (or its directory
+    /// sync) until `fail` is cleared.
+    pub fn opening(
+        state_root: &Path,
+        record: CatalogTrust,
+        fail: Arc<AtomicBool>,
+        at_sync: bool,
+    ) -> Self {
+        Self::with_disk(
+            DiskStore::new(state_root.to_owned()),
+            record,
+            Some((fail, at_sync)),
+        )
+    }
+
+    fn with_disk(
+        mut disk: DiskStore,
+        record: CatalogTrust,
+        opening: Option<(Arc<AtomicBool>, bool)>,
+    ) -> Self {
         let answer = Arc::new(Mutex::new(TrustObservation::Record(record)));
         let ahead_ms = Arc::new(AtomicU64::new(0));
         let reads = Arc::new(AtomicUsize::new(0));
+        let writes = Arc::new(AtomicUsize::new(0));
+        let before_write: Arc<Mutex<Option<Arc<WriteHook>>>> = Default::default();
+        disk.before_publish = Box::new({
+            let (writes, hook, opening) = (writes.clone(), before_write.clone(), opening.clone());
+            move |value| {
+                writes.fetch_add(1, Ordering::SeqCst);
+                if opening
+                    .as_ref()
+                    .is_some_and(|(fail, sync)| !sync && fail.load(Ordering::SeqCst))
+                {
+                    return Err(io::Error::other("injected process-open write failure"));
+                }
+                let hook = hook.lock().unwrap().clone();
+                let kind = if value.remembered_withdrawal {
+                    TestTrustSave::Withdrawal
+                } else if matches!(&value.last_trust, store::LastTrust::Record(record)
+                    if record.state == fusiform_protocol::CatalogTrustState::Verified)
+                {
+                    TestTrustSave::Verified
+                } else {
+                    TestTrustSave::Other
+                };
+                hook.map_or(Ok(()), |hook| hook(kind))
+            }
+        });
+        if let Some((fail, true)) = &opening {
+            let fail = fail.clone();
+            disk.before_dir_sync = Box::new(move |_| {
+                if fail.load(Ordering::SeqCst) {
+                    Err(io::Error::other("injected process-open sync failure"))
+                } else {
+                    Ok(())
+                }
+            });
+        }
         let (read, ahead, counted) = (answer.clone(), ahead_ms.clone(), reads.clone());
-        let reader = CatalogTrustReader::with_test_clock(
-            state_root,
+        let reader = CatalogTrustReader::with_test_disk(
+            disk,
             move || Instant::now() + Duration::from_millis(ahead.load(Ordering::SeqCst)),
             move || {
                 counted.fetch_add(1, Ordering::SeqCst);
                 read.lock().unwrap().clone()
             },
+            opening.is_some(),
         );
         Self {
             reader,
             answer,
             ahead_ms,
             reads,
+            writes,
+            before_write,
         }
+    }
+
+    /// Counts write attempts, not just completed changes to the store.
+    pub fn writes(&self) -> usize {
+        self.writes.load(Ordering::SeqCst)
+    }
+
+    pub fn before_save(
+        &self,
+        hook: impl Fn(TestTrustSave) -> io::Result<()> + Send + Sync + 'static,
+    ) {
+        *self.before_write.lock().unwrap() = Some(Arc::new(hook));
+    }
+
+    pub async fn saved(&self) {
+        self.reader.save_observed_for_test().await;
     }
 
     /// How often the record was read so far. Checks within a second of a read share its answer.
@@ -51,6 +141,11 @@ impl TestTrust {
     /// Model Catalog answers and serves no trust record.
     pub fn answer_legacy(&self) {
         *self.answer.lock().unwrap() = TrustObservation::Legacy;
+    }
+
+    /// Ask for a new observation without moving the clock used by an outstanding wait.
+    pub fn forget_permission(&self) {
+        self.reader.forget_result();
     }
 
     /// Model Catalog refuses a read of its list as withdrawn, as a refresh would report it.
