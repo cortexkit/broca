@@ -26,7 +26,9 @@ pub(super) fn held<P, T>(seams: &Seams<'_, P, T>) -> Arc<RunFacts> {
         .unwrap_or_default()
 }
 
-/// The facts of the run `run_id`; `None` when the session holds no start for it.
+/// The facts of the run `run_id`; `None` when the session holds no start for it. A start that a
+/// repair may have lost reads as one that froze nothing: a power cut can take the start and leave
+/// the message written with it, and the run never came to send a request.
 pub(super) async fn of<W: Writer>(
     writer: &W,
     parts: &dyn Parts,
@@ -41,7 +43,8 @@ pub(super) async fn of<W: Writer>(
         return Ok(Some(known));
     }
     let Some(start) = writer.run_start(run_id).await? else {
-        return Ok(None);
+        let lost = writer.operations().unattributed_risk;
+        return Ok(lost.then(RunFact::default));
     };
     let fact = frozen(&start, parts, ask)?;
     facts.put(run_id, fact.clone());

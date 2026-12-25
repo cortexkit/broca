@@ -820,7 +820,8 @@ impl StoreRuntime {
     /// `Session::view`). The view is kept, and served again while the session stays where it
     /// was read (see `store_reads::ViewCache`). A session whose creation never committed holds no
     /// record, so it reads as having none (`None`). A log that needs a recovery refuses,
-    /// transiently: the session's next send opens its actor, which repairs it.
+    /// transiently ([`is_needs_recovery`]): a request has it repaired and reads it again
+    /// (`LineageRegistry::repaired_view`).
     pub async fn current_view(
         &self,
         key: &BindIdentity,
@@ -1356,15 +1357,25 @@ impl StoreRuntime {
         let view_timing = Phase::View.start();
         let current = match probed {
             Some(view) => Some(view),
-            None => self
-                .view_from(
-                    key,
-                    class,
-                    position.filter(|_| !reached_actor),
-                    stored_view_reason(&request, head_close_race),
-                )
-                .await
-                .map_err(|error| view_error(key, error))?,
+            None => {
+                let reason = stored_view_reason(&request, head_close_race);
+                let position = position.filter(|_| !reached_actor);
+                let read = match self.view_from(key, class, position, reason).await {
+                    // Who may ask is decided from the repaired records. The expiry check has the
+                    // log repaired for a session that can expire, so one that still needs it
+                    // after that can't be repaired.
+                    Err(error @ SessionError::NeedsRecovery)
+                        if request.is_authorization() && !expiry.needs_repair =>
+                    {
+                        Box::pin(registry.repair_damaged(key))
+                            .await
+                            .map_err(|failed| failed.or(view_error(key, error)))?;
+                        self.view_from(key, class, None, reason).await
+                    }
+                    read => read,
+                };
+                read.map_err(|error| view_error(key, error))?
+            }
         };
         drop(view_timing);
         let Some(view) = current else {
@@ -1848,19 +1859,14 @@ impl StoreRuntime {
             Box::pin(self.create_session(backend, addr, triple, history_version)).await
         } else {
             let load_addr = addr.clone();
-            crate::closed_view_load::writer_load(&load_addr.0, Box::pin(async {
-                match Box::pin(Session::load(backend, addr.clone(), &triple, self.deployment())).await {
-                    Err(SessionError::NeedsRecovery) => {
-                        // The lease excludes other openers while recovery replaces the log.
-                        // Don't expose the actor or its reads until the replacement opens.
-                        Box::pin(self.repair_log(key, class)).await?;
-                        Box::pin(Session::load(self.backend(class), addr, &triple, self.deployment())).await
-                    }
-                    result => result,
-                }
-            })).await
+            let load = Box::pin(Session::load(backend, addr, &triple, self.deployment()));
+            crate::closed_view_load::writer_load(&load_addr.0, load).await
         }
-        .map_err(|error| open_error(key, error, create.is_some()))?;
+        .map_err(|error| match error {
+            // The opener gives the lease back, has the log repaired and opens the session again.
+            SessionError::NeedsRecovery if create.is_none() => view_error(key, error),
+            error => open_error(key, error, create.is_some()),
+        })?;
         if let Some(memory) = startup_memory.as_mut() {
             memory.open_log_bytes(session.open_log().1);
         }
@@ -2366,6 +2372,16 @@ pub fn is_key_unavailable(error: &OpenError) -> bool {
         error,
         OpenError::Classified { reason, class: broca_protocol::ErrorClass::Transient }
             if reason.starts_with("key_unavailable:")
+    )
+}
+
+/// Whether `error` is the refusal of a session whose damaged log must be repaired before it can be
+/// read ([`view_error`]).
+pub(crate) fn is_needs_recovery(error: &OpenError) -> bool {
+    matches!(
+        error,
+        OpenError::Classified { reason, class: broca_protocol::ErrorClass::Transient }
+            if reason.starts_with("session_needs_recovery:")
     )
 }
 

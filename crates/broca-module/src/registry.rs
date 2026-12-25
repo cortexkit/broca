@@ -488,6 +488,7 @@ pub(crate) mod media_head;
 mod moving_in;
 mod parked;
 mod reopen;
+pub(crate) mod repair;
 mod run_event_fetch;
 pub mod store_move;
 pub mod store_restore;
@@ -1284,6 +1285,10 @@ impl LineageRegistry {
                     Some(Entry::Opening { .. } | Entry::Closing { .. }) => {
                         return Err(OpenError::Open("session is opening or closing".into()))
                     }
+                    // A repair writes under the lease as an opening actor does, without a slot.
+                    None if self.repair_in_flight(&key) => {
+                        return Err(OpenError::Open("session is being repaired".into()))
+                    }
                     None => None,
                 }
             };
@@ -1430,6 +1435,7 @@ impl LineageRegistry {
                 harness_switch: std::sync::OnceLock::new(),
                 owners: Mutex::new(HashMap::new()),
                 restore_fences: Default::default(),
+                repairs: Default::default(),
                 store_restorer: std::sync::OnceLock::new(),
                 #[cfg(test)]
                 close_started: tokio::sync::watch::channel(0).0,
@@ -1640,13 +1646,15 @@ impl LineageRegistry {
     }
 
     /// Cancel/retract ownership from a live reader, a checkpoint plus its durable suffix, or
-    /// the complete log when no checkpoint is usable. Never open an actor to obtain it.
+    /// the complete log when no checkpoint is usable. Never open an actor to obtain it. Refused
+    /// while a repair may have lost who owns the session: its records would admit everybody.
     pub(crate) async fn owner_ownership(
         &self,
         key: &LineageKey,
     ) -> Result<broca_core::SessionOwnershipV1, OpenError> {
         self.check_authorization_expired(key).await?;
-        Ok(self.durable_ownership_checks(key).await?.owner)
+        let checks = self.durable_ownership_checks(key).await?;
+        Ok(checks.with_known_owner()?.owner)
     }
 
     /// Whether the caller may cancel a run of the session or retract a message, as its owner.
@@ -1761,7 +1769,7 @@ impl LineageRegistry {
         key: &LineageKey,
     ) -> Result<crate::store_authorization::OwnershipChecks, OpenError> {
         self.check_authorization_expired(key).await?;
-        self.durable_ownership_checks(key).await
+        self.durable_ownership_checks(key).await?.with_known_owner()
     }
 
     async fn durable_ownership_checks(
@@ -2021,6 +2029,7 @@ impl LineageRegistry {
             if self.inner.stopping.is_cancelled() {
                 return Err(OpenError::ModuleStopping);
             }
+            self.wait_for_repair(key).await?;
             // Fast path under the lock: classify the slot + claim a transition. The slow
             // open/await happens AFTER the lock is dropped.
             enum Action {
@@ -2945,7 +2954,7 @@ impl LineageRegistry {
                 // A closed session's actor answers once opened, when it needs recovering; any
                 // other closed session, or one the store doesn't hold, has nothing running.
                 if let Some(store) = self.store_holding(key)? {
-                    if crate::store_status::status_needs_actor(&store, key).await? {
+                    if crate::store_status::status_needs_actor(self, &store, key).await? {
                         self.actor_for_mode(key, None, None, true, None).await?;
                         continue;
                     }
@@ -3909,9 +3918,9 @@ impl LineageRegistry {
             .retention
             .get()
             .map_or(0, |service| service.clock.now_ms());
-        let actor_open = self.open_handle(key).is_some();
-        let read = runtime
-            .expiry_with_position(
+        let check = || {
+            let actor_open = self.open_handle(key).is_some();
+            runtime.expiry_with_position(
                 key,
                 run,
                 now_ms,
@@ -3919,7 +3928,16 @@ impl LineageRegistry {
                 self.inner.retention.get().map(|service| service.as_ref()),
                 class,
             )
-            .await?;
+        };
+        let mut read = check().await?;
+        if read.needs_repair {
+            match self.repair_damaged(key).await {
+                Ok(()) => read = check().await?,
+                Err(repair::NotRepaired::Running) => return Err(repair::still_repairing()),
+                // The operation's own read of the session refuses it.
+                Err(repair::NotRepaired::Failed(_)) => {}
+            }
+        }
         if let Some(expired_at_ms) = read.deadline {
             return Err(crate::store_open::StoreRuntime::expired_refusal(
                 expired_at_ms,
@@ -3969,6 +3987,8 @@ struct Inner {
     /// The sessions a move into the session store holds (see `store_move`), by address, and the
     /// reads in flight per address that take no session lease, which such a move waits out.
     restore_fences: store_move::RestoreFences,
+    /// The damaged logs being repaired for the requests that need them (see [`repair`]).
+    repairs: repair::Repairs,
     /// What runs `session.restore_from_backup`, installed by the daemon with its stores.
     store_restorer: std::sync::OnceLock<Arc<dyn store_restore::StoreRestorer>>,
     session_address_inventory: std::sync::OnceLock<Arc<dyn broca_store::SessionAddressResolver>>,

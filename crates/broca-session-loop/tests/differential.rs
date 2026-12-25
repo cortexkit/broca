@@ -11516,6 +11516,232 @@ async fn served_entries(
         .unwrap()
 }
 
+/// The session after a power cut during the write that starts `lost`, the run after `runs`: the
+/// start is gone and the message written with it is kept. The log is repaired, unless `repaired`
+/// is false: then the start was never there, and nothing says that a record may be missing.
+async fn with_a_lost_start<'a>(
+    backend: &'a MemoryBackend,
+    parts: &mut MemoryParts,
+    runs: &[EnrollRun],
+    lost: &EnrollRun,
+    repaired: bool,
+) -> Session<&'a MemoryBackend> {
+    use broca_session_store::session::Recovery;
+    let whole = MemoryBackend::default();
+    let mut session = enrollment_session(&whole).await;
+    let spy = CompactionSpy::new(&CompactionScript {
+        context_limit: ENROLLED_LIMIT,
+        rides: Vec::new(),
+    });
+    for run in runs.iter().chain([lost]) {
+        enroll_run(&mut session, parts, &spy, run)
+            .await
+            .expect("an earlier run");
+    }
+    let records: Vec<Record> = session
+        .records_from(0)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(_, record)| record)
+        .filter(|record| !matches!(record, Record::WriterOpened(_)))
+        .collect();
+    let start = records
+        .iter()
+        .position(|record| matches!(record, Record::RunStart(start) if start.run_id == lost.id))
+        .expect("the run's start");
+    let message = start
+        + records[start..]
+            .iter()
+            .position(|record| matches!(record, Record::EntryFacts(_)))
+            .expect("the run's message");
+
+    let mut session = enrollment_session(backend).await;
+    if start > 0 {
+        session.append(&records[..start], true).await.unwrap();
+    }
+    if !repaired {
+        session
+            .append(&records[start + 1..=message], true)
+            .await
+            .unwrap();
+        return session;
+    }
+    let (log, from) = session.open_log();
+    session
+        .append(&records[start..start + 1], false)
+        .await
+        .unwrap();
+    session
+        .append(&records[start + 1..=message], false)
+        .await
+        .unwrap();
+    drop(session);
+    use broca_session_store::backend::SessionBackend as _;
+    let end = backend.log_end(&enrollment_addr(), &log).await.unwrap();
+    let mut bytes = backend
+        .read_log(&enrollment_addr(), &log, 0..end)
+        .await
+        .unwrap();
+    bytes[from as usize + 60] ^= 0x40;
+    backend.set_log(&enrollment_addr(), &log, bytes.to_vec());
+    let recovery = Session::recover(
+        backend,
+        enrollment_addr(),
+        &enrollment_triple(),
+        &enrollment_key(),
+        1,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(recovery, Recovery::Recovered(_)), "{recovery:?}");
+    let session = Session::load(
+        backend,
+        enrollment_addr(),
+        &enrollment_triple(),
+        &enrollment_key(),
+    )
+    .await
+    .unwrap();
+    assert!(session.operations.unattributed_risk);
+    assert!(session.run_start(lost.id).await.unwrap().is_none());
+    session
+}
+
+/// How often the newest request holds a message with the text `text`.
+fn sent_times(requests: &[CallOptions], text: &str) -> usize {
+    let request = requests.last().expect("a request");
+    let prompt = request.prompt.iter();
+    prompt
+        .filter(|message| text_of(message).contains(text))
+        .count()
+}
+
+/// A chat whose repair lost the start of a run and kept its message goes on, whichever run it
+/// was and whether the next one enrolls the session or runs as the earlier ones did. The kept
+/// message is sent once, and names no sender.
+#[tokio::test]
+async fn a_session_that_lost_a_runs_start_in_a_repair_runs_on() {
+    let plain = |id, text: &str| EnrollRun {
+        id,
+        input: vec![user(text)],
+        manifest: None,
+        steps: vec![text_step("a9", "answered")],
+        limit: None,
+    };
+    let contract = |id, text: &str| EnrollRun {
+        manifest: Some(enrolling_manifest()),
+        ..plain(id, text)
+    };
+    let tagged = |id, text: &str| EnrollRun {
+        manifest: Some(tagging_manifest()),
+        ..plain(id, text)
+    };
+    let kept = "kept message";
+    let cases = [
+        (
+            "the first, then a plain run",
+            vec![],
+            plain("x", kept),
+            plain("n", "next"),
+        ),
+        (
+            "the first, then on the contract",
+            vec![],
+            plain("x", kept),
+            contract("n", "next"),
+        ),
+        (
+            "the first of a contract chat",
+            vec![],
+            contract("x", kept),
+            contract("n", "next"),
+        ),
+        (
+            "a later one",
+            vec![plain("r1", "one")],
+            plain("x", kept),
+            plain("n", "next"),
+        ),
+        (
+            "a later one that showed numbers",
+            vec![tagged("r1", "one")],
+            tagged("x", kept),
+            plain("n", "next"),
+        ),
+        (
+            "a later one, then enrolling",
+            vec![plain("r1", "one")],
+            plain("x", kept),
+            contract("n", "next"),
+        ),
+        (
+            "a later one of a contract chat",
+            vec![contract("r1", "one")],
+            contract("x", kept),
+            contract("n", "next"),
+        ),
+    ];
+    for (name, runs, lost, next) in cases {
+        let backend = MemoryBackend::default();
+        let mut parts = MemoryParts::default();
+        let mut session = with_a_lost_start(&backend, &mut parts, &runs, &lost, true).await;
+        let spy = CompactionSpy::new(&CompactionScript {
+            context_limit: ENROLLED_LIMIT,
+            rides: Vec::new(),
+        });
+        let requests = enroll_run(&mut session, &mut parts, &spy, &next).await;
+        let requests = requests.unwrap_or_else(|error| panic!("{name}: {error:?}"));
+        assert_eq!(sent_times(&requests, kept), 1, "{name}");
+        assert_eq!(sent_times(&requests, "next"), 1, "{name}");
+        if session.operations.on_contract() {
+            let entries = served_entries(&session).await;
+            let entry = entries
+                .iter()
+                .find(|entry| format!("{entry:?}").contains(kept))
+                .unwrap_or_else(|| panic!("{name}: the kept message is served"));
+            assert!(entry.notice.is_none(), "{name}: {:?}", entry.notice);
+            let tags = shown_tags(&entries);
+            assert!(
+                tags.windows(2).all(|pair| pair[0] < pair[1]),
+                "{name}: {tags:?}"
+            );
+        }
+    }
+}
+
+/// Without a repair a message whose run has no start is damage that nobody has looked at, and no
+/// run starts on it.
+#[tokio::test]
+async fn a_missing_start_without_a_repair_ends_the_run() {
+    let run = |id, manifest| EnrollRun {
+        id,
+        input: vec![user("said")],
+        manifest,
+        steps: vec![text_step("a9", "answered")],
+        limit: None,
+    };
+    for manifest in [None, Some(enrolling_manifest())] {
+        let backend = MemoryBackend::default();
+        let mut parts = MemoryParts::default();
+        let (earlier, lost) = ([run("r1", None)], run("x", None));
+        let mut session = with_a_lost_start(&backend, &mut parts, &earlier, &lost, false).await;
+        let spy = CompactionSpy::new(&CompactionScript {
+            context_limit: ENROLLED_LIMIT,
+            rides: Vec::new(),
+        });
+        let next = run("n", manifest);
+        let refused = enroll_run(&mut session, &mut parts, &spy, &next).await;
+        let error = format!("{:?}", refused.expect_err("the run ends"));
+        let expected = "names run x but the session holds no start for it";
+        assert!(error.contains(expected), "{error}");
+        // The run ends before it asks who sent the earlier messages. Asking refuses it as well.
+        let decided = broca_session_loop::enroll::decide(&session, 0).await;
+        let error = format!("{:?}", decided.expect_err("nothing is decided"));
+        assert!(error.contains(expected), "{error}");
+    }
+}
+
 /// The enrolling run, after three runs outside the contract:
 /// - Setup is sent with no applied view and no earlier request to compare with, carrying the
 ///   prompt size the last step before the move reported;

@@ -36,6 +36,12 @@ pub(crate) fn startup_writer_pass() -> Option<Pass> {
     STARTUP_WRITER.try_with(|pass| *pass).ok().flatten()
 }
 
+/// What [`startup_writer`] marked the current task with, for a task it starts. `None` when the
+/// current task doesn't reopen a session for the module's start.
+pub(crate) fn startup_scope() -> Option<Option<Pass>> {
+    STARTUP_WRITER.try_with(|pass| *pass).ok()
+}
+
 /// Only the startup writer's disk load shares admission with closed reads. The actor can
 /// recover, serve and run without the slot, and foreground opens keep their own admission.
 pub(crate) async fn writer_load<T>(address: &str, read: impl Future<Output = T>) -> T {

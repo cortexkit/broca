@@ -287,7 +287,7 @@ pub(crate) fn read_policy_from_fold(
     let ownership = broca_session_loop::owner::ownership(&operations.owner)
         .map_err(|error| {
              tracing::warn!(session = %addr, run_id = ?operations.run.as_ref().map(|run| &run.run_id), ?error, "read session ownership for read admission");
-            ServeError::Transient("broca could not check who owns this session. Try again.".into())
+            ServeError::Transient(crate::store_authorization::OWNER_UNKNOWN.into())
         })?;
     let latest = operations
         .run
@@ -318,6 +318,11 @@ pub async fn admit<B: SessionBackend>(
     access: &ReadAccess,
     deletion_generation: u64,
 ) -> Result<(), ServeError> {
+    if crate::store_authorization::owner_lost(session) {
+        return Err(ServeError::Transient(
+            crate::store_authorization::OWNER_UNKNOWN.into(),
+        ));
+    }
     let policy = read_policy(session, parts)?;
     if let Some(decided) = decide(&session.address().0, &policy, access, None) {
         return decided;

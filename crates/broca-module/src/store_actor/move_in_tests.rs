@@ -403,6 +403,25 @@ pub(crate) fn said(text: &str) -> broca_protocol::SubmissionRequest {
     request
 }
 
+/// An executor whose model answers each of `texts` in one step, one after the other.
+pub(crate) fn answers(texts: &[&str]) -> std::sync::Arc<dyn crate::executor::RunExecutor> {
+    let steps = texts.iter().enumerate();
+    let steps = steps.map(|(n, text)| super::tests::text_step(&format!("a{n}"), text));
+    std::sync::Arc::new(super::tests::executor(steps.collect(), None))
+}
+
+/// What an adoption that opens a chat with the plan `identity` records of it, its parts put into
+/// `parts`.
+pub(crate) fn opening(
+    parts: &mut SharedParts,
+    identity: &str,
+) -> (Vec<broca_session_store::record::PartRef>, Value) {
+    let plan = super::tests::plan_manifest(identity, json!({"tool_items": []}));
+    let mut setup = Vec::new();
+    let rest = broca_session_loop::run::manifest_parts(&plan, parts, &mut setup);
+    (setup, rest.unwrap().unwrap())
+}
+
 /// Lets an actor of `session` carry `command` out until `cut`, where its process dies.
 pub(crate) async fn dies(
     key: broca_protocol::BindIdentity,
