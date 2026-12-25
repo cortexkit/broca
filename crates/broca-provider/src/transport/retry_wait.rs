@@ -66,9 +66,9 @@ impl Backoff<'_> {
     }
 
     /// Waits until this computer has a network again, for a request to `url` that couldn't
-    /// connect at `failed_at` (`since_ms` in wall time). No attempt is made meanwhile, and the
-    /// run may take the step back. Says whether it had to wait, or `None` when the step was
-    /// stopped. `waiting` is called when the wait begins.
+    /// connect or lost its connection at `failed_at` (`since_ms` in wall time). No attempt is out
+    /// meanwhile, and the run may take the step back. Says whether it had to wait, or `None` when
+    /// the step was stopped. `waiting` is called when the wait begins.
     pub(super) async fn until_there_is_a_network(
         &self,
         network: &network::Network,
