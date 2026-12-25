@@ -239,6 +239,42 @@ fn kind(record: &Record) -> String {
     text[..end].to_owned()
 }
 
+/// The result arrives when the run has already decided to pause for the call, and its task hasn't
+/// ended yet. No batch takes it from the slot any more, so the run has to be taken up again for it
+/// as soon as it is parked. The provider doesn't serve the entry a second time.
+#[tokio::test]
+async fn a_result_that_arrives_while_the_run_parks_takes_the_run_on() {
+    use broca_core::tool_plane::ProviderHeldLifecycle;
+    let step = Step::new(&["held", "slow"], &[]).await;
+    let side = &step.side;
+    let parking = RunCut::default();
+    *side.executor.after_held_pause.lock().unwrap() = Some(parking.clone());
+    side.script().let_answer("slow");
+    parking.wait("the run has paused and not ended").await;
+
+    let rig = step.feed("held").await;
+    let key = side.script().sent_key("held");
+    let ((), ()) = tokio::join!(rig.tick(), async {
+        broca_test_support::wait_until("the result is handed over", || async {
+            match side.executor.slots.result_waits(&side.key, &key) {
+                true => Ok(()),
+                false => Err("the slot is empty".into()),
+            }
+        })
+        .await;
+        assert_eq!(outcomes(side).await, [completed("slow")]);
+        rig.feed.entries.lock().unwrap().clear();
+        parking.proceed.notify_one();
+        step.ended("completed").await;
+    });
+    assert_eq!(rig.acks(), 1);
+    assert_eq!(rig.delivery.calls.load(Ordering::SeqCst), 1);
+    let wanted = [result("held", LATE), result("slow", "done slowly")];
+    assert_eq!(told(side, 1), wanted);
+    assert_eq!(step.pauses().await, 1);
+    assert!(side.registry.stop_and_seal().await);
+}
+
 /// The process ends while the sibling still runs, before or after the provider heard that its
 /// result is kept. The next process ends the run, as it does whenever a call was still running, and
 /// the held call keeps its real result. Serving the entry again changes nothing.
