@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Download and verify one named artifact from the current Actions run."""
+"""Download and verify one named artifact from the current Actions run, or from another one."""
 
 import argparse
 import hashlib
@@ -40,15 +40,15 @@ def request(path, token):
     return urllib.request.urlopen(req, timeout=60)
 
 
-def download_once(name, destination, token):
+def download_once(name, destination, token, run_id=None):
     def api(path):
         with request(path, token) as response:
             return json.load(response)
 
-    run = current_run()
+    run = current_run(run_id)
     artifact = next((entry for entry in live_artifacts(api, run) if entry["name"] == name), None)
     if artifact is None:
-        raise InvalidArtifact("not listed among this run's active artifacts")
+        raise InvalidArtifact("not listed among the run's active artifacts")
     digest = artifact.get("digest")
     if digest not in (None, "") and (
         not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-fA-F]{64}", digest)
@@ -106,13 +106,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("name")
     parser.add_argument("destination")
+    parser.add_argument("--run", type=int, help="another run of the same repository")
     args = parser.parse_args()
     token = os.environ["GH_TOKEN"]
     attempt = 0
     rate_limit_waited = 0
     while True:
         try:
-            download_once(args.name, args.destination, token)
+            download_once(args.name, args.destination, token, args.run)
         except (OSError, http.client.HTTPException, ValueError, InvalidArtifact, zipfile.BadZipFile, zlib.error) as error:
             wait = rate_limit_wait(error, time.time())
             if wait is not None and rate_limit_waited + wait <= RATE_LIMIT_BUDGET_SECONDS:

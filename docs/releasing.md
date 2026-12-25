@@ -61,15 +61,20 @@ commit. So that nothing is tested twice, each of them first runs the job
    exact commit, including both native jobs (`x64` and `arm64`). Passing them on a
    `train/...` push run satisfies this when the later `master` push run skips them
    for that proven pass (see [Push checks on trains and master](#push-checks-on-trains-and-master)).
-   Run `scripts/release.sh X.Y.Z --dry-run`, then
-   `scripts/release.sh X.Y.Z` to publish. The version must be newer than any published
-   version, with no existing GitHub release (even a draft) for that tag.
+4. Start a [rehearsal](#rehearsal) of that commit, put its ten packages and their checksums
+   in a folder, and write the run's number to `build-run.txt` beside them. Install and test
+   **those files**. They are what gets published: the release builds nothing.
+5. Run `scripts/release.sh X.Y.Z FOLDER --dry-run`, then `scripts/release.sh X.Y.Z FOLDER`
+   to publish. The version must be newer than any published version, with no existing GitHub
+   release (even a draft) for that tag.
 
 The preflight downloads the host `ck-subc` ZIP and its SHA-256 sidecar from the immutable
 `cortexkit/subconscious` `subc-core-v<requires_core>` release. It verifies the ZIP
 before extracting `ck-subc`, checks each binary separately in Cargo's normal
 dependency graph, and runs the real-daemon launch, shutdown seal and respawn tests
 with `SUBC_CORE_BIN` set to that exact copy and `BROCA_REQUIRE_SUBC=1`.
+It also checks that the folder's packages match their checksums and come from a successful
+rehearsal of this very commit.
 The dry run performs these checks but does not dispatch Actions or write a release.
 Use the script rather than dispatching in the UI, which would skip those real-daemon tests.
 
@@ -78,6 +83,19 @@ result, and then confirms `components.broca.version` and
 `components.broca.requires_core` in <https://cortexkit.io/releases/v1/index.json>.
 An index timeout after a successful workflow means the release may already be public.
 Do not move its tag or cut another release to work around an index delay.
+
+To try the workflow before a release day, dispatch `Release` at the tag without `publish`:
+
+```sh
+gh workflow run release.yml --ref vX.Y.Z -f version=X.Y.Z -f build_run=RUN \
+  -f packages="$(python3 scripts/release/release.py packages FOLDER)"
+```
+
+It does everything that a release does, up to making the draft public: it creates the draft,
+uploads the packages, downloads and compares them, and checks the draft's text. Then it
+deletes the draft. A docs page that isn't public yet is reported and doesn't end the trial. If
+the trial fails after the draft was made, delete the draft by hand; a release refuses to start
+while one exists.
 
 ## Data format numbers
 
@@ -104,8 +122,8 @@ harm, because every public release knows it.
 Once the rehearsal workflow is on the default branch, run
 `gh workflow run release-rehearsal.yml --ref <branch> -f version=X.Y.Z` against a
 branch with the workflow and the matching crate version. It needs no release tag
-or passing push-triggered CI run. It runs the same builds, version smoke tests,
-and packaging as the release, with the same five macOS secrets. Apple receives both
+or passing push-triggered CI run. It makes the packages that a release then publishes:
+the builds, their version smoke tests and the packaging, with five macOS secrets. Apple receives both
 Developer ID-signed macOS builds for notarization: `Model Runner.app` gets a stapled
 ticket, and `broca-session` gets a ticket Gatekeeper can look up online. Download
 the two ZIPs and their SHA-256 sidecars for each platform from the run's
@@ -170,7 +188,8 @@ programs from there and signs them, so that no Mac here has to build. After the 
 the finished package has to start on macOS 15, the oldest version Model Runner
 supports.
 
-The workflow first verifies the commit, tag, manifest and module page. The `draft` job
+The workflow first verifies the commit, tag, manifest and module page, and that
+`build_run` is a successful rehearsal of the same commit. The `draft` job
 then runs `github-assets.sh check` to check the manifest, earlier GitHub releases and
 the notes file against those releases, and to pass `first-version` to the shared
 `release-text` action from `cortexkit/commons` (pinned by full commit, like
@@ -186,8 +205,9 @@ required core version from `release-manifest.json`'s `requires_core`, and a link
 <https://docs.cortexkit.io/broca/>. From the second public release on it ends with a
 `What's new` section holding `.cortexkit/release-notes/vX.Y.Z.md` (a leading `# `
 heading is left out), never a list of commits; the first public release has no
-`What's new` section. After all five builds succeed, `verify-assets` adds the
-manifest, the module page and the page's checksum to the build artifacts, uploads the
+`What's new` section. `verify-assets` downloads the packages of that rehearsal and
+refuses them unless their digest is the one given as `packages`, so nothing but the tested
+files can go out. It adds the manifest, the module page and the page's checksum, uploads the
 complete asset set (23 files) to that draft, downloads each asset from GitHub Releases
 by ID, and compares the bytes and checksums against the uploaded files. Before the
 upload and after the download it also checks the exact ZIP members: the app bundle
@@ -198,7 +218,7 @@ asset IDs and tag commit are unchanged, that the draft's title and text on GitHu
 match `title.txt` and `text.md`, and that <https://docs.cortexkit.io/broca/> answers
 HTTP 200. The docs check runs only when publishing, not at draft creation, in a
 rehearsal or in a dry run, so a dead docs link leaves the draft unpublished. Failed
-builds, asset checks, changed draft text or a dead docs link leave only a draft; a
+asset checks, changed draft text or a dead docs link leave only a draft; a
 failed publish job can be run again from its artifacts once the cause is fixed.
 Inspect the failed job and the draft before retrying; the script will not overwrite
 an existing draft or republish a released version.
