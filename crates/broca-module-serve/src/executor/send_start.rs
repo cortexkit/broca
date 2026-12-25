@@ -1,9 +1,9 @@
-//! The start of a new send's own run. Between the check that let the send in and the write of the
-//! run's start, routing and the vault can take seconds. So the model list is checked again right
-//! before that write. When the list was withdrawn or replaced meanwhile, the run is refused and
-//! the send is decided again from the beginning (`broca_module::SendListWait`), which takes its
-//! settings from the list in use then and gives it no more time for routing and the vault than a
-//! send gets once.
+//! The start of a send's own run, for a new send or a queued one whose turn has come. Between the
+//! check that let the send in and the write of the run's start, routing and the vault can take
+//! seconds. So the model list is checked again right before that write. When the list was withdrawn
+//! or replaced meanwhile, the run is refused and the send is decided again from the beginning
+//! (`broca_module::SendListWait`), which takes its settings from the list in use then and gives it
+//! no more time for routing and the vault than a send gets once.
 
 use std::future::Future;
 use std::sync::{Arc, Mutex};

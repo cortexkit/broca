@@ -56,7 +56,17 @@ impl TestTrust {
     /// Model Catalog refuses its list as withdrawn once the next request's check has its answer,
     /// before the check can use it.
     pub fn withdraw_at_next_answer(&self) {
-        self.at_next_answers(1, CatalogTrustReader::note_withdrawal);
+        self.withdraw_after_answers(0);
+    }
+
+    /// The same, once `before` checks have been answered as usual.
+    pub fn withdraw_after_answers(&self, before: usize) {
+        let answered = AtomicUsize::new(0);
+        self.at_next_answers(before + 1, move |reader| {
+            if answered.fetch_add(1, Ordering::SeqCst) == before {
+                reader.note_withdrawal();
+            }
+        });
     }
 
     /// The count of all checks answered from now on.

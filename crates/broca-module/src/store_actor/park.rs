@@ -13,7 +13,7 @@ const CATCH_UP: Duration = Duration::from_millis(500);
 impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// Work that keeps this session open past its idle deadline: a run, a saved late result
     /// that can resume its run, an owed sign-in probe, a warm, a view whose check reads sealed history, an account-limit timer, a queued
-    /// send waiting for a saved reset, or a subscriber.
+    /// send waiting for a saved reset or its model list, or a subscriber.
     /// A subscriber holds the actor until the stream can be parked without losing any controls.
     pub(super) fn idle_holds(&mut self) -> Vec<&'static str> {
         let mut holds = Vec::new();
@@ -40,7 +40,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         }
         // A send that waits for the credential vault ends when its sender was told, also while it
         // stands behind a paused run and nothing asks for its own.
-        if self.queued_send_wait.is_some() || self.vault_wait_deadline().is_some() {
+        if self.queued_send_wait.is_some()
+            || self.due_list_awaited()
+            || self.vault_wait_deadline().is_some()
+        {
             holds.push("queued_send_wait");
         }
         if self.summary_build.is_some() {

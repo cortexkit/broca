@@ -10,7 +10,7 @@ use tokio::sync::oneshot;
 /// Routing as its contract describes it: the same admission id with the same request gets the first
 /// answer again, and with another request it is refused.
 #[derive(Default)]
-struct Router(Mutex<Accounts>);
+pub(super) struct Router(Mutex<Accounts>);
 
 #[derive(Default)]
 struct Accounts {
@@ -97,6 +97,21 @@ impl Router {
         self.0.lock().unwrap().log.clone()
     }
 
+    /// Gives the next admission the offered sign-in at `pick`.
+    pub(super) fn pick(&self, pick: usize) {
+        self.0.lock().unwrap().pick = pick;
+    }
+
+    /// The one live admission is `run`'s, which hasn't started yet.
+    pub(super) async fn assert_only_admitted(&self, run: &str, account: &str) {
+        let admitted = [(run.to_owned(), account.to_owned())];
+        broca_test_support::wait_until("only this run is admitted", || async {
+            let live = self.live();
+            (live == admitted).then_some(()).ok_or(format!("{live:?}"))
+        })
+        .await;
+    }
+
     fn hold_next_ask(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         let (arrived, asked) = oneshot::channel();
         let (release, resume) = oneshot::channel();
@@ -105,7 +120,7 @@ impl Router {
     }
 
     /// The one live admission is the run's own. Once the run has ended, none is left.
-    async fn assert_only_live(&self, broca: &Broca, run: &str, account: &str) {
+    pub(super) async fn assert_only_live(&self, broca: &Broca, run: &str, account: &str) {
         let [(id, live)] = &self.live()[..] else {
             panic!("one admission: {:?}", self.live());
         };
@@ -122,7 +137,7 @@ impl Router {
         assert!(start.contains(&admission), "{id}: {start}");
     }
 
-    async fn assert_none_live(&self) {
+    pub(super) async fn assert_none_live(&self) {
         broca_test_support::wait_until("every admission is released", || async {
             let live = self.live();
             live.is_empty().then_some(()).ok_or(format!("{live:?}"))
@@ -132,7 +147,7 @@ impl Router {
 }
 
 /// [`super::start`], with `router` choosing the accounts.
-async fn start(
+pub(super) async fn start(
     computer: &Computer,
     url: &str,
     record: CatalogTrust,
@@ -167,13 +182,13 @@ fn asking(broca: &Arc<Broca>, id: &str, how: How) -> waits::Asking {
     tokio::spawn(async move { ask(&broca, &id, "again", how).await })
 }
 
-async fn stop(broca: Arc<Broca>) {
+pub(super) async fn stop(broca: Arc<Broca>) {
     let broca = Arc::try_unwrap(broca).unwrap_or_else(|_| panic!("a send still goes on"));
     broca.stop().await;
 }
 
 /// Runs `id` to its end, which the model answers with the token limit of its request.
-async fn runs_to_its_end(broca: &Broca, model: &mut Model, id: &str) -> Value {
+pub(super) async fn runs_to_its_end(broca: &Broca, model: &mut Model, id: &str) -> Value {
     let request = model.next().await;
     let limit = request.body["max_tokens"].clone();
     request.answering().await.finish().await;
@@ -289,7 +304,7 @@ async fn an_expired_check_alone_costs_no_second_account_or_sign_in() {
     stop(broca).await;
 }
 
-fn two_keys() -> Arc<broca_module_serve::account_routing::ListingCache> {
+pub(super) fn two_keys() -> Arc<broca_module_serve::account_routing::ListingCache> {
     listed_credentials([
         ("apikey:deepseek:a", "apikey:key-a"),
         ("apikey:deepseek:b", "apikey:key-b"),
@@ -329,7 +344,7 @@ async fn a_list_replaced_during_the_sign_in_admits_the_send_wholly_under_the_new
             lists.serve(Served::List(list(Some(B), 2222)));
         }
         turn(&broca.trust, Some(verified(B)));
-        router.0.lock().unwrap().pick = 1;
+        router.pick(1);
         release.send(()).unwrap();
         let send = send.await.unwrap();
         assert!(is_active(&send, id), "{send:?}");
@@ -641,7 +656,7 @@ async fn a_persistent_send_is_refused_for_its_list_and_not_for_the_models_it_did
         |executor: LiveLoopExecutor| executor.with_provider_overrides(overrides.unwrap());
     let started = start_with(&computer, &model.url, verified(A), &router, at_the_model);
     let (broca, _lists) = started.await;
-    let send = |id: &'static str| {
+    let send_as = |id: &'static str, how: How| {
         let request = json!({
             "model": {"provider_module_id": "openai", "model_id": "listed"},
             "input": [{"role": "user", "content": [{"type": "text", "text": "hello"}]}],
@@ -650,9 +665,10 @@ async fn a_persistent_send_is_refused_for_its_list_and_not_for_the_models_it_did
         });
         let broca = broca.clone();
         tokio::spawn(async move {
-            ask_for(&broca, id, serde_json::from_value(request).unwrap(), QUEUE).await
+            ask_for(&broca, id, serde_json::from_value(request).unwrap(), how).await
         })
     };
+    let send = |id| send_as(id, QUEUE);
     let withdrawn_refusal = json!({"code": "catalog_withdrawn", "detail": {}});
 
     // Withdrawn before the read, without an earlier answer.
@@ -699,5 +715,17 @@ async fn a_persistent_send_is_refused_for_its_list_and_not_for_the_models_it_did
     model.assert_no_request();
     router.assert_none_live().await;
     assert_written(&broca, false).await;
+
+    // A queued send whose turn has come ends undelivered for the same reason.
+    turn(&broca.trust, Some(verified(A)));
+    let (at_the_vault, release) = computer.vault.hold_next_scoped_read();
+    let due = send_as("due", IDLE_START);
+    at_the_vault.await.unwrap();
+    turn(&broca.trust, Some(withdrawn()));
+    release.send(()).unwrap();
+    let due = due.await.unwrap();
+    assert!(is_pending(&due), "{due:?}");
+    due_turns::undelivered(&broca, &mut model, None).await;
+    router.assert_none_live().await;
     stop(broca).await;
 }

@@ -4,7 +4,7 @@ use super::*;
 use crate::catalog_trust::SendList;
 use broca_core::run::{CatalogWithdrawn, RunError};
 use broca_module::executor::SendListCheck as _;
-use broca_module::SEND_LIST_LIMIT;
+use broca_module::{DUE_TURN_LIST_LIMIT, SEND_LIST_LIMIT};
 use cortexkit_role_llm_runner::errors::causes;
 
 /// The answers of a [`SendList`], in the words of the send's caller.
@@ -229,4 +229,30 @@ async fn a_send_stops_waiting_after_three_seconds_and_leaves_the_refresh_running
         Answer::Admitted
     );
     assert_eq!(route.arguments.lock().unwrap().len(), 2);
+}
+
+/// A queued send whose turn has come waits for a refresh that takes nearly all of the time a
+/// refresh may take.
+#[tokio::test(start_paused = true)]
+async fn a_due_turn_waits_as_long_as_a_refresh_may_take() {
+    let dir = test_dir();
+    let cache = test_pass_cache(&dir);
+    cache.refresh(marked_response(6, 9, &verified(5))).unwrap();
+    let b = replacement_trust();
+    let page = serde_json::to_value(marked_response(7, 10, &b)).unwrap();
+    let route = scripted_route(vec![Ok(page), Ok(wrapped_refusal("no_coverage"))]);
+    let gate = hold_next_call(&route);
+    let poller = trusted_poller(&dir, route.clone(), cache.clone(), move || {
+        TrustObservation::Record(b.clone())
+    });
+    let list = SendList::new(poller.trust.clone().unwrap(), poller);
+    let nearly = REQUESTED_REFRESH_BUDGET - Duration::from_millis(100);
+    let slow = async {
+        tokio::time::sleep(nearly).await;
+        gate.release.add_permits(1);
+    };
+    let started = Instant::now();
+    let (found, ()) = tokio::join!(list.may_admit(DUE_TURN_LIST_LIMIT), slow);
+    assert_eq!(answer(found), Answer::Admitted);
+    assert!(started.elapsed() >= nearly);
 }

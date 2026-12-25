@@ -16,7 +16,7 @@ use super::send_start::SendStart;
 #[derive(Default)]
 pub(super) struct AdmissionList {
     list: OnceLock<CatalogSnapshot>,
-    /// The new send whose own run is admitted, if it is one that checks its list again.
+    /// The new or queued send whose own run is admitted, if it is one that checks its list again.
     send: Option<Arc<SendStart>>,
 }
 

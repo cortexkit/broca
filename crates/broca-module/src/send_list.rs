@@ -11,6 +11,9 @@
 //! the list is checked again right before the send is written down. When it may no longer be used,
 //! or is another one, the send goes back to the front of the line and is decided again from the
 //! start.
+//!
+//! A queued send whose turn has come asks in the same way (`store_actor::due_turn`), but on its
+//! own and with more time.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -29,6 +32,11 @@ use crate::serve::{ServeError, ServeHandler as _, StoppingAt, RUN_ADMISSION_RETR
 /// How long one send may wait for its model list altogether: its own checks and refreshes, and
 /// those of the sends before it in line.
 pub const SEND_LIST_LIMIT: Duration = Duration::from_secs(3);
+
+/// How long a queued send whose turn has come may wait for its model list altogether. Nobody waits
+/// for its answer, so it gets the whole ten seconds that a refresh may take, and the second of a
+/// check before and after that.
+pub const DUE_TURN_LIST_LIMIT: Duration = Duration::from_secs(12);
 
 /// The sends of one session that wait, oldest first.
 #[derive(Default)]
@@ -128,14 +136,11 @@ struct Place {
 }
 
 impl Place {
-    /// How much longer the send may wait, and whether that time is running.
-    fn left(&self) -> (Duration, bool) {
+    /// How much longer a send that may wait for `limit` may wait, and whether that time is running.
+    fn left(&self, limit: Duration) -> (Duration, bool) {
         let state = self.line.state.lock().unwrap();
         let spent = state.waited().saturating_sub(self.joined_at);
-        (
-            SEND_LIST_LIMIT.saturating_sub(spent),
-            state.waiting_since.is_some(),
-        )
+        (limit.saturating_sub(spent), state.waiting_since.is_some())
     }
 }
 
@@ -154,10 +159,20 @@ impl Drop for Place {
 #[derive(Clone, Default)]
 pub struct SendListWait(Arc<Shared>);
 
-#[derive(Default)]
 struct Shared {
     line: OnceLock<Arc<SendLine>>,
     state: Mutex<WaitState>,
+    limit: Duration,
+}
+
+impl Default for Shared {
+    fn default() -> Self {
+        Self {
+            line: OnceLock::default(),
+            state: Mutex::default(),
+            limit: SEND_LIST_LIMIT,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -199,6 +214,15 @@ pub(crate) enum Turn {
 }
 
 impl SendListWait {
+    /// The wait of a queued send whose turn has come. It stands in no line with new sends: none of
+    /// them waits for it, and it waits for none of them.
+    pub(crate) fn for_due_turn() -> Self {
+        Self(Arc::new(Shared {
+            limit: DUE_TURN_LIST_LIMIT,
+            ..Shared::default()
+        }))
+    }
+
     /// Waits in `line`, the one of the send's session.
     pub(crate) fn follow(&self, line: Arc<SendLine>) {
         let _ = self.0.line.set(line);
@@ -344,7 +368,7 @@ impl SendListWait {
         }
     }
 
-    async fn wait_in_line(&self, check: &dyn SendListCheck) {
+    pub(crate) async fn wait_in_line(&self, check: &dyn SendListCheck) {
         let line = self.line();
         let (number, needs_list) = {
             let state = self.0.state.lock().unwrap();
@@ -385,7 +409,7 @@ impl SendListWait {
         state
             .place
             .as_ref()
-            .map_or((SEND_LIST_LIMIT, false), Place::left)
+            .map_or((self.0.limit, false), |place| place.left(self.0.limit))
     }
 }
 
