@@ -63,9 +63,7 @@ async fn doctor_reads_the_wal_after_a_running_broca_is_killed() {
 
     let options = Options::new().with_data_home(data).with_config_home(config);
     let check = |mode: Mode| -> Vec<Finding> {
-        let before = snapshot::take(&state).unwrap();
         let output = runner::check(env!("CARGO_BIN_EXE_ck-broca"), mode, &options).unwrap();
-        assert_eq!(snapshot::take(&state).unwrap(), before);
         output
             .findings()
             .iter()
@@ -83,6 +81,9 @@ async fn doctor_reads_the_wal_after_a_running_broca_is_killed() {
     let wal = std::fs::metadata(state.join("run-index.db-wal")).unwrap();
     assert!(wal.len() > 32, "the killed Broca left committed WAL frames");
     assert!(state.join("run-index.db-shm").is_file());
+    // Only now: a running Broca writes to its own files.
+    let before = snapshot::take(&state).unwrap();
     let stopped = check(Mode::Full);
+    assert_eq!(snapshot::take(&state).unwrap(), before);
     assert!(stopped.is_empty(), "{stopped:?}");
 }
