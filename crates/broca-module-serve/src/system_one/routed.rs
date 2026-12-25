@@ -2190,7 +2190,7 @@ async fn dispatch(
         _ => None,
     };
     if list.as_ref().is_some_and(Result::is_err) {
-        let refusal = Refusal::new(errors::PROVIDER_ERROR, super::list_admission::UNAVAILABLE);
+        let refusal = super::list_admission::unavailable_refusal();
         if let Some(choice) = choice.as_ref().or(journal.selected.as_ref()) {
             return reply_list_block(request, choice, slots, is_tool, &refusal);
         }
@@ -2250,8 +2250,7 @@ async fn dispatch(
             )?;
             let listed = listed.expect("catalog admission checked presence");
             if listed.trust_id != id {
-                let refusal =
-                    Refusal::new(errors::PROVIDER_ERROR, super::list_admission::UNAVAILABLE);
+                let refusal = super::list_admission::unavailable_refusal();
                 return reply_list_block(request, &choice, slots, is_tool, &refusal);
             }
             let pin = service
