@@ -36,7 +36,10 @@ pub(super) async fn send_status(broca: &Broca, id: &str) -> Value {
             submission_id,
             outcome,
             reason,
-        }) => json!({"state": outcome, "reason": reason, "submission_id": submission_id}),
+        }) => {
+            let reply = broca_wire::ordered_send_ended_reply(&submission_id, outcome, reason);
+            serde_json::to_value(reply).unwrap()
+        }
         Err(ServeError::SendRetracted { submission_id }) => {
             json!({"state": "retracted", "submission_id": submission_id})
         }
@@ -186,6 +189,7 @@ pub(super) async fn undelivered(broca: &Broca, model: &mut Model, cause: Option<
     assert_eq!(send["state"], "not_delivered", "{send}");
     assert_eq!(send["reason"], "catalog_withdrawn", "{send}");
     assert_eq!(send["submission_id"], "sub-due", "{send}");
+    assert_eq!(send["run_id"], "due", "{send}");
     model.assert_no_request();
     answers["send"] = send;
     answers
