@@ -418,7 +418,7 @@ async fn a_session_whose_ledger_cannot_tell_is_checked_as_a_whole() {
     std::fs::write(&path, &bytes).unwrap();
     assert_deadline(&rig, "torn", &key, Told::View, Some(due)).await;
 
-    // Due by its policy, and kept all the same.
+    // A session that was left never expires, even once its policy makes it due.
     let key = seeded("left").await;
     mark_as_left(&rig, &key, false);
     let view = rig.runtime.current_view(&key).await.unwrap().unwrap();

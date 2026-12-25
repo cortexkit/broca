@@ -1205,7 +1205,8 @@ async fn session_subscribe_racing_retention_deletion_is_unknown_session() {
     use crate::serve::{ServeError, ServeHandler, SubscribeFrom};
     let (rig, key, cut) =
         retained_read_fixture("subscribe-deleting", StorageClass::Ephemeral).await;
-    // Cut the read of the expiry check, before attaching can take the session lease.
+    // Delete the session while the expiry check reads it, before attaching can take the session
+    // lease.
     cut_after_head_reads(1, move || cut(true));
     let (sink, _deliveries) = tokio::sync::mpsc::channel(4);
     let reply = rig

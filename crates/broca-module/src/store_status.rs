@@ -460,7 +460,7 @@ impl SettledRuns {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "test-clock"))]
     pub(crate) fn kept_receipts(&self) -> usize {
         self.receipts.lock().unwrap().receipts.len()
     }
