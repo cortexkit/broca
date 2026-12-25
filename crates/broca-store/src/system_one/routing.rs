@@ -276,6 +276,77 @@ mod tests {
     }
 
     #[test]
+    fn relist_raises_the_floor_before_storing_the_first_trust_id() {
+        for routed in [false, true] {
+            let root = broca_test_support::scratch_root().join(format!("relist-floor-{routed}"));
+            let floor = root.join(broca_records::FEATURE_FLOOR_FILENAME);
+            std::fs::create_dir_all(&root).unwrap();
+            let store = SystemOneStore::open_in_memory()
+                .unwrap()
+                .with_feature_floor(floor.clone());
+            let scope = BatchScope::Flow {
+                flow_id: "flow".into(),
+            };
+            let claim = BatchClaim {
+                role: "classifier/v1",
+                batch_id: "unmarked",
+                model: "m",
+                identity: "identity",
+                body_digest: "digest",
+                frozen_row: "{}",
+                trust_id: None,
+                scope: &scope,
+                ceiling_nanos: None,
+                owner: "owner",
+                now_ms: 1,
+            };
+            let claimed = if routed {
+                store.claim_routed(&claim, 1)
+            } else {
+                store.claim(&claim)
+            };
+            assert_eq!(claimed.unwrap(), Claimed::Fresh);
+            assert!(!broca_records::read_floor(&floor)
+                .unwrap()
+                .contains("record-fields/v16"));
+
+            let choice = FrozenChoice {
+                model: "m",
+                frozen_row: r#"{"input_rate_nanos":42}"#,
+                trust_id: Some("first"),
+            };
+            let routing = RoutingRecord {
+                choice: "{}".into(),
+                runs: "{}".into(),
+                pending: false,
+            };
+            let replace = || {
+                if routed {
+                    store.relist_routing(claim.role, claim.batch_id, claim.owner, choice, &routing)
+                } else {
+                    store.relist(claim.role, claim.batch_id, claim.owner, choice)
+                }
+            };
+            // A directory cannot be replaced with a floor file. Keep the unmarked row until
+            // the floor prevents versions that ignore trust ids from opening the store.
+            std::fs::create_dir(&floor).unwrap();
+            assert!(replace().unwrap_err().0.contains("raise the feature floor"));
+            let before = store.lookup(claim.role, claim.batch_id).unwrap().unwrap();
+            assert_eq!(before.trust_id, None);
+            assert_eq!(before.frozen_row, claim.frozen_row);
+
+            std::fs::remove_dir(&floor).unwrap();
+            assert!(replace().unwrap());
+            assert!(broca_records::read_floor(&floor)
+                .unwrap()
+                .contains("record-fields/v16"));
+            let after = store.lookup(claim.role, claim.batch_id).unwrap().unwrap();
+            assert_eq!(after.trust_id.as_deref(), choice.trust_id);
+            assert_eq!(after.frozen_row, choice.frozen_row);
+        }
+    }
+
+    #[test]
     fn audit_exit_expiry_holds_the_old_incarnation_until_atomic_release() {
         let store = SystemOneStore::open_in_memory().unwrap();
         let scope = BatchScope::Flow {

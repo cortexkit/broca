@@ -507,7 +507,7 @@ impl Complete {
             None => {
                 let id = self.current_list(&mut wait).await?;
                 let mut frozen = self
-                    .price(call, None, 0, call.ceiling_nanos)
+                    .price(call, None, call.ceiling_nanos)
                     .await
                     .map_err(unspent)?;
                 frozen.list_id = id;
@@ -694,8 +694,10 @@ impl Complete {
         // sharing the store may have run and recorded the call in between. Only a key without
         // a run can be admitted again on another list.
         let fresh = resumed.is_none();
-        let (attempt, admitted_at, spent, ceiling) = match resumed {
-            None => (0, now, 0, call.ceiling_nanos),
+        // An outcome and its spend are stored together, and a stored outcome is replayed,
+        // so an unanswered key has spent nothing.
+        let (attempt, admitted_at, ceiling) = match resumed {
+            None => (0, now, call.ceiling_nanos),
             Some(record) => {
                 if expired(record.admitted_at_ms, now) {
                     return Err(unspent(being_cleared()));
@@ -715,7 +717,6 @@ impl Complete {
                 (
                     record.outcomes.len() as u64,
                     record.admitted_at_ms,
-                    record.spent_nanos,
                     record.ceiling_nanos.unwrap_or(call.ceiling_nanos),
                 )
             }
@@ -742,7 +743,7 @@ impl Complete {
                 let next = if accepted.list_id != id {
                     let pin = approved_route.as_ref().map(|route| route_key(&route.model));
                     let mut next = self
-                        .price(call, pin.as_deref(), spent, ceiling)
+                        .price(call, pin.as_deref(), ceiling)
                         .await
                         .map_err(unspent)?;
                     next.list_id = id;
@@ -767,12 +768,6 @@ impl Complete {
                     "the started completion did not use the approved model",
                 )));
             }
-        }
-        if spent > 0 && spent.saturating_add(cost_bound(&call.request, &frozen)) > ceiling {
-            return Err(unspent(refused(
-                batch::COST_EXCEEDED,
-                "answering this completion could cross the cumulative max_cost_usd",
-            )));
         }
         let (answer, ended) = self
             .execute(
@@ -824,7 +819,6 @@ impl Complete {
         &self,
         call: &Admitted,
         pin: Option<&str>,
-        spent: u64,
         ceiling: u64,
     ) -> Result<Frozen, Refusal> {
         let request = &call.request;
@@ -875,7 +869,7 @@ impl Complete {
             price,
         )?;
         let estimate = cost_bound(request, &frozen);
-        if spent.saturating_add(estimate) > ceiling {
+        if estimate > ceiling {
             let mut refusal = refused(
                 batch::COST_EXCEEDED,
                 format!(

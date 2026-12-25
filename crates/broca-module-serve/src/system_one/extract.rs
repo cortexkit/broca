@@ -392,6 +392,9 @@ impl Extractor {
                 }
             }
         }
+        // Clairic's request bounds do not depend on the catalog price. Refuse an invalid
+        // request before constructing its identity or asking for a usable list.
+        check_request_limits(request, &self.model_entry(None), limits)?;
         let identity =
             BatchIdentity::of(request).map_err(|e| Refusal::invalid_params("items", e.0))?;
         if let Some(stored) = &snapshot {
@@ -423,7 +426,6 @@ impl Extractor {
             None => (None, false),
         };
         let model = self.model_entry(listed.as_ref().map(|listed| &listed.row));
-        check_request_limits(request, &model, limits)?;
         let bodies = if blocked {
             (0..request.items.len()).map(|_| None).collect()
         } else {
@@ -803,10 +805,7 @@ impl Extractor {
             }
             if batch.blocked {
                 if batch.tool {
-                    return Err(Refusal::new(
-                        errors::PROVIDER_ERROR,
-                        list_admission::UNAVAILABLE,
-                    ));
+                    return Err(list_admission::unavailable_refusal());
                 }
                 items.push(ItemResult::failed(
                     i,

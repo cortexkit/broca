@@ -1,10 +1,16 @@
 use broca_core::run::RunError;
 use broca_module::{executor::SendListCheck, SEND_LIST_LIMIT};
+use cortexkit_role_classifier::errors::{self, ErrorClass, Refusal, RefusalDetail};
 use serde::{Deserialize, Serialize};
 
 use crate::catalog_trust::SendList;
 
 pub(crate) const UNAVAILABLE: &str = "the model list is unavailable right now";
+
+pub(super) fn unavailable_refusal() -> Refusal {
+    Refusal::new(errors::PROVIDER_ERROR, UNAVAILABLE)
+        .with_detail(RefusalDetail::new(ErrorClass::Transient))
+}
 
 /// A list that new work may resolve from, including a legacy list without an id.
 pub(crate) async fn current(list: &SendList) -> Result<Option<String>, RunError> {
@@ -127,3 +133,6 @@ impl super::SystemOne {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;

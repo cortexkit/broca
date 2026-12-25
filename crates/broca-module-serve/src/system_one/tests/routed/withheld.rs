@@ -154,7 +154,12 @@ async fn a_request_held_back_is_no_attempt_and_costs_nothing() {
 }
 
 #[derive(Clone)]
-struct Refreshed(Arc<FrozenCatalog>);
+struct Refreshed {
+    catalog: Arc<FrozenCatalog>,
+    stale_row: bool,
+}
+
+const NEW_RATE: i64 = 330_000_000;
 
 impl BatchCatalog for Refreshed {
     fn row(&self, model: &str) -> Option<ModelBatchRow> {
@@ -162,8 +167,13 @@ impl BatchCatalog for Refreshed {
     }
 
     fn listed(&self, model: &str) -> Option<crate::system_one::ListedRow> {
-        let mut listed = self.0.listed(model)?;
+        let mut listed = self.catalog.listed(model)?;
         listed.row.attachment = listed.trust_id.as_deref() == Some(A);
+        if self.stale_row && listed.trust_id.as_deref() == Some(B) {
+            // Return a row from the displaced list even though the newly installed list is B.
+            listed.trust_id = Some(A.into());
+            listed.row.input_rate_nanos = Some(UNMARKED_LIST.input_rate_nanos);
+        }
         Some(listed)
     }
 }
@@ -171,88 +181,131 @@ impl BatchCatalog for Refreshed {
 #[async_trait]
 impl crate::catalog_trust::ListSource for Refreshed {
     fn installed(&self) -> Option<Option<String>> {
-        Some(self.0.list.lock().unwrap().trust_id.map(str::to_owned))
+        Some(
+            self.catalog
+                .list
+                .lock()
+                .unwrap()
+                .trust_id
+                .map(str::to_owned),
+        )
     }
 
     async fn refresh(&self) -> Result<(), crate::catalog_refresh::PollError> {
-        *self.0.list.lock().unwrap() = ModelList {
+        *self.catalog.list.lock().unwrap() = ModelList {
             trust_id: Some(B),
-            input_rate_nanos: 330_000_000,
+            input_rate_nanos: NEW_RATE,
         };
         Ok(())
     }
 }
 
-#[tokio::test]
-async fn routed_classifier_relist_keeps_the_decision_and_prices_paid_answers_once() {
-    let root = broca_test_support::scratch_root().join("routed-relist");
-    std::fs::create_dir_all(&root).unwrap();
-    let cloudflare = Arc::new(Cloudflare::default());
-    let answer = r#"{"model":"clef","answers":{"q":{"type":"noul","noul":0.25}},"usage":{"input_tokens":10}}"#;
-    for state in ["x", "y"] {
-        cloudflare.script(state, vec![Answer::Result(answer.into())]);
+struct RelistRig {
+    root: std::path::PathBuf,
+    cloudflare: Arc<Cloudflare>,
+    base: String,
+    router: Arc<Router>,
+    catalog: Refreshed,
+    trust: Arc<TestTrust>,
+    list: Arc<crate::catalog_trust::SendList>,
+}
+
+impl RelistRig {
+    async fn new(tag: &str, stale_row: bool) -> Self {
+        let root = broca_test_support::scratch_root().join(format!("routed-relist-{tag}"));
+        std::fs::create_dir_all(&root).unwrap();
+        let cloudflare = Arc::new(Cloudflare::default());
+        let answer = r#"{"model":"clef","answers":{"q":{"type":"noul","noul":0.25}},"usage":{"input_tokens":10}}"#;
+        for state in ["x", "y"] {
+            cloudflare.script(state, vec![Answer::Result(answer.into())]);
+        }
+        let base = workers_ai_tests::start(cloudflare.clone()).await;
+        let router = Router::new(true, true);
+        *router.models.lock().unwrap() = vec![CLEF.into()];
+        let catalog = Arc::new(FrozenCatalog::new(catalog().0.clone()));
+        catalog.list.lock().unwrap().trust_id = Some(A);
+        let catalog = Refreshed { catalog, stale_row };
+        let trust = Arc::new(TestTrust::open(&root, record(CatalogTrustState::Verified)));
+        let list = crate::catalog_trust::SendList::new(trust.reader.clone(), catalog.clone());
+        Self {
+            root,
+            cloudflare,
+            base,
+            router,
+            catalog,
+            trust,
+            list,
+        }
     }
-    let base = workers_ai_tests::start(cloudflare.clone()).await;
-    let router = Router::new(true, true);
-    *router.models.lock().unwrap() = vec![CLEF.into()];
-    let catalog = Arc::new(FrozenCatalog::new(catalog().0.clone()));
-    catalog.list.lock().unwrap().trust_id = Some(A);
-    let catalog = Refreshed(catalog);
-    let trust = Arc::new(TestTrust::open(&root, record(CatalogTrustState::Verified)));
-    let list = crate::catalog_trust::SendList::new(trust.reader.clone(), catalog.clone());
-    let process = |owner: &'static str, withdraw_at| {
+
+    fn process(&self, owner: &str, withdraw_at: usize) -> Arc<SystemOne> {
         let config = Config::default();
-        let store = SystemOneStore::open(root.join("system-one.db"))
+        let store = SystemOneStore::open(self.root.join("system-one.db"))
             .unwrap()
-            .with_feature_floor(root.join(broca_records::FEATURE_FLOOR_FILENAME));
+            .with_feature_floor(self.root.join(broca_records::FEATURE_FLOOR_FILENAME));
         let client = WorkersAi::new(
-            Some(&base),
+            Some(&self.base),
             CLEF_MODEL_PATH,
             Arc::new(NoCredential),
             config.attempt_timeout,
         )
         .unwrap();
-        let clock = router.clone();
+        let clock = self.router.clone();
         Arc::new(
             SystemOne::new(
                 Arc::new(store),
                 owner,
-                Arc::new(catalog.clone()),
+                Arc::new(self.catalog.clone()),
                 vec![ModelPin::clef(Arc::new(client))],
                 config,
                 Arc::default(),
             )
             .with_clock(Arc::new(move || clock.now() as i64))
             .with_routing(Routing {
-                client: Arc::new(RoutingClient::new(router.clone(), Default::default())),
+                client: Arc::new(RoutingClient::new(self.router.clone(), Default::default())),
                 credentials: Arc::new(SlowKeys {
-                    trust: trust.clone(),
+                    trust: self.trust.clone(),
                     reads: Arc::default(),
                     withdraw_at,
                 }),
                 module_id: "broca".into(),
             })
-            .with_catalog_trust(trust.reader.clone())
-            .with_send_list(list.clone()),
+            .with_catalog_trust(self.trust.reader.clone())
+            .with_send_list(self.list.clone()),
         )
-    };
+    }
+
+    async fn prepare(&self, request: &str) -> Value {
+        let initial = self
+            .process("prepared", 2)
+            .spawn_call(request.to_owned(), test_scope())
+            .await
+            .unwrap();
+        let initial: Value = serde_json::from_str(initial.get()).unwrap();
+        assert!(initial["items"][0]["answers"].is_object(), "{initial}");
+        assert_eq!(initial["items"][1]["error"]["code"], "provider_error");
+        assert_eq!(self.cloudflare.received().len(), 1);
+        initial
+    }
+
+    fn trust_replacement(&self) {
+        self.trust.answer(Some(CatalogTrust {
+            id: B.into(),
+            ..record(CatalogTrustState::Verified)
+        }));
+        self.trust.expire_permission();
+    }
+}
+
+#[tokio::test]
+async fn routed_classifier_relist_keeps_the_decision_and_prices_paid_answers_once() {
+    let rig = RelistRig::new("answered", false).await;
     let mut request: Value = serde_json::from_str(&routed_request(&["x", "y"])).unwrap();
     request["items"][0]["images"] = json!(["data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="]);
     let request = request.to_string();
-    let initial = process("prepared", 2)
-        .spawn_call(request.clone(), test_scope())
-        .await
-        .unwrap();
-    let initial: Value = serde_json::from_str(initial.get()).unwrap();
-    assert!(initial["items"][0]["answers"].is_object(), "{initial}");
-    assert_eq!(initial["items"][1]["error"]["code"], "provider_error");
-    assert_eq!(cloudflare.received().len(), 1);
-    trust.answer(Some(CatalogTrust {
-        id: B.into(),
-        ..record(CatalogTrustState::Verified)
-    }));
-    trust.expire_permission();
-    let service = process("reopened", usize::MAX);
+    let initial = rig.prepare(&request).await;
+    rig.trust_replacement();
+    let service = rig.process("reopened", usize::MAX);
     let reply = service
         .clone()
         .spawn_call(request, test_scope())
@@ -263,9 +316,122 @@ async fn routed_classifier_relist_keeps_the_decision_and_prices_paid_answers_onc
     assert!(reply["items"][1]["answers"].is_object(), "{reply}");
     assert_eq!(reply["cost_usd"].as_f64(), Some(0.00000372));
     assert_eq!(reply["decision_id"], initial["decision_id"]);
-    assert_eq!(router.selects.load(Ordering::SeqCst), 1);
-    assert_eq!(cloudflare.received().len(), 2);
+    assert_eq!(rig.router.selects.load(Ordering::SeqCst), 1);
+    assert_eq!(rig.cloudflare.received().len(), 2);
     let row = service.store.lookup(STORE_ROLE, "routed").unwrap().unwrap();
     assert_eq!(row.trust_id.as_deref(), Some(B));
     assert_eq!(row.spent_nanos, 3_720);
+}
+
+#[tokio::test]
+async fn routed_classifier_relist_without_a_usable_list_keeps_only_saved_work() {
+    let rig = RelistRig::new("withdrawn", false).await;
+    let request = routed_request(&["x", "y"]);
+    let initial = rig.prepare(&request).await;
+    rig.trust.answer(Some(record(CatalogTrustState::Withdrawn)));
+    rig.trust.expire_permission();
+    let service = rig.process("reopened", usize::MAX);
+    let before = saved(&service);
+    let reply = service
+        .clone()
+        .spawn_call(request.clone(), test_scope())
+        .await
+        .unwrap();
+    let reply: Value = serde_json::from_str(reply.get()).unwrap();
+    assert_eq!(reply["items"][0], initial["items"][0]);
+    assert_eq!(reply["decision_id"], initial["decision_id"]);
+    assert_list_unavailable(&reply["items"][1]["error"]);
+
+    let mut fresh: Value = serde_json::from_str(&request).unwrap();
+    fresh["batch_id"] = json!("fresh");
+    let refusal = service
+        .clone()
+        .spawn_call(fresh.to_string(), test_scope())
+        .await
+        .unwrap_err();
+    assert_list_unavailable(&serde_json::from_slice::<Value>(&refusal).unwrap());
+    assert!(service.store.lookup(STORE_ROLE, "fresh").unwrap().is_none());
+    assert_unreplaced(&rig, &service, &before);
+}
+
+#[tokio::test]
+async fn routed_classifier_relist_refuses_a_row_from_the_displaced_list() {
+    let rig = RelistRig::new("stale-row", true).await;
+    let request = routed_request(&["x", "y"]);
+    let initial = rig.prepare(&request).await;
+    rig.trust_replacement();
+    let service = rig.process("reopened", usize::MAX);
+    let before = saved(&service);
+    let reply = service
+        .clone()
+        .spawn_call(request, test_scope())
+        .await
+        .unwrap();
+    let reply: Value = serde_json::from_str(reply.get()).unwrap();
+    assert_eq!(rig.catalog.catalog.list.lock().unwrap().trust_id, Some(B));
+    assert_eq!(reply["items"][0], initial["items"][0]);
+    assert_list_unavailable(&reply["items"][1]["error"]);
+    assert_unreplaced(&rig, &service, &before);
+}
+
+#[tokio::test]
+async fn routed_classifier_relist_checks_spend_before_replacing_the_row() {
+    let rig = RelistRig::new("spent", false).await;
+    let mut request: Value = serde_json::from_str(&routed_request(&["x", "y"])).unwrap();
+    let parsed = serde_json::from_value(request.clone()).unwrap();
+    let estimate = crate::system_one::classify::estimate(&parsed, 1, NEW_RATE)
+        .unwrap()
+        .cost_nanos;
+    // The new estimate fits by itself, but the paid item used 420 nanos of the ceiling.
+    request["max_cost_usd"] = json!((estimate + 200) as f64 / 1e9);
+    rig.prepare(&request.to_string()).await;
+    rig.trust_replacement();
+    let service = rig.process("reopened", usize::MAX);
+    let before = saved(&service);
+    let refusal = service
+        .clone()
+        .spawn_call(request.to_string(), test_scope())
+        .await
+        .unwrap_err();
+    let refusal: Value = serde_json::from_slice(&refusal).unwrap();
+    assert_eq!(refusal["code"], "cost_exceeded", "{refusal}");
+    assert_unreplaced(&rig, &service, &before);
+
+    request["batch_id"] = json!("fresh");
+    request["items"] = json!([{"state": "y"}]);
+    let fresh = service
+        .spawn_call(request.to_string(), test_scope())
+        .await
+        .unwrap();
+    let fresh: Value = serde_json::from_str(fresh.get()).unwrap();
+    assert!(fresh["items"][0]["answers"].is_object(), "{fresh}");
+    assert_eq!(rig.cloudflare.received().len(), 2);
+}
+
+fn assert_list_unavailable(error: &Value) {
+    assert_eq!(error["code"], "provider_error", "{error}");
+    assert_eq!(
+        error["message"],
+        crate::system_one::list_admission::UNAVAILABLE
+    );
+    let class = error.get("class").unwrap_or(&error["detail"]["class"]);
+    assert_eq!(class, "transient");
+}
+
+fn saved(service: &SystemOne) -> broca_store::system_one::StoredBatch {
+    service.store.lookup(STORE_ROLE, "routed").unwrap().unwrap()
+}
+
+fn assert_unreplaced(
+    rig: &RelistRig,
+    service: &SystemOne,
+    before: &broca_store::system_one::StoredBatch,
+) {
+    let after = saved(service);
+    assert_eq!(after.frozen_row, before.frozen_row);
+    assert_eq!(after.trust_id.as_deref(), Some(A));
+    assert_eq!(after.outcomes, before.outcomes);
+    assert_eq!(after.spent_nanos, 420);
+    assert_eq!(rig.router.selects.load(Ordering::SeqCst), 1);
+    assert_eq!(rig.cloudflare.received().len(), 1);
 }

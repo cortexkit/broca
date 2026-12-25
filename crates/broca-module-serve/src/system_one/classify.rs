@@ -958,10 +958,7 @@ pub(super) async fn run_inner(
     let listed = listed.expect("check_catalog_row refuses an absent row");
     if let Some(Ok(id)) = &current {
         if replacement && listed.trust_id != *id {
-            return Err(Refusal::new(
-                errors::PROVIDER_ERROR,
-                super::list_admission::UNAVAILABLE,
-            ));
+            return Err(super::list_admission::unavailable_refusal());
         }
     }
     // A classifier row broca has no route to: the catalog knows it, broca cannot serve it.
