@@ -98,6 +98,18 @@ jobs:
           printf '%s\n' "$RUNNER_TEMP/$zig" "$RUNNER_TEMP/$zigbuild" >> "$GITHUB_PATH"
       - name: Check standalone binaries and build without dev features
         run: bash scripts/release/build-binaries.sh
+      # The same programs with their debug symbols, unsigned. scripts/stage-release.sh takes them to
+      # put a release on our own Macs without a build of its own.
+      - name: Save the macOS debug symbols and strip the programs
+        if: runner.os == 'macOS'
+        run: bash scripts/lib/mac-pack.sh "target/$TARGET/release" target/mac-release.tar.xz
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: runner.os == 'macOS'
+        with:
+          name: mac-release-pack
+          path: target/mac-release.tar.xz
+          compression-level: 0
+          if-no-files-found: error
       - name: Check Linux glibc requirements
         if: runner.os == 'Linux'
         run: bash scripts/release/check-glibc-floor.sh "target/$TARGET/release/ck-broca" "target/$TARGET/release/broca-session"

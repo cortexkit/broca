@@ -108,6 +108,12 @@ def app_entries(program='signed ck-broca', notices='Fixture notices for ck-broca
     ]
 
 
+def uploads_packages(step):
+    """Whether the step hands over the finished packages, not the debug symbols for our own Macs."""
+    return (step.get('uses', '').startswith('actions/upload-artifact@')
+            and step['with']['name'].startswith('release-'))
+
+
 class Workflow(unittest.TestCase):
     @staticmethod
     def workflow(name):
@@ -122,6 +128,8 @@ class Workflow(unittest.TestCase):
     def assert_build_call(self, job, prerequisite):
         self.assertEqual(job, {
             'needs': prerequisite,
+            # The check on macOS 15 downloads the package that the same run has built.
+            'permissions': {'contents': 'read', 'actions': 'read'},
             'uses': RELEASE_BUILD,
             'with': {'version': '${{ inputs.version }}'},
             'secrets': SIGNING_SECRETS,
@@ -150,19 +158,42 @@ class Workflow(unittest.TestCase):
         self.assertEqual(workflow['on']['workflow_call']['secrets'], {
             name: {'required': 'true'} for name in SECRETS
         })
-        self.assertEqual(set(workflow['jobs']), {'build'})
+        self.assertEqual(set(workflow['jobs']), {'build', 'starts-on-macos-15'})
         build = workflow['jobs']['build']
         self.assertNotIn('needs', build)
         matrix = build['strategy']['matrix']
         self.assertEqual(set(matrix), {'include'})
         self.assertCountEqual([(row['platform'], row['target']) for row in matrix['include']], TARGETS.items())
 
+    def test_a_release_needs_its_package_to_start_on_the_oldest_macos(self):
+        job = self.workflow(Path(RELEASE_BUILD).name)['jobs']['starts-on-macos-15']
+        self.assertEqual((job['needs'], job['runs-on']), ('build', 'macos-15'))
+        self.assertNotIn('if', job)
+        self.assertNotIn('continue-on-error', job)
+        download, start = job['steps'][-2:]
+        self.assertIn('download-ci-artifact.py release-darwin-arm64 "$RUNNER_TEMP/package"', download['run'])
+        self.assertEqual(start['run'],
+                         'bash scripts/release/start-macos-package.sh "$RUNNER_TEMP/package" "$VERSION"')
+        self.assertEqual(start['env'], {'VERSION': '${{ inputs.version }}'})
+
+    def test_macos_programs_are_stripped_before_they_are_signed_and_their_symbols_kept(self):
+        steps = self.workflow(Path(RELEASE_BUILD).name)['jobs']['build']['steps']
+        runs = [step.get('run', '') for step in steps]
+        built = runs.index('bash scripts/release/build-binaries.sh')
+        packed = runs.index('bash scripts/lib/mac-pack.sh "target/$TARGET/release" target/mac-release.tar.xz')
+        kept, = [i for i, step in enumerate(steps) if step.get('with', {}).get('name') == 'mac-release-pack']
+        signed = [i for i, step in enumerate(steps) if 'macos-module-app' in step.get('uses', '')][0]
+        self.assertEqual(sorted([built, packed, kept, signed]), [built, packed, kept, signed])
+        for i in (packed, kept):
+            self.assertEqual(steps[i]['if'], "runner.os == 'macOS'")
+        self.assertEqual(steps[kept]['with']['path'], 'target/mac-release.tar.xz')
+
     def test_macos_packages_and_checks_the_app_and_signs_the_helper_separately(self):
         steps = self.workflow(Path(RELEASE_BUILD).name)['jobs']['build']['steps']
         prepare, session, cleanup = [i for i, step in enumerate(steps)
                                      if 'macos-sign-notarize.sh' in step.get('run', '')]
         make, check = [i for i, step in enumerate(steps) if 'macos-module-app' in step.get('uses', '')]
-        upload, = [i for i, step in enumerate(steps) if step.get('uses', '').startswith('actions/upload-artifact@')]
+        upload, = [i for i, step in enumerate(steps) if uploads_packages(step)]
         self.assertEqual(sorted([prepare, make, check, session, cleanup, upload]),
                          [prepare, make, check, session, cleanup, upload])
         for i in (prepare, make, check, session):
@@ -215,7 +246,7 @@ class Workflow(unittest.TestCase):
         packaging = [position(lambda step: step.get('id') == 'macos_app'),
                      position(lambda step: 'macos-sign-notarize.sh session' in step.get('run', '')),
                      position(lambda step: '7z a -tzip' in step.get('run', ''))]
-        upload = position(lambda step: step.get('uses', '').startswith('actions/upload-artifact@'))
+        upload = position(uploads_packages)
         notices = [i for i, step in enumerate(steps) if 'third-party-notices' in step.get('uses', '')]
         generate = [i for i in notices if compiled < i < min(packaging)]
         check = [i for i in notices if max(packaging) < i < upload]
@@ -271,7 +302,7 @@ class Workflow(unittest.TestCase):
                      if step.get('id') == 'macos_app' or 'macos-sign-notarize.sh session' in step.get('run', '')
                      or '7z a -tzip' in step.get('run', '')]
         upload, = [i for i, step in enumerate(steps)
-                   if step.get('uses', '').startswith('actions/upload-artifact@')]
+                   if uploads_packages(step)]
         self.assertLess(max(packaging), check)
         self.assertLess(check, upload)
 
@@ -282,7 +313,7 @@ class Workflow(unittest.TestCase):
         self.assertEqual(steps[check]['run'], 'python scripts/release/release.py check-commit '
                          '"dist/ck-broca-$PLATFORM.zip" "$(git rev-parse HEAD)"')
         upload, = [i for i, step in enumerate(steps)
-                   if step.get('uses', '').startswith('actions/upload-artifact@')]
+                   if uploads_packages(step)]
         self.assertLess(check, upload)
 
     def test_linux_uses_pinned_zigbuild_before_checking_glibc(self):
@@ -407,7 +438,8 @@ class Workflow(unittest.TestCase):
                 workflow = self.workflow(name)
                 self.assertEqual(workflow['permissions'], {'contents': 'read'})
                 for job in workflow['jobs'].values():
-                    self.assertIn(job.get('permissions', {}), ({}, {'contents': 'read'}))
+                    self.assertIn(job.get('permissions', {}), (
+                        {}, {'contents': 'read'}, {'contents': 'read', 'actions': 'read'}))
                     for step in job.get('steps', []):
                         self.assertNotIn('github-assets.sh', step.get('run', ''))
 
@@ -1290,6 +1322,19 @@ print(json.dumps({'id': 'fixture', 'status': os.getenv('NOTARY_RESULT', 'Accepte
                     for binary in ('ck-broca', 'broca-session')
                 ] + [[*release_command, '--locked', '--release', *package,
                       '--bin', 'ck-broca', '--bin', 'broca-session']])
+
+    def test_only_a_mac_build_keeps_its_line_tables_for_the_symbols(self):
+        self.stub('cargo', '''
+if 'build' in args or 'zigbuild' in args:
+    print('profile', *(os.environ.get('CARGO_PROFILE_RELEASE_' + name, '-') for name in ('DEBUG', 'STRIP')))
+''')
+        self.stub_toolchain()
+        for platform, target in TARGETS.items():
+            with self.subTest(platform=platform):
+                run = self.run_step('build-binaries', TARGET=target)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                wanted = 'line-tables-only none' if platform.startswith('darwin-') else '- -'
+                self.assertIn(f'profile {wanted}\n', run.stdout)
 
     def stub_toolchain(self):
         self.stub('rustc', '''

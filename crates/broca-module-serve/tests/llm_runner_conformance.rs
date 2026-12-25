@@ -6282,7 +6282,7 @@ fn runner_contract_cases_pin_exact_native_outcomes() {
         .collect();
     assert_eq!(
         cases.len(),
-        175 + send_promote::pins().count() + stopped_reply::pins().count()
+        182 + send_promote::pins().count() + stopped_reply::pins().count()
     );
     check_native_case_pins(&cases, false).unwrap();
     for index in 0..cases.len() {

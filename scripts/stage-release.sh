@@ -21,13 +21,14 @@
 # judgement about what changed; the script measures it, and cannot make it.
 #
 # Usage: scripts/stage-release.sh [--marker STRING] [--gone STRING] [--control STRING] [--keep-days N]
-#                                 [--features LIST] [--build-here]
+#                                 [--features LIST] [--build-here | --from-github RUN]
 # --features builds ck-broca with those Cargo features of broca-module-serve, such as
 # heap-profile for a profiling build. Such a build is for this machine only: deploy.sh accepts it
 # only with --no-publish, and the staged-artifact summary this script prints names the features.
 # On a Mac the programs are built on a macOS build server and only signed here: a release build
 # keeps many cores busy for minutes on a computer that people work on. --build-here builds them on
-# this computer after all, for a day on which the server can't be reached.
+# this computer after all, for a day on which the server can't be reached. --from-github takes them
+# from the "Release rehearsal" or release run with that number, which has built this commit already.
 set -euo pipefail
 
 KEEP_DAYS=2
@@ -36,6 +37,7 @@ CONTROL=""
 PROBE_ONLY=""
 FEATURES=""
 BUILD_HERE=""
+FROM_GITHUB=""
 while [[ $# -gt 0 ]]; do
     case $1 in
         --keep-days) KEEP_DAYS=${2:?--keep-days needs a number}; shift 2 ;;
@@ -45,6 +47,7 @@ while [[ $# -gt 0 ]]; do
         --probe-only) PROBE_ONLY=${2:?--probe-only needs an artifact path}; shift 2 ;;
         --features)  FEATURES=${2:?--features needs a list}; shift 2 ;;
         --build-here) BUILD_HERE=1; shift ;;
+        --from-github) FROM_GITHUB=${2:?--from-github needs the number of a run}; shift 2 ;;
         *) echo "stage-release: unknown option $1" >&2; exit 2 ;;
     esac
 done
@@ -400,9 +403,16 @@ build_release() {
     mkdir -p target "$release_dir"
     # Nothing of an earlier build may be taken for this one.
     rm -rf "$pack" "$release_dir/ck-broca" "$release_dir/ck-broca.dSYM" "$release_dir/broca-session"
-    "${CK_BIN:-$HOME/.local/bin/ck}" motor run --platform macos --timeout 7200 \
-        --return-path "$ROOT/$pack" --return-max-bytes 134217728 \
-        -- bash "${build[@]}" --pack "$pack" || return
+    if [[ -n $FROM_GITHUB ]]; then
+        # A release run builds without extra features. Which commit it built is checked below, in the
+        # program itself.
+        [[ -z $FEATURES ]] || { echo "error: --from-github can't be combined with --features" >&2; return 2; }
+        gh run download "$FROM_GITHUB" --repo cortexkit/broca --name mac-release-pack --dir target || return
+    else
+        "${CK_BIN:-$HOME/.local/bin/ck}" motor run --platform macos --timeout 7200 \
+            --return-path "$ROOT/$pack" --return-max-bytes 134217728 \
+            -- bash "${build[@]}" --pack "$pack" || return
+    fi
     tar -C "$release_dir" -xJf "$pack" || return
     rm -f "$pack"
 }

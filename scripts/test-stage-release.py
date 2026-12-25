@@ -672,7 +672,17 @@ CK_RUNS = (
 )
 
 
-def run_build(root, uname, *, cargo=CARGO_BUILDS, ck=CK_RUNS, features="", here=""):
+# A fake `gh run download`: the run has built the same two programs, and saved them as one archive.
+GH_DOWNLOADS = (
+    'echo "gh|$*" >> "$TOOL_LOG"\n'
+    'while [ $# -gt 0 ]; do [ "$1" = --dir ] && into=$PWD/$2; shift; done\n'
+    "cd server\n"
+    "CARGO_PROFILE_RELEASE_DEBUG=line-tables-only CARGO_PROFILE_RELEASE_STRIP=none cargo build\n"
+    'bash scripts/lib/mac-pack.sh target/release "$into/mac-release.tar.xz"\n'
+)
+
+
+def run_build(root, uname, *, cargo=CARGO_BUILDS, ck=CK_RUNS, features="", here="", run=""):
     """Runs the staging script's own build step, up to its check of what was built, in `root`."""
     src = SCRIPT.read_text()
     start = src.index("release_dir=\"${CARGO_TARGET_DIR:-target}/release\"")
@@ -689,7 +699,7 @@ def run_build(root, uname, *, cargo=CARGO_BUILDS, ck=CK_RUNS, features="", here=
         f'exec {shutil.which("tar")} "${{arguments[@]}}"\n'
     )
     for name, body in (
-        ("cargo", cargo), ("ck", ck), ("uname", f'echo "{uname}"\n'),
+        ("cargo", cargo), ("ck", ck), ("gh", GH_DOWNLOADS), ("uname", f'echo "{uname}"\n'),
         ("git", f'echo "{REV}"\n'), ("tar", plain_tar),
     ):
         (binroot / name).write_text("#!/usr/bin/env bash\n" + body)
@@ -708,6 +718,7 @@ def run_build(root, uname, *, cargo=CARGO_BUILDS, ck=CK_RUNS, features="", here=
     lock = hashlib.sha256(b"locked\n").hexdigest()
     prelude = (
         f"set -eu -o pipefail\nROOT={shlex.quote(str(root))}\nFEATURES={features}\nBUILD_HERE={here}\n"
+        f"FROM_GITHUB={run}\n"
         f"export CK_BUILD_STAMPED=1 CK_BUILD_REV={REV} CK_BUILD_LOCK_DIGEST={lock}\n"
     )
     environment = {name: value for name, value in os.environ.items() if name != "CARGO_TARGET_DIR"}
@@ -761,6 +772,27 @@ class MacBuildArms(unittest.TestCase):
         self.assertEqual([call.split("|")[0] for call in self.log()], ["cargo", "dsymutil", "strip", "strip"])
         self.assertIn(f"ck-broca 1 {REV} ", self.built(self.root).read_text())
 
+    def test_a_finished_github_run_gives_its_programs(self):
+        proc = run_build(self.root, "Darwin", run="4711")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        calls = self.log()
+        self.assertEqual(calls[0], "gh|run download 4711 --repo cortexkit/broca --name mac-release-pack --dir target")
+        self.assertEqual([call.split("|")[0] for call in calls], ["gh", "cargo", "dsymutil", "strip", "strip"])
+        for program in ("ck-broca", "broca-session"):
+            self.assertIn(f"{program} 1 {REV} ", self.built(self.root, program).read_text())
+        dsym = self.root / "target/release/ck-broca.dSYM"
+        self.assertEqual([path.name for path in dsym.iterdir()], ["Contents"])
+        self.assertFalse((self.root / "target/mac-release.tar.xz").exists())
+
+    def test_a_github_run_of_another_commit_or_with_features_is_refused(self):
+        other = run_build(self.root, "Darwin", run="4711", cargo=CARGO_BUILDS.replace("$CK_BUILD_REV", "2" * 40))
+        self.assertEqual(other.returncode, 2, other.stdout + other.stderr)
+        self.assertIn(f"doesn't name the commit {REV}", other.stderr)
+        with tempfile.TemporaryDirectory() as directory:
+            proc = run_build(pathlib.Path(directory).resolve(), "Darwin", run="4711", features="heap-profile")
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn("can't be combined with --features", proc.stderr)
+
     def test_linux_builds_where_it_is_staged(self):
         proc = run_build(self.root, "Linux")
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
@@ -802,6 +834,6 @@ if __name__ == "__main__":
     # A dropped or renamed arm leaves the run green with fewer tests in it, so the count is pinned.
     anchors = unittest.defaultTestLoader.loadTestsFromModule(__import__(__name__)).countTestCases()
     print(f"stage-release suite anchors: {anchors}", flush=True)
-    if anchors != 28:
+    if anchors != 30:
         raise SystemExit("stage-release suite anchor count changed")
     unittest.main(verbosity=2)

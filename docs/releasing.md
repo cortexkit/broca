@@ -139,6 +139,13 @@ folder, and the message says which program, which name and how often. The same s
 refuses a program that holds test-only code, by the markers in
 `scripts/nonshipping-markers.sh`.
 
+On macOS the build also saves `ck-broca`'s debug symbols, in the artifact
+`mac-release-pack` beside the unsigned programs. It isn't published. To put a release
+on one of our own Macs, `scripts/stage-release.sh --from-github <run>` takes the
+programs from there and signs them, so that no Mac here has to build. After the build,
+the finished package has to start on macOS 15, the oldest version Model Runner
+supports.
+
 The workflow first verifies the commit, tag, manifest and module page. The `draft` job
 then runs `github-assets.sh check` to check the manifest, earlier GitHub releases and
 the notes file against those releases, and to pass `first-version` to the shared
