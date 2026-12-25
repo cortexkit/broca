@@ -30,6 +30,8 @@ impl Drop for Model {
 }
 
 struct Request {
+    path: String,
+    /// `Null` for a request without one.
     body: Value,
     stream: TcpStream,
 }
@@ -84,13 +86,16 @@ async fn read_request(mut stream: TcpStream) -> Request {
             .lines()
             .filter_map(|line| line.split_once(':'))
             .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-            .map(|(_, length)| length.trim().parse().unwrap())
-            .unwrap();
+            .map_or(0, |(_, length)| length.trim().parse().unwrap());
         if bytes.len() < end + 4 + length {
             continue;
         }
-        let body = serde_json::from_slice(&bytes[end + 4..]).unwrap();
-        return Request { body, stream };
+        let path = head.split(' ').nth(1).unwrap().to_owned();
+        let body = match length {
+            0 => Value::Null,
+            _ => serde_json::from_slice(&bytes[end + 4..]).unwrap(),
+        };
+        return Request { path, body, stream };
     }
 }
 
@@ -122,6 +127,17 @@ impl Request {
         self.open(sites::chat(delta, "tool_calls")).await
     }
 
+    /// Answers a read with `body`.
+    async fn answer_json(mut self, status: u16, body: Value) {
+        let body = body.to_string();
+        let answer = format!(
+            "HTTP/1.1 {status} Stand-in\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        self.stream.write_all(answer.as_bytes()).await.unwrap();
+        self.stream.shutdown().await.unwrap();
+    }
+
     /// Answers that the sign-in the request came with no longer works.
     async fn refuse_the_sign_in(mut self) {
         let answer = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -149,6 +165,9 @@ impl OpenResponse {
 struct Computer {
     root: PathBuf,
     vault: CapturingVaultDaemon,
+    /// How long one read of the vault may take.
+    vault_limit: Duration,
+    sign_ins: Arc<broca_module_serve::account_routing::ListingCache>,
 }
 
 /// The runner started on a [`Computer`].
@@ -168,7 +187,12 @@ impl Computer {
         broca_owner_only::create_dir(root.join("state")).unwrap();
         broca_owner_only::create_dir(root.join("trust")).unwrap();
         let vault = CapturingVaultDaemon::start(&root).await;
-        Self { root, vault }
+        Self {
+            root,
+            vault,
+            vault_limit: Duration::from_secs(2),
+            sign_ins: listed_credentials([]),
+        }
     }
 
     fn state(&self) -> PathBuf {
@@ -193,8 +217,8 @@ impl Computer {
         let executor = executor_with_vault_addressing(
             &self.root,
             &self.vault,
-            Duration::from_secs(2),
-            listed_credentials([]),
+            self.vault_limit,
+            self.sign_ins.clone(),
             supervised_broca_identity(),
         )
         .await

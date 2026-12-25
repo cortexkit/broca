@@ -281,6 +281,13 @@ impl SendListWait {
             .get_or_insert_with(|| self.line().join(End::Front));
     }
 
+    /// The send's run has started, so the next send in line may be decided. The run goes on holding
+    /// this wait, which would otherwise keep the place until the run ends.
+    pub(crate) fn leave_line(&self) {
+        let place = self.0.state.lock().unwrap().place.take();
+        drop(place);
+    }
+
     /// Whether [`Self::decide_again`] was called since the send was last decided.
     pub(crate) fn is_undecided(&self) -> bool {
         self.0.state.lock().unwrap().undecided

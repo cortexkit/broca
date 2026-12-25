@@ -4,7 +4,7 @@
 use super::*;
 use std::time::Instant;
 
-type Asking = tokio::task::JoinHandle<Result<SendResponse, ServeError>>;
+pub(super) type Asking = tokio::task::JoinHandle<Result<SendResponse, ServeError>>;
 
 /// [`ask`], going on by itself.
 fn asking(broca: &Arc<Broca>, id: &'static str, text: &'static str, how: How) -> Asking {
@@ -403,6 +403,51 @@ async fn a_send_made_again_behind_a_slow_sign_in_is_admitted_once() {
         }
         model.assert_no_request();
         assert_eq!(lists.reads(), u64::from(refreshes));
+        stop(broca).await;
+    }
+}
+
+/// The program stops while a send waits for its list, for a session that doesn't exist yet and for
+/// one that does. The send hears so at once, not when the list arrives or its time is up.
+#[tokio::test]
+async fn a_send_that_waits_for_its_list_hears_at_once_that_the_program_stops() {
+    if !run_catalog_drift_child(
+        "model_list_id::requests::endings::sends::waits::a_send_that_waits_for_its_list_hears_at_once_that_the_program_stops",
+    ) {
+        return;
+    }
+    for exists in [false, true] {
+        let _list = install_catalog(list(Some(A), 1111));
+        let computer = Computer::new(&format!("wait-program-stops-{exists}")).await;
+        let mut model = Model::start().await;
+        let (broca, lists) = start(&computer, &model.url, verified(A)).await;
+        let broca = Arc::new(broca);
+        if exists {
+            assert!(is_active(&ask(&broca, "r0", "hello", QUEUE).await, "r0"));
+            answers_next(&mut model).await;
+            broca.ended("r0").await;
+        }
+        turn(&broca.trust, Some(verified(B)));
+        lists.serve(Served::Held);
+        let send = asking(&broca, "waits", "again", QUEUE);
+        reads(&lists, 1).await;
+
+        let began = Instant::now();
+        let (stopped, answer) = tokio::join!(broca.registry.stop_and_seal(), send);
+        let took = began.elapsed();
+        assert!(stopped);
+        let answer = answer.unwrap();
+        assert!(
+            matches!(answer, Err(ServeError::ModuleStopping(_))),
+            "{answer:?}"
+        );
+        assert!(took < Duration::from_secs(2), "{took:?}");
+        assert_eq!(
+            broca.registry.session_written(&session()).unwrap(),
+            exists,
+            "the send creates no session"
+        );
+        model.assert_no_request();
         stop(broca).await;
     }
 }

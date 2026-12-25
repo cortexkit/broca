@@ -3582,6 +3582,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 .is_some_and(|start| start.run_id == active.run_id.0);
         if started {
             active.started = true;
+            if let Some(wait) = active.list_wait.take() {
+                wait.leave_line();
+            }
             plan_prefix::report_reconcile(&self.key, active.history_reconcile.take());
             // The hints are kept only while they can still be read: a one-shot run while it is
             // the latest run, which is the only one resumed or warmed, and a one-shot send while

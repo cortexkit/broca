@@ -10,6 +10,7 @@ use broca_module_serve::catalog_trust::{ListSource, SendList};
 use broca_protocol::{Delivery, DeliveryOrder};
 use tokio::sync::watch;
 
+mod final_check;
 mod retries;
 mod sign_ins;
 mod waits;
@@ -160,6 +161,15 @@ async fn ask_model(
     request.principal = caller.map(|module| broca_protocol::BindPrincipal::Reserved {
         module_id: module.into(),
     });
+    ask_for(broca, id, request, how).await
+}
+
+async fn ask_for(
+    broca: &Broca,
+    id: &str,
+    request: broca_protocol::SubmissionRequest,
+    how: How,
+) -> Result<SendResponse, ServeError> {
     let (delivery, order) = match how {
         How::Mode(delivery) => (delivery, None),
         How::Ordered(modes) => {
@@ -589,20 +599,9 @@ async fn a_first_send_to_a_session_that_cannot_be_read_is_told_so_before_the_lis
     broca.ended("known").await;
     broca.stop().await;
 
-    let mut folders = vec![computer.state()];
-    let mut heads = 0;
-    while let Some(folder) = folders.pop() {
-        for entry in std::fs::read_dir(folder).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                folders.push(path);
-            } else if path.file_name().is_some_and(|name| name == "head") {
-                std::fs::write(&path, b"not a head").unwrap();
-                heads += 1;
-            }
-        }
-    }
-    assert_eq!(heads, 1);
+    let heads = heads(&computer.state());
+    assert_eq!(heads.len(), 1);
+    std::fs::write(&heads[0], b"not a head").unwrap();
 
     let (broca, _lists) = start(&computer, &model.url, withdrawn()).await;
     let checks = broca.trust.count_checks();
@@ -706,5 +705,86 @@ async fn a_first_send_to_a_reserved_session_is_told_so_before_the_list_is_asked_
         "{refusal:?}"
     );
     assert_eq!(checks.load(Ordering::SeqCst), 0);
+    broca.stop().await;
+}
+
+/// The head file of each session kept under `folder`.
+fn heads(folder: &Path) -> Vec<PathBuf> {
+    let mut folders = vec![folder.to_owned()];
+    let mut heads = Vec::new();
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if path.file_name().is_some_and(|name| name == "head") {
+                heads.push(path);
+            }
+        }
+    }
+    heads
+}
+
+/// A check can run out between the look before a session is created and the one by the session's
+/// actor. A session that was opened only for a send refused then goes away at once, with its actor
+/// and its files, and the same send starts normally later.
+#[tokio::test]
+async fn a_session_opened_only_for_a_refused_send_goes_away_with_it() {
+    if !run_catalog_drift_child(
+        "model_list_id::requests::endings::sends::a_session_opened_only_for_a_refused_send_goes_away_with_it",
+    ) {
+        return;
+    }
+    use broca_module::actor::{SendKey, SendOutcome};
+    let _list = install_catalog(list(Some(A), 1111));
+    let computer = Computer::new("send-opened").await;
+    let mut model = Model::start().await;
+    let (broca, _lists) = start(&computer, &model.url, withdrawn()).await;
+    let request = json!({
+        "model": {"provider_module_id": "deepseek", "model_id": "listed"},
+        "input": [{"role": "user", "content": [{"type": "text", "text": "hello"}]}],
+        "auth": {"method": "apikey"},
+    });
+    // Straight to the session's actor, without the look before the session is created.
+    let answer = broca
+        .registry
+        .route_submission_with_order(
+            &session(),
+            RunId("first".into()),
+            serde_json::from_value(request).unwrap(),
+            broca_module::executor::RunKind::FreshOrResume,
+            SendKey::SendId("first".into()),
+            false,
+            Delivery::Queue,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+        )
+        .await;
+    assert!(
+        matches!(answer, Ok(SendOutcome::CatalogWithdrawn(_))),
+        "{answer:?}"
+    );
+    broca_test_support::wait_until("the session is gone", || async {
+        let left = (broca.registry.open_sessions(), heads(&computer.state()));
+        let gone = left.0.is_empty() && left.1.is_empty();
+        gone.then_some(()).ok_or(format!("{left:?}"))
+    })
+    .await;
+    assert!(!broca.registry.session_written(&session()).unwrap());
+    model.assert_no_request();
+
+    turn(&broca.trust, Some(verified(A)));
+    assert!(is_active(
+        &ask(&broca, "first", "hello", QUEUE).await,
+        "first"
+    ));
+    model.next().await.answering().await.finish().await;
+    assert_eq!(broca.ended("first").await["state"], "completed");
+    assert_eq!(heads(&computer.state()).len(), 1);
     broca.stop().await;
 }

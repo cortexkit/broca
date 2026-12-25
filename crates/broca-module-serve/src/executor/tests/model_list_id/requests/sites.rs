@@ -714,7 +714,7 @@ async fn models_read_at_admission(case: Arc<Case>) -> Seen {
 }
 
 /// List A, with one OpenAI model that takes persistent reasoning.
-fn persistent_list() -> Arc<CatalogCache> {
+pub(super) fn persistent_list() -> Arc<CatalogCache> {
     let models = json!({"openai/listed": {
         "existence": "present",
         "model.kind": "chat",

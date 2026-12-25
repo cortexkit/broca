@@ -445,6 +445,8 @@ pub(super) struct Planes {
     pub(super) major_changed: Option<serde_json::Value>,
     /// The request each fork question was asked on, in order. Every question is answered.
     pub(super) fork_bases: Arc<std::sync::Mutex<Vec<broca_protocol::CallOptions>>>,
+    /// What new sends ask about their model list; none by default.
+    pub(super) send_list: Option<Arc<dyn crate::executor::SendListCheck>>,
 }
 
 /// The test executors' tool plane: the stub plane answering the `read` tool with `text`, whose
@@ -616,6 +618,10 @@ impl RunExecutor for LoopExecutor {
 
     fn hook_plane(&self) -> Option<Arc<dyn broca_core::HookPlane>> {
         self.planes.hooks.clone()
+    }
+
+    fn send_list_check(&self) -> Option<Arc<dyn crate::executor::SendListCheck>> {
+        self.planes.send_list.clone()
     }
 
     fn compaction_plane(&self) -> Option<Arc<dyn broca_core::CompactionPlane>> {
