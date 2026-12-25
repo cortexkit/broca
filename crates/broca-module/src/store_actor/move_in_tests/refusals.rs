@@ -131,6 +131,17 @@ async fn an_empty_session_is_given_back_unless_it_may_be_somebodys() {
         "{refused:?}"
     );
 
+    // An empty session that its records name an owner for, such as an import without a message.
+    let mut actor = empty(None).await;
+    let start = crate::store_output_refs::block_order_tests::start("first");
+    actor.session.operations.owner.first_start = Some(start);
+    assert!(actor.empty());
+    let refused = actor.release(anybody(), &Default::default(), None).await;
+    assert!(
+        matches!(refused, Err(ReleaseOutcome::Unowned)),
+        "{refused:?}"
+    );
+
     // A repair couldn't rule out that the start of a first run was lost.
     let mut actor = empty(None).await;
     actor.session.operations.unattributed_risk = true;

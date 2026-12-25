@@ -2950,7 +2950,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         // A latest run start that can't be read only loses this check: the run is then no
         // rebuild point for its effort.
         let latest = self.latest_admission().ok().flatten();
-        let listed = || crate::plan_change::listed_model(latest.as_ref(), model);
+        let listed = || {
+            let latest = latest.as_ref();
+            let latest = latest.map(|run| (&run.model, run.served_provider.as_deref()));
+            crate::plan_change::listed_model(latest, model)
+        };
         let effort_rebuild = crate::plan_change::effort_change_rebuilds(
             latest
                 .as_ref()

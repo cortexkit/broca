@@ -686,10 +686,10 @@ async fn view_written_under(
 mod view_tests;
 
 #[cfg(test)]
-mod block_order_tests {
+pub(crate) mod block_order_tests {
     use super::*;
 
-    fn start(run: &str) -> broca_session_store::record::RunStart {
+    pub(crate) fn start(run: &str) -> broca_session_store::record::RunStart {
         broca_session_store::record::RunStart {
             imported_ids: None,
             render_identity: None,
