@@ -574,13 +574,16 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     executor_impl = executor_impl.with_anthropic_fallbacks(anthropic_fallbacks);
     executor_impl =
         executor_impl.with_max_same_account_wait(account_limit_pause.max_same_account_wait);
-    if broca_module_serve::catalog_trust::ENFORCED {
+    let send_list = if broca_module_serve::catalog_trust::ENFORCED {
         use broca_module_serve::catalog_trust::SendList;
         let send_list = SendList::new(catalog_trust.clone(), catalog_poller);
         executor_impl = executor_impl
             .with_catalog_trust(catalog_trust.clone())
-            .with_send_list(send_list);
-    }
+            .with_send_list(send_list.clone());
+        Some(send_list)
+    } else {
+        None
+    };
     // One log of each sign-in's vault charge-basis answer, shared by the listing cache and
     // System One's own vault client so neither repeats a line the other already wrote.
     let charge_basis_log = Arc::new(broca_module_serve::account_routing::ChargeBasisLog::default());
@@ -1008,8 +1011,10 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
             }
             None => service,
         };
-        let service = if broca_module_serve::catalog_trust::ENFORCED {
-            service.with_catalog_trust(catalog_trust.clone())
+        let service = if let Some(list) = send_list {
+            service
+                .with_catalog_trust(catalog_trust.clone())
+                .with_send_list(list)
         } else {
             service
         };

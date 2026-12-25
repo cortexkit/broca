@@ -3,6 +3,9 @@ use cortexkit_role_routing::price::RatesPerMtok;
 use cortexkit_role_routing::select::{RouteRef, RunnerAuth, RunnerRef};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[path = "complete_tests/relist.rs"]
+mod relist;
+
 fn number(text: &str) -> serde_json::Number {
     serde_json::from_str(text).unwrap()
 }

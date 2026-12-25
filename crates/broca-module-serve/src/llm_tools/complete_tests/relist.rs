@@ -1,0 +1,291 @@
+use std::sync::atomic::AtomicBool;
+
+use fusiform_protocol::{CatalogTrust, CatalogTrustFormat, CatalogTrustState};
+
+use super::*;
+use crate::catalog_refresh::PollError;
+use crate::catalog_trust::{ListSource, TestTrust};
+
+const A: &str = "da901bdf022dd24ed3800951da1ff502";
+const B: &str = "eb902bdf022dd24ed3800951da1ff503";
+const KEY: &str = "prepared";
+
+fn verified(id: &str) -> CatalogTrust {
+    CatalogTrust {
+        format: CatalogTrustFormat::V1,
+        state: CatalogTrustState::Verified,
+        id: id.into(),
+        since_ms: 0,
+        key_list_seq: 0,
+        reason: String::new(),
+    }
+}
+
+struct Lists {
+    refreshed: AtomicBool,
+    stalls: bool,
+}
+
+#[async_trait]
+impl ListSource for Arc<Lists> {
+    fn installed(&self) -> Option<Option<String>> {
+        Some(Some(
+            if self.refreshed.load(Ordering::Acquire) {
+                B
+            } else {
+                A
+            }
+            .into(),
+        ))
+    }
+
+    async fn refresh(&self) -> Result<(), PollError> {
+        if self.stalls {
+            return std::future::pending().await;
+        }
+        self.refreshed.store(true, Ordering::Release);
+        Ok(())
+    }
+}
+
+fn rig_with_list(
+    root: &std::path::Path,
+    owner: &str,
+    select: Arc<FakeSelect>,
+    sessions: Arc<FakeSessions>,
+    list: Arc<SendList>,
+) -> Rig {
+    let store = SystemOneStore::open(root.join("system-one.db"))
+        .unwrap()
+        .with_feature_floor(root.join(broca_records::FEATURE_FLOOR_FILENAME));
+    let mut rig = rig_on(Arc::new(store), owner, select, sessions);
+    Arc::get_mut(&mut rig.complete).unwrap().send_list = Some(list);
+    rig
+}
+
+async fn prepared(tag: &str, stalls: bool) -> (std::path::PathBuf, Arc<SendList>, Arc<Lists>) {
+    let root = broca_test_support::scratch_root().join(format!("completion-relist-{tag}"));
+    std::fs::create_dir_all(&root).unwrap();
+    let trust = TestTrust::open(&root, verified(A));
+    let lists = Arc::new(Lists {
+        refreshed: AtomicBool::new(false),
+        stalls,
+    });
+    let list = SendList::new(trust.reader.clone(), lists.clone());
+    let sessions = Arc::new(FakeSessions::default());
+    sessions
+        .refusals
+        .lock()
+        .unwrap()
+        .push_back(ServeError::Transient("no run started".into()));
+    let rig = rig_with_list(
+        &root,
+        "first",
+        FakeSelect::answering(Ok(route("anthropic", "claude-sonnet", Some(metered())))),
+        sessions,
+        list.clone(),
+    );
+    let result = refusal(&rig.call(text_call(), Some(KEY)).await.unwrap_err());
+    assert_eq!(result["detail"]["no_spend"], true);
+    assert_eq!(row(&rig).trust_id.as_deref(), Some(A));
+    assert!(row(&rig).outcomes.is_empty());
+    drop(rig);
+    trust.answer(Some(verified(B)));
+    trust.expire_permission();
+    (root, list, lists)
+}
+
+fn row(rig: &Rig) -> broca_store::system_one::StoredBatch {
+    let call = admit(
+        Some(&principal()),
+        &flow_scope(),
+        &arguments(text_call()),
+        Some(KEY),
+    )
+    .unwrap();
+    rig.store.lookup(STORE_ROLE, &call.key).unwrap().unwrap()
+}
+
+#[tokio::test]
+async fn completion_relist_gets_a_new_routing_price_and_replays() {
+    let (root, list, lists) = prepared("succeeds", false).await;
+    let price = Price::metered(RatesPerMtok::new(number("7"), number("23")));
+    let mut ended = completed("Blue", Some(10), Some(5));
+    ended["usage"]["by_model"][0]["model"] = json!("claude-opus");
+    let rig = rig_with_list(
+        &root,
+        "second",
+        FakeSelect::answering(Ok(route("anthropic", "claude-opus", Some(price)))),
+        FakeSessions::ending(vec![ended]),
+        list,
+    );
+    let answer = rig.call(text_call(), Some(KEY)).await.unwrap();
+    assert!(lists.refreshed.load(Ordering::Acquire));
+    assert_eq!(rig.sessions.sent().len(), 1);
+    assert_eq!(rig.sessions.sent()[0].request.model.model_id, "claude-opus");
+    assert_eq!(rig.select.asked.lock().unwrap().len(), 1);
+    let saved = row(&rig);
+    assert_eq!(saved.trust_id.as_deref(), Some(B));
+    let price: Frozen = serde_json::from_str(&saved.frozen_row).unwrap();
+    assert_eq!(price.input_rate, 7_000_000_000);
+    assert_eq!(saved.spent_nanos, 185_000);
+    assert_eq!(
+        rig.call(text_call(), Some(KEY)).await.unwrap().get(),
+        answer.get()
+    );
+    assert_eq!(rig.sessions.sent().len(), 1);
+    assert_eq!(rig.select.asked.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn completion_relist_joins_a_started_key_without_refreshing_its_price() {
+    let root = broca_test_support::scratch_root().join("completion-relist-started");
+    std::fs::create_dir_all(&root).unwrap();
+    let trust = TestTrust::open(&root, verified(A));
+    let lists = Arc::new(Lists {
+        refreshed: AtomicBool::new(false),
+        stalls: false,
+    });
+    let list = SendList::new(trust.reader.clone(), lists.clone());
+    let sessions = FakeSessions::ending(vec![completed("Blue", Some(10), Some(5))]);
+    *sessions.read_errors.lock().unwrap() = 1;
+    let first = rig_with_list(
+        &root,
+        "first",
+        FakeSelect::answering(Ok(route("anthropic", "claude-sonnet", Some(metered())))),
+        sessions.clone(),
+        list.clone(),
+    );
+    first.call(text_call(), Some(KEY)).await.unwrap_err();
+    assert_eq!(sessions.sent().len(), 1);
+    assert!(row(&first).outcomes.is_empty());
+    drop(first);
+    trust.answer(Some(verified(B)));
+    trust.expire_permission();
+    let resumed = rig_with_list(
+        &root,
+        "second",
+        FakeSelect::answering(Err(RoutingCallError::Unavailable(
+            "do not price a started run".into(),
+        ))),
+        sessions.clone(),
+        list,
+    );
+    assert!(resumed
+        .call(text_call(), Some(KEY))
+        .await
+        .unwrap()
+        .get()
+        .contains("Blue"));
+    assert!(resumed.select.asked.lock().unwrap().is_empty());
+    assert!(!lists.refreshed.load(Ordering::Acquire));
+    assert_eq!(sessions.sent().len(), 1);
+    let stored = row(&resumed);
+    assert_eq!(stored.trust_id.as_deref(), Some(A));
+    assert_eq!(stored.spent_nanos, 105_000);
+}
+
+#[tokio::test]
+async fn completion_relist_cannot_substitute_another_model_under_approval() {
+    let (root, list, _) = prepared("approval", false).await;
+    let rig = rig_with_list(
+        &root,
+        "approved",
+        FakeSelect::answering(Ok(route("anthropic", "claude-opus", Some(metered())))),
+        Arc::new(FakeSessions::default()),
+        list,
+    );
+    let call = admit(
+        Some(&principal()),
+        &flow_scope(),
+        &arguments(text_call()),
+        Some(KEY),
+    )
+    .unwrap();
+    let approved = Approved {
+        batch_id: held_batch_id(&call.key),
+        batch_scope: call.scope,
+        principal: Some(principal()),
+        request: call.identity,
+        args_digest: call.digest,
+        frozen_row: row(&rig).frozen_row,
+    };
+    let refused = refusal(
+        &rig.complete
+            .approved(approved, &flow_scope())
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(refused["code"], "no_route");
+    assert_eq!(refused["detail"]["no_spend"], true);
+    assert!(rig.select.asked.lock().unwrap()[0].pin.is_some());
+    assert!(rig.sessions.sent().is_empty());
+    assert_eq!(row(&rig).trust_id.as_deref(), Some(A));
+}
+
+#[tokio::test]
+async fn completion_relist_rechecks_routing_and_the_ceiling() {
+    for (tag, result, code) in [
+        (
+            "too-expensive",
+            Ok(route(
+                "anthropic",
+                "claude-sonnet",
+                Some(Price::metered(RatesPerMtok::new(
+                    number("7"),
+                    number("5000"),
+                ))),
+            )),
+            "cost_exceeded",
+        ),
+        (
+            "missing",
+            Err(RoutingCallError::Refused {
+                code: "no_route".into(),
+                message: "no model serves this request".into(),
+                detail: Value::Null,
+            }),
+            "no_route",
+        ),
+    ] {
+        let (root, list, _) = prepared(tag, false).await;
+        let rig = rig_with_list(
+            &root,
+            "second",
+            FakeSelect::answering(result),
+            Arc::new(FakeSessions::default()),
+            list,
+        );
+        let resumed = refusal(&rig.call(text_call(), Some(KEY)).await.unwrap_err());
+        let fresh = refusal(&rig.call(text_call(), Some("new-key")).await.unwrap_err());
+        assert_eq!(resumed, fresh);
+        assert_eq!(resumed["code"], code);
+        assert_eq!(resumed["detail"]["no_spend"], true);
+        assert_eq!(row(&rig).trust_id.as_deref(), Some(A));
+        assert_eq!(row(&rig).spent_nanos, 0);
+        assert!(rig.sessions.sent().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn completion_relist_does_not_wait_for_a_stalled_refresh() {
+    let (root, list, _) = prepared("stalls", true).await;
+    let rig = rig_with_list(
+        &root,
+        "second",
+        FakeSelect::answering(Ok(route("anthropic", "claude-sonnet", Some(metered())))),
+        Arc::new(FakeSessions::default()),
+        list,
+    );
+    let result = tokio::time::timeout(Duration::from_secs(4), rig.call(text_call(), Some(KEY)))
+        .await
+        .unwrap()
+        .unwrap_err();
+    let result = refusal(&result);
+    assert_eq!(result["code"], "provider_error");
+    assert_eq!(result["detail"]["no_spend"], true);
+    assert_eq!(result["detail"]["class"], "transient");
+    assert!(rig.select.asked.lock().unwrap().is_empty());
+    assert!(rig.sessions.sent().is_empty());
+    assert_eq!(row(&rig).spent_nanos, 0);
+}

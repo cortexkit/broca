@@ -28,6 +28,7 @@ mod classify;
 mod extract;
 pub(crate) use extract::extraction_refusal_body;
 mod images;
+pub(crate) mod list_admission;
 mod routed;
 pub use images::ImageResolver;
 pub(crate) use images::PreparedImages;
@@ -434,6 +435,7 @@ pub struct SystemOne {
     tool_billing: Option<credential::ChargeBasisLookup>,
     /// Asked right before each provider request. `None` sends without asking.
     catalog_trust: Option<Arc<CatalogTrustReader>>,
+    send_list: Option<Arc<crate::catalog_trust::SendList>>,
     /// Tests only: when set, the next store release made from a hold's `Drop` (the fallback
     /// for a panicked or dropped call) waits until the sender side is dropped. A test holds
     /// it shut to prove that a call which ends normally never leaves its release to that
@@ -452,8 +454,8 @@ pub struct SystemOne {
     routing_journal_writes: AtomicUsize,
 }
 
-/// Pricing accepted before private-content admission. Keeping this snapshot with a delayed
-/// call prevents a catalog refresh from changing what was already admitted.
+/// Pricing accepted before private-content admission, with the list needed to check it again
+/// if the call was held.
 #[derive(Clone)]
 pub(crate) struct ToolAdmission {
     pub(crate) frozen_row: String,
@@ -542,6 +544,7 @@ impl SystemOne {
             fact_flush: Arc::default(),
             tool_billing: None,
             catalog_trust: None,
+            send_list: None,
             #[cfg(test)]
             fallback_release_gate: Mutex::new(None),
             #[cfg(test)]
@@ -578,6 +581,13 @@ impl SystemOne {
     pub fn with_catalog_trust(mut self, reader: Arc<CatalogTrustReader>) -> Self {
         self.catalog_trust = Some(reader);
         self.follow_routing_list_trust();
+        self.rebind_extractor();
+        self
+    }
+
+    /// Resolve new System One work only from an installed list that trust permits.
+    pub fn with_send_list(mut self, list: Arc<crate::catalog_trust::SendList>) -> Self {
+        self.send_list = Some(list);
         self.rebind_extractor();
         self
     }
@@ -815,6 +825,7 @@ impl SystemOne {
         service.fact_flush = self.fact_flush.clone();
         service.tool_billing = self.tool_billing.clone();
         service.catalog_trust = self.catalog_trust.clone();
+        service.send_list = self.send_list.clone();
         service.image_resolver = self.image_resolver.clone();
         service.routing = self.routing.clone();
         self.fork_tool_extractor(&mut service);
@@ -840,6 +851,7 @@ impl SystemOne {
             "broca",
         )
         .with_clock(self.clock.clone())
+        .with_send_list(self.send_list.clone())
     }
 
     pub(crate) fn admit_tool(

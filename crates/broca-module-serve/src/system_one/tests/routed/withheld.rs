@@ -11,6 +11,7 @@ use crate::system_one::{
 use fusiform_protocol::{CatalogTrust, CatalogTrustFormat, CatalogTrustState};
 
 const A: &str = "b5c5d3e41310b47d2bf2e7e3663c8c4f";
+const B: &str = "c6d6e4f52421c58e3c03f8f4774d9d50";
 
 fn record(state: CatalogTrustState) -> CatalogTrust {
     CatalogTrust {
@@ -150,4 +151,121 @@ async fn a_request_held_back_is_no_attempt_and_costs_nothing() {
         assert_eq!(journal["runs"][0]["dispatched"], sent, "{journal}");
         std::fs::remove_dir_all(root).unwrap();
     }
+}
+
+#[derive(Clone)]
+struct Refreshed(Arc<FrozenCatalog>);
+
+impl BatchCatalog for Refreshed {
+    fn row(&self, model: &str) -> Option<ModelBatchRow> {
+        self.listed(model).map(|listed| listed.row)
+    }
+
+    fn listed(&self, model: &str) -> Option<crate::system_one::ListedRow> {
+        let mut listed = self.0.listed(model)?;
+        listed.row.attachment = listed.trust_id.as_deref() == Some(A);
+        Some(listed)
+    }
+}
+
+#[async_trait]
+impl crate::catalog_trust::ListSource for Refreshed {
+    fn installed(&self) -> Option<Option<String>> {
+        Some(self.0.list.lock().unwrap().trust_id.map(str::to_owned))
+    }
+
+    async fn refresh(&self) -> Result<(), crate::catalog_refresh::PollError> {
+        *self.0.list.lock().unwrap() = ModelList {
+            trust_id: Some(B),
+            input_rate_nanos: 330_000_000,
+        };
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn routed_classifier_relist_keeps_the_decision_and_prices_paid_answers_once() {
+    let root = broca_test_support::scratch_root().join("routed-relist");
+    std::fs::create_dir_all(&root).unwrap();
+    let cloudflare = Arc::new(Cloudflare::default());
+    let answer = r#"{"model":"clef","answers":{"q":{"type":"noul","noul":0.25}},"usage":{"input_tokens":10}}"#;
+    for state in ["x", "y"] {
+        cloudflare.script(state, vec![Answer::Result(answer.into())]);
+    }
+    let base = workers_ai_tests::start(cloudflare.clone()).await;
+    let router = Router::new(true, true);
+    *router.models.lock().unwrap() = vec![CLEF.into()];
+    let catalog = Arc::new(FrozenCatalog::new(catalog().0.clone()));
+    catalog.list.lock().unwrap().trust_id = Some(A);
+    let catalog = Refreshed(catalog);
+    let trust = Arc::new(TestTrust::open(&root, record(CatalogTrustState::Verified)));
+    let list = crate::catalog_trust::SendList::new(trust.reader.clone(), catalog.clone());
+    let process = |owner: &'static str, withdraw_at| {
+        let config = Config::default();
+        let store = SystemOneStore::open(root.join("system-one.db"))
+            .unwrap()
+            .with_feature_floor(root.join(broca_records::FEATURE_FLOOR_FILENAME));
+        let client = WorkersAi::new(
+            Some(&base),
+            CLEF_MODEL_PATH,
+            Arc::new(NoCredential),
+            config.attempt_timeout,
+        )
+        .unwrap();
+        let clock = router.clone();
+        Arc::new(
+            SystemOne::new(
+                Arc::new(store),
+                owner,
+                Arc::new(catalog.clone()),
+                vec![ModelPin::clef(Arc::new(client))],
+                config,
+                Arc::default(),
+            )
+            .with_clock(Arc::new(move || clock.now() as i64))
+            .with_routing(Routing {
+                client: Arc::new(RoutingClient::new(router.clone(), Default::default())),
+                credentials: Arc::new(SlowKeys {
+                    trust: trust.clone(),
+                    reads: Arc::default(),
+                    withdraw_at,
+                }),
+                module_id: "broca".into(),
+            })
+            .with_catalog_trust(trust.reader.clone())
+            .with_send_list(list.clone()),
+        )
+    };
+    let mut request: Value = serde_json::from_str(&routed_request(&["x", "y"])).unwrap();
+    request["items"][0]["images"] = json!(["data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="]);
+    let request = request.to_string();
+    let initial = process("prepared", 2)
+        .spawn_call(request.clone(), test_scope())
+        .await
+        .unwrap();
+    let initial: Value = serde_json::from_str(initial.get()).unwrap();
+    assert!(initial["items"][0]["answers"].is_object(), "{initial}");
+    assert_eq!(initial["items"][1]["error"]["code"], "provider_error");
+    assert_eq!(cloudflare.received().len(), 1);
+    trust.answer(Some(CatalogTrust {
+        id: B.into(),
+        ..record(CatalogTrustState::Verified)
+    }));
+    trust.expire_permission();
+    let service = process("reopened", usize::MAX);
+    let reply = service
+        .clone()
+        .spawn_call(request, test_scope())
+        .await
+        .unwrap();
+    let reply: Value = serde_json::from_str(reply.get()).unwrap();
+    assert_eq!(reply["items"][0], initial["items"][0]);
+    assert!(reply["items"][1]["answers"].is_object(), "{reply}");
+    assert_eq!(reply["cost_usd"].as_f64(), Some(0.00000372));
+    assert_eq!(reply["decision_id"], initial["decision_id"]);
+    assert_eq!(router.selects.load(Ordering::SeqCst), 1);
+    assert_eq!(cloudflare.received().len(), 2);
+    let row = service.store.lookup(STORE_ROLE, "routed").unwrap().unwrap();
+    assert_eq!(row.trust_id.as_deref(), Some(B));
+    assert_eq!(row.spent_nanos, 3_720);
 }

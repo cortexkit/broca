@@ -113,6 +113,37 @@ impl SystemOneStore {
         )? != 0)
     }
 
+    /// Re-admit only unanswered items on another list, without reselection or deleting outcomes.
+    pub fn relist_routing(
+        &self,
+        role: &str,
+        batch_id: &str,
+        owner: &str,
+        frozen: FrozenChoice<'_>,
+        routing: &RoutingRecord,
+    ) -> Result<bool> {
+        if frozen.trust_id.is_some() {
+            self.raise_trust_id_floor()?;
+        }
+        Ok(self.lock().execute(
+            "UPDATE batch SET model=?4, frozen_row=?5, trust_id=?6, routing_choice=?7,
+                              routing_runs=?8, routing_pending=?9
+             WHERE role=?1 AND batch_id=?2 AND owner=?3 AND state='running'
+               AND routing_choice IS NOT NULL",
+            rusqlite::params![
+                role,
+                batch_id,
+                owner,
+                frozen.model,
+                frozen.frozen_row,
+                frozen.trust_id,
+                routing.choice,
+                routing.runs,
+                routing.pending
+            ],
+        )? != 0)
+    }
+
     /// Include expired routed rows even when they have no outstanding RPCs, so
     /// content retention does not depend on the state root's retention worker.
     pub fn routing_recovery_batches(&self, role: &str, now_ms: i64) -> Result<Vec<String>> {
@@ -168,6 +199,81 @@ impl SystemOneStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relist_replaces_only_the_held_admission_and_keeps_stored_outcomes() {
+        for routed in [false, true] {
+            let root = broca_test_support::scratch_root().join(format!("relist-store-{routed}"));
+            std::fs::create_dir_all(&root).unwrap();
+            let store = SystemOneStore::open(root.join("system-one.db"))
+                .unwrap()
+                .with_feature_floor(root.join(broca_records::FEATURE_FLOOR_FILENAME));
+            let scope = BatchScope::Flow {
+                flow_id: "flow".into(),
+            };
+            let claim = BatchClaim {
+                role: "classifier/v1",
+                batch_id: "partial",
+                model: "m",
+                identity: "identity",
+                body_digest: "digest",
+                frozen_row: "{}",
+                trust_id: None,
+                scope: &scope,
+                ceiling_nanos: Some(100),
+                owner: "owner",
+                now_ms: 1,
+            };
+            if routed {
+                store.claim_routed(&claim, 1).unwrap();
+            } else {
+                store.claim(&claim).unwrap();
+            }
+            let outcome = StoredOutcome {
+                index: 0,
+                outcome: Outcome::Answered("{}".into()),
+                input_tokens: Some(10),
+                output_tokens: None,
+            };
+            assert!(store
+                .record(claim.role, claim.batch_id, claim.owner, &outcome, 10, 2)
+                .unwrap());
+            let choice = FrozenChoice {
+                model: "m",
+                frozen_row: r#"{"input_rate_nanos":42}"#,
+                trust_id: Some("new"),
+            };
+            let routing = RoutingRecord {
+                choice: "{}".into(),
+                runs: "{}".into(),
+                pending: false,
+            };
+            let replace = |owner| {
+                if routed {
+                    store
+                        .relist_routing(claim.role, claim.batch_id, owner, choice, &routing)
+                        .unwrap()
+                } else {
+                    store
+                        .relist(claim.role, claim.batch_id, owner, choice)
+                        .unwrap()
+                }
+            };
+            assert!(!replace("another-owner"));
+            assert!(replace(claim.owner));
+            store
+                .release(claim.role, claim.batch_id, claim.owner)
+                .unwrap();
+            assert!(!replace(claim.owner));
+            let row = store.lookup(claim.role, claim.batch_id).unwrap().unwrap();
+            assert_eq!(row.trust_id.as_deref(), Some("new"));
+            assert_eq!(row.frozen_row, choice.frozen_row);
+            assert_eq!(row.outcomes, vec![outcome]);
+            assert_eq!(row.spent_nanos, 10);
+            assert_eq!(row.ceiling_nanos, Some(100));
+            assert_eq!(row.args_digest, claim.body_digest);
+        }
+    }
 
     #[test]
     fn audit_exit_expiry_holds_the_old_incarnation_until_atomic_release() {
