@@ -11,7 +11,7 @@ use tokio::sync::Notify;
 use super::saved_reset_wait_tests::{
     is_pending, refused, started_and_ended, Direct, Fixture, Serving, START,
 };
-use super::tests::{deployment, request, send_as, texts, triple, ADDR};
+use super::tests::{deployment, request, send_as, send_with, texts, triple, ADDR};
 use super::*;
 
 const SECOND: u64 = 1_000;
@@ -244,6 +244,248 @@ async fn a_vault_that_comes_back_starts_the_run_once() {
     assert_eq!(texts(&session).await, ["first", "hello"]);
     let (started, ended) = started_and_ended(&session).await;
     assert_eq!((started, ended.len()), (vec!["m1".to_owned()], 0));
+}
+
+/// A send of `run` under `send_id` `key-{run}`: plain (`delivery: queue`, no order) when `order`
+/// is `None`, or ordered under `order`. The same call sends the first send and its repeats.
+async fn send_kind(serving: &Serving, run: &str, text: &str, order: Option<&Value>) -> SendOutcome {
+    match order {
+        Some(order) => serving.order(run, text, order.clone()).await,
+        None => {
+            send_with(
+                &serving.commands,
+                run,
+                request(text),
+                crate::session_cmd::SendKey::SendId(format!("key-{run}")),
+            )
+            .await
+        }
+    }
+}
+
+/// A plain send on an idle session starts its run directly. Queue `m1` (plain or ordered) behind
+/// `m0`, which waits on another helper's refusal, so `m1` is durably queued before it is refused.
+/// Returns once `m1` is queued and still unasked.
+async fn queued_behind_m0(
+    label: &str,
+    order: Option<&Value>,
+    m1_refusals: Vec<Option<RunError>>,
+) -> (Fixture, Serving, u64) {
+    let (fixture, serving) =
+        Fixture::new_session(&format!("vault-repeat-{label}"), vec![away()], &["done"]).await;
+    is_pending(&serving.message("m0", "earlier").await, "m0");
+    serving.until_asked(1).await;
+    assert_eq!(
+        waits(&stored(&fixture).await),
+        [],
+        "m0 is not waiting for the vault"
+    );
+
+    is_pending(&send_kind(&serving, "m1", "first", order).await, "m1");
+    assert_eq!(
+        serving.asked().len(),
+        1,
+        "m1 queued behind m0, not asked yet"
+    );
+
+    serving.executor.refuse(m1_refusals);
+    let first_refused = START + SECOND;
+    fixture.time(first_refused);
+    assert_eq!(serving.retract("m0").await, RetractOutcome::Retracted);
+    serving.until_asked(2).await;
+    assert_eq!(serving.asked_runs(), ["m0", "m1"]);
+    (fixture, serving, first_refused)
+}
+
+/// A sender repeating its send (same `send_id`, same words, plain or with a delivery order) while
+/// it waits for the vault hears `pending` with the same `submission_id` and the same `send_awaits`
+/// (`session.send_status` and `run.status` agree), writes nothing twice, asks for no run and keeps
+/// the first refusal's times. When the vault stays away the send still ends once, at the first
+/// refusal's deadline, as `not_delivered`.
+#[tokio::test]
+async fn a_repeat_while_waiting_for_the_vault_hears_the_same_wait_and_writes_nothing() {
+    for order in [None, Some(json!({"modes": ["idle_start"]}))] {
+        let label = if order.is_some() { "ordered" } else { "plain" };
+        let (fixture, serving, first_refused) =
+            queued_behind_m0(label, order.as_ref(), vec![reloads(); 20]).await;
+        let end = first_refused + 5 * MINUTE;
+        // Inside the first backoff interval, so no scheduled try is due during the repeats.
+        fixture.time(first_refused + SECOND / 2);
+
+        let before_records = stored(&fixture).await;
+        assert_eq!(
+            waits(&before_records),
+            [(first_refused, true, first_refused)]
+        );
+        let before_asked = serving.asked();
+        assert_eq!(before_asked.len(), 2, "{label}");
+        let before_status = send_status(&serving, "m1").await;
+        assert_eq!(
+            before_status["state"], "pending",
+            "{label}: {before_status}"
+        );
+        assert_eq!(
+            before_status["send_awaits"],
+            awaits(first_refused),
+            "{label}"
+        );
+        assert_eq!(
+            before_status["submission_id"], "sub-m1",
+            "{label}: status names the same submission"
+        );
+
+        for _ in 0..3 {
+            let repeat = send_kind(&serving, "m1", "first", order.as_ref()).await;
+            let (submission_id, send_awaits) = match repeat {
+                SendOutcome::Pending {
+                    submission_id,
+                    send_awaits,
+                } => (submission_id, send_awaits),
+                other => panic!("expected pending on repeat, got {other:?}"),
+            };
+            assert_eq!(submission_id.0, "sub-m1", "{label}: same submission");
+            assert_eq!(
+                serde_json::to_value(&send_awaits).unwrap(),
+                awaits(first_refused),
+                "{label}: send_awaits names the vault with the same times"
+            );
+            assert_eq!(
+                send_status(&serving, "m1").await,
+                before_status,
+                "{label}: status read agrees"
+            );
+            assert_eq!(
+                run_status(&serving, "m1").await["state"],
+                "pending",
+                "{label}: same run id is pending"
+            );
+        }
+        assert_eq!(
+            stored(&fixture).await,
+            before_records,
+            "{label}: a repeat writes no records"
+        );
+        assert_eq!(
+            serving.asked(),
+            before_asked,
+            "{label}: no run asked by a repeat"
+        );
+
+        fixture.time(end);
+        until_ended(&fixture, 1).await;
+        assert_eq!(
+            send_status(&serving, "m1").await,
+            not_delivered("m1"),
+            "{label}"
+        );
+        let session = serving.close().await;
+        let (started, _) = started_and_ended(&session).await;
+        assert!(started.is_empty(), "{label}: m1 never started a run");
+        let records = stored(&fixture).await;
+        assert_eq!(
+            ends(&records),
+            [("sub-m1".to_owned(), end)],
+            "{label}: one end, on time"
+        );
+        assert_eq!(
+            waits(&records),
+            [(first_refused, true, first_refused)],
+            "{label}: stored once"
+        );
+    }
+}
+
+/// Once another helper's refusal took over (`SendWaiting` with `waiting: false`), a send is still
+/// queued and `pending`, without `send_awaits`. Repeating it (plain or ordered) hears that same
+/// answer, writes nothing, asks for no run and leaves the stored first refusal time alone. Past
+/// the vault's five minutes the vault's deadline still doesn't end it: it keeps waiting by the
+/// other helper's backoff and runs once as itself when the helper answers.
+#[tokio::test]
+async fn a_repeat_after_another_refusal_took_over_hears_no_vault_wait_and_writes_nothing() {
+    for order in [None, Some(json!({"modes": ["idle_start"]}))] {
+        let label = if order.is_some() { "ordered" } else { "plain" };
+        let mut m1_refusals = vec![reloads()];
+        m1_refusals.extend(vec![away(); 9]);
+        m1_refusals.push(None);
+        let (fixture, serving, first_refused) =
+            queued_behind_m0(label, order.as_ref(), m1_refusals).await;
+        let end = first_refused + 5 * MINUTE;
+
+        fixture.time(first_refused + 2 * SECOND);
+        serving.until_asked(3).await;
+        let left_waits = [
+            (first_refused, true, first_refused),
+            (first_refused, false, first_refused + 2 * SECOND),
+        ];
+        fixture.time(first_refused + 3 * SECOND);
+
+        let before_records = stored(&fixture).await;
+        assert_eq!(waits(&before_records), left_waits, "{label}");
+        let before_asked = serving.asked();
+        assert_eq!(before_asked.len(), 3, "{label}");
+        let before_status = send_status(&serving, "m1").await;
+        assert_eq!(
+            before_status["state"], "pending",
+            "{label}: {before_status}"
+        );
+        assert!(
+            before_status.get("send_awaits").is_none(),
+            "{label}: {before_status}"
+        );
+
+        for _ in 0..3 {
+            let repeat = send_kind(&serving, "m1", "first", order.as_ref()).await;
+            is_pending(&repeat, "m1");
+            assert_eq!(said(repeat), Value::Null, "{label}: no vault send_awaits");
+            assert_eq!(send_status(&serving, "m1").await, before_status, "{label}");
+            assert_eq!(
+                run_status(&serving, "m1").await["state"],
+                "pending",
+                "{label}"
+            );
+        }
+        assert_eq!(
+            stored(&fixture).await,
+            before_records,
+            "{label}: a repeat writes no records"
+        );
+        assert_eq!(
+            serving.asked(),
+            before_asked,
+            "{label}: no run asked by a repeat"
+        );
+
+        let mut total_asked = before_asked.len();
+        for at in [6, 14, 30, 62, 122, 182, 242, 302] {
+            fixture.time(first_refused + at * SECOND);
+            total_asked += 1;
+            serving.until_asked(total_asked).await;
+        }
+        assert!(
+            first_refused + 302 * SECOND > end,
+            "past the vault's five minutes"
+        );
+        assert_eq!(
+            send_status(&serving, "m1").await["state"],
+            "pending",
+            "{label}: the vault's old deadline does not end it"
+        );
+        fixture.time(first_refused + 362 * SECOND);
+        serving.until_asked(total_asked + 1).await;
+        let session = serving.close().await;
+        assert_eq!(texts(&session).await, ["first", "done"], "{label}");
+        let (started, retractions) = started_and_ended(&session).await;
+        assert_eq!(started, ["m1".to_owned()], "{label}: m1 ran once as itself");
+        assert!(
+            retractions.iter().all(|r| r.submission_id == "sub-m0"),
+            "{label}: m1 was never retracted or ended: {retractions:?}"
+        );
+        assert_eq!(
+            waits(&stored(&fixture).await),
+            left_waits,
+            "{label}: stored wait records never changed"
+        );
+    }
 }
 
 /// A helper refusal that is not a proven vault reload starts no five-minute vault wait: nothing is
