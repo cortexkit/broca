@@ -374,6 +374,7 @@ mod tests {
             written_at_ms: None,
             tags_v1: None,
             input_listed: None,
+            message: None,
         })
     }
 

@@ -355,6 +355,7 @@ async fn a_reply_under_a_legacy_view(side: &Side, text: &str) -> u64 {
             mid: None,
             started_at_ms: None,
             account_ref: None,
+            steers: Vec::new(),
         }),
         reply.clone(),
         placed(&reply, 2, "viewed", 6),

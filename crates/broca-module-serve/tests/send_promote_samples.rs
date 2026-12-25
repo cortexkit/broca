@@ -2,6 +2,8 @@
 //! (`session.promote`), from the in-process module's serve connection.
 #![cfg(all(debug_assertions, feature = "test-clock"))]
 
+#[path = "send_promote_samples/delivered_message.rs"]
+mod delivered_message;
 mod delivery_rig;
 
 use broca_session_store::backend::{LocalBackend, SessionAddr};
@@ -19,16 +21,20 @@ use subc_protocol::{FrameType, Principal};
 const OWNER: &str = "notes-app";
 const START: u64 = 1_800_000_000_000;
 
-fn folder() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/samples/broca-send-promote-v1")
+const SET: &str = "broca-send-promote-v1";
+
+fn folder(set: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/samples")
+        .join(set)
 }
 
 fn updating() -> bool {
     std::env::var_os("BROCA_UPDATE_GOLDEN").is_some()
 }
 
-fn capture(name: &str, text: &str) {
-    let path = folder().join(name);
+fn capture(set: &str, name: &str, text: &str) {
+    let path = folder(set).join(name);
     if updating() {
         std::fs::write(&path, text).unwrap();
     }
@@ -485,14 +491,18 @@ async fn send_promote_samples() {
     samples.extend(repeat().await);
     samples.extend(not_moved().await);
     samples.extend(refused().await);
+    keep(SET, &samples);
+}
 
+/// Compares `samples` with the recorded set, or records it, with the digest of every file in it.
+fn keep(set: &str, samples: &[(String, String)]) {
     if updating() {
-        std::fs::create_dir_all(folder()).unwrap();
+        std::fs::create_dir_all(folder(set)).unwrap();
     }
-    for (name, text) in &samples {
-        capture(name, text);
+    for (name, text) in samples {
+        capture(set, name, text);
     }
-    let mut names: Vec<_> = std::fs::read_dir(folder())
+    let mut names: Vec<_> = std::fs::read_dir(folder(set))
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .filter(|name| name != "SHA256SUMS")
@@ -502,9 +512,9 @@ async fn send_promote_samples() {
     let sums: String = names
         .iter()
         .map(|name| {
-            let bytes = std::fs::read(folder().join(name)).unwrap();
+            let bytes = std::fs::read(folder(set).join(name)).unwrap();
             format!("{:x}  {name}\n", Sha256::digest(bytes))
         })
         .collect();
-    capture("SHA256SUMS", &sums);
+    capture(set, "SHA256SUMS", &sums);
 }

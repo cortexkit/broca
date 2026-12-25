@@ -216,6 +216,7 @@ fn reading_a_small_block_allocates_in_proportion_to_it(cipher: Cipher) {
             mid: None,
             started_at_ms: None,
             account_ref: None,
+            steers: Vec::new(),
         }),
     )];
     let meta = segment::SegmentMeta {
