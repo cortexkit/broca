@@ -1635,6 +1635,10 @@ async fn start_gated(
         }
     } else {
         // A daemon without the gate: read the same file the service reads, as written.
+        if !user_file.exists() {
+            tracing::info!(target: "config", file = %user_file.display(),
+                "no settings file; Model Runner uses its defaults");
+        }
         broca_module_serve::transport_config::use_file(&user_file).map_err(ServeIoError)?;
         let settings = Settings::read(&user_file).map_err(ServeIoError)?;
         let gate = gate::Gate::ungated(ack.negotiated_ver);
