@@ -654,10 +654,10 @@ async fn an_activation_that_stops_anywhere_starts_no_left_session_and_is_finishe
     loop {
         let here = root("activation-stops-at");
         copy_tree(&imported, &here);
-        let used = chat.home.root.clone();
-        chat.home = rig(here, chat.door.clone(), deployment_key()).await;
+        let here = rig(here, chat.door.clone(), deployment_key()).await;
+        let used = std::mem::replace(&mut chat.home, here);
         if step > 0 {
-            broca_test_support::remove_rig_dir(used);
+            remove(used).await;
         }
         stops::after(Some(step));
         let activated = {

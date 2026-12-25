@@ -396,9 +396,7 @@ async fn an_operation_on_a_part_that_stops_anywhere_is_finished_later() {
                 mover.call("prepare", other).await.unwrap();
             }
             drop(mover);
-            let used = rig.root.clone();
-            drop(rig);
-            broca_test_support::remove_rig_dir(used);
+            remove(rig).await;
             if !stopped {
                 break;
             }
