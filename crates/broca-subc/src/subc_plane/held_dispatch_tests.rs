@@ -16,6 +16,7 @@ mod dropped_media_tests;
 #[path = "tests/call_yield_tests.rs"]
 mod call_yield_tests;
 
+mod error_code;
 mod hook_data;
 mod program_only;
 
@@ -24,6 +25,7 @@ struct Rig {
     declared_route: bool,
     provides_role: AtomicBool,
     reply: Mutex<serde_json::Value>,
+    late_reply: Mutex<Option<serde_json::Value>>,
     sent: Mutex<Vec<(Option<String>, Option<String>)>>,
     /// The schema pin each staged request carried, in send order.
     sent_pins: Mutex<Vec<Option<String>>>,
@@ -58,6 +60,7 @@ impl Rig {
             declared_route,
             provides_role: AtomicBool::new(true),
             reply: Mutex::new(json!({"content":[{"type":"text","text":"terminal"}]})),
+            late_reply: Mutex::new(None),
             sent: Mutex::new(Vec::new()),
             sent_pins: Mutex::new(Vec::new()),
             refuse_next_as_reloading: AtomicBool::new(false),
@@ -262,6 +265,25 @@ impl ProviderHeldLifecycle for Rig {
             "lifecycle acted before the held record sync"
         );
         self.waits.fetch_add(1, Ordering::SeqCst);
+        if let Some(body) = self.late_reply.lock().unwrap().clone() {
+            use cortexkit_role_tool_provider::late_results::{kinds, LateEntry};
+            let entry = LateEntry::new(
+                kinds::RESULT,
+                "provider",
+                "ref-1",
+                1,
+                "reserved:broca",
+                "lineage:1",
+                "ev-late",
+                1_761_220_000_000,
+            )
+            .with_result(body);
+            return crate::late_results::late_entry_tool_result(&call.tool_call_id, &entry)
+                .map(DispatchResult::Completed)
+                .unwrap_or_else(|| DispatchResult::SentButOutcomeUnknown {
+                    reason: "late entry did not settle the held call".into(),
+                });
+        }
         DispatchResult::Completed(
             ToolResult {
                 tool_call_id: call.tool_call_id.clone(),

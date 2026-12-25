@@ -295,3 +295,30 @@ fn per_family_mime_gate_uses_detected_container_spellings() {
     )
     .unwrap();
 }
+
+/// Screenshots come as WebP, so every route that takes pictures has to take that one.
+#[test]
+fn every_picture_route_takes_webp() {
+    use crate::media_profile::MediaQuirk;
+    let routes = [
+        (
+            WireFamilyId::AnthropicMessages,
+            MediaQuirk::Anthropic,
+            "claude-opus-5-6",
+        ),
+        (
+            WireFamilyId::OpenAiResponses,
+            MediaQuirk::Openai,
+            "gpt-6.3-astra",
+        ),
+        (WireFamilyId::OpenAiChat, MediaQuirk::Xai, "grok-4.3"),
+        (WireFamilyId::OpenAiChat, MediaQuirk::Kimi, "k3.2-flash"),
+        (WireFamilyId::Gemini, MediaQuirk::Google, "gemini-4-pro"),
+    ];
+    for (family, quirk, model) in routes {
+        let modalities = InputModalities::from_value(&serde_json::json!(["text", "image"]));
+        let profile = select_media_profile(family, Some(quirk), model, modalities, None);
+        let webp = reference(MediaKind::Image, "image/webp");
+        assert!(accepts_mime(&profile, &webp), "{model}");
+    }
+}

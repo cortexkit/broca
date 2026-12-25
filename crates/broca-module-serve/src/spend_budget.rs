@@ -49,8 +49,8 @@ struct Attribution {
 ///
 /// After a restart the daemon knows no scope until the scope's owner has told it again, which has
 /// taken 40 s. Without this, the limits set for one agent or project would not be checked in that
-/// time. A scope's agent and project rarely change, so the last answer about it is a good one while
-/// there is no new one.
+/// time. The daemon keeps a scope's agent and project within one epoch, so an older answer for
+/// the same epoch is as good as a new one.
 #[derive(Default)]
 struct LastConfirmed(Mutex<HashMap<String, (SessionScope, Attribution)>>);
 
@@ -176,7 +176,11 @@ impl Client {
                     "the daemon does not confirm the recorded scope: {:?}",
                     described.status
                 );
-                let stamp = broca_subc::subc_plane::current_stamp(scope, &principal, &described);
+                let stamp = described.stamp.filter(|stamp| {
+                    stamp.scope_epoch == scope.scope_epoch
+                        && stamp.scope_ref == scope.scope_ref
+                        && stamp.owner == principal
+                });
                 (stamp, reason, true)
             }
             Err(reason) => (None, reason, false),

@@ -312,6 +312,29 @@ async fn spend_limit_audit_release_when_cancelled_before_first_wake() {
     assert_released(&fixture);
 }
 
+/// The credential vault fails after routing reserved money for a run, so the run is refused before its
+/// start and its hold is given back. The same message is sent again and runs, under the same run
+/// id and with a hold of its own. That one is given back at the run's end, too.
+#[tokio::test]
+async fn spend_limit_audit_a_repeated_message_gives_back_the_hold_of_each_try() {
+    let mut fixture = Fixture::new("repeated", Lane::Api, vec![held(), held()]).await;
+    *fixture.executor.refused_with_hold.lock().unwrap() = Some("first-hold".into());
+    let refused = fixture.begin(RUN, broca_protocol::Delivery::Queue).await;
+    fixture.actor.run_current_to_end().await;
+    let refused = refused.await.unwrap();
+    assert!(
+        !matches!(refused, SendOutcome::Active { .. }),
+        "{refused:?}"
+    );
+    let released = |fixture: &Fixture| fixture.executor.budget.released.lock().unwrap().clone();
+    let holds = ["first-hold", "example-hold"].map(|hold| (RUN.to_owned(), hold.to_owned()));
+    assert_eq!(released(&fixture), holds[..1]);
+
+    fixture.start().await;
+    assert_eq!(fixture.count_sends(), 1);
+    assert_eq!(released(&fixture), holds);
+}
+
 #[tokio::test(start_paused = true)]
 async fn spend_limit_audit_release_retry_keeps_the_hold_after_a_failure() {
     let mut fixture = Fixture::new("release-retry", Lane::Api, vec![held(), refused()]).await;

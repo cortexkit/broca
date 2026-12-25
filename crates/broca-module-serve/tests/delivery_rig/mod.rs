@@ -2232,8 +2232,17 @@ pub fn golden_path(file: &str) -> PathBuf {
 /// A send's run id is derived from its session, whose project root is a per-process scratch
 /// directory, so the id itself cannot be pinned; every other byte of the reply is.
 pub fn assert_golden(frame: &Frame, file: &str, run_id: &str) {
+    assert_golden_with_mid(frame, file, run_id, "");
+}
+
+/// [`assert_golden`], for a reply whose step receipt names a stored message: `@MID@` stands
+/// for that message's id, which is minted per session like the run's.
+pub fn assert_golden_with_mid(frame: &Frame, file: &str, run_id: &str, mid: &str) {
     let pinned = std::fs::read_to_string(golden_path(file)).unwrap();
-    let expected = pinned.trim_end_matches('\n').replace("@RUN_ID@", run_id);
+    let expected = pinned
+        .trim_end_matches('\n')
+        .replace("@RUN_ID@", run_id)
+        .replace("@MID@", mid);
     let actual = if file.starts_with("run_status.") {
         legacy_bytes(&frame.body, expected.as_bytes())
     } else {

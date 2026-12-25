@@ -52,6 +52,31 @@ impl SavedResetRun {
         self.clock.refresh().unwrap();
     }
 
+    /// Moves the clock to `secs`, and waits until `asked` says that routing got its next question.
+    /// Usually that comes right away. But if the run reads routing's last answer only after the
+    /// clock has moved, the time in that answer has passed, and the run asks a second later. So the
+    /// clock goes on by a second now and then.
+    async fn ask_again_at(&self, mut secs: u64, asked: impl Fn() -> bool) {
+        const STEP: Duration = Duration::from_millis(500);
+        self.set_clock(secs);
+        let mut moved = std::time::Instant::now();
+        broca_test_support::wait_until("routing is asked again", || {
+            let done = asked();
+            if !done && moved.elapsed() >= STEP {
+                secs += 1;
+                self.set_clock(secs);
+                moved = std::time::Instant::now();
+            }
+            let answer = done.then_some(()).ok_or(format!("not asked by {secs} s"));
+            std::future::ready(answer)
+        })
+        .await;
+    }
+
+    fn questions(&self) -> usize {
+        self.rig.routing.questions().len()
+    }
+
     fn actor(&self, session: StoreSession) -> (Commands, tokio::task::JoinHandle<StoreSession>) {
         let actor = broca_module::store_actor::StoreActor::new(
             BindIdentity::new(&self.rig.root, "test", "session"),
@@ -134,8 +159,8 @@ async fn a_question_after_a_long_wait_still_has_time_to_be_answered() {
     let (_, session) = run.rig.session().await;
     let (commands, task) = run.actor(session);
     send_signed_out(&commands).await;
+    wait_questions(&run.rig, 1).await;
     for (asked, secs) in [(1, 5), (2, 10)] {
-        wait_questions(&run.rig, asked).await;
         wait_shown(&commands).await;
         // The question was answered and the step waits. Now its time limit passes, by the
         // clock that measures it.
@@ -146,9 +171,8 @@ async fn a_question_after_a_long_wait_still_has_time_to_be_answered() {
         .await;
         tokio::time::resume();
         run.rig.status_a.store(200, Ordering::SeqCst);
-        run.set_clock(secs);
+        run.ask_again_at(secs, || run.questions() > asked).await;
     }
-    wait_questions(&run.rig, 3).await;
     actor_idle(&commands).await;
     assert!(run_status(&commands).await["awaits"].is_null());
     drop(commands);
@@ -182,12 +206,10 @@ async fn a_run_waits_for_a_saved_reset_and_goes_on_with_its_own_account() {
         broca_module::actor::SendOutcome::Active { .. }
     ));
     wait_questions(&run.rig, 1).await;
-    run.set_clock(5);
-    wait_questions(&run.rig, 2).await;
+    run.ask_again_at(5, || run.questions() == 2).await;
     // The saved reset was used: the account takes requests again.
     run.rig.status_a.store(200, Ordering::SeqCst);
-    run.set_clock(10);
-    wait_questions(&run.rig, 3).await;
+    run.ask_again_at(10, || run.questions() == 3).await;
     actor_idle(&commands).await;
     drop(commands);
     let session = task.await.unwrap();
@@ -304,17 +326,9 @@ async fn a_queued_message_waits_for_a_saved_reset_and_its_turn_runs_once() {
         matches!(outcome, broca_module::actor::SendOutcome::Pending { .. }),
         "{outcome:?}"
     );
-    for (asked, secs) in [(1, 5), (2, 10), (3, 10)] {
-        broca_test_support::wait_until("the account is asked for", || async {
-            let admissions = run.admissions().len();
-            if admissions == asked {
-                Ok(())
-            } else {
-                Err(format!("asked {admissions} times"))
-            }
-        })
-        .await;
-        run.set_clock(secs);
+    for (asked, secs) in [(1, 0), (2, 5), (3, 10)] {
+        run.ask_again_at(secs, || run.admissions().len() == asked)
+            .await;
     }
     actor_idle(&commands).await;
     drop(commands);

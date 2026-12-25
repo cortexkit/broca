@@ -2589,8 +2589,7 @@ impl broca_subc::ScopeDescriber for ScopeAnswers {
 }
 
 /// While the daemon can't say who a session works for, as after its restart, the limits of its
-/// agent and project still count, and so they do when the owner has changed the scope. Once the
-/// daemon says that the scope ended, they don't.
+/// agent and project still count. Once it says that the scope ended or moved on, they don't.
 #[tokio::test]
 async fn spend_limit_a_scope_the_daemon_cannot_confirm_keeps_its_agent_and_project() {
     use broca_session_loop::spend_limit::{BudgetOwner, BudgetReply, Question};
@@ -2653,21 +2652,9 @@ async fn spend_limit_a_scope_the_daemon_cannot_confirm_keeps_its_agent_and_proje
             false,
         ),
         ("after it was gone", &scope, Some(not_synced()), false),
-        (
-            "confirmed once more",
-            &scope,
-            Some(live(stamp.clone())),
-            true,
-        ),
-        // The owner changed the scope, and the session records that only with the owner's next send.
-        ("at a later epoch", &scope, Some(live(moved)), true),
-        ("after the change", &scope, Some(failed()), true),
-        (
-            "back at an earlier epoch",
-            &next_epoch,
-            Some(live(stamp)),
-            false,
-        ),
+        ("confirmed once more", &scope, Some(live(stamp)), true),
+        ("moved on", &scope, Some(live(moved)), false),
+        ("after it moved on", &scope, Some(failed()), false),
     ];
     let answers = steps.iter().map(|step| step.2.clone()).collect();
     let identity = BindIdentity::new(&root, "broca", "scope-remembered-session");

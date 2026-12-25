@@ -49,7 +49,7 @@ exclude = ["crates/broca-session-store/fuzz"]
 # checkouts are used only to build integration-test rig binaries.
 
 [workspace.package]
-version = "0.4.285"
+version = "0.4.286"
 edition = "2021"
 rust-version = "1.96"
 license = "MIT"
@@ -64,7 +64,7 @@ broca-owner-only = { path = "crates/broca-owner-only" }
 # Everything only broca's own programs use keeps an exact version.
 cortexkit-anthropic-policy = "0.1.5"
 cortexkit-chatgpt-policy = "=0.1.1"
-cortexkit-tls = { version = "=0.1.2", features = ["tokio"] }
+cortexkit-tls = { version = "=0.1.3", features = ["tokio"] }
 fusiform-protocol = { version = "=0.110.0", default-features = false }
 serde = { version = "1", features = ["derive", "rc"] }
 # Keep shared normal-dependency features identical across package selections.
@@ -91,6 +91,7 @@ cortexkit-lease = "=0.1.14"
 cortexkit-log = "=0.3.9"
 cortexkit-doctor = "=0.6.0"
 cortexkit-doctor-conformance = "=0.6.0"
+cortexkit-windows-program-info = "=0.1.0"
 cortexkit-log-manifest = "=0.3.4"
 cortexkit-role-harness = "=0.1.0"
 cortexkit-role-tool-provider = "=0.15.42"

@@ -181,8 +181,8 @@ fn accepted_mime_types(profile: &MediaProfile, kind: MediaKind) -> &'static [&'s
     use crate::media_profile::MediaProfileId::*;
     match kind {
         MediaKind::Image => match profile.profile {
-            Xai => &["image/png", "image/jpeg"],
-            Gemini | Gemini3 | CodeAssistGemini | CodeAssistGemini3 => {
+            // xAI's documents name only PNG and JPEG, but it reads WebP, too (docs/media-families.md).
+            Xai | Gemini | Gemini3 | CodeAssistGemini | CodeAssistGemini3 => {
                 &["image/png", "image/jpeg", "image/webp"]
             }
             _ => &["image/png", "image/jpeg", "image/webp", "image/gif"],

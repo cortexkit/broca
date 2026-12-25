@@ -152,40 +152,68 @@ for r in runs:
 
 if bad:
     # A SHA THAT JUST LANDED VIA THE TRAIN CARRIES TWO RUNS OF THE SAME WORKFLOW, both
-    # from `push`: one on the train ref, one on master after the fast-forward. So for a
-    # few minutes after a successful train this refuses with "1 of 2 not concluded"
-    # while the FIRST run is already green. That is correct and not a failure -- the
-    # second run is the same code -- but do not read it as a problem, and do not tag on
-    # it either: an unconcluded run is not a passed one.
+    # from `push`: one on the train ref, one on master after the fast-forward. So after
+    # a train lands this refuses with "1 of 2 not concluded" until the master push run
+    # finishes. When the master push reuses the train's green result it finishes in
+    # seconds; when it runs the tests it must pass them like any other run.
     print(f"ci-status: {len(bad)} of {len(runs)} run(s) not concluded success", file=sys.stderr)
     raise SystemExit(1)
 
 # A successful workflow can contain skipped jobs. Check the named jobs before reporting OK.
-for run in runs:
-    workflow = run.get("name")
-    if workflow not in required_jobs:
-        continue
-    run_id = run.get("databaseId")
-    try:
-        if type(run_id) is not int or run_id < 1:
-            raise ValueError("invalid run ID")
-        data = json.loads(subprocess.check_output(["gh", "run", "view", str(run_id), "--json", "jobs"], text=True))
-        jobs = data.get("jobs") if isinstance(data, dict) else None
-        if not isinstance(jobs, list) or not all(isinstance(job, dict) for job in jobs):
-            raise ValueError("invalid jobs list")
-    except (OSError, ValueError, subprocess.CalledProcessError) as error:
-        print(f"ci-status: {workflow}: cannot read jobs for run {run_id}: {error}", file=sys.stderr)
-        raise SystemExit(2)
-    for name in sorted(required_jobs[workflow]):
-        matches = [job for job in jobs if job.get("name") == name]
-        if len(matches) != 1:
-            print(f"ci-status: {workflow} run {run_id}: expected one {name} job, found {len(matches)}", file=sys.stderr)
+# The one skip accepted here is a master push that skipped its jobs because an earlier run
+# had already passed them on this commit: its precheck job ("already_tested / check")
+# succeeded, every job in it completed with success or skipped, and every required job is
+# skipped. Even then, another run of the same workflow must have passed every required job.
+PRECHECK_JOB = "already_tested / check"
+
+for workflow in sorted(required_jobs):
+    wanted = sorted(required_jobs[workflow])
+    wf_runs = [run for run in runs if run.get("name") == workflow]
+    direct = []
+    skipped_only = []
+    for run in wf_runs:
+        run_id = run.get("databaseId")
+        try:
+            if type(run_id) is not int or run_id < 1:
+                raise ValueError("invalid run ID")
+            data = json.loads(subprocess.check_output(["gh", "run", "view", str(run_id), "--json", "jobs"], text=True))
+            jobs = data.get("jobs") if isinstance(data, dict) else None
+            if not isinstance(jobs, list) or not all(isinstance(job, dict) for job in jobs):
+                raise ValueError("invalid jobs list")
+        except (OSError, ValueError, subprocess.CalledProcessError) as error:
+            print(f"ci-status: {workflow}: cannot read jobs for run {run_id}: {error}", file=sys.stderr)
             raise SystemExit(2)
-        job, = matches
-        if job.get("status") != "completed" or job.get("conclusion") != "success":
-            print(f"ci-status: {workflow} run {run_id}: {name} not concluded success "
-                  f"({job.get('status')}, {job.get('conclusion')})", file=sys.stderr)
-            raise SystemExit(1)
+        matched = {}
+        for name in wanted:
+            matches = [job for job in jobs if job.get("name") == name]
+            if len(matches) != 1:
+                print(f"ci-status: {workflow} run {run_id}: expected one {name} job, found {len(matches)}", file=sys.stderr)
+                raise SystemExit(2)
+            matched[name] = matches[0]
+        if all(job.get("status") == "completed" and job.get("conclusion") == "success"
+               for job in matched.values()):
+            direct.append(run)
+            continue
+        prechecks = [job for job in jobs if job.get("name") == PRECHECK_JOB]
+        precheck_ok = (len(prechecks) == 1 and prechecks[0].get("status") == "completed"
+                       and prechecks[0].get("conclusion") == "success")
+        all_clean = all(job.get("status") == "completed" and job.get("conclusion") in ("success", "skipped")
+                        for job in jobs)
+        all_wanted_skipped = all(job.get("status") == "completed" and job.get("conclusion") == "skipped"
+                                 for job in matched.values())
+        if precheck_ok and all_clean and all_wanted_skipped:
+            skipped_only.append(run)
+            continue
+        for name in wanted:
+            job = matched[name]
+            if job.get("status") != "completed" or job.get("conclusion") != "success":
+                print(f"ci-status: {workflow} run {run_id}: {name} not concluded success "
+                      f"({job.get('status')}, {job.get('conclusion')})", file=sys.stderr)
+        raise SystemExit(1)
+    if not direct:
+        print(f"ci-status: {workflow}: required jobs were skipped in {len(skipped_only)} run(s) "
+              "and passed in none", file=sys.stderr)
+        raise SystemExit(1)
 print(f"ci-status: OK ({len(runs)} run(s) success)")
 PY
 BROCA_EXIT_GUARD_FINISHED=1

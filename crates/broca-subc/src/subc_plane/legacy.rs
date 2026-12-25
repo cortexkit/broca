@@ -59,11 +59,15 @@ pub(super) fn map(
         cut,
         ..Versions::within_limits(whole)
     };
-    if failed && versions.cut.is_some() {
-        let code = raw.get("errorCode").and_then(Value::as_str);
-        for version in versions.each() {
-            version.result.provider_error_code = code.map(str::to_owned);
-        }
+    let code = if failed {
+        broca_protocol::content::bounded_provider_error_code(
+            raw.get("errorCode").and_then(Value::as_str),
+        )
+    } else {
+        None
+    };
+    for version in versions.each() {
+        version.result.provider_error_code = code.clone();
     }
     (versions, captures)
 }
@@ -141,4 +145,92 @@ fn native(content: &mut Value) -> Option<Selected> {
         (Value::Array(blocks), cut)
     });
     Some(Selected { whole, cut })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_envelope_keeps_a_bounded_error_code_cut_or_uncut() {
+        let id = ToolCallId("legacy-code".into());
+        let max = "a".repeat(broca_protocol::content::PROVIDER_ERROR_CODE_MAX_BYTES);
+        let over = "a".repeat(broca_protocol::content::PROVIDER_ERROR_CODE_MAX_BYTES + 1);
+        let long_text = format!("{}x", "x".repeat(51_200));
+        let cases = [
+            (
+                "short valid",
+                json!({"content":[{"type":"text","text":"no"}],"isError":true,"errorCode":"not_found"}),
+                Some("not_found".to_owned()),
+                false,
+            ),
+            (
+                "cut valid",
+                json!({"content":[{"type":"text","text":long_text}],"isError":true,"errorCode":"not_found"}),
+                Some("not_found".to_owned()),
+                true,
+            ),
+            (
+                "max length",
+                json!({"content":[{"type":"text","text":"no"}],"isError":true,"errorCode":max}),
+                Some(max.clone()),
+                false,
+            ),
+            (
+                "over length",
+                json!({"content":[{"type":"text","text":"no"}],"isError":true,"errorCode":over}),
+                None,
+                false,
+            ),
+            (
+                "spaces",
+                json!({"content":[{"type":"text","text":"no"}],"isError":true,"errorCode":"bad code"}),
+                None,
+                false,
+            ),
+            (
+                "newline",
+                json!({"content":[{"type":"text","text":"no"}],"isError":true,"errorCode":"bad\ncode"}),
+                None,
+                false,
+            ),
+            (
+                "non-ascii",
+                json!({"content":[{"type":"text","text":"no"}],"isError":true,"errorCode":"naïve"}),
+                None,
+                false,
+            ),
+            (
+                "empty code",
+                json!({"content":[{"type":"text","text":"no"}],"isError":true,"errorCode":""}),
+                None,
+                false,
+            ),
+            (
+                "not failed",
+                json!({"content":[{"type":"text","text":"no"}],"isError":false,"errorCode":"not_found"}),
+                None,
+                false,
+            ),
+        ];
+        for (name, raw, expected, cut) in cases {
+            let (mut versions, _) = map(&id, raw, false);
+            assert_eq!(versions.stored().is_error, name != "not failed", "{name}");
+            assert_eq!(versions.stored().cut.is_some(), cut, "{name}");
+            for version in versions.each() {
+                assert_eq!(version.result.provider_error_code, expected, "{name}");
+            }
+        }
+
+        // An envelope without `errorCode` serializes to exactly the bytes it had before.
+        let (uncoded, _) = map(
+            &id,
+            json!({"content":[{"type":"text","text":"no"}],"isError":true}),
+            false,
+        );
+        assert_eq!(
+            serde_json::to_string(uncoded.stored()).unwrap(),
+            r#"{"tool_call_id":"legacy-code","output":{"kind":"error","message":"no"},"is_error":true}"#,
+        );
+    }
 }

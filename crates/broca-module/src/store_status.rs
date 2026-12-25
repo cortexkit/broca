@@ -2857,7 +2857,7 @@ impl<B: SessionBackend> SendLookup<'_, '_, B> {
 
     /// Who sent the queued submission whose records are `records`, as
     /// `send_fate::recorded_submission_sender` reads it: a delegated send's `DeliveryOrdered`
-    /// sender, else its queued record's principal. `None` when its records repeat.
+    /// sender, else the one its queued record names. `None` when its records repeat.
     fn submission_sender(
         records: &[(u64, Record)],
         submission: &str,
@@ -2880,7 +2880,7 @@ impl<B: SessionBackend> SendLookup<'_, '_, B> {
                         return Ok(None);
                     }
                     queued = true;
-                    principal = principal_of(receipt_principal(
+                    principal = principal_of(receipt_sender(
                         send.receipt
                             .as_ref()
                             .map(broca_protocol::json::Json::parse)
@@ -2907,7 +2907,7 @@ impl<B: SessionBackend> SendLookup<'_, '_, B> {
             return Ok(Some(Self::submission_sender(&records, &submission)?));
         }
         match self.run_start(run).await? {
-            Some((_, start)) => Ok(Some(principal_of(start.principal.as_ref())?)),
+            Some((_, start)) => Ok(Some(principal_of(start_sender(&start))?)),
             None => Ok(None),
         }
     }
@@ -3018,7 +3018,7 @@ impl<B: SessionBackend> SendLookup<'_, '_, B> {
                     return principal_of(order.sent_by.as_ref());
                 }
                 Record::QueuedSend(send) if send.submission_id == submission => {
-                    return principal_of(receipt_principal(
+                    return principal_of(receipt_sender(
                         send.receipt
                             .as_ref()
                             .map(broca_protocol::json::Json::parse)
@@ -3026,7 +3026,7 @@ impl<B: SessionBackend> SendLookup<'_, '_, B> {
                     ));
                 }
                 Record::RunStart(start) if start.run_id == own_run.0 => {
-                    return principal_of(start.principal.as_ref());
+                    return principal_of(start_sender(start));
                 }
                 _ => {}
             }
@@ -3045,9 +3045,24 @@ impl<B: SessionBackend> SendLookup<'_, '_, B> {
 /// How far a forward or backward search for a run boundary reads at a time.
 const STEP_SPAN: u64 = 256;
 
-/// The principal a queued send's receipt records.
-fn receipt_principal(receipt: Option<&Value>) -> Option<&Value> {
-    receipt?.get("principal").filter(|value| !value.is_null())
+/// Who sent a queued send, by its receipt. A plan's sender may interrupt a turn, and its message
+/// then runs under the session's own principal, so the receipt names the sender beside that one.
+fn receipt_sender(receipt: Option<&Value>) -> Option<&Value> {
+    let receipt = receipt?;
+    [receipt.get("sent_by"), receipt.get("principal")]
+        .into_iter()
+        .flatten()
+        .find(|value| !value.is_null())
+}
+
+/// Who sent the message that started a run at once, which the start keeps in the same two ways.
+fn start_sender(start: &RunStart) -> Option<&Value> {
+    start
+        .run_choices
+        .as_ref()
+        .and_then(|choices| choices.pointer("/record/sent_by"))
+        .filter(|value| !value.is_null())
+        .or(start.principal.as_ref())
 }
 
 fn principal_of(

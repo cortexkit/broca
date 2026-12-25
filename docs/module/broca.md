@@ -658,7 +658,9 @@ Your message stays in the chat. Send it again once the proxy works.
 Vault, AI Model Routing or the model list can't answer for a moment. The Model Runner tries again
 by itself, at least once a minute. If the helper stays away for ten minutes while the computer has
 a connection, the message ends with an error that says why. For a Credential Vault that is just
-restarting, it's five minutes. `ck health` shows which module has a problem.
+restarting, it's five minutes, also when Model Runner restarts in between. The message's
+status says what it waits for. If the vault isn't back by then, the message ends as not delivered.
+It never ran, so you can send it again. `ck health` shows which module has a problem.
 
 **ChatGPT runs keep losing their connection.** Turn on
 [`/chatgpt_force_https`](#/chatgpt_force_https) on its own. It takes effect without a restart.

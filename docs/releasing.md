@@ -12,6 +12,26 @@ attempts to write the development record for the installed binary before restart
 live acceptance it starts a detached worker that waits for green CI before publishing
 the deploy tag, unless `--no-publish` is set. A `--features` build is never pushed.
 
+## Push checks on trains and master
+
+Three workflows test a release commit on `train/**` before it goes on `master`: `CI`
+(`ci.yml`), `Windows native release suites` (`native-release-windows.yml`) and
+`Oldest macOS` (`oldest-macos.yml`). The push to `master` starts them again for the same
+commit. So that nothing is tested twice, each of them first runs the job
+`already_tested` (`already-tested.yml`), and no other job runs when it answers `true`.
+
+- **Only a push to `master` can skip.** Trains, pull requests, schedules, manual starts and
+  calls from other workflows always test.
+- **What counts as proof:** an earlier push run of the same workflow file on exactly this
+  commit, in which every job other than `already_tested` ran and passed. A run that skipped
+  its jobs is therefore never proof for another one.
+- **When in doubt, test.** If GitHub can't be asked, or answers something unexpected, all
+  jobs run.
+- `Test (ubuntu)` and `Test (windows)`, which sum up the other jobs, pass with skipped jobs
+  only when `already_tested` answered `true` and all of them were skipped.
+- `scripts/ci-status.sh --require-job` accepts a skipped job only in such a run, and only
+  when another run of that workflow passed the job on the same commit.
+
 ## Prepare and release a version
 
 1. From the second public release on, commit a nonempty
@@ -36,8 +56,10 @@ the deploy tag, unless `--no-publish` is set. A `--features` build is never push
    clean `master` at the same commit as `origin/master`. Both the workspace version
    and the existing remote `vX.Y.Z` tag must identify that commit. Push CI and the
    push-triggered `Windows native release suites` workflow must have passed on that
-   exact commit, including both native jobs (`x64` and `arm64`). Run
-   `scripts/release.sh X.Y.Z --dry-run`, then
+   exact commit, including both native jobs (`x64` and `arm64`). Passing them on a
+   `train/...` push run satisfies this when the later `master` push run skips them
+   for that proven pass (see [Push checks on trains and master](#push-checks-on-trains-and-master)).
+   Run `scripts/release.sh X.Y.Z --dry-run`, then
    `scripts/release.sh X.Y.Z` to publish. The version must be newer than any published
    version, with no existing GitHub release (even a draft) for that tag.
 

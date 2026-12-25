@@ -19,6 +19,9 @@ path = "src/main.rs"
 name = "broca-session"
 path = "src/bin/broca-session.rs"
 
+[build-dependencies]
+cortexkit-windows-program-info.workspace = true
+
 [dependencies]
 os_info = "=3.14.0"
 broca-heap-profile = { path = "../broca-heap-profile", optional = true }
@@ -161,6 +164,9 @@ tokio-tungstenite.workspace = true
 # for gzip and zlib bodies and CRC checksums. Same backend tungstenite already builds, so the
 # lockfile gains no new crate.
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+cortexkit-windows-program-info.workspace = true
 
 [features]
 # Opt-in only for the real-daemon Goodbye retry regression; never enabled in production.

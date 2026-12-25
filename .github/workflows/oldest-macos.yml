@@ -25,7 +25,16 @@ env:
   CARGO_PROFILE_TEST_DEBUG: '0'
 
 jobs:
+  already_tested:
+    permissions:
+      actions: read
+    uses: ./.github/workflows/already-tested.yml
+    with:
+      workflow_file: oldest-macos.yml
+
   tests:
+    needs: [already_tested]
+    if: ${{ !cancelled() && needs.already_tested.outputs.already_tested != 'true' }}
     name: macOS 15 (${{ matrix.part }})
     runs-on: macos-15
     timeout-minutes: 150

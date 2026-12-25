@@ -2237,21 +2237,21 @@ keep their existing behavior and omit this diagnostic.
   seconds, doubling to 60, for up to 10 minutes of time in which this computer has a network (see
   "Waiting without a network"; a queued send has no provider host yet, so only
   `models.cortexkit.io`, the proxy to it if one is set, and the answers of providers count). A
-  computer's sleep doesn't count either. After that the send ends with the refusal. A vault that is reloading (the daemon refused
-  twice to forward the request to it) has 5 minutes from its first refusal instead, all of them
-  counted, with the last try at their end. Everything else is as in the wait for a saved
-  reset above: the send stays `pending`, without `send_awaits`, one send of a session waits at a
+  computer's sleep doesn't count either. After that the send ends with the refusal. A vault that
+  is reloading (the daemon refused twice to forward the request to it) has the next item's
+  five-minute rule instead, not this ten-minute window. Everything else is as in the wait for a
+  saved reset above: the send stays `pending`, without `send_awaits`, one send of a session waits at a
   time, an interrupting send goes ahead at once, `session.retract` takes it back, nothing is
   recorded, and after a restart it asks anew. Every other refusal still ends the send at once: a
   permanent one, a used-up account limit, whose refusal says when to try again, one the send may
   have caused itself, and a `transient` one that can't pass for this send: the session's scope has
   ended, or the plan change waiting to apply is damaged in the store. A send started directly is
   refused at once, as before.
-- **A queued send that waits for the credential vault, recorded and told:** this is built, but off
-  in this build, which behaves as the previous item says. Two switches turn it on
-  (`broca_protocol::vault_wait`): `VAULT_WAIT_RECORDED`, one release after the first build that
-  reads the record, and `VAULT_WAIT_SAID`, once the apps that read these answers are tested against
-  the recorded ones in `crates/broca-module-serve/tests/samples/broca-vault-wait-v1`. Then a send whose run a reloading vault refuses waits like this:
+- **A queued send that waits for the credential vault, recorded and told:** this build always
+  stores the wait and tells the sender about it; builds from 0.4.285 on can read it. Its recorded
+  answers are pinned for readers in
+  `crates/broca-module-serve/tests/samples/broca-vault-wait-v1`. A send whose run a reloading
+  vault refuses waits like this:
   - The time of the first refusal is stored with the send (`SendWaiting`, see
     [Session storage](session-store.md)) before anybody hears of the wait. Its end is five minutes
     after that, always: a later refusal, a restart of broca or another wait in between doesn't move
@@ -2325,43 +2325,44 @@ keep their existing behavior and omit this diagnostic.
     (`run_status.provisional_pending.json`);
   - delivered into a run X that was already going (as a steer, with a tool result, or as a
     turn-scoped system message): X's whole status, exactly as `run.status {run_id: X}` answers
-    it, plus `delivered: {as: "step", ref: X}` (`run_status.provisional_delivered_steer.json`,
-    taken after a restart). `run.cancel` on the send's run id answers `not_active` and never
-    cancels X;
+    it, plus `delivered: {as: "step", ref}` naming the stored message
+    (`run_status.provisional_delivered_steer.json`, taken after a restart). The answer has no
+    `run_id`, so once `ref` names the message it doesn't say which run the message joined. Take
+    the run from `session.send_status`. `run.cancel` on the send's run id answers `not_active` and
+    never cancels X;
   - started its own run (`idle_start`, or the plain queue): that run's status, with no
     `delivered` (`run_status.provisional_started.json`);
   - ended undelivered: `{state: "superseded"}`, `{state: "expired"}` or
     `{state: "retracted"}`, for good;
   - not delivered when its run was due, with the reason in its record: the run's own status,
     `{state: "error", error, awaits}`, where `awaits.since_ms` is when it ended. The send itself
-    answers `{state: "not_delivered", run_id, submission_id, reason}`. This build reads such a
-    record but does not write one.
+    answers `{state: "not_delivered", run_id, submission_id, reason}`. This build writes one when a
+    queued send waited in vain for the credential vault (`reason` `credential_vault_unavailable`);
+    other undelivered reasons in such a record, such as `catalog_withdrawn`, it only reads.
   An identical re-send, `send.status`, and `session.send_status` report the queued send's fate
   (§9 of the llm-runner role contract). Once delivered into X, they answer X's state with `run_id: X` and
-  `delivered: {as: "step", ref: X}`. Once a send starts its own run Y, whether immediately or
+  `delivered: {as: "step", ref}` (below). Once a send starts its own run Y, whether immediately or
   from the queue, `session.send` and the status methods answer Y's state with `run_id: Y` and
   `delivered: {as: "turn", ref: Y}`. These receipts come from durable delivery or start records,
   so a restart never takes them back to `pending` or absent.
-- **A step's receipt that names the message:** the receipts above give the id of the run X in a
-  step's `ref`, while the runner contract (§9) has `ref` name the stored message. The repair is
-  built, but off in this build: `DELIVERED_MESSAGE_RECORDED` in `broca_protocol::delivered_message`
-  turns it on, once every caller that takes the run from a step's `ref` takes it from `run_id`
-  instead. Then:
-  - `delivered: {as: "step", ref}` has in `ref` the `mid` that `session.read` serves for the
-    message. If one send placed several messages, it is the first one's. This holds for a steer, a
-    promoted message, and a queued send delivered in `steer` or `turn_system` mode, in the answers
-    of `session.send`, `session.send_status`, `send.status` and of `run.status` on the send's run id.
+- **A step's receipt (`delivered: {as: "step", ref}`):**
+  - `ref` is the `mid` that `session.read` serves for the message. If one send placed several
+    messages, it is the first one's. This holds for a steer, a promoted message, and a queued send
+    delivered in `steer` or `turn_system` mode, in the answers of `session.send`,
+    `session.send_status`, `send.status` and of `run.status` on the send's run id.
   - A send that rode on a tool result (`tool_result` mode) has in `ref` the `mid` of the message that
     holds the result, beside `call_key`. If that message isn't stored yet, `ref` is absent and is
     added once it is. `run.status` on the send's run id gives `call_key` too, which it doesn't for
     a receipt that names the run.
-  - That `run.status` answer has no `run_id`, so once its `ref` names the message, it no longer says
-    which run the send joined. `session.send` and `session.send_status` do.
-  - `as: "turn"` doesn't change: `ref` is the id of the run the send started.
+  - `run.status` on the run id that a queued message was given has no `run_id`, so when its `ref`
+    names the message that answer doesn't name the run the message joined. `session.send` and
+    `session.send_status` do.
+  - `as: "turn"`: `ref` is the id of the run the send started.
   - The message is stored with the delivery (see [Session storage](session-store.md)), so the
-    receipt stays the same after a restart, a seal and an undo that takes the message away. What
-    was delivered without it keeps answering with the run's id for good, and what was delivered with
-    it keeps naming the message, however the switch stands.
+    receipt stays the same after a restart, a seal and an undo that takes the message away. A
+    delivery recorded without its message keeps answering with the run's id, and one recorded with
+    it keeps naming the message. Take the run from `run_id`, never from the `ref` of a step, since
+    both forms exist in stored sessions.
   - `crates/broca-module-serve/tests/samples/broca-delivered-message-v1` has the recorded answers.
 
 ### Run waits on the new storage
@@ -2900,8 +2901,47 @@ refusal is counted in `health.check` as `reverse_requests_refused`.
 **Tool result formats and provider-held calls.** The daemon's dispatch routes declare
 `consumer_capabilities: ["tool-result/v1", "held-reply/v1", "call-yield/v1"]` in every build. Typed result
 decoding still requires the result-format opt-in in the provider's frozen catalog. Negotiating
-`tool-result/v1` does not change the stored text or error payload bytes. Dispatch captures images
-and PDFs through the session's
+`tool-result/v1` does not change the stored text or error payload bytes. A failed result from a tool's
+module that answers with an `errorCode` stores that code in `provider_error_code` beside the result
+(`tool-result/v1` or a legacy `isError` envelope), cut or not, whether it arrives on dispatch, as a
+held call's late result, or after the run starts stopping, with or without `post_tool` hooks, and over
+a route to another computer. A `post_tool` replace keeps `provider_error_code`; a result withheld by
+an unavailable required hook is the runner's own `post_tool_unavailable` result and keeps no
+`provider_error_code`. The runner's own errors (`outcome_unknown`, `not_started` and so on) keep their
+code only in `ToolOutput::Error.code` and never set `provider_error_code`.
+
+`provider_error_code` is never model text and never enters a model request. `tool-result/v1` already
+requires a snake_case `errorCode` through `tool-provider` validation; on top of that every code stored
+in `provider_error_code` is at most 128 bytes of printable ASCII without spaces (bytes `0x21..=0x7E`).
+A code outside that bound is dropped (the result stores without `provider_error_code`), never cut, and
+does not cut the result's text. Only codes written after this change have it: results stored without
+it keep their stored bytes, served bytes and digests unchanged, and broca never rewrites stored chats
+to add a code.
+
+Readers of a stored tool result see `provider_error_code` according to the surface they use:
+
+- `session.read`, raw `session.history` and the live `session.subscribe` `ToolResult` control unit
+  serialize the stored `ToolResult`, so `provider_error_code` is present when `Some` and omitted when
+  `None`.
+- `session.history` in display form and `session.entries` project to fields that have no
+  `provider_error_code` and never show it. `run.tool_calls` serves no result JSON: its `result_bytes` is
+  the byte length of the serialized stored `ToolResult`, so it includes this member's bytes only on a
+  result that stores a code, and `ToolOutcome.reason` is not set from it.
+- Compaction and compaction-client digests (`session.entries` entry and part digests, `session.head`'s
+  cut digest and move border digests) hash the compaction projection, which has no `provider_error_code`;
+  tool-repetition digests also omit it. They never change when a code is stored or omitted.
+- `session.read` in `descriptors` mode (`digest`, `part_digests`) or `media: "blocks"` mode on a message
+  with media or structured tool output hashes the serialized message (`content_digest`), which
+  includes `provider_error_code` when present. A
+  result's code is fixed when its `ToolReply` record is written, so for any message already in a chat
+  that digest is the same live and after a resume, and is `None`-omitted for every result without a code.
+  Live events carry no `content_digest`.
+- Move packages (`broca-neutral` over `harness_move`) have no member for `provider_error_code`. A move
+  carries `cut`, output text and files, imports `provider_error_code` as absent into the new session's
+  rows, and never changes `session.entries` or move border digests; the source chat's stored rows are
+  not rewritten.
+
+Dispatch captures images and PDFs through the session's
 media-capture handle. The frozen model's media profile decides which captures reach a model
 request; unsupported kinds remain text markers. Role discovery and management routes do not
 negotiate tool results.
@@ -3014,11 +3054,13 @@ while it waits on a provider hold. After storing the message, broca asks each el
 call's provider to release it. It delivers at most one release request per call per broca
 start. The tool must have the frozen `call.yield/v1` tag and the provider must declare
 `held-release/v1`.
-Broca sends `tool.yield` on a fresh route under the call's original carrier and scope. On
-`accepted`, broca prompts the provider's late-results reader to pull immediately. The release
-arrives as the call's ordinary result, not a late-result notice. The steer joins at the first
-eligible step boundary after the run continues. A refusal or no answer leaves the hold and
-the queued message unchanged.
+Broca first opens a fresh route for `tool.yield` under the call's original carrier and scope epoch.
+Only if the daemon refuses that open with `scope_ended` may the release follow a live later epoch
+of the same owner and scope ref, keeping any frozen run, flow and agent identity; the call itself
+is not sent again. On `accepted`, broca prompts the provider's late-results reader to pull
+immediately. The release arrives as the call's ordinary result, not a late-result notice. The
+steer joins at the first eligible step boundary after the run continues. A refusal or no answer
+leaves the hold and the queued message unchanged.
 
 Each change to the ordered `held_calls` list emits a durable subscribe control frame from
 the existing held/terminal records. The frame has `unit: {type: "status", run_id}`, top-level

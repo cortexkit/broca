@@ -62,7 +62,13 @@ release whose `release-manifest.json` declares a lower `sessions` number. Each n
 `feature-floor` has a number, its place in `FORMAT_FEATURES` in
 `crates/broca-records/src/floor.rs`, and N is the highest of them. Broca raises both files
 together, before the first write that needs a new name, and never lowers N. A root that has only
-`feature-floor` gets the file when Broca starts. The SQLite databases have no floor here, because
+`feature-floor` gets the file when Broca starts. A state root in which a queued send first waited
+for a restarting credential vault gets `record-fields/v21` in `feature-floor` and its `sessions`
+number (26) in `format-floor.json` before the first `SendWaiting` record is written, and before a
+checkpoint keeps the wait's start time even if an older head didn't name it. Placement then refuses
+builds that don't know `record-fields/v21`, and `ck upgrade --undo` refuses releases whose
+`release-manifest.json` declares a `sessions` format below 26. Release 0.4.285 already declares 26
+and reads the format, so rollback to it stays allowed. The SQLite databases have no floor here, because
 `ck` copies them before an upgrade that changes their schema number.
 
 One folder lies outside the state root: `<data home>/cortexkit/tool-outputs/broca/` holds the whole

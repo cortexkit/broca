@@ -4,7 +4,7 @@
 use super::{
     PromoteOutcome, QueuedSend, Record, Retraction, SendPromoted, SendWaitReason, SendWaiting,
 };
-use crate::backend::{MemoryBackend, SessionAddr};
+use crate::backend::{MemoryBackend, SessionAddr, SessionBackend};
 use crate::codec::{DecodeErrorKind, Message};
 use crate::fold::operations::{Operations, Pending};
 use crate::head::SessionTriple;
@@ -190,4 +190,192 @@ fn a_wait_names_its_format_and_outlives_a_seal() {
             assert_eq!(kept(&session.operations), [(Some(5), waiting.then_some(5))]);
         });
     }
+}
+
+struct StateRoot(std::path::PathBuf);
+
+impl StateRoot {
+    fn new() -> Self {
+        Self(broca_test_support::scratch_root().join(format!(
+            "send-wait-floor-{}",
+            crate::codec::hex(&crate::keys::random_id().0)
+        )))
+    }
+
+    fn store(&self) -> crate::backend::LocalBackend {
+        crate::backend::LocalBackend::for_state_root(self.0.join("session-store-ordinary"), &self.0)
+    }
+
+    fn floor_path(&self) -> std::path::PathBuf {
+        self.0.join(broca_records::floor::FEATURE_FLOOR_FILENAME)
+    }
+}
+
+impl Drop for StateRoot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn create_addr() -> SessionAddr {
+    SessionAddr("5e55105e55105e55".into())
+}
+
+fn create_triple() -> SessionTriple {
+    SessionTriple {
+        project_root: "/synthetic".into(),
+        harness: "floor".into(),
+        session: "s1".into(),
+    }
+}
+
+/// Placement and `ck upgrade --undo` read the state root's floor files, not a session's log.
+/// Those files must name `record-fields/v21` before the first `SendWaiting` record lands in the
+/// log, and a root that cannot take the name must refuse the record.
+#[test]
+fn the_state_root_floor_names_v21_before_the_first_wait_record() {
+    futures::executor::block_on(async {
+        use broca_records::floor::{
+            placement_features, read_floor, FEATURE_FLOOR_FILENAME, FORMAT_FEATURES,
+            FORMAT_FLOOR_FILENAME, KNOWN_FEATURES,
+        };
+
+        assert!(KNOWN_FEATURES.contains(&SEND_WAITING_FEATURE));
+        assert!(placement_features().any(|name| name == SEND_WAITING_FEATURE));
+
+        let root = StateRoot::new();
+        let store = root.store();
+        let deployment = DeploymentKey::new(1, &[7; 32]).creating(Cipher::None);
+        let mut session =
+            Session::create(&store, create_addr(), create_triple(), &deployment, false)
+                .await
+                .unwrap();
+        session.append(&[queued("sub-1")], true).await.unwrap();
+        assert!(!read_floor(&root.floor_path())
+            .unwrap()
+            .contains(SEND_WAITING_FEATURE));
+
+        let records_before = session.records_from(0).await.unwrap();
+        let head_before = store.read_head(&create_addr()).await.unwrap();
+        let floor_path = root.floor_path();
+        std::fs::create_dir_all(floor_path.parent().unwrap()).unwrap();
+        std::fs::create_dir(&floor_path).unwrap();
+
+        let refused = session.append(&[waits("sub-1", 5, true)], true).await;
+        assert!(
+            refused.is_err(),
+            "the record can't be written without its floor"
+        );
+        assert!(!session.poisoned(), "the raise failed before the append");
+        assert_eq!(session.records_from(0).await.unwrap(), records_before);
+        assert_eq!(store.read_head(&create_addr()).await.unwrap(), head_before);
+        assert!(!session
+            .head()
+            .features
+            .iter()
+            .any(|name| name == SEND_WAITING_FEATURE));
+
+        std::fs::remove_dir(&floor_path).unwrap();
+        session
+            .append(&[waits("sub-1", 5, true)], true)
+            .await
+            .unwrap();
+        assert!(read_floor(&floor_path)
+            .unwrap()
+            .contains(SEND_WAITING_FEATURE));
+        assert!(session
+            .head()
+            .features
+            .iter()
+            .any(|name| name == SEND_WAITING_FEATURE));
+
+        let number = FORMAT_FEATURES
+            .iter()
+            .position(|name| *name == SEND_WAITING_FEATURE)
+            .map(|index| index as u64 + 1)
+            .unwrap();
+        assert_eq!(number, 26, "record-fields/v21's place in FORMAT_FEATURES");
+        let format_floor: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(root.0.join(FORMAT_FLOOR_FILENAME)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(format_floor["floors"]["sessions"], number);
+
+        let log_has_wait = |records: Vec<(u64, Record)>| {
+            records
+                .iter()
+                .any(|(_, record)| matches!(record, Record::SendWaiting(_)))
+        };
+        assert!(log_has_wait(session.open_log_records().await.unwrap()));
+        drop(session);
+
+        let reopened = Session::load(&store, create_addr(), &create_triple(), &deployment)
+            .await
+            .unwrap();
+        assert!(log_has_wait(reopened.open_log_records().await.unwrap()));
+        assert!(read_floor(&root.0.join(FEATURE_FLOOR_FILENAME))
+            .unwrap()
+            .contains(SEND_WAITING_FEATURE));
+    });
+}
+
+/// A checkpoint keeps `first_refused_ms` on a waiting send. If its head lost the feature name
+/// (an older backup restored beside newer logs), sealing it into a state root that lacks the name
+/// must still raise the name in that state root and in the head before the checkpoint is written.
+#[test]
+fn a_checkpoint_of_a_wait_raises_the_v21_floor_in_a_fresh_state_root() {
+    futures::executor::block_on(async {
+        use broca_records::floor::{read_floor, FEATURE_FLOOR_FILENAME};
+
+        let source = StateRoot::new();
+        let fresh = StateRoot::new();
+        std::fs::create_dir_all(&fresh.0).unwrap();
+        let deployment = DeploymentKey::new(1, &[7; 32]).creating(Cipher::None);
+        let store = source.store();
+        let mut session =
+            Session::create(&store, create_addr(), create_triple(), &deployment, false)
+                .await
+                .unwrap();
+        session.append(&[queued("sub-1")], true).await.unwrap();
+        let before = session.head_version();
+        session
+            .append(&[waits("sub-1", 5, true)], true)
+            .await
+            .unwrap();
+        drop(session);
+
+        let old = store
+            .read_head_version(&create_addr(), before)
+            .unwrap()
+            .unwrap();
+        let (_, current) = store.read_head(&create_addr()).await.unwrap().unwrap();
+        store
+            .write_head(&create_addr(), &old, Some(current), current + 1)
+            .await
+            .unwrap();
+
+        // The session's files stay where they were; only the state root that vouches for its
+        // formats is new.
+        let store = crate::backend::LocalBackend::for_state_root(
+            source.0.join("session-store-ordinary"),
+            &fresh.0,
+        );
+        let mut session = Session::load(&store, create_addr(), &create_triple(), &deployment)
+            .await
+            .unwrap();
+        assert!(session.head().features.is_empty(), "the older head");
+        assert!(!read_floor(&fresh.0.join(FEATURE_FLOOR_FILENAME))
+            .unwrap()
+            .contains(SEND_WAITING_FEATURE));
+        session.seal(None, 100).await.unwrap();
+
+        let floor = read_floor(&fresh.0.join(FEATURE_FLOOR_FILENAME)).unwrap();
+        assert!(floor.contains(SEND_WAITING_FEATURE));
+        assert!(session
+            .head()
+            .features
+            .iter()
+            .any(|name| name == SEND_WAITING_FEATURE));
+        assert_eq!(session.operations.queue[0].vault_wait(), Some(5));
+    });
 }

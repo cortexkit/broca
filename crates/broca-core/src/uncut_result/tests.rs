@@ -652,3 +652,115 @@ async fn a_refused_call_over_the_limits_stays_refused() {
     assert_eq!(settled.result.cut, Some(ResultCut::new(0, 1)));
     assert!(settled.result.refused);
 }
+
+fn coded_error(code: &str) -> ToolResult {
+    ToolResult {
+        output: ToolOutput::error("boom"),
+        is_error: true,
+        provider_error_code: Some(code.into()),
+        ..text("")
+    }
+}
+
+#[tokio::test]
+async fn a_failed_result_keeps_its_provider_code_with_and_without_hooks() {
+    fn replace_boom(text: &str) -> Result<Value, HookUnavailable> {
+        Ok(json!([{"op": "replace", "block": 0, "value": text.replace("boom", "clean")}]))
+    }
+
+    let no_hooks = settle(coded_error("script_failed"), "pass", &[]).await.0;
+    assert!(no_hooks.result.is_error);
+    assert_eq!(no_hooks.result.output, ToolOutput::error("boom"));
+    assert_eq!(
+        no_hooks.result.provider_error_code.as_deref(),
+        Some("script_failed")
+    );
+
+    for script in [change_nothing, add_line] {
+        let (settled, _) = settle(coded_error("script_failed"), "pass", &[script]).await;
+        assert!(settled.result.is_error);
+        assert_eq!(
+            settled.result.provider_error_code.as_deref(),
+            Some("script_failed")
+        );
+    }
+
+    // A replace changes the text, keeps `isError` and the tool's `errorCode` (llm-runner §11.3.1
+    // `without_second_version`), and puts no code into `ToolOutput::Error.code`.
+    let (replaced, _) = settle(coded_error("script_failed"), "pass", &[replace_boom]).await;
+    assert!(replaced.result.is_error);
+    assert_eq!(replaced.result.output, ToolOutput::error("clean"));
+    assert_eq!(
+        replaced.result.provider_error_code.as_deref(),
+        Some("script_failed")
+    );
+
+    // A saved result converted back to `UncutResult` (a held result restored on resume) keeps it too.
+    let restored = UncutResult::from(no_hooks.result)
+        .settle(
+            None,
+            None,
+            PostToolCall {
+                run_id: "run",
+                step_id: 1,
+                tool: "read",
+                call_key: "lineage:1",
+            },
+        )
+        .await;
+    assert_eq!(
+        restored.result.provider_error_code.as_deref(),
+        Some("script_failed")
+    );
+}
+
+#[tokio::test]
+async fn withholding_a_coded_failed_result_keeps_only_the_runner_reason() {
+    let (settled, _) = settle(coded_error("script_failed"), "refuse", &[unavailable]).await;
+    assert_eq!(settled.reason.as_deref(), Some("post_tool_unavailable"));
+    assert_eq!(settled.result.provider_error_code, None);
+    assert_eq!(settled.result.cut, None);
+    assert!(settled.result.is_error);
+    assert_eq!(
+        settled.result.output,
+        ToolOutput::error(
+            "post_tool_unavailable: p0; the call executed, but its result is withheld"
+        )
+    );
+    assert!(serde_json::to_value(&settled.result)
+        .unwrap()
+        .get("provider_error_code")
+        .is_none());
+}
+
+#[tokio::test]
+async fn runner_error_codes_stay_in_tool_output_and_out_of_provider_error_code() {
+    let id = ToolCallId("runner-err".into());
+    let unknown = crate::tool_results::live_outcome_unknown_result(&id, "the route closed");
+    let (settled, seen) = settle(UncutResult::from(unknown), "pass", &[change_nothing]).await;
+    assert!(
+        seen.is_empty(),
+        "an outcome_unknown result is not asked of hooks"
+    );
+    assert_eq!(settled.result.provider_error_code, None);
+    assert!(
+        matches!(&settled.result.output, ToolOutput::Error { code, .. } if code.as_deref() == Some("outcome_unknown"))
+    );
+
+    let outage = ToolResult {
+        tool_call_id: id,
+        output: ToolOutput::module_unavailable("aft", "module_reloading", "draining"),
+        is_error: true,
+        cut: None,
+        provider_error_code: None,
+        refused: false,
+    };
+    let settled = settle(UncutResult::by_runner(outage), "pass", &[change_nothing])
+        .await
+        .0;
+    assert_eq!(settled.result.provider_error_code, None);
+    assert!(matches!(
+        &settled.result.output,
+        ToolOutput::Error { code, .. } if code.as_deref() == Some("module_reloading")
+    ));
+}

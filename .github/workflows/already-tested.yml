@@ -1,0 +1,182 @@
+name: Already tested
+
+# Shared precheck for the push workflows: on a push to master only, ask whether an
+# earlier run of the caller's workflow really ran and passed on this exact commit.
+# Inline script, so the job needs no checkout and only `actions: read`.
+on:
+  workflow_call:
+    inputs:
+      workflow_file:
+        description: Name of the calling workflow file in .github/workflows, such as ci.yml
+        required: true
+        type: string
+    outputs:
+      already_tested:
+        description: True when an earlier run of this workflow passed with no skipped test jobs on this commit
+        value: ${{ jobs.check.outputs.already_tested }}
+
+permissions:
+  actions: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      actions: read
+    outputs:
+      already_tested: ${{ steps.check.outputs.already_tested }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          COMMIT_SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+          REPOSITORY: ${{ github.repository }}
+          WORKFLOW_FILE: ${{ inputs.workflow_file }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import time
+
+          # The precheck job in a run's job list is "<caller job id> / <job id here>".
+          PRECHECK_JOB = "already_tested / check"
+          SHA_RE = re.compile(r"[0-9a-f]{40}")
+          FILE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.ya?ml")
+          REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+          MAX_CANDIDATES = 10
+          BUDGET_SECONDS = 25.0
+          API_TIMEOUT_SECONDS = 8
+
+
+          def api_get(path):
+              result = subprocess.run(
+                  ["gh", "api", path], text=True, capture_output=True,
+                  timeout=API_TIMEOUT_SECONDS,
+              )
+              if result.returncode != 0:
+                  raise RuntimeError(f"gh api exited {result.returncode}: {result.stderr.strip()[:200]}")
+              return json.loads(result.stdout)
+
+
+          def is_tested_success(jobs):
+              # Every job other than the precheck must have run and passed. A skipped,
+              # cancelled, failed, or unfinished job means this run cannot vouch for
+              # the commit. That also disqualifies a run that skipped its jobs for
+              # this reason, so skip runs can never serve as proof for one another.
+              tested = []
+              for job in jobs:
+                  if not isinstance(job, dict) or not isinstance(job.get("name"), str):
+                      raise ValueError("jobs entry has no name")
+                  if job["name"] != PRECHECK_JOB:
+                      tested.append(job)
+              if not tested:
+                  return False
+              return all(
+                  job.get("status") == "completed" and job.get("conclusion") == "success"
+                  for job in tested
+              )
+
+
+          def list_jobs(repo, run_id, api):
+              data = api(f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100")
+              if not isinstance(data, dict) or not isinstance(data.get("jobs"), list):
+                  raise ValueError("jobs response is not an object with a jobs list")
+              total = data.get("total_count")
+              jobs = data["jobs"]
+              if type(total) is not int or total != len(jobs) or len(jobs) > 100:
+                  raise ValueError(f"incomplete jobs page: total_count={total!r}, got {len(jobs)}")
+              return jobs
+
+
+          def decide(env, api=api_get, clock=time.monotonic):
+              if env.get("EVENT_NAME") != "push":
+                  return False, f"event {env.get('EVENT_NAME')!r} is not a push"
+              if env.get("REF") != "refs/heads/master":
+                  return False, f"ref {env.get('REF')!r} is not refs/heads/master"
+              repo = env.get("REPOSITORY") or ""
+              sha = env.get("COMMIT_SHA") or ""
+              workflow_file = env.get("WORKFLOW_FILE") or ""
+              run_id_text = env.get("RUN_ID") or ""
+              if not REPO_RE.fullmatch(repo) or ".." in repo:
+                  return False, f"unexpected repository {repo!r}"
+              if not SHA_RE.fullmatch(sha):
+                  return False, f"unexpected commit sha {sha!r}"
+              if not FILE_RE.fullmatch(workflow_file) or ".." in workflow_file:
+                  return False, f"unexpected workflow file {workflow_file!r}"
+              if not run_id_text.isdigit() or int(run_id_text) <= 0:
+                  return False, f"unexpected run id {run_id_text!r}"
+              if not env.get("GH_TOKEN"):
+                  return False, "GH_TOKEN is empty"
+
+              current_run_id = int(run_id_text)
+              expected_path = f".github/workflows/{workflow_file}"
+              deadline = clock() + BUDGET_SECONDS
+              runs_path = (f"repos/{repo}/actions/workflows/{workflow_file}/runs"
+                           f"?head_sha={sha}&event=push&status=success&per_page=100")
+              data = api(runs_path)
+              if not isinstance(data, dict) or not isinstance(data.get("workflow_runs"), list):
+                  raise ValueError("runs response is not an object with a workflow_runs list")
+              runs = data["workflow_runs"]
+              total = data.get("total_count")
+              if type(total) is not int or total != len(runs) or len(runs) > 100:
+                  raise ValueError(f"incomplete runs page: total_count={total!r}, got {len(runs)}")
+
+              checked = 0
+              notes = []
+              for run in runs:
+                  if checked >= MAX_CANDIDATES or clock() >= deadline:
+                      notes.append(f"stopped after checking {checked} candidates")
+                      break
+                  if not isinstance(run, dict):
+                      raise ValueError("workflow_runs entry is not an object")
+                  run_id = run.get("id")
+                  if type(run_id) is not int or run_id <= 0:
+                      raise ValueError(f"run has invalid id {run_id!r}")
+                  repo_info = run.get("repository")
+                  if run_id == current_run_id:
+                      notes.append(f"{run_id}: this run itself")
+                  elif run.get("event") != "push":
+                      # A pull request's run names this commit but tests it merged with master.
+                      notes.append(f"{run_id}: event {run.get('event')!r}")
+                  elif run.get("head_sha") != sha:
+                      notes.append(f"{run_id}: head_sha {run.get('head_sha')!r}")
+                  elif run.get("status") != "completed" or run.get("conclusion") != "success":
+                      notes.append(f"{run_id}: status={run.get('status')!r} conclusion={run.get('conclusion')!r}")
+                  elif not isinstance(run.get("path"), str) or run["path"].split("@", 1)[0] != expected_path:
+                      notes.append(f"{run_id}: workflow path {run.get('path')!r}")
+                  elif isinstance(repo_info, dict) and repo_info.get("full_name") not in (None, repo):
+                      notes.append(f"{run_id}: repository {repo_info.get('full_name')!r}")
+                  else:
+                      checked += 1
+                      jobs = list_jobs(repo, run_id, api)
+                      if is_tested_success(jobs):
+                          return True, f"run {run_id} completed and passed every job on {sha}"
+                      notes.append(f"{run_id}: skipped, failed, or unfinished jobs")
+
+              detail = "; ".join(notes[:10]) if notes else "no successful runs listed"
+              return False, detail
+
+
+          def main():
+              try:
+                  already, reason = decide(os.environ)
+              except Exception as error:
+                  # When in doubt, test. A doubtful answer never fails or skips jobs.
+                  already, reason = False, f"question failed ({type(error).__name__}: {error})"
+              value = "true" if already else "false"
+              print(f"already_tested={value}: {reason}", flush=True)
+              output = os.environ.get("GITHUB_OUTPUT")
+              if output:
+                  with open(output, "a", encoding="utf-8") as handle:
+                      handle.write(f"already_tested={value}\n")
+
+
+          if __name__ == "__main__":
+              main()
+          PY

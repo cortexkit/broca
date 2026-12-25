@@ -45,7 +45,6 @@ pub mod caller;
 pub mod caller_message;
 pub mod canonical;
 pub mod content;
-pub mod delivered_message;
 mod diagnostic;
 pub mod display;
 pub mod error;
@@ -69,7 +68,6 @@ pub mod tool_name_alias;
 pub mod tool_repetition;
 pub mod tool_turn;
 pub mod usage;
-pub mod vault_wait;
 pub mod wire_node;
 
 #[cfg(test)]

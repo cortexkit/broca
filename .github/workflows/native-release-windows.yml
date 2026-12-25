@@ -15,7 +15,16 @@ env:
   RUST_VERSION: '1.100.1'
 
 jobs:
+  already_tested:
+    permissions:
+      actions: read
+    uses: ./.github/workflows/already-tested.yml
+    with:
+      workflow_file: native-release-windows.yml
+
   native:
+    needs: [already_tested]
+    if: ${{ !cancelled() && needs.already_tested.outputs.already_tested != 'true' }}
     name: Native release suites (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120

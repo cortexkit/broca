@@ -103,7 +103,9 @@ render config) and a `Retraction` whose `ended` says why and when its send ended
 longer trusted, and one that skipped `ended` would report the send as retracted. Before publishing
 either, the store raises the name in the state root and the authenticated session head. New runs
 freeze the id of the list their settings were read from; a run whose list has none raises nothing.
-This build does not write `ended`. It also keeps the trust id with the model catalog
+This build writes `ended` only with reason `credential_vault_unavailable`, for a queued send that
+waited in vain for the credential vault; `ended` with `catalog_withdrawn` it only reads. It also
+keeps the trust id with the model catalog
 (`catalog/fusiform-lkg.json`), with the prices of a System One batch (`system-one.db`) and with a
 call held for consent (`grants.db`), and raises the name in the state root before the first such
 write. If it can't raise the name, that write is refused.
@@ -162,9 +164,7 @@ message waits five minutes from there, and a restart of broca doesn't give it fi
 goes with its send, when that starts or ends. An older build would begin a new wait after a restart
 and could start a message whose sender was already told that it never ran. The store raises the
 name in the state root and the session head before the first such record, and before a checkpoint
-that carries one. Whether a build writes the record is one switch (`VAULT_WAIT_RECORDED` in
-`broca_protocol::vault_wait`), and it is off in this build: one that only reads the record has to be
-out for one release first.
+that carries one. Builds from 0.4.285 on read it, and builds from 0.4.286 on write it.
 
 A message that didn't start within those five minutes ends as one whose model list was withdrawn
 does: one `Retraction` holds its run's error and why it ended undelivered (`ended`, with the reason
@@ -172,16 +172,16 @@ does: one `Retraction` holds its run's error and why it ended undelivered (`ende
 `transient`, because the stored classes are a closed list, and is served with the class
 `credential_vault_unavailable`, as the runner contract names it.
 
-A message that joins a running turn can have the message it became stored with its delivery, and its
-receipt then names that message instead of the run. For a queued send that is `Delivery.message`:
+A message that joins a running turn has the message it became stored with its delivery, and its
+receipt names that message. For a queued send that is `Delivery.message`:
 the message's id and, for text that rode on a tool result, the call's key. For a steer it is
 `StepStart.steers`: for each steer that waited when the step started, the seq of its `Steer` record
 and the id of the message it became, which is absent when the step didn't place it. The ids are kept
 here although each is also in the message's `EntryFacts`, because an undo removes the message and
 must not change the receipt. A build that doesn't know the fields skips them, so they take no name in
-the state root or the session head. A delivery without them is answered with the run's id, as it was
-when it was recorded, and an older build answers every delivery so. Whether a build writes them is
-one switch (`DELIVERED_MESSAGE_RECORDED` in `broca_protocol::delivered_message`), and it is off in this build.
+the state root or the session head, and this build writes them on every new delivery. A delivery
+recorded without them — by a build that didn't write them — is answered with the run's id, and a
+build that doesn't know the fields answers every delivery so.
 
 A message that came from another runner can carry display facts that no other stored field holds
 (`EntryFacts::imported_display`). An import with such rows names `sealed-import/v1` in the state root
