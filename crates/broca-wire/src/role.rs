@@ -1998,7 +1998,7 @@ mod pinned_reply_bytes {
     const SEND_REPLY_PENDING_SHA256: &str =
         "64757351eb175035f70b80cb349f0ecc17f83549bd912d17a739a5351f628772";
     const ROLE_DESCRIBE_SHA256: &str =
-        "081cdea813a4440492c0af35350c4ee658087501c02be38fe32a052735eb9f27";
+        "5fcc7a913ab85de093fc2c63cf4852987233c1e3dd4c3167452056347614853e";
     const RUN_TOOL_CALLS_PAGE_SHA256: &str =
         "6978763bd48c30edffbf61a4b4a0966d7efdfc146b94023f4a36cca4bda0881d";
     const DELIVERED_STEP_SHA256: &str =

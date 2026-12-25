@@ -65,6 +65,7 @@ fn running(steers: &[u64]) -> Operations {
     let pending_steers = steers
         .iter()
         .map(|seq| PendingInput {
+            changed_by: None,
             seq: Some(*seq),
             placement: Placement::Steer,
             messages: vec![words()],

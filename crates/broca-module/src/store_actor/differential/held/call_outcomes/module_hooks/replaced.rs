@@ -7,6 +7,7 @@ use broca_test_support::LogCapture;
 
 use super::super::hooks_first::read_files;
 use super::*;
+use crate::actor::pre_user;
 
 const SECRET: &str = "Zebra-Quartz-77";
 const MASK: &str = "[hidden]";
@@ -606,4 +607,98 @@ async fn a_module_without_a_yes_changes_nothing() {
     assert_eq!(status["state"], "error", "{status}");
     assert!(chat.side().executor.provider.inner.calls().is_empty());
     assert!(chat.side().registry.stop_and_seal().await);
+}
+
+/// Asks `Modules` without a chat around them.
+struct Direct(Arc<Modules>);
+
+#[async_trait]
+impl broca_core::HookPlane for Direct {
+    async fn hook(
+        &self,
+        provider: &str,
+        _: &BindIdentity,
+        _: Option<&broca_protocol::SessionScope>,
+        call: HookCall,
+    ) -> Result<HookAnswer, HookUnavailable> {
+        self.0.answer(provider, call).await
+    }
+}
+
+/// The module that compacts the chat may replace text too. It is asked after the module that the
+/// person allowed, though it stands first in the plan, and `changed_by` never names it, even when
+/// it has a grant itself. A picture between two texts stays where it is.
+#[tokio::test]
+async fn the_module_that_compacts_the_chat_is_asked_later_and_never_named() {
+    let picture = ContentBlock::Media(broca_protocol::content::MediaRef {
+        kind: broca_protocol::content::MediaKind::Image,
+        mime: "image/png".into(),
+        byte_size: 1,
+        sha256: "ab".repeat(32),
+        width: None,
+        height: None,
+    });
+    let text = |text: &str| ContentBlock::Text { text: text.into() };
+    for (grants, asked) in [
+        (granted(&["key-guard"]), ["key-guard", "folder"]),
+        (granted(&["folder", "key-guard"]), ["folder", "key-guard"]),
+    ] {
+        let change = |module: &str, call: &HookCall| match module {
+            "folder" => replaced(call, |text| text.replace("two", "2")),
+            _ => answers(module, call),
+        };
+        let modules = Modules::new(change);
+        let mut manifest = hooked(
+            "first",
+            &[
+                on_messages("folder", json!(["replace"])),
+                on_messages("key-guard", json!(["replace"])),
+            ],
+            grants,
+        );
+        let mut plan: Value = serde_json::from_str(manifest.plan.as_json_text()).unwrap();
+        plan["compaction_item"] = json!({"provider": "folder", "preset": "default", "params": {}});
+        manifest.plan = OpaqueJson::from_json_text(plan.to_string()).unwrap();
+        let plan = broca_core::hooks::HookPlan::of(&manifest, &manifest).unwrap();
+        let plane: Arc<dyn broca_core::HookPlane> = Arc::new(Direct(modules.clone()));
+        let sent = [text(&format!("one {SECRET}")), picture.clone(), text("two")];
+        let prepared = pre_user::PreparedInput {
+            at_ms: None,
+            input: vec![broca_protocol::content::Message::new(
+                broca_protocol::content::Role::User,
+                sent.to_vec(),
+            )],
+            kept: None,
+            hooks: None,
+            refused: None,
+        };
+        let done = pre_user::transform_input(
+            broca_core::hooks::HookRuntime {
+                plan: &plan,
+                plane: &plane,
+                bind: &BindIdentity::new(std::path::PathBuf::from("/project"), "test", "s1"),
+                scope: None,
+                cancel: None,
+                stop: None,
+            },
+            None,
+            SendDelivery::Queue,
+            prepared,
+            std::future::pending(),
+        )
+        .await;
+        let done = done.unwrap_or_else(|refused| panic!("{refused:?}"));
+        let expected = [text(&format!("one {MASK}")), picture.clone(), text("2")];
+        assert_eq!(done.input[0].content, expected);
+        let hooks = done.hooks.unwrap();
+        assert_eq!(hooks.changed_by, [["key-guard"]]);
+        assert!(!json!(hooks).to_string().contains(SECRET));
+        assert!(!format!("{:?}", done.kept).contains(SECRET));
+        let order: Vec<_> = modules
+            .who()
+            .into_iter()
+            .map(|(module, _)| module)
+            .collect();
+        assert_eq!(order, asked);
+    }
 }
