@@ -262,6 +262,100 @@ async fn spend_limit_a_second_admission_names_each_question_that_opens_the_hold(
     assert!(!run.has_hold());
 }
 
+/// The spending service's holds by request id, as its contract keeps them. A lookup that names a
+/// request id and no `hold_id` finds the hold for that id, or opens a new hold under that id.
+struct HoldsByRequestId {
+    holds: Mutex<BTreeMap<String, String>>,
+    asked: Mutex<Vec<(VerdictRequest, Question)>>,
+    released: Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl BudgetOwner for HoldsByRequestId {
+    fn needs_check(&self, _: &AuthSelection) -> bool {
+        true
+    }
+    fn rates(&self, _: &str, _: &str) -> Option<CostSchedule> {
+        None
+    }
+    async fn verdict(
+        &self,
+        _: &BindIdentity,
+        _: Option<&SessionScope>,
+        request: VerdictRequest,
+        question: Question,
+        _: Instant,
+    ) -> BudgetReply {
+        self.asked.lock().unwrap().push((request.clone(), question));
+        let hold = match &request.hold_id {
+            Some(hold) => hold.clone(),
+            None => {
+                let mut holds = self.holds.lock().unwrap();
+                let next = format!("hold-{}", holds.len() + 1);
+                holds
+                    .entry(request.request_id.clone())
+                    .or_insert(next)
+                    .clone()
+            }
+        };
+        BudgetReply::answer(Verdict::allow_with_hold(hold, 60_000))
+    }
+    async fn release(&self, _: &str, hold_id: String) -> bool {
+        self.released.lock().unwrap().push(hold_id);
+        true
+    }
+}
+
+/// A run admitted twice loses its hold's id in memory while its hold still exists at the spending
+/// service. Giving its hold back then looks it up through the question it noted (`last_checked`),
+/// and that question must carry the admission id, not the run id: a lookup under the run id would
+/// find or open another hold and give that one back, leaving the run's own hold standing.
+#[tokio::test]
+async fn spend_limit_a_lost_hold_id_is_found_for_release_by_the_second_admission() {
+    const SECOND: &str = "example-run:0123456789abcdef";
+    let owner = Arc::new(HoldsByRequestId {
+        holds: Mutex::default(),
+        asked: Mutex::default(),
+        released: Mutex::default(),
+    });
+    let run = Arc::new(RunBudget::new(owner.clone(), session()));
+    run.hold_request_id.set(SECOND.to_owned()).unwrap();
+    assert!(run
+        .check(None, RUN, &selection(), 1, cost(21), None)
+        .await
+        .is_none());
+    // The hold under SECOND exists at the spending service, but its id is no longer in memory.
+    assert_eq!(run.state.lock().unwrap().hold_id.as_deref(), Some("hold-1"));
+    run.state.lock().unwrap().hold_id = None;
+    owner.asked.lock().unwrap().clear();
+
+    // Returning no recorded sign-in proves release used its noted question: when last_checked is
+    // missing, this reader's `Ok(None)` ends the cleanup without asking anyone.
+    run.release(RUN, || async { Ok::<Option<ReleaseAccount>, String>(None) })
+        .await;
+
+    assert_eq!(
+        owner.released.lock().unwrap().as_slice(),
+        ["hold-1".to_owned()]
+    );
+    assert!(!run.has_hold());
+    {
+        let holds = owner.holds.lock().unwrap();
+        assert!(holds.contains_key(SECOND), "{holds:?}");
+        assert!(
+            !holds.contains_key(RUN),
+            "no hold under the run id: {holds:?}"
+        );
+    }
+    let asked = owner.asked.lock().unwrap();
+    assert_eq!(asked.len(), 1, "one release lookup, got {}", asked.len());
+    let (request, question) = &asked[0];
+    assert_eq!(request.request_id, SECOND);
+    assert_eq!(request.est_cost_nanos, 0);
+    assert_eq!(request.hold_id, None);
+    assert!(*question == Question::Release);
+}
+
 #[tokio::test]
 async fn spend_limit_audit_cold_extension_wakes_when_open_finds_no_limit() {
     let owner = Owner::new([unlimited()]);
