@@ -254,6 +254,8 @@ pub(crate) enum OperatorDeletion {
     Busy(&'static str),
     /// An actor has the session open, holding its lease, or a move is finishing it.
     Held,
+    /// Its log must be repaired before anything can be decided from it.
+    Damaged,
 }
 
 /// Whether the session reads as never there once it is deleted: its starter sent a retention
@@ -1029,11 +1031,11 @@ impl RetentionService {
         let backend = LocalBackend::for_state_root(class.store_root(state_root), state_root);
         let triple = crate::store_open::triple(key);
         let deployment = runtime.deployment();
-        let Some(position) = Session::stored_position(&backend, &addr, deployment)
-            .await
-            .map_err(described)?
-        else {
-            return Ok(OperatorDeletion::Absent);
+        let position = match Session::stored_position(&backend, &addr, deployment).await {
+            Ok(Some(position)) => position,
+            Ok(None) => return Ok(OperatorDeletion::Absent),
+            Err(SessionError::NeedsRecovery) => return Ok(OperatorDeletion::Damaged),
+            Err(error) => return Err(described(error)),
         };
         let view = slot
             .load(Session::view_at(
@@ -1043,8 +1045,12 @@ impl RetentionService {
                 deployment,
                 &position,
             ))
-            .await
-            .map_err(described)?;
+            .await;
+        let view = match view {
+            Ok(view) => view,
+            Err(SessionError::NeedsRecovery) => return Ok(OperatorDeletion::Damaged),
+            Err(error) => return Err(described(error)),
+        };
         let operations = &view.operations;
         if let Some(why) = harness_freeze_blocks_deletion(operations) {
             return Ok(OperatorDeletion::Busy(why));

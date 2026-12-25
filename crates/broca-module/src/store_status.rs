@@ -1850,10 +1850,11 @@ async fn final_message<B: SessionBackend>(
 /// latest run has open-time recovery, or when queued work can drain: the same decision as a
 /// caller read. Pauses without recoverable work and already parked held waits need no actor.
 pub async fn status_needs_actor(
+    registry: &crate::LineageRegistry,
     store: &crate::store_open::StoreRuntime,
     key: &broca_protocol::BindIdentity,
 ) -> Result<bool, crate::registry::OpenError> {
-    let Some(session) = store.current_view_for(key, "run.status").await? else {
+    let Some(session) = registry.repaired_view(store, key, "run.status").await? else {
         return Ok(false);
     };
     Ok(crate::store_actor::recovery_changes_reads(

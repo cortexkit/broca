@@ -2984,7 +2984,10 @@ impl ServeHandler for crate::LineageRegistry {
         cortexkit_role_llm_runner::fork_answer::ForkPrepareReply,
         crate::fork_answer::ForkError,
     > {
-        self.fork_manager()?.prepare(session, principal).await
+        self.fork_repaired(session, |forks| async move {
+            forks.prepare(session, principal).await
+        })
+        .await
     }
 
     async fn fork_ask(
@@ -2994,7 +2997,11 @@ impl ServeHandler for crate::LineageRegistry {
         request: cortexkit_role_llm_runner::fork_answer::ForkAskRequest,
     ) -> Result<cortexkit_role_llm_runner::fork_answer::ForkAskReply, crate::fork_answer::ForkError>
     {
-        self.fork_manager()?.ask(session, principal, request).await
+        self.fork_repaired(session, |forks| {
+            let request = request.clone();
+            async move { forks.ask(session, principal, request).await }
+        })
+        .await
     }
 
     async fn fork_end(
@@ -3004,7 +3011,11 @@ impl ServeHandler for crate::LineageRegistry {
         request: cortexkit_role_llm_runner::fork_answer::ForkEndRequest,
     ) -> Result<cortexkit_role_llm_runner::fork_answer::ForkEndReply, crate::fork_answer::ForkError>
     {
-        self.fork_manager()?.end(session, principal, request).await
+        self.fork_repaired(session, |forks| {
+            let request = request.clone();
+            async move { forks.end(session, principal, request).await }
+        })
+        .await
     }
 
     async fn check_creating_plan_selection(
@@ -3815,11 +3826,9 @@ impl ServeHandler for crate::LineageRegistry {
         let retention = self.handle().retention_service().ok_or_else(|| {
             ServeError::Transient("retention is not running in this module yet".into())
         })?;
-        let now_ms = retention.clock.now_ms();
-        match retention
-            .delete_store_session_for_operator(&store, session, now_ms, paused_run)
-            .await
-            .map_err(|error| ServeError::Open(error, None))?
+        match self
+            .delete_repaired_for_operator(&retention, &store, session, paused_run)
+            .await?
         {
             OperatorDeletion::Deleted => Ok(Some(broca_wire::session_delete::DeleteResponse {
                 deleted: true,
@@ -3830,7 +3839,7 @@ impl ServeHandler for crate::LineageRegistry {
             OperatorDeletion::Busy(work) => Err(ServeError::SessionBusy(format!(
                 "the session can't be deleted: {work}"
             ))),
-            OperatorDeletion::Held => Err(ServeError::Transient(
+            OperatorDeletion::Held | OperatorDeletion::Damaged => Err(ServeError::Transient(
                 "the session is open or moving; it can be deleted once it closes idle".into(),
             )),
         }

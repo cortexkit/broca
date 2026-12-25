@@ -15,18 +15,21 @@ impl StoreRuntime {
     /// Repairs the damaged log of the session `key`, kept in the root of `class`, and returns the
     /// deadline the session had before the repair when that has come at `now_ms`. `retention` keeps
     /// such a deadline for as long as nothing more is written to the session, so every later check
-    /// refuses it and the pass deletes it, as it does any other due session. The caller holds the
-    /// session's lease.
+    /// refuses it and the pass deletes it, as it does any other due session. Without retention
+    /// nothing expires, and no deadline is looked for. The caller holds the session's lease.
     pub(crate) async fn repair_and_decide(
         &self,
         key: &BindIdentity,
         class: StorageClass,
         now_ms: u64,
-        retention: &RetentionService,
+        retention: Option<&RetentionService>,
     ) -> Result<Option<u64>, SessionError> {
         let addr = broca_core::session_addr(key);
         let repair = Box::pin(self.repair_log(key, class));
         let recovery = closed_view_load::writer_load(&addr, repair).await?;
+        let Some(retention) = retention else {
+            return Ok(None);
+        };
         let Some(view) = self.current_view_in(key, class, "expiry").await? else {
             return Ok(None);
         };
@@ -52,6 +55,9 @@ impl StoreRuntime {
             return Ok(None);
         }
         let operations = &view.operations;
+        if super::expiry::without_retention(operations) {
+            return Ok(None);
+        }
         let mut records: Vec<(u64, Record)> = view.records_from(0).await?;
         if let Recovery::Recovered(recovered) = recovery {
             records.retain(|(seq, _)| *seq <= recovered.removed_through);

@@ -10,12 +10,15 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use broca_core::{lease_key_for, LeaseError, LeaseStore};
+use broca_session_store::session::SessionError;
 
 use crate::actor::IDLE_TTL;
 use crate::executor::RunExecutor;
+use crate::registry::repair::{self, NotRepaired};
 use crate::registry::{
     ActorHandle, LineageKey, LineageOpener, OpenError, RegistryHandle, StoreCreation,
 };
+use crate::store_open::view_error;
 
 /// Opens a lineage with a real lease, the session storage and the configured executor.
 pub struct DefaultOpener<L: LeaseStore> {
@@ -201,7 +204,40 @@ impl<L: LeaseStore + 'static> DefaultOpener<L> {
             })
     }
 
+    /// Opens the session, its damaged log repaired first. The repair takes the session's lease, so
+    /// the open that met the damage has given it back by then.
     async fn open_mode_inner(
+        &self,
+        key: &LineageKey,
+        gen: u64,
+        registry: RegistryHandle,
+        retention: Option<u64>,
+        session_class: Option<String>,
+        status: bool,
+    ) -> Result<ActorHandle, OpenError> {
+        let class = session_class.clone();
+        let open = self.open_undamaged(key, gen, registry.clone(), retention, class, status);
+        match Box::pin(open).await {
+            Err(error) if crate::store_open::is_needs_recovery(&error) => {}
+            opened => return opened,
+        }
+        registry
+            .repair_damaged(key)
+            .await
+            .map_err(NotRepaired::opening)?;
+        let open = self.open_undamaged(key, gen, registry, retention, session_class, status);
+        Box::pin(open).await.map_err(|error| {
+            if crate::store_open::is_needs_recovery(&error) {
+                crate::store_open::open_error(key, SessionError::NeedsRecovery, false)
+            } else {
+                error
+            }
+        })
+    }
+
+    /// Opens the session, or refuses one whose log must be repaired first
+    /// ([`crate::store_open::is_needs_recovery`]).
+    async fn open_undamaged(
         &self,
         key: &LineageKey,
         gen: u64,
@@ -216,19 +252,31 @@ impl<L: LeaseStore + 'static> DefaultOpener<L> {
             "DefaultOpener identity must be validated before durable key derivation"
         );
         // Acquire the session's lease, held for the actor's whole lifetime.
+        let started = tokio::time::Instant::now();
         let authority = loop {
             match self.lease_store.acquire(&lease_key_for(key)) {
                 Ok(authority) => break authority,
                 Err(LeaseError::Held { .. }) => {
                     // Retention deleting this session's expired copy holds the lease; an open
-                    // waits for the deletion, except a status read's. Every open waits while
-                    // retention repairs the session's damaged log, since the session is mostly
-                    // still there afterwards. Another live writer is refused.
-                    let wait = registry.retention_service().is_some_and(|service| {
-                        (!status && service.store_deletion_in_flight(key))
-                            || service.store_repair_in_flight(key)
-                    });
-                    if !wait {
+                    // waits for the deletion, except a status read's. Every open waits while the
+                    // session's damaged log is repaired, since the session is mostly still there
+                    // afterwards. Another live writer is refused.
+                    if registry.repair_in_flight(key) {
+                        registry.wait_for_repair(key).await?;
+                        continue;
+                    }
+                    let retention = registry.retention_service();
+                    let retention = retention.as_ref();
+                    if retention.is_some_and(|service| service.store_repair_in_flight(key)) {
+                        // Only an open a caller waits for gives up.
+                        if started.elapsed() >= repair::WAIT
+                            && crate::closed_view_load::startup_scope().is_none()
+                        {
+                            return Err(repair::still_repairing());
+                        }
+                    } else if status
+                        || !retention.is_some_and(|service| service.store_deletion_in_flight(key))
+                    {
                         return Err(OpenError::LeaseHeld(key.session.clone()));
                     }
                     let stop = registry.stopping_signal();
@@ -255,19 +303,14 @@ impl<L: LeaseStore + 'static> DefaultOpener<L> {
         let mut held = slot.holding(key)?;
         if let (Some(store), Some(service)) = (&held, registry.retention_service()) {
             let now_ms = service.clock.now_ms();
-            let check = || {
-                store.expiry_with_position(key, None, now_ms, false, Some(service.as_ref()), None)
-            };
-            let mut read = check().await?;
+            let service = service.as_ref();
+            let read = store
+                .expiry_with_position(key, None, now_ms, false, Some(service), None)
+                .await?;
             if read.needs_repair {
                 // Repaired before the session's actor exists: once open, a session that was due
                 // could start its queued send before its actor looks at the deadline.
-                if let Some(class) = store.class_of(key)? {
-                    Box::pin(store.repair_and_decide(key, class, now_ms, service.as_ref()))
-                        .await
-                        .map_err(|error| crate::store_open::open_error(key, error, false))?;
-                    read = check().await?;
-                }
+                return Err(view_error(key, SessionError::NeedsRecovery));
             }
             let crate::store_open::ExpiryRead { deadline, view, .. } = read;
             if let Some(expired_at_ms) = deadline {

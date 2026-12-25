@@ -27,12 +27,15 @@ impl RetentionService {
         key: BindIdentity,
         now_ms: u64,
     ) -> Result<Option<BindIdentity>, String> {
+        // Marked for as long as the lease is held: an open that finds the lease held without the
+        // mark is refused.
+        let _repairing = Deleting::start(&self.store.repairing, &key);
         let Ok(_lease) = self.lease(&key) else {
-            // Whoever holds it is opening the session, which repairs it.
+            // Whoever holds it is opening or repairing the session.
             return Ok(None);
         };
-        let _repairing = Deleting::start(&self.store.repairing, &key);
-        let repaired = Box::pin(runtime.repair_and_decide(&key, class, now_ms, self)).await;
+        let repair = runtime.repair_and_decide(&key, class, now_ms, Some(self));
+        let repaired = Box::pin(repair).await;
         let due = match repaired {
             Ok(due) => due,
             // It was deleted since the pass read it.

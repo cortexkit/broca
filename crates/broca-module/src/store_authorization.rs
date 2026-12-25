@@ -66,9 +66,54 @@ pub struct OwnershipChecks {
     // effective senders, which a plan refresh can change.
     pub(crate) first_senders: Vec<String>,
     pub(crate) interrupt_senders: Vec<String>,
+    /// Whether the session's records may have lost who owns it (see [`owner_lost`]).
+    pub(crate) owner_lost: bool,
+}
+
+/// The refusal of whoever needs the owner of a session that may have lost it. It passes: the next
+/// send starts the session's first run, whose sender owns it.
+pub(crate) const OWNER_UNKNOWN: &str = "broca could not check who owns this session. Try again.";
+
+/// Whether the ledger folded into `operations` may have lost who owns its session: a repair of
+/// its log couldn't rule out lost ledger records, no run ever started and nobody opened it with a
+/// plan. A run's start is synced before anything follows it, so this is what a power cut during
+/// a session's first write can leave. An import counts as a run and records its owner.
+pub(crate) fn may_have_lost_owner(operations: &Operations) -> bool {
+    operations.unattributed_risk
+        && operations.owner.episodes == 0
+        && operations.owner.opened_plan.is_none()
+}
+
+/// Whether `session` holds messages of somebody its records no longer name. By its records it is
+/// a session nobody has started, which everybody may read. The message that says that a repair
+/// lost records is broca's own and doesn't count.
+pub(crate) fn owner_lost<B: SessionBackend>(session: &Session<B>) -> bool {
+    use broca_protocol::content::Role;
+    let conversation = &session.conversation;
+    may_have_lost_owner(&session.operations)
+        && (conversation.placed > conversation.messages.len() as u64
+            || conversation
+                .messages
+                .iter()
+                .zip(&conversation.entries)
+                .any(|(message, entry)| {
+                    let native = entry.facts.as_ref().is_some_and(|facts| facts.native);
+                    !(native && message.role() == Role::User)
+                }))
 }
 
 impl OwnershipChecks {
+    /// These checks, for an operation that only the session's owner may ask for.
+    pub(crate) fn with_known_owner(self) -> Result<Self, crate::registry::OpenError> {
+        if self.owner_lost {
+            return Err(crate::registry::OpenError::Classified {
+                reason: OWNER_UNKNOWN.into(),
+                class: broca_protocol::ErrorClass::Transient,
+            });
+        }
+        Ok(self)
+    }
+
     pub(crate) fn project(ownership: SessionOwnershipV1) -> Self {
         let first = ownership.first_episode.as_ref();
         let opened = ownership
@@ -118,6 +163,7 @@ impl OwnershipChecks {
                 .filter(|sender| sender.interrupt)
                 .map(|sender| sender.module)
                 .collect(),
+            owner_lost: false,
         }
     }
 
@@ -231,6 +277,15 @@ impl AuthorizationCache {
         parts: &dyn Parts,
         first: Option<&FirstEpisodeV1>,
     ) -> Arc<AuthorizationFacts> {
+        // Whether the owner was lost depends on the session's messages, which this fold lacks.
+        // Nothing is learned then, so each check reads the session itself.
+        if may_have_lost_owner(operations) {
+            return Arc::new(AuthorizationFacts {
+                ownership: None,
+                full_ownership: None,
+                read_policy: None,
+            });
+        }
         let previous = self.get(key, class, position);
         if let Some(facts) = previous
             .as_ref()
