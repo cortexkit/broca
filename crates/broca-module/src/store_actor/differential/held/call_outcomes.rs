@@ -23,6 +23,7 @@ use broca_protocol::caller::ControlUnit;
 
 mod activity;
 mod durability;
+mod early_results;
 mod held_calls;
 mod hooks_first;
 mod module_hooks;
@@ -520,12 +521,22 @@ impl Side {
     }
 
     async fn send_planned(&self, sequential: bool) {
+        self.send_planned_as(sequential, None).await;
+    }
+
+    async fn send_planned_as(
+        &self,
+        sequential: bool,
+        principal: Option<broca_protocol::BindPrincipal>,
+    ) {
+        let mut request = planned_request(json!([{"type": "step_count", "n": 9}]));
+        request.principal = principal;
         let sent = self
             .registry
             .route_submission_with_order(
                 &self.key,
                 RunId("r1".into()),
-                planned_request(json!([{"type": "step_count", "n": 9}])),
+                request,
                 RunKind::FreshOrResume,
                 SendKey::Minted,
                 false,
