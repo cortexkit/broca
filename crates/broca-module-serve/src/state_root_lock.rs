@@ -29,8 +29,32 @@ use std::fs::{File, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 
+use cortexkit_lease::{FileLeaseStore, LeaseKey, LeaseStore};
+
 /// The lock file at the top of the state root. It holds no data; only its OS lock matters.
 pub const LOCK_FILE: &str = "broca.lock";
+
+/// Filename derived by `cortexkit-lease` for `doctor_lease_key`. Unlike `LOCK_FILE`, this is only
+/// a signal for Doctor and is not required for startup.
+pub const DOCTOR_LEASE_FILE: &str = "d8ed589fcb195ead.lease";
+
+fn doctor_lease_key() -> LeaseKey {
+    LeaseKey::new("broca", "doctor", "state-root")
+}
+
+/// Called once after taking the state-root lock. The lease stays held for the life of the process,
+/// just like that lock, so Doctor can recognize Broca even during startup and teardown.
+pub fn advertise_to_doctor(root: &Path) {
+    match FileLeaseStore::new(root).acquire(&doctor_lease_key()) {
+        Ok(lease) => std::mem::forget(lease),
+        Err(error) => tracing::warn!(
+            target: "lifecycle",
+            root = %root.display(),
+            error = %error,
+            "could not advertise the state root lease to Doctor",
+        ),
+    }
+}
 
 /// The held lock on one state root. Dropping it releases the lock.
 #[derive(Debug)]

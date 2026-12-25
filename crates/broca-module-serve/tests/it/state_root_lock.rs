@@ -11,7 +11,10 @@ use std::process::{Child, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use broca_module_serve::state_root_lock::{self, StateRootLockError, LOCK_FILE};
+use broca_module_serve::state_root_lock::{self, StateRootLockError, DOCTOR_LEASE_FILE, LOCK_FILE};
+use cortexkit_lease::FileLeaseStore;
+
+mod doctor_stores;
 
 const HELD: &str = "another broca process holds the state root";
 const TRUST_STATE: &str = "catalog-trust-state.json";
@@ -85,13 +88,17 @@ impl Machine {
 
     /// Every log line the processes on this machine wrote that reports the held lock.
     fn held_log_lines(&self) -> Vec<String> {
+        self.log_lines_containing(HELD)
+    }
+
+    fn log_lines_containing(&self, message: &str) -> Vec<String> {
         let logs = self.0.join("data/cortexkit/broca/logs");
         let mut lines = Vec::new();
         for entry in std::fs::read_dir(&logs).into_iter().flatten().flatten() {
             let text = std::fs::read_to_string(entry.path()).unwrap_or_default();
             lines.extend(
                 text.lines()
-                    .filter(|line| line.contains(HELD))
+                    .filter(|line| line.contains(message))
                     .map(str::to_owned),
             );
         }
@@ -305,6 +312,12 @@ async fn a_killed_holder_frees_the_root_for_the_next_boot() {
         state_root_lock::acquire(&root),
         Err(StateRootLockError::Held { .. })
     ));
+    let lease = root.join(DOCTOR_LEASE_FILE);
+    assert!(
+        lease.is_file(),
+        "Doctor must know the name of the optional lease"
+    );
+    assert!(FileLeaseStore::new(&root).any_held().unwrap());
 
     // A real second broca while the real first one serves.
     let second = machine.run("second");
@@ -319,6 +332,12 @@ async fn a_killed_holder_frees_the_root_for_the_next_boot() {
         state_root_lock::acquire(&root)
             .expect("the kernel released the killed holder's lock on the root"),
     );
+    assert!(!FileLeaseStore::new(&root).any_held().unwrap());
+
+    // A directory at the lease path makes it unwritable even for a privileged test runner.
+    // The failed observation lease must not keep the next process from booting.
+    std::fs::remove_file(&lease).unwrap();
+    std::fs::create_dir(&lease).unwrap();
 
     // Let the stand-in finish counting any handshake the killed process completed before it
     // died, so the count below moves only for the next process.
@@ -346,6 +365,10 @@ async fn a_killed_holder_frees_the_root_for_the_next_boot() {
     assert!(root.join(LOCK_FILE).is_file());
     next.0.kill().unwrap();
     next.0.wait().unwrap();
+    let warnings =
+        machine.log_lines_containing("could not advertise the state root lease to Doctor");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains(" WARN "), "{warnings:?}");
     server.abort();
 }
 
