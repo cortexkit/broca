@@ -43,6 +43,8 @@ mod kept;
 mod left;
 #[path = "retention_store_marks.rs"]
 pub(crate) mod marks;
+#[path = "retention_store_repair.rs"]
+mod repair;
 
 /// What retention keeps between passes about the sessions in the session store.
 #[derive(Default)]
@@ -67,10 +69,17 @@ pub(super) struct StoreRetention {
     changed: std::sync::atomic::AtomicBool,
     /// The sessions being deleted now, under their lease.
     deleting: Mutex<HashSet<BindIdentity>>,
+    /// The sessions whose damaged log a pass is repairing now, under their lease.
+    repairing: Mutex<HashSet<BindIdentity>>,
+    /// Sessions that were due when their damaged log was repaired, by address: the position the
+    /// repair left, and the deadline from before it. Their records say another deadline there,
+    /// since the repair's own are the newest. Kept in memory only: after a restart such a session
+    /// is decided by its records, and stays for its whole time from the repair on.
+    repaired: Mutex<HashMap<String, (Position, u64)>>,
 }
 
-/// Marks a session as being deleted for as long as it lives, including when the deletion fails
-/// or panics part way.
+/// Marks a session as being deleted (or repaired, in the other set) for as long as it lives,
+/// including when that fails or panics part way.
 struct Deleting<'a> {
     sessions: &'a Mutex<HashSet<BindIdentity>>,
     key: BindIdentity,
@@ -225,6 +234,13 @@ pub(crate) fn deadline_record(mut record: Record) -> Option<Record> {
         _ => return None,
     }
     Some(record)
+}
+
+/// What a pass read of when a stored session is due.
+enum Decided {
+    Deadline(Option<u64>),
+    /// Its log must be repaired before anything can be decided from it.
+    Damaged,
 }
 
 /// What an operator's deletion of a session in the session store came to
@@ -600,9 +616,17 @@ impl RetentionService {
             return Err("the session's head names a session filed under another address".into());
         }
         // Decided first without the lease, so a session that hasn't expired costs no lease.
-        let deadline = self
-            .store_deadline(runtime, backend, addr, &triple, true, memory)
+        let decided = self
+            .store_deadline(runtime, backend, addr, &key, memory)
             .await?;
+        let deadline = match decided {
+            Decided::Deadline(deadline) => deadline,
+            Decided::Damaged => {
+                return self
+                    .repair_then_expire(runtime, backend, class, addr, key, now_ms)
+                    .await
+            }
+        };
         if self
             .store
             .deadlines
@@ -673,57 +697,65 @@ impl RetentionService {
             .is_some_and(|(_, deadline)| deadline.is_none_or(|deadline| deadline > now_ms))
     }
 
-    /// The deadline of the session at `addr`, from its records at its stored position: the cached
-    /// one when `cached` and the session hasn't changed since it was read. `None` when it has no
-    /// deadline: no retention policy, a run active or paused, or no record yet.
+    /// The deadline of the session `key` at `addr`, from its records at its stored position: the
+    /// kept one when the session hasn't changed since it was read. A deadline of `None`: no
+    /// retention policy, a run active or paused, or no record yet.
     async fn store_deadline(
         &self,
         runtime: &StoreRuntime,
         backend: &LocalBackend,
         addr: &SessionAddr,
-        triple: &SessionTriple,
-        cached: bool,
+        key: &BindIdentity,
         memory: Option<&mut crate::startup_memory::SessionMemory<'_>>,
-    ) -> Result<Option<u64>, String> {
+    ) -> Result<Decided, String> {
         let deployment = runtime.deployment();
         let position = match Session::stored_position(backend, addr, deployment).await {
             Ok(Some(position)) => position,
             // A creation that never committed holds no record.
-            Ok(None) => return Ok(None),
+            Ok(None) => return Ok(Decided::Deadline(None)),
+            Err(SessionError::NeedsRecovery) => return Ok(Decided::Damaged),
             Err(error) => return Err(self.unreadable_store_session(addr, error)),
         };
         if let Some(memory) = memory {
             memory.open_log_bytes(position.len);
         }
-        if cached {
-            if let Some(deadline) = self.kept_deadline(&addr.0, &position) {
-                return Ok(deadline);
-            }
+        if let Some(deadline) = self.kept_deadline(&addr.0, &position) {
+            return Ok(Decided::Deadline(deadline));
         }
         // A writer moved the head between the probe and the read: decided on the next pass.
         let deadline = match closed_view_load::load(
             &addr.0,
             "retention.deadline",
-            Session::view_at(backend, addr.clone(), triple, deployment, &position),
+            Session::view_at(
+                backend,
+                addr.clone(),
+                &crate::store_open::triple(key),
+                deployment,
+                &position,
+            ),
         )
         .await
         {
             Ok(view) if harness_freeze_blocks_deletion(&view.operations).is_some() => None,
             Ok(view) => match view.records_from(0).await {
                 Ok(records) => session_deadline(&records, &view.operations)?,
-                Err(SessionError::Moved) => return Ok(None),
+                Err(SessionError::Moved) => return Ok(Decided::Deadline(None)),
                 Err(error) => return Err(self.unreadable_store_session(addr, error)),
             },
-            Err(SessionError::Moved) => return Ok(None),
+            Err(SessionError::Moved) => return Ok(Decided::Deadline(None)),
+            Err(SessionError::NeedsRecovery) => return Ok(Decided::Damaged),
             Err(error) => return Err(self.unreadable_store_session(addr, error)),
         };
         self.keep_deadline(&addr.0, position, deadline);
-        Ok(deadline)
+        Ok(Decided::Deadline(deadline))
     }
 
     /// The deadline retention found for the session at `addr` when it was read at `position`:
     /// `None` when none was found there, else whether that position gives it a deadline.
     pub(crate) fn kept_deadline(&self, addr: &str, position: &Position) -> Option<Option<u64>> {
+        if let Some(deadline) = self.repaired_deadline(addr, position) {
+            return Some(Some(deadline));
+        }
         self.store
             .deadlines
             .lock()
@@ -917,7 +949,11 @@ impl RetentionService {
             .records_from(0)
             .await
             .map_err(|error| self.unreadable_store_session(addr, error))?;
-        let Some(deadline) = session_deadline(&records, &view.operations)? else {
+        let deadline = match self.repaired_deadline(&addr.0, &position) {
+            Some(deadline) => Some(deadline),
+            None => session_deadline(&records, &view.operations)?,
+        };
+        let Some(deadline) = deadline else {
             return Ok(false);
         };
         if deadline > now_ms {
@@ -1160,6 +1196,7 @@ impl RetentionService {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&addr.0);
+        self.forget_repaired_deadline(&addr.0);
         self.unreadable
             .lock()
             .unwrap_or_else(|e| e.into_inner())
