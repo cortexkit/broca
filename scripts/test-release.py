@@ -50,6 +50,15 @@ class Release(unittest.TestCase):
         core = parent / 'fixture.zip'
         with zipfile.ZipFile(core, 'w') as archive:
             archive.writestr('ck-subc', b'fixture-daemon')
+        self.packages = parent / 'packages'
+        self.packages.mkdir()
+        self.packages.joinpath('build-run.txt').write_text('77\n')
+        for binary in ('ck-broca', 'broca-session'):
+            for platform in ('darwin-arm64', 'linux-x64', 'linux-arm64', 'windows-x64', 'windows-arm64'):
+                package = self.packages / f'{binary}-{platform}.zip'
+                package.write_bytes(package.name.encode())
+                digest = hashlib.sha256(package.read_bytes()).hexdigest()
+                package.with_name(package.name + '.sha256').write_text(f'{digest}  {package.name}\n')
         self.events = parent / 'events'
         bins = parent / 'bin'
         bins.mkdir()
@@ -57,6 +66,10 @@ class Release(unittest.TestCase):
 if args[:3] == ['api', '--paginate', '--slurp']:
     assert args[3] == 'repos/cortexkit/broca/releases?per_page=100', args
     print(os.environ.get('RELEASES', '[[]]'))
+elif args == ['api', 'repos/cortexkit/broca/actions/runs/77']:
+    print(json.dumps({'id': 77, 'head_sha': os.environ.get('BUILD_SHA', os.environ['EXPECT_SHA']),
+                      'event': 'workflow_dispatch', 'status': 'completed', 'conclusion': 'success',
+                      'path': '.github/workflows/release-rehearsal.yml'}))
 elif args[:2] == ['run', 'list']:
     assert os.environ['GH_REPO'] == 'cortexkit/broca'
     assert args[args.index('--commit') + 1] == os.environ['EXPECT_SHA']
@@ -137,7 +150,7 @@ with open(os.environ['EVENTS'], 'a') as log:
         self.repo.joinpath('release-manifest.json').write_text(json.dumps({**self.manifest, 'requires_core': floor}))
 
     def release(self, version=VERSION, **env):
-        return subprocess.run(['bash', 'scripts/release.sh', version, '--dry-run'], cwd=self.repo,
+        return subprocess.run(['bash', 'scripts/release.sh', version, str(self.packages), '--dry-run'], cwd=self.repo,
                               env={**self.env, 'EXPECT_SHA': self.sha, **env}, text=True, capture_output=True, timeout=15)
 
     def assert_refused(self, run, reason):
@@ -161,6 +174,20 @@ with open(os.environ['EVENTS'], 'a') as log:
         self.assertEqual(self.git('show-ref'), local)
         self.assertEqual(self.git('ls-remote', 'origin'), remote)
         self.assertFalse(list(self.repo.glob('target/scratch/public-release.*')))
+
+    def test_packages_that_are_not_from_a_rehearsal_of_the_commit_refuse_before_download(self):
+        self.assert_refused(self.release(BUILD_SHA='b' * 40), 'not a successful rehearsal')
+        package = self.packages / 'ck-broca-linux-x64.zip'
+        package.write_bytes(b'changed since the build')
+        self.assert_refused(self.release(), 'ck-broca-linux-x64.zip checksum mismatch')
+        package.unlink()
+        self.assert_refused(self.release(), 'ck-broca-linux-x64.zip')
+        for text in ('', 'latest\n'):
+            self.packages.joinpath('build-run.txt').write_text(text)
+            self.assert_refused(self.release(), 'must hold only a run number')
+        self.packages.joinpath('build-run.txt').unlink()
+        self.assert_refused(self.release(), 'no build-run.txt')
+        self.assertEqual(self.commands('curl'), [])
 
     def test_dirty_checkout_refuses_before_download(self):
         self.repo.joinpath(NOTES).write_text('dirty')

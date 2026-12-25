@@ -40,7 +40,7 @@ class ArtifactDownload(unittest.TestCase):
             'size_in_bytes': len(self.archive),
         }
 
-    def run_download(self, *bodies, rate_limited_lists=0, rate_limit_headers=None):
+    def run_download(self, *bodies, rate_limited_lists=0, rate_limit_headers=None, own_run='42', options=()):
         downloads = []
         requests = []
         lists = []
@@ -88,10 +88,10 @@ class ArtifactDownload(unittest.TestCase):
         self.addCleanup(server.shutdown)
         thread.start()
         env = {**os.environ, 'GITHUB_API_URL': f'http://127.0.0.1:{server.server_port}',
-               'GITHUB_REPOSITORY': 'example/broca', 'GITHUB_RUN_ID': '42', 'GH_TOKEN': TOKEN,
+               'GITHUB_REPOSITORY': 'example/broca', 'GITHUB_RUN_ID': own_run, 'GH_TOKEN': TOKEN,
                'no_proxy': '127.0.0.1'}
         result = subprocess.run(
-            [sys.executable, '-B', str(SCRIPT), 'fixtures-Linux', str(self.destination)],
+            [sys.executable, '-B', str(SCRIPT), *options, 'fixtures-Linux', str(self.destination)],
             env=env, text=True, capture_output=True, timeout=15,
         )
         self.assertEqual(requests, [(LIST_PATH, f'Bearer {TOKEN}')] * len(lists) + [
@@ -107,6 +107,13 @@ class ArtifactDownload(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(count, 2)
         self.assertIn('short download', result.stderr)
+        self.assertEqual((self.destination / 'fixtures.tar.gz').read_bytes(), CONTENTS)
+
+    def test_an_artifact_of_another_run_is_downloaded_by_its_number(self):
+        result, count = self.run_download((self.archive, len(self.archive)), own_run='7',
+                                          options=('--run', '42'))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(count, 1)
         self.assertEqual((self.destination / 'fixtures.tar.gz').read_bytes(), CONTENTS)
 
     def test_persistent_digest_mismatch_exhausts_attempts_without_extraction(self):

@@ -1196,7 +1196,7 @@ class WorkflowGraph(unittest.TestCase):
 
     def test_release_downloads_each_platform_artifact_into_the_shared_asset_directory(self):
         jobs = self.workflow('release.yml')['jobs']
-        build = self.workflow(Path(jobs['build']['uses']).name)['jobs']['build']
+        build = self.workflow('release-build.yml')['jobs']['build']
         platforms = [row['platform'] for row in build['strategy']['matrix']['include']]
         steps = jobs['verify-assets']['steps']
         download, = [i for i, step in enumerate(steps)
@@ -1206,7 +1206,7 @@ class WorkflowGraph(unittest.TestCase):
         if loop is None:
             self.fail(f'No release platform download loop in: {verify}')
         self.assertCountEqual(loop[1].split(), platforms)
-        self.assertIn('python3 -B scripts/download-ci-artifact.py "release-$platform" assets', verify)
+        self.assertIn('python3 -B scripts/download-ci-artifact.py --run "$BUILD_RUN" "release-$platform" assets', verify)
         # The release job must verify the assembled ZIPs before handing an inventory to publish.
         check, = [i for i, step in enumerate(steps) if step.get('run') == 'bash scripts/release/github-assets.sh verify']
         inventory, = [i for i, step in enumerate(steps) if step.get('with', {}).get('name') == 'verified-inventory']

@@ -311,6 +311,33 @@ def unpack_core(archive, destination):
     print(binary.resolve())
 
 
+def check_build_run(commit, run):
+    """Refuse packages of any run but a successful rehearsal of the release's own commit."""
+    if not re.fullmatch("[0-9a-f]{40}", commit):
+        raise ValueError(f"not a full commit: {commit}")
+    found = {name: run.get(name) for name in ("head_sha", "event", "status", "conclusion")}
+    # The API can append the branch to the workflow's path.
+    found["path"] = (run.get("path") or "").split("@")[0]
+    expected = {"head_sha": commit, "event": "workflow_dispatch", "status": "completed",
+                "conclusion": "success", "path": ".github/workflows/release-rehearsal.yml"}
+    if found != expected:
+        raise ValueError(f"run {run.get('id')} is not a successful rehearsal of {commit}: {found}")
+
+
+def packages(directory):
+    """One digest for the ten packages of a build, to tell the tested files from any others."""
+    lines = []
+    for name in sorted(ARCHIVES):
+        check_sidecar(directory / name)
+        lines.append(f"{digest(directory / name)}  {name}\n")
+    return hashlib.sha256("".join(lines).encode()).hexdigest()
+
+
+def check_packages(directory, tested):
+    if (found := packages(directory)) != tested:
+        raise ValueError(f"these are not the packages that were tested: {found}, not {tested}")
+
+
 def assert_names(names):
     if set(names) != ASSETS or len(names) != len(ASSETS):
         raise ValueError(f"wrong release asset set: missing {sorted(ASSETS - set(names))}, "
@@ -364,6 +391,12 @@ def main():
         check_paths(args)
     elif command == "check-commit":
         check_commit(*args)
+    elif command == "check-build-run":
+        check_build_run(args[0], json.load(sys.stdin))
+    elif command == "packages":
+        print(packages(Path(args[0])))
+    elif command == "check-packages":
+        check_packages(Path(args[0]), args[1])
     elif command == "check-assets":
         check_assets(Path(args[0]))
     elif command == "inventory":

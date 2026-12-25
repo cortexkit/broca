@@ -141,16 +141,45 @@ class Workflow(unittest.TestCase):
         jobs = workflow['jobs']
         self.assertEqual(jobs['verify']['needs'], 'gate')
         self.assertEqual(jobs['draft']['needs'], 'verify')
-        self.assert_build_call(jobs['build'], 'draft')
-        self.assertEqual(set(jobs['verify-assets']['needs']), {'draft', 'build'})
+        self.assertEqual(jobs['verify-assets']['needs'], 'draft')
         self.assertEqual(set(jobs['publish']['needs']), {'draft', 'verify-assets'})
-        for name, mode in [('draft', 'draft'), ('verify-assets', 'verify'), ('publish', 'publish')]:
+        for name, mode, condition in [('draft', 'draft', None), ('verify-assets', 'verify', None),
+                                      ('publish', 'publish', '${{ inputs.publish }}'),
+                                      ('publish', 'trial', '${{ !inputs.publish }}')]:
             job = jobs[name]
             self.assertNotIn('if', job, 'a failed dependency must block this job')
             steps = [step for step in job['steps'] if f'github-assets.sh {mode}' in step.get('run', '')]
             self.assertEqual(len(steps), 1)
             self.assertNotIn('continue-on-error', steps[0])
-            self.assertNotIn('if', steps[0])
+            self.assertEqual(steps[0].get('if'), condition)
+
+    def test_a_release_publishes_the_tested_packages_and_builds_none(self):
+        workflow = self.workflow('release.yml')
+        inputs = workflow['on']['workflow_dispatch']['inputs']
+        self.assertEqual({name: row['required'] for name, row in inputs.items()},
+                         {'version': 'true', 'build_run': 'true', 'packages': 'true', 'publish': 'false'})
+        self.assertEqual((inputs['publish']['type'], inputs['publish']['default']), ('boolean', 'false'))
+        jobs = workflow['jobs']
+        self.assertEqual(set(jobs), {'gate', 'verify', 'draft', 'verify-assets', 'publish'})
+        for job in jobs.values():
+            self.assertNotIn('uses', job)
+        run, = [step for step in jobs['verify']['steps'] if 'check-build-run' in step.get('run', '')]
+        self.assertEqual(run['env']['BUILD_RUN'], '${{ inputs.build_run }}')
+        self.assertIn('check-build-run "$GITHUB_SHA"', run['run'])
+        steps = jobs['verify-assets']['steps']
+        download, = [i for i, step in enumerate(steps) if 'download-ci-artifact.py' in step.get('run', '')]
+        self.assertIn('--run "$BUILD_RUN"', steps[download]['run'])
+        self.assertEqual(steps[download]['env']['BUILD_RUN'], '${{ inputs.build_run }}')
+        check, = [i for i, step in enumerate(steps) if 'check-packages' in step.get('run', '')]
+        upload, = [i for i, step in enumerate(steps) if 'github-assets.sh verify' in step.get('run', '')]
+        self.assertLess(download, check)
+        self.assertLess(check, upload)
+        self.assertEqual(steps[check]['run'],
+                         'python3 scripts/release/release.py check-packages assets "$PACKAGES"')
+        self.assertEqual(steps[check]['env'], {'PACKAGES': '${{ inputs.packages }}'})
+        for step in (run, steps[download], steps[check]):
+            self.assertNotIn('if', step)
+            self.assertNotIn('continue-on-error', step)
 
     def test_shared_build_targets_and_macos_signing(self):
         workflow = self.workflow(Path(RELEASE_BUILD).name)
@@ -423,7 +452,6 @@ class Workflow(unittest.TestCase):
         jobs = workflow['jobs']
         self.assertEqual(set(jobs), {'verify-version', 'build', 'release-text'})
         self.assert_build_call(jobs['build'], 'verify-version')
-        self.assertEqual(jobs['build']['uses'], self.workflow('release.yml')['jobs']['build']['uses'])
         verify = jobs['verify-version']
         self.assertNotIn('needs', verify)
         self.assertNotIn('if', verify)
@@ -578,6 +606,8 @@ elif args[:3] == ['api', '-H', 'Accept: application/octet-stream']:
     asset = next(a for a in json.loads(pathlib.Path('fixture-inventory.json').read_text()) if a['id'] == asset_id)
     payload = (pathlib.Path('assets') / asset['name']).read_bytes()
     sys.stdout.buffer.write(b'tampered' if os.getenv('CORRUPT') == asset['name'] else payload)
+elif args == ['api', '--method', 'DELETE', 'repos/cortexkit/broca/releases/42']:
+    pass
 elif args[:3] == ['api', '--method', 'PATCH']:
     assert args[3:6] == ['repos/cortexkit/broca/releases/42', '-F', 'draft=false']
     print('published')
@@ -1072,6 +1102,57 @@ print(hashlib.sha256(pathlib.Path(args[0]).read_bytes()).hexdigest() + '  ' + ar
         self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertIn('downloaded release-manifest.json differs', run.stderr)
         self.assertFalse((self.root / 'verified-assets/inventory.txt').exists())
+
+    def test_a_trial_checks_all_that_publishing_does_and_deletes_the_draft(self):
+        self.prepare_assets()
+        verify = self.run_step('github-assets', 'verify')
+        self.assertEqual(verify.returncode, 0, verify.stdout + verify.stderr)
+        self.stub_publish_git()
+        for env, reason in (({'REPLACE_ASSET': 'yes'}, 'assets changed after verification'),
+                            ({'DRAFT_NAME': 'Changed title'}, 'draft title or text differs')):
+            with self.subTest(env=env):
+                run = self.run_step('github-assets', 'trial', **env)
+                self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertIn(reason, run.stderr)
+                self.assertNotIn('DELETE', [arg for call in self.events('gh') for arg in call])
+        # The docs page may not be public yet: that is said, and doesn't end the trial.
+        for status in ('200', '404'):
+            with self.subTest(status=status):
+                run = self.run_step('github-assets', 'trial', DOCS_STATUS=status)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertEqual('a real release would stop here' in run.stderr, status == '404')
+                self.assertEqual(self.events('gh')[-1],
+                                 ['api', '--method', 'DELETE', 'repos/cortexkit/broca/releases/42'])
+        self.assertNotIn('PATCH', [arg for call in self.events('gh') for arg in call])
+
+    def test_only_a_successful_rehearsal_of_the_same_commit_can_supply_packages(self):
+        release = self.release_module()
+        commit = 'a' * 40
+        run = {'id': 7, 'head_sha': commit, 'event': 'workflow_dispatch', 'status': 'completed',
+               'conclusion': 'success', 'path': '.github/workflows/release-rehearsal.yml'}
+        release.check_build_run(commit, run)
+        release.check_build_run(commit, {**run, 'path': run['path'] + '@refs/heads/train/deploy'})
+        for change in ({'head_sha': 'b' * 40}, {'event': 'push'}, {'status': 'in_progress', 'conclusion': None},
+                       {'conclusion': 'failure'}, {'path': '.github/workflows/ci.yml'}, {'path': None}):
+            with self.subTest(change=change):
+                with self.assertRaisesRegex(ValueError, 'not a successful rehearsal'):
+                    release.check_build_run(commit, {**run, **change})
+        with self.assertRaisesRegex(ValueError, 'not a full commit'):
+            release.check_build_run('a' * 7, {**run, 'head_sha': 'a' * 7})
+
+    def test_the_digest_of_the_packages_tells_the_tested_ones_from_any_others(self):
+        self.prepare_assets()
+        assets = self.root / 'assets'
+        release = self.release_module()
+        tested = release.packages(assets)
+        lines = ''.join(f'{hashlib.sha256((assets / name).read_bytes()).hexdigest()}  {name}\n'
+                        for name in sorted(release.ARCHIVES))
+        self.assertEqual(tested, hashlib.sha256(lines.encode()).hexdigest())
+        release.check_packages(assets, tested)
+        # Another build of the same commit: a good package with its own good checksum.
+        self.write_archive(assets / 'ck-broca-linux-x64.zip', [('ck-broca', 'another build'), (NOTICES, 'x')])
+        with self.assertRaisesRegex(ValueError, 'not the packages that were tested'):
+            release.check_packages(assets, tested)
 
     def test_publish_refuses_changed_inventory(self):
         self.prepare_assets()
