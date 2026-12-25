@@ -8,11 +8,11 @@ use cortexkit_role_llm_runner::sealed::ReleasePartRequest;
 const FIRST_CUT: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 const OTHER_CUT: &str = "cccccccccccccccccccccccccccccccc";
 
-fn only(cut: &str, session: &BindIdentity) -> Value {
+pub(super) fn only(cut: &str, session: &BindIdentity) -> Value {
     json!({"cutId": cut, "refs": [part_ref(session)]})
 }
 
-fn stream(session: &BindIdentity) -> String {
+pub(super) fn stream(session: &BindIdentity) -> String {
     let named = part_ref(session);
     contract::stream_ref(&named.ref_kind, &named.r#ref)
 }
@@ -39,7 +39,7 @@ pub(super) async fn release(rig: &Rig, part: &EarlierPart) -> Result<bool, &'sta
     released.await.map_err(|refusal| refusal.code())
 }
 
-fn holder(rig: &Rig, session: &BindIdentity) -> Option<String> {
+pub(super) fn holder(rig: &Rig, session: &BindIdentity) -> Option<String> {
     let held = hold::read_hold(&rig.root, &addr(session).0).unwrap();
     held.map(|hold| hold.cut_id)
 }
@@ -193,6 +193,50 @@ async fn what_is_no_part_here_is_not_prepared() {
         .call("prepare", only(FIRST_CUT, &chat.lived))
         .await
         .unwrap();
+}
+
+/// A part whose owner releases it while it is read for a move is gone, and no copy of it leaves.
+#[tokio::test]
+async fn a_part_that_goes_while_it_is_prepared_is_not_sent() {
+    let chat = switched("part-goes-meanwhile").await;
+    let away = &chat.away;
+    deletes(away);
+    away.registry.complete_part_names().await;
+    // Nobody needs the parts any more: the chat is gone, and then its second part.
+    for file in away.stored(&chat.now).into_keys() {
+        std::fs::remove_file(file).unwrap();
+    }
+    assert_eq!(release(away, &chat.parts[1]).await, Ok(true));
+
+    let (came, comes) = tokio::sync::oneshot::channel();
+    let (go, go_on) = tokio::sync::oneshot::channel();
+    *chat.door.pause.lock().unwrap() = Some(Pause { came, go_on });
+    let mut mover = Wire::new(away, entorhinal(), true).await;
+    let params = only(FIRST_CUT, &chat.lived);
+    let (prepared, ()) = tokio::join!(mover.call("prepare", params), async {
+        comes.await.unwrap();
+        assert_eq!(release(away, &chat.parts[0]).await, Ok(true));
+        go.send(()).unwrap();
+    });
+    assert_code(prepared, "unknown_ref");
+    assert_eq!(holder(away, &chat.lived), None);
+    assert!(!keeps_copy(away, FIRST_CUT, &chat.lived));
+}
+
+/// A session that is kept with a retention stays on this computer, also as a part.
+#[tokio::test]
+async fn a_part_with_a_retention_is_not_sent() {
+    let chat = switched("part-with-retention").await;
+    keep_in(&chat.away, &chat.lived, StorageClass::Ephemeral);
+    let before = untouched(&chat.away, &chat.lived);
+    let calls = chat.door.calls.load(Ordering::SeqCst);
+    let mut mover = Wire::new(&chat.away, entorhinal(), true).await;
+    let prepared = mover.call("prepare", only(FIRST_CUT, &chat.lived)).await;
+    assert_code(prepared, "not_exportable");
+    assert_eq!(chat.door.calls.load(Ordering::SeqCst), calls);
+    assert_eq!(holder(&chat.away, &chat.lived), None);
+    assert!(!keeps_copy(&chat.away, FIRST_CUT, &chat.lived));
+    assert_eq!(untouched(&chat.away, &chat.lived), before);
 }
 
 /// The stream of a part is filled again for every move. What an earlier one left is discarded as

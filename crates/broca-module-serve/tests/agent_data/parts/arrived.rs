@@ -85,18 +85,42 @@ async fn a_part_in_another_storage_root_is_refused() {
     let chat = switched("part-other-root").await;
     let params = chat.seal().await;
     let only = json!({"cutId": BACK, "refs": [params["refs"][1]]});
-    let [durable, ordinary] = [StorageClass::Durable, StorageClass::Ordinary]
-        .map(|class| class.store_root(&chat.home.root));
-    copy_tree(&durable, &ordinary);
-    for file in chat.home.stored(&chat.lived).into_keys() {
-        if file.starts_with(&durable) {
-            std::fs::remove_file(file).unwrap();
-        }
-    }
-    let runtime = chat.home.registry.store_runtime().unwrap();
-    let class = runtime.class_of(&chat.lived).unwrap();
-    assert_eq!(class, Some(StorageClass::Ordinary));
+    keep_in(&chat.home, &chat.lived, StorageClass::Ordinary);
     assert_differs(&refused(&chat, &only, "participant_failed").await);
+}
+
+/// While a move from here still copies the part, no other one puts anything in its place.
+#[tokio::test]
+async fn a_part_that_another_move_copies_from_here_is_not_replaced() {
+    let chat = switched("part-comes-while-held").await;
+    let home = &chat.home;
+    chat.seal().await;
+    let mut wire = Wire::new(home, entorhinal(), true).await;
+    let only = |cut: &str| json!({"cutId": cut, "refs": [part_ref(&chat.lived)]});
+    wire.call("import", only(BACK)).await.unwrap();
+    wire.call("activate", only(BACK)).await.unwrap();
+
+    // The same part comes from a computer where another chat kept it.
+    let stream = stream_of(&chat, &chat.lived);
+    let again = "11112222333344441111222233334444";
+    chat.door
+        .plant(again, &stream, chat.door.sealed_at(BACK, &stream));
+    let before = home.stored(&chat.lived);
+    let staged = home.staged(again, &chat.lived);
+    for (op, leaving) in [
+        ("import", "55556666777788885555666677778888"),
+        ("activate", "9999aaaabbbbcccc9999aaaabbbbcccc"),
+    ] {
+        wire.call("prepare", only(leaving)).await.unwrap();
+        let refusal = assert_code(wire.call(op, only(again)).await, "busy");
+        let named = &refusal["detail"]["refs"][0];
+        assert_eq!(named["reason_code"], "moving", "{op}");
+        assert_eq!(named["ref_kind"], "broca-sealed-part", "{op}");
+        assert_eq!(staged.exists(), op == "activate");
+        assert_eq!(home.stored(&chat.lived), before, "{op}");
+        wire.call("abort", only(leaving)).await.unwrap();
+        wire.call(op, only(again)).await.unwrap();
+    }
 }
 
 /// A chat whose third part is in the store of another module, and that part.

@@ -228,14 +228,13 @@ impl FileCutArtifacts {
             .transpose()
             .map_err(|e| unavailable(format!("{e:?}")))?;
         if matches!(op, Op::Prepare | Op::Export | Op::Release) {
-            // A chat whose older messages are in other sessions leaves only with all of them, as
-            // `prepare` found it. The session is frozen since then, so its release asks no more:
-            // the copy that goes on elsewhere is whole.
+            // A chat whose older messages are in other sessions leaves only with all of them. What
+            // `prepare` found stands for the rest of the cut, since the session is frozen.
             let holds = |wanted: &broca_wire::agent_data::refs::Ref| match request {
                 Request::Prepare(prepare) => {
                     crate::cut_state::cut_holds(&prepare.refs, prepare.others.as_ref(), wanted)
                 }
-                _ => op == Op::Release || state.cut_holds(wanted),
+                _ => state.cut_holds(wanted),
             };
             let (exported, _) = export.head(&addr, runtime.deployment()).map_err(failure)?;
             for head in std::iter::once(&exported).chain(live.as_ref().map(|(head, _)| head)) {

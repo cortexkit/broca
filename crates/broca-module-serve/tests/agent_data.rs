@@ -52,6 +52,13 @@ struct FakeDoor {
     read_limit: AtomicUsize,
     drift: AtomicBool,
     fail_cover_once: AtomicBool,
+    /// Holds the next `durable_offset` call back.
+    pause: Mutex<Option<Pause>>,
+}
+/// A call to the door that says when it came, and waits until it may go on.
+struct Pause {
+    came: tokio::sync::oneshot::Sender<()>,
+    go_on: tokio::sync::oneshot::Receiver<()>,
 }
 impl FakeDoor {
     fn seal(&self, cut: &str) {
@@ -99,6 +106,11 @@ impl FakeDoor {
 impl SessionDoor for FakeDoor {
     async fn durable_offset(&self, reference: &str) -> Result<u64, SessionDoorError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        let pause = self.pause.lock().unwrap().take();
+        if let Some(Pause { came, go_on }) = pause {
+            came.send(()).unwrap();
+            go_on.await.unwrap();
+        }
         if self.fail_cover_once.swap(false, Ordering::SeqCst) {
             return Err(SessionDoorError {
                 door_code: Some("unavailable".into()),
