@@ -125,6 +125,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             budget: budget.clone(),
             recovered: mode != StoreRunMode::Fresh,
         });
+        // The run may have been asked for before under this id and refused before its start. That
+        // try gave its hold back, and this one gets another.
+        self.spend_release_scheduled = None;
         Some(budget)
     }
 
