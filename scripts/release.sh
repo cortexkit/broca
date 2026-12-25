@@ -89,9 +89,11 @@ esac
 mkdir -p target/scratch
 scratch=$(mktemp -d "$PWD/target/scratch/public-release.XXXXXX")
 asset="ck-subc-$os-$arch.zip"
-# The public release index follows new core versions. Fetch the declared minimum
-# core from its immutable tag so the tests exercise that version, not the latest.
-core_url="https://github.com/cortexkit/subconscious/releases/download/subc-core-v$floor/$asset"
+# The public release index follows new core versions. Fetch the oldest public core that the
+# declared minimum allows, from its immutable tag, so the tests exercise that one, not the latest.
+"$OPERATOR_GH" api --paginate --slurp 'repos/cortexkit/subconscious/releases?per_page=100' > "$scratch/cores.json"
+core=$("$python" "$helper" oldest-core "$floor" < "$scratch/cores.json")
+core_url="https://github.com/cortexkit/subconscious/releases/download/subc-core-v$core/$asset"
 curl --fail --location --silent --show-error --max-time 120 "$core_url" -o "$scratch/$asset"
 curl --fail --location --silent --show-error --max-time 60 "$core_url.sha256" -o "$scratch/$asset.sha256"
 core_bin=$("$python" "$helper" unpack-core "$scratch/$asset" "$scratch")
@@ -100,7 +102,7 @@ if [[ ${RUSTC_WRAPPER+x} && -z $RUSTC_WRAPPER ]]; then unset RUSTC_WRAPPER; fi
 if [[ ${CARGO_BUILD_RUSTC_WRAPPER+x} && -z $CARGO_BUILD_RUSTC_WRAPPER ]]; then unset CARGO_BUILD_RUSTC_WRAPPER; fi
 nice -n 10 env CARGO_INCREMENTAL=0 cargo check --locked -p broca-module-serve --bin ck-broca
 nice -n 10 env CARGO_INCREMENTAL=0 cargo check --locked -p broca-module-serve --bin broca-session
-echo "release: testing daemon launch, seal and respawn against public core $floor ($asset)"
+echo "release: testing daemon launch, seal and respawn against public core $core ($asset), the oldest one that requires_core $floor allows"
 nice -n 10 env CARGO_INCREMENTAL=0 SUBC_CORE_BIN="$core_bin" BROCA_REQUIRE_SUBC=1 \
     cargo nextest run --locked -p broca-module-serve --no-tests=fail \
     -E 'binary(it) & test(seal_line_is_filterable_e2e::)'

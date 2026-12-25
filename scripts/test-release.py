@@ -63,9 +63,10 @@ class Release(unittest.TestCase):
         bins = parent / 'bin'
         bins.mkdir()
         self.stub(bins / 'gh', '''
-if args[:3] == ['api', '--paginate', '--slurp']:
-    assert args[3] == 'repos/cortexkit/broca/releases?per_page=100', args
+if args[:4] == ['api', '--paginate', '--slurp', 'repos/cortexkit/broca/releases?per_page=100']:
     print(os.environ.get('RELEASES', '[[]]'))
+elif args == ['api', '--paginate', '--slurp', 'repos/cortexkit/subconscious/releases?per_page=100']:
+    print(os.environ['CORES'])
 elif args == ['api', 'repos/cortexkit/broca/actions/runs/77']:
     print(json.dumps({'id': 77, 'head_sha': os.environ.get('BUILD_SHA', os.environ['EXPECT_SHA']),
                       'event': 'workflow_dispatch', 'status': 'completed', 'conclusion': 'success',
@@ -99,7 +100,7 @@ else:
         self.stub(bins / 'curl', '''
 source, output = args[-3], pathlib.Path(args[-1])
 assert args[-2] == '-o', args
-assert re.fullmatch(r'https://github.com/cortexkit/subconscious/releases/download/subc-core-v2\\.3\\.4/'
+assert re.fullmatch(r'https://github.com/cortexkit/subconscious/releases/download/subc-core-v2\\.4\\.0/'
                     r'ck-subc-(darwin|linux)-(arm64|x64)\\.zip(\\.sha256)?', source), source
 payload = pathlib.Path(os.environ['CORE_ZIP']).read_bytes()
 if source.endswith('.sha256'):
@@ -122,6 +123,13 @@ else:
 ''')
         self.env = {**os.environ, 'PATH': f'{bins}:{os.environ["PATH"]}', 'EVENTS': str(self.events),
                     'CORE_ZIP': str(core), 'OPERATOR_GH_FALLBACK_PATHS': '',
+                    # The minimum itself, 2.3.4, never became a public release.
+                    'CORES': json.dumps([[{'tag_name': f'subc-core-v{version}', 'draft': draft, 'prerelease': early}
+                                          for version, draft, early in (
+                                              ('2.10.0', False, False), ('2.3.9', True, False), ('2.3.8', False, True),
+                                              ('2.3.3', False, False))],
+                                         [{'tag_name': 'subc-core-v2.4.0', 'draft': False, 'prerelease': False},
+                                          {'tag_name': 'v2.3.5', 'draft': False, 'prerelease': False}]]),
                     # Later-release case by default: one earlier public release exists.
                     'RELEASES': json.dumps([[{'tag_name': 'v1.2.2', 'draft': False, 'prerelease': False}]])}
 
@@ -187,6 +195,11 @@ with open(os.environ['EVENTS'], 'a') as log:
             self.assert_refused(self.release(), 'must hold only a run number')
         self.packages.joinpath('build-run.txt').unlink()
         self.assert_refused(self.release(), 'no build-run.txt')
+        self.assertEqual(self.commands('curl'), [])
+
+    def test_a_minimum_newer_than_every_public_core_refuses_before_download(self):
+        cores = json.dumps([[{'tag_name': 'subc-core-v2.3.3', 'draft': False, 'prerelease': False}]])
+        self.assert_refused(self.release(CORES=cores), 'no public core release is 2.3.4 or newer')
         self.assertEqual(self.commands('curl'), [])
 
     def test_dirty_checkout_refuses_before_download(self):
