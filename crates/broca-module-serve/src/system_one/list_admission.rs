@@ -38,16 +38,24 @@ async fn current_within(
     list: &SendList,
     left: std::time::Duration,
 ) -> Result<Option<String>, RunError> {
-    let unavailable = || RunError::Transient(UNAVAILABLE.into());
-    tokio::time::timeout(left, list.may_admit(left))
+    let started = tokio::time::Instant::now();
+    let admitted = async {
+        loop {
+            list.may_admit(left.saturating_sub(started.elapsed()))
+                .await?;
+            let id = list.list_id();
+            if still_current(list, id.as_deref()) {
+                return Ok(id);
+            }
+            // An answer about the list is good for a second, and that second may have ended since
+            // it let the work in, or the list was replaced meanwhile. Neither says that the list
+            // can't be used, so ask again; `may_admit` ends this when it really can't.
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(left, admitted)
         .await
-        .map_err(|_| unavailable())??;
-    let id = list.list_id();
-    if still_current(list, id.as_deref()) {
-        Ok(id)
-    } else {
-        Err(unavailable())
-    }
+        .unwrap_or_else(|_| Err(RunError::Transient(UNAVAILABLE.into())))
 }
 
 pub(crate) fn still_current(list: &SendList, id: Option<&str>) -> bool {

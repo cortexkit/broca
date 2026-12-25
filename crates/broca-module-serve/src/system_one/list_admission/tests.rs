@@ -79,3 +79,30 @@ async fn relist_wait_shares_three_seconds_between_checks() {
     assert!(second > Duration::ZERO);
     assert!(first + second <= Duration::from_secs(3));
 }
+
+/// The answer about the list runs out right after the check that let the work in has used it.
+struct Expiring(Arc<TestTrust>, AtomicUsize);
+
+#[async_trait::async_trait]
+impl ListSource for Expiring {
+    fn installed(&self) -> Option<Option<String>> {
+        if self.1.fetch_add(1, Ordering::SeqCst) == 1 {
+            self.0.expire_permission();
+        }
+        Some(Some(ID.into()))
+    }
+
+    async fn refresh(&self) -> Result<(), PollError> {
+        panic!("the list is current");
+    }
+}
+
+#[tokio::test]
+async fn a_good_list_is_asked_about_again_when_its_answer_runs_out_between_two_looks() {
+    let trust = Arc::new(trust("answer-runs-out"));
+    let source = Expiring(trust.clone(), AtomicUsize::new(0));
+    let list = SendList::new(trust.reader.clone(), source);
+    let reads = trust.reads();
+    assert_eq!(current(&list).await.unwrap().as_deref(), Some(ID));
+    assert_eq!(trust.reads(), reads + 2, "the record was read again");
+}
