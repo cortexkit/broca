@@ -9,13 +9,17 @@
 //! A run that hasn't started can be asked for again with another request, too: a queued send whose
 //! sign-in couldn't be read for a moment asks again after a wait, and the accounts it offers or
 //! the time it would wait for one can have changed. Routing then answers `admission_conflict`. No
-//! run uses the earlier admission, so the same ask goes out once more under a new id. That
-//! admission isn't given back: it lapses at routing.
+//! run uses the earlier admission, so it's given back, and the same ask goes out once more under a
+//! new id. Routing takes the admission id alone for that: the run never reported its start, and
+//! after a restart this process no longer knows what the earlier admission granted.
 //!
 //! New ids are remembered in memory only. After a restart a repeated send asks under its run id
 //! again. If its request changed since, that is such a conflict. If it didn't, routing repeats its
 //! first answer, which names an admission that may be finished already: routing then doesn't count
 //! the run against its account.
+//!
+//! On a paid key, routing places the run's spending hold under the admission id. So the run's own
+//! questions about the hold and its usage facts name that id, too (`broca_records::admission_id`).
 //!
 //! At a spending limit, a run pauses until the person approves the spending. The pause can only
 //! keep a request made under the run id (`RoutingAdmission`). So a run that asked under a new id
@@ -25,11 +29,10 @@ use super::*;
 
 use std::collections::VecDeque;
 
+use broca_records::admission_id::{is_of_run, second_admission_id};
+
 /// How many runs' new ids are kept, more than enough for the sends that a caller may repeat.
 const REMEMBERED: usize = 256;
-/// Routing takes at most 128 characters.
-const LONGEST_RUN_ID: usize = 128 - 1 - SUFFIX;
-const SUFFIX: usize = 16;
 
 /// Each run id with the new id that its next ask uses, oldest first.
 #[derive(Default)]
@@ -57,21 +60,9 @@ impl NewAdmissionIds {
 }
 
 fn new_id(run_id: &str) -> String {
-    let mut bytes = [0_u8; SUFFIX / 2];
+    let mut bytes = [0_u8; 8];
     getrandom::fill(&mut bytes).expect("the system gives random bytes");
-    let run: String = run_id.chars().take(LONGEST_RUN_ID).collect();
-    format!("{run}:{:016x}", u64::from_be_bytes(bytes))
-}
-
-/// Whether `admission_id` was given to run `run_id` itself, not to an earlier run whose account it
-/// goes on using.
-pub(super) fn is_of_run(admission_id: &str, run_id: &str) -> bool {
-    admission_id == run_id
-        || admission_id.rsplit_once(':').is_some_and(|(run, suffix)| {
-            suffix.len() == SUFFIX
-                && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
-                && run.chars().eq(run_id.chars().take(LONGEST_RUN_ID))
-        })
+    second_admission_id(run_id, u64::from_be_bytes(bytes))
 }
 
 /// What a client asks routing for accounts for.
@@ -79,17 +70,21 @@ pub(super) fn is_of_run(admission_id: &str, run_id: &str) -> bool {
 pub(super) enum AsksFor {
     #[default]
     AnyRun,
-    /// A run that hasn't started.
-    Unstarted,
+    /// A run that hasn't started. `reports` tells routing about an admission it leaves unused. That
+    /// can take longer than the session whose route the ask itself uses.
+    Unstarted { reports: Arc<dyn RoutingTransport> },
     /// A run that started under this admission id.
     Started(String),
 }
 
 impl RoutingClient {
-    /// This client for a run that hasn't started.
+    /// This client for a run that hasn't started. Reports go out on this client's own transport,
+    /// also when the ask goes out on a session's ([`Self::for_session`]).
     pub fn for_unstarted_run(&self) -> Self {
         Self {
-            asks_for: AsksFor::Unstarted,
+            asks_for: AsksFor::Unstarted {
+                reports: Arc::clone(&self.transport),
+            },
             ..self.clone()
         }
     }
@@ -108,28 +103,38 @@ impl RoutingClient {
     pub(super) fn admission_id_of(&self, run_id: &str) -> String {
         match &self.asks_for {
             AsksFor::AnyRun => None,
-            AsksFor::Unstarted => self.new_ids.get(run_id),
+            AsksFor::Unstarted { .. } => self.new_ids.get(run_id),
             AsksFor::Started(id) => Some(id.clone()),
         }
         .unwrap_or_else(|| admission_id(run_id))
     }
 
-    /// A new id to ask under once more after `outcome`, or `None` to keep that answer. The caller
-    /// asks this once for each ask, so a conflict under an id made a moment ago is an answer.
+    /// A new id to ask under once more after `outcome`, the answer to an ask under `admission_id`,
+    /// or `None` to keep that answer. Gives back what routing granted under `admission_id` before.
+    /// The caller asks this once for each ask, so a conflict under an id made a moment ago is an
+    /// answer.
     pub(super) fn id_after_conflict(
         &self,
         run_id: &str,
+        admission_id: &str,
         outcome: &AccountForOutcome,
     ) -> Option<String> {
-        let unstarted = matches!(self.asks_for, AsksFor::Unstarted);
+        let AsksFor::Unstarted { reports } = &self.asks_for else {
+            return None;
+        };
         let conflict = matches!(outcome, AccountForOutcome::Refused(refusal)
             if refusal.routing_code == "admission_conflict");
-        (unstarted && conflict).then(|| {
+        conflict.then(|| {
             tracing::info!(
                 target: "accounts",
                 run_id,
                 "routing knows the run's admission id with another request; asking under a new id"
             );
+            let reporting = Self {
+                transport: Arc::clone(reports),
+                ..self.clone()
+            };
+            reporting.give_back(run_id, admission_id);
             self.new_ids.renew(run_id)
         })
     }
@@ -137,15 +142,20 @@ impl RoutingClient {
     /// Releases `admission_id`, which routing granted for a send that started no run. The report
     /// goes on by itself when the caller stops waiting for it.
     pub fn release_unstarted(
-        self: &Arc<Self>,
+        &self,
         run_id: &str,
         admission_id: &str,
     ) -> tokio::task::JoinHandle<()> {
         self.new_ids.renew(run_id);
+        self.give_back(run_id, admission_id)
+    }
+
+    /// Reports the end of `admission_id`, under which nothing was sent, from a task of its own.
+    fn give_back(&self, run_id: &str, admission_id: &str) -> tokio::task::JoinHandle<()> {
         let event_id = format!("{admission_id}:run_finished");
         let mut body = report("run_finished", &event_id, admission_id);
         body.insert("run_id".into(), json!(run_id));
-        let client = Arc::clone(self);
+        let client = self.clone();
         tokio::spawn(async move {
             client
                 .observe_until_taken(Value::Object(body), &mut None)
@@ -159,21 +169,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_new_id_names_its_run_and_fits_routings_limit() {
-        let long = "ä".repeat(300);
-        for run_id in ["run", "run:0123456789abcdef", long.as_str()] {
-            let ids = NewAdmissionIds::default();
-            assert_eq!(ids.get(run_id), None);
-            let first = ids.renew(run_id);
-            assert!(first.chars().count() <= 128, "{first}");
-            assert!(is_of_run(&first, run_id));
-            assert!(!is_of_run(&first, "other"));
-            let second = ids.renew(run_id);
-            assert_ne!(second, first);
-            assert_eq!(ids.get(run_id), Some(second));
-        }
-        assert!(is_of_run("run", "run"));
-        assert!(!is_of_run("run:step-1", "run"));
+    fn each_new_id_names_its_run_and_was_never_used() {
+        let ids = NewAdmissionIds::default();
+        assert_eq!(ids.get("run"), None);
+        let first = ids.renew("run");
+        assert!(is_of_run(&first, "run"));
+        let second = ids.renew("run");
+        assert_ne!(second, first);
+        assert_eq!(ids.get("run"), Some(second));
     }
 
     #[test]

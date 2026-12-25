@@ -24,6 +24,8 @@ struct Accounts {
     /// What routing was asked and told, in order.
     log: Vec<String>,
     refusals: VecDeque<Value>,
+    /// Routing takes the reports of a run's end without answering them.
+    answers_no_finish: bool,
     held: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
 }
 
@@ -41,10 +43,16 @@ impl RoutingTransport for Router {
         let params = &request["params"];
         let id = params["admission_id"].as_str().unwrap_or_default();
         if params["kind"] == "run_finished" {
-            let mut accounts = self.0.lock().unwrap();
-            accounts.log.push(format!("finished {id}"));
-            for granted in &mut accounts.granted {
-                granted.finished |= granted.id == id;
+            let silent = {
+                let mut accounts = self.0.lock().unwrap();
+                accounts.log.push(format!("finished {id}"));
+                for granted in &mut accounts.granted {
+                    granted.finished |= granted.id == id;
+                }
+                accounts.answers_no_finish
+            };
+            if silent {
+                std::future::pending::<()>().await;
             }
         }
         if request["method"] != "route.account_for" {
@@ -558,9 +566,19 @@ async fn a_send_repeated_after_a_restart_asks_under_a_new_id_when_routing_knows_
         .assert_only_live(&broca, "again", "apikey:key-a")
         .await;
     let new = router.live()[0].0.clone();
-    let log = router.log();
+    // The earlier admission is given back beside the new ask, which doesn't wait for that.
+    broca_test_support::wait_until("the earlier admission is given back again", || async {
+        let log = router.log();
+        let finished = log.iter().filter(|line| *line == "finished again");
+        (finished.count() == 2)
+            .then_some(())
+            .ok_or(format!("{log:?}"))
+    })
+    .await;
+    let mut asked = router.log();
+    asked.retain(|line| line.starts_with("asked"));
     assert_eq!(
-        log[log.len() - 2..],
+        asked[1..],
         ["asked again".to_owned(), format!("asked {new}")]
     );
     assert_eq!(runs_to_its_end(&broca, &mut model, "again").await, 1111);
@@ -645,6 +663,7 @@ async fn chatgpt_computer(label: &str) -> Computer {
     Computer {
         vault: CapturingVaultDaemon::start_scripted(&root, accept, false, reports, expiry).await,
         root,
+        billing: None,
         vault_limit: Duration::from_secs(2),
         sign_ins: listed_credentials([]),
     }

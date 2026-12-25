@@ -168,6 +168,8 @@ struct Computer {
     /// How long one read of the vault may take.
     vault_limit: Duration,
     sign_ins: Arc<broca_module_serve::account_routing::ListingCache>,
+    /// Where the runner writes what its runs used, if anywhere.
+    billing: Option<broca_module::store_billing::StoreBilling>,
 }
 
 /// The runner started on a [`Computer`].
@@ -192,6 +194,7 @@ impl Computer {
             vault,
             vault_limit: Duration::from_secs(2),
             sign_ins: listed_credentials([]),
+            billing: None,
         }
     }
 
@@ -229,7 +232,11 @@ impl Computer {
         let state = self.state();
         let key = broca_session_store::keys::DeploymentKey::new(1, &[7; 32]);
         let runtime = StoreRuntime::open(&state, key, executor.clone(), Duration::from_secs(600));
-        let runtime = Arc::new(runtime.await.unwrap());
+        let mut runtime = runtime.await.unwrap();
+        if let Some(billing) = &self.billing {
+            runtime = runtime.with_billing(billing.clone());
+        }
+        let runtime = Arc::new(runtime);
         let registry = LineageRegistry::new(Arc::new(DefaultOpener::new(
             Arc::new(broca_core::FileLeaseStore::new(state.join("leases"))),
             executor,

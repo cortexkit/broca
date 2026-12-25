@@ -133,11 +133,11 @@ impl LiveLoopExecutor {
         let catalog = model_list.read().ok();
         let catalog_serves =
             move |id: &str| catalog.is_some_and(|catalog| catalog.serves_provider(id));
-        let routing = routing.for_session(&self.plane, &req.session, req.scope.as_ref());
         let routing = match preference.admission_id {
             Some(id) => routing.for_started_run(&req.run_id.0, Some(id)),
             None => Cow::Owned(routing.for_unstarted_run()),
         };
+        let routing = routing.for_session(&self.plane, &req.session, req.scope.as_ref());
         let mut refused = None;
         let chosen = broca_module_serve::account_routing::choose_account_keeping_refused(
             &routing,
