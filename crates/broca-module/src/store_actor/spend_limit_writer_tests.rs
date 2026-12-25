@@ -128,6 +128,8 @@ struct Executor {
     rechecks: AtomicUsize,
     /// Routing keeps refusing the continuation at its spending limit on every check.
     hold_continuation: std::sync::atomic::AtomicBool,
+    /// Routing answers a continuation on every check that the run's model list is withdrawn.
+    list_withdrawn: std::sync::atomic::AtomicBool,
     recheck_waited: Mutex<Option<bool>>,
     walls: Mutex<Vec<(u64, u64, Option<u64>)>>,
     /// The step's refusals that each of those questions named.
@@ -210,6 +212,14 @@ impl Executor {
     }
 }
 
+fn list_withdrawn() -> broca_protocol::ProviderError {
+    serde_json::from_value(json!({
+        "class": "permanent", "provider_code": "catalog_withdrawn",
+        "message": "the model list is withdrawn"
+    }))
+    .unwrap()
+}
+
 struct Accounts<'a> {
     executor: &'a Executor,
     budget: &'a RunBudget,
@@ -227,7 +237,9 @@ impl AccountContinue<Model> for Accounts<'_> {
         ));
         let refusals = wall.refusals.to_vec();
         self.executor.refusals.lock().unwrap().push(refusals);
-        if self.recheck && !self.executor.hold_continuation.load(Ordering::SeqCst) {
+        if self.recheck && self.executor.list_withdrawn.load(Ordering::SeqCst) {
+            Answer::End(Box::new(list_withdrawn()))
+        } else if self.recheck && !self.executor.hold_continuation.load(Ordering::SeqCst) {
             Answer::Move(Box::new(Move {
                 selection: self.executor.selection("next-sign-in"),
                 account: "next-sign-in".into(),
@@ -479,6 +491,7 @@ impl Fixture {
             requests: Default::default(),
             rechecks: AtomicUsize::new(0),
             hold_continuation: Default::default(),
+            list_withdrawn: Default::default(),
             recheck_waited: Mutex::new(None),
             walls: Default::default(),
             refusals: Default::default(),
@@ -863,6 +876,35 @@ async fn spend_limit_writer_continuation_rebuilds_its_quota_question_after_reope
         *fixture.executor.budget.released.lock().unwrap(),
         [(RUN.into(), "example-hold".into())]
     );
+}
+
+/// A run waits at a spending limit for another account. When it's looked at again, routing says that
+/// its model list is withdrawn. No approval can help the run then, so it ends with that error.
+#[tokio::test]
+async fn a_run_waiting_for_an_approval_ends_once_its_model_list_is_withdrawn() {
+    let held = || BudgetReply::answer(Verdict::allow_with_hold("example-hold", RESET + 600_000));
+    let replies = vec![held(), held()];
+    let mut fixture = Fixture::new("list-withdrawn", Lane::Continuation, replies).await;
+    fixture.start().await;
+    let paused = fixture.actor.session.operations().run.as_ref().unwrap();
+    assert_eq!(paused.paused, Some(broca_protocol::PauseReason::SpendLimit));
+    let withdrawn = &fixture.executor.list_withdrawn;
+    withdrawn.store(true, Ordering::SeqCst);
+    fixture.tick(START + 60_000).await;
+    assert_eq!(fixture.executor.walls.lock().unwrap().len(), 2);
+    let records = fixture.actor.session.open_log_records().await.unwrap();
+    let Some((_, Record::RunEnd(end))) = records
+        .iter()
+        .rev()
+        .find(|(_, record)| matches!(record, Record::RunEnd(_)))
+    else {
+        panic!("the run waits on: {records:?}");
+    };
+    assert_eq!(end.reason, broca_protocol::RunFinishReason::Error);
+    let error = end.error.as_ref().unwrap().parse();
+    assert_eq!(error, serde_json::to_value(list_withdrawn()).unwrap());
+    assert_eq!(fixture.actor.spend_deadline(), None);
+    assert_eq!(fixture.count_sends(), 1);
 }
 
 #[tokio::test]
