@@ -1915,6 +1915,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         Ok(Keyed::Fresh(digest)) => identity = Some(digest),
                         Ok(Keyed::Resume) => {
                             phases.details.branch = Some("resume_auth");
+                            // `keyed` found this `auth` to be the one the run was started with, and
+                            // the run recorded the sign-in that came of it. A resume goes on with
+                            // that one: the executor refuses `auth` on it, which ends the run.
+                            request.auth = None;
                             let start = Start {
                                 conversation_key,
                                 run_id: run_id.clone(),
