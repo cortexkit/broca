@@ -111,37 +111,34 @@ struct Routing {
     scope_capture: RoutingScopeCapture,
 }
 
-/// What makes two `route.account_for` requests the same admission to routing, as its deployed
-/// fingerprint reads them (prefrontal 3beea1862, `account_selection.rs` `fingerprint`): the
-/// provider, model and affinity model (trimmed and lowercased), the conversation key, whether
-/// the caller is broca, the mode, the expected pin and the requested or preferred account.
-/// Candidates, the vault digest and the size estimate are left out, so a retry of the same send
-/// after a vault re-list is still the same admission.
+/// What makes two `route.account_for` requests the same admission to routing for a request with
+/// `caller`: `provider`, `model`, `affinity_model`, `conversation_key`, `mode`, `expected_pin`,
+/// `requested_account`, `preferred_existing_account`, `pool`, `parent_conversation_key`,
+/// `service_tier`, `warm_credential`, `fork_of` and `head_turn`. Candidates, the vault digest,
+/// `caller` itself and the size and wait estimates are left out, so a retry of the same send after
+/// a vault re-list is still the same admission.
 fn admission_identity(params: &Value) -> Value {
-    let normalized = |value: &Value| {
-        value
-            .as_str()
-            .map(|text| text.trim().to_ascii_lowercase())
-            .unwrap_or_default()
-    };
-    let affinity = if params["affinity_model"].is_string() {
-        &params["affinity_model"]
-    } else {
-        &params["model"]
-    };
-    json!({
-        "provider": normalized(&params["provider"]),
-        "model": normalized(&params["model"]),
-        "affinity_model": normalized(affinity),
-        "conversation_key": params["conversation_key"],
-        "broca": params["caller"]["runner"]
-            .as_str()
-            .is_some_and(|runner| runner.eq_ignore_ascii_case("broca")),
-        "mode": params.get("mode").cloned().unwrap_or(json!("admit")),
-        "expected_pin": params["expected_pin"],
-        "requested_account": params["requested_account"],
-        "preferred_existing_account": params["preferred_existing_account"],
-    })
+    let members = [
+        "provider",
+        "model",
+        "affinity_model",
+        "conversation_key",
+        "mode",
+        "expected_pin",
+        "requested_account",
+        "preferred_existing_account",
+        "pool",
+        "parent_conversation_key",
+        "service_tier",
+        "warm_credential",
+        "fork_of",
+        "head_turn",
+    ];
+    members
+        .into_iter()
+        .map(|member| (member.to_owned(), params.get(member).unwrap_or(&Value::Null).clone()))
+        .collect::<serde_json::Map<String, Value>>()
+        .into()
 }
 
 impl Routing {

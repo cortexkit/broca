@@ -1,22 +1,30 @@
 //! The admission ids this process gives routing.
 //!
-//! A run's admission id is its run id. Routing answers the same id with the same request with its
-//! first answer again, and refuses the same id with another request as `admission_conflict`. So an
-//! admission that was released, because the send it was granted for started no run, can't be asked
-//! for again under that id: the send's next ask gets a new one. The id that a run started with is
-//! part of its account decision, which every later report and question reads it from.
+//! A run's admission id is its run id. For a request with `caller`, routing answers the same id
+//! with its first grant, with its hold, again unless one of the members it compares for an
+//! admission changed: `provider`, `model`, `affinity_model`, `conversation_key`, `mode`,
+//! `expected_pin`, `requested_account`, `preferred_existing_account`, `pool`,
+//! `parent_conversation_key`, `service_tier`, `warm_credential`, `fork_of` or `head_turn`. Only a
+//! changed member of that list brings `admission_conflict`. `candidates` and `view_digest` are
+//! not in it, so a changed list of keys alone gets the first grant again, not a conflict. An
+//! admission that was released, because the send it was granted for started no run, is not asked
+//! for again under that id: routing would repeat an admission already reported ended, and no
+//! longer counts the run against an account for it. So a released admission's next ask gets a
+//! new id. The id that a run started with is part of its account decision, which every later
+//! report and question reads it from.
 //!
 //! Routing can also know the id of a run that hasn't started when this process doesn't: its answer
-//! came too late, or the process restarted since. When the send asks again, the accounts it offers
-//! or the time it would wait for one can have changed, and then routing answers
+//! came too late, or the process restarted since. When the send asks again, a member routing
+//! compares can have changed: `service_tier`, for one, is resolved anew from the session's model
+//! selection on each fresh try when the caller omitted it. Then routing answers
 //! `admission_conflict`. No run uses the earlier admission, so it's given back, and the same ask
 //! goes out once more under a new id. Routing takes the admission id alone for that: the run never
 //! reported its start, and this process doesn't know what the admission granted.
 //!
 //! New ids are remembered in memory only. After a restart a repeated send asks under its run id
-//! again. If its request changed since, that is such a conflict. If it didn't, routing repeats its
-//! first answer, which names an admission that may be finished already: routing then doesn't count
-//! the run against its account.
+//! again. If a compared member changed since, that is such a conflict. If only an uncompared one
+//! did, routing repeats its first answer, which names an admission that may be finished already:
+//! routing then doesn't count the run against its account.
 //!
 //! On a paid key, routing places the run's spending hold under the admission id. So the run's own
 //! questions about the hold and its usage facts name that id, too (`broca_records::admission_id`).
@@ -130,6 +138,8 @@ impl RoutingClient {
                 run_id,
                 "routing knows the run's admission id with another request; asking under a new id"
             );
+            // The report must still arrive after the session's own route, which carried the ask,
+            // has closed, so it goes on the client's own transport.
             let reporting = Self {
                 transport: Arc::clone(reports),
                 ..self.clone()
