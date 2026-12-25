@@ -133,3 +133,6 @@ impl super::SystemOne {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;

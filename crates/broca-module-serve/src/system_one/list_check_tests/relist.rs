@@ -116,6 +116,33 @@ fn reopen(rig: &Rig, rate_b: Option<i64>, stalls: bool) -> (Arc<SystemOne>, Arc<
 }
 
 #[tokio::test]
+async fn extractor_refuses_a_remote_image_before_checking_the_model_list() {
+    let rig = Rig::new("relist-extractor-invalid-image").await;
+    rig.turn(verified(B));
+    let (service, catalog) = reopen(&rig, Some(NEW_RATE), false);
+    let body = json!({"method": OP_EXTRACT_RUN, "params": {
+        "batch_id": "invalid", "model": CLAIRIC, "fields": {"total": {"type": "number"}},
+        "items": [{"state": "Find the total", "images": ["https://images.invalid/invoice.png"]}]
+    }})
+    .to_string();
+    let refusal = service
+        .answer_extractor(body.as_bytes(), Some(&principal()), &stamp())
+        .await
+        .unwrap_err();
+    let refusal: Refusal = serde_json::from_slice(&refusal).unwrap();
+    assert_eq!(refusal.code, "invalid_params");
+    assert_eq!(refusal.field(), Some("items[0].images[0]"));
+    assert_eq!(rig.trust.reads(), 0);
+    assert!(!catalog.installed_b.load(Ordering::Acquire));
+    assert_eq!(rig.sent(), 0);
+    assert!(service
+        .store
+        .lookup(role(Kind::Extract), "invalid")
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
 async fn classifier_and_extractor_relist_only_unanswered_items() {
     for kind in [Kind::Classify, Kind::Extract] {
         let (rig, previous) = prepared(kind, "answers", None).await;
@@ -210,4 +237,139 @@ async fn classifier_and_extractor_stop_waiting_for_a_relist() {
             1_100
         );
     }
+}
+
+#[tokio::test]
+async fn named_classifier_relist_without_a_usable_list_keeps_only_saved_work() {
+    let kind = Kind::Classify;
+    let (rig, previous) = prepared(kind, "withdrawn", None).await;
+    rig.turn(CatalogTrust {
+        state: CatalogTrustState::Withdrawn,
+        since_ms: 1,
+        ..verified(A)
+    });
+    let (service, _) = reopen(&rig, Some(NEW_RATE), false);
+    let before = service.store.lookup(STORE_ROLE, "batch").unwrap().unwrap();
+    let replay = batch_items(
+        service.clone(),
+        kind,
+        "batch",
+        &["already answered", kind.state()],
+    )
+    .await;
+    let fresh = batch_items(service.clone(), kind, "fresh", &[kind.state()]).await;
+    assert_eq!(replay[0], previous["items"][0]);
+    for item in [&replay[1], &fresh[0]] {
+        assert_eq!(item["error"]["code"], "provider_error");
+        assert_eq!(item["error"]["class"], "transient");
+        assert_eq!(item["error"]["message"], list_admission::UNAVAILABLE);
+    }
+    assert_eq!(rig.sent(), 1);
+    assert!(service.store.lookup(STORE_ROLE, "fresh").unwrap().is_none());
+    let after = service.store.lookup(STORE_ROLE, "batch").unwrap().unwrap();
+    assert_eq!(after.frozen_row, before.frozen_row);
+    assert_eq!(after.trust_id.as_deref(), Some(A));
+    assert_eq!(after.outcomes, before.outcomes);
+    assert_eq!(after.spent_nanos, 1_100);
+}
+
+#[tokio::test]
+async fn named_classifier_and_extraction_tool_refuse_a_stale_row_in_passing() {
+    let rig = Rig::new("relist-stale-classifier-and-tool").await;
+    let lists = Arc::new(Refreshed {
+        installed_b: AtomicBool::new(false),
+        rate_b: Some(NEW_RATE),
+        stalls: false,
+    });
+    let list = SendList::new(rig.trust.reader.clone(), lists.clone());
+    // The catalog can still return A's row after the list check moves to B.
+    let service = Arc::new(
+        rig.service("stale-row", Arc::new(Installed(A)))
+            .with_send_list(list),
+    );
+    let tools = service.fork_for_tools();
+    let extractor = tools.tool_extractor().unwrap();
+    let params = json!({
+        "batch_id": "extract", "model": CLAIRIC, "max_cost_usd": 1,
+        "fields": {"total": {"type": "number"}}, "items": [{"state": "Find the total"}]
+    })
+    .to_string();
+    let admission = extractor.admit_tool(&params, None).unwrap();
+    assert_eq!(admission.trust_id.as_deref(), Some(A));
+    rig.turn(verified(B));
+
+    let refused = batch_result(
+        service,
+        Kind::Classify,
+        "classify",
+        &["Is it urgent?"],
+        None,
+    )
+    .await
+    .unwrap_err();
+    let scope = BatchScope::Run {
+        agent_id: "agent".into(),
+        run_id: "run".into(),
+    };
+    let tool_refused = extractor
+        .execute_tool(
+            &params,
+            &scope,
+            "digest",
+            &admission,
+            None,
+            &images::PreparedImages(vec![None]),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refusal_spend(&tool_refused), Ok(RefusalSpend::NoSpend));
+    for refusal in [refused, serde_json::to_value(tool_refused).unwrap()] {
+        assert_eq!(refusal["code"], "provider_error");
+        assert_eq!(refusal["message"], list_admission::UNAVAILABLE);
+        assert_eq!(refusal["detail"]["class"], "transient");
+    }
+    assert!(lists.installed_b.load(Ordering::Acquire));
+    assert_eq!(rig.sent(), 0);
+}
+
+#[tokio::test]
+async fn named_classifier_relist_checks_spend_before_replacing_the_row() {
+    let kind = Kind::Classify;
+    let remaining = kind.state();
+    let request = serde_json::from_value(json!({
+        "batch_id": "batch", "model": CLEF, "items": [{"state": remaining}],
+        "questions": {"q": {"type": "noul", "instructions": "Urgent?"}}
+    }))
+    .unwrap();
+    let estimate = classify::estimate(&request, 0, NEW_RATE)
+        .unwrap()
+        .cost_nanos;
+    // The new estimate fits by itself, but the paid item used 1,100 nanos of the ceiling.
+    let cap = Some((estimate + 500) as f64 / 1e9);
+    let (rig, _) = prepared(kind, "spent", cap).await;
+    kind.succeeds(&rig.cloudflare);
+    let (service, _) = reopen(&rig, Some(NEW_RATE), false);
+    let before = service.store.lookup(STORE_ROLE, "batch").unwrap().unwrap();
+    let refusal = batch_result(
+        service.clone(),
+        kind,
+        "batch",
+        &["already answered", remaining],
+        cap,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refusal["code"], "cost_exceeded");
+    assert_eq!(rig.sent(), 1);
+    let after = service.store.lookup(STORE_ROLE, "batch").unwrap().unwrap();
+    assert_eq!(after.frozen_row, before.frozen_row);
+    assert_eq!(after.trust_id.as_deref(), Some(A));
+    assert_eq!(after.outcomes, before.outcomes);
+    assert_eq!(after.spent_nanos, 1_100);
+
+    let fresh = batch_result(service, kind, "fresh", &[remaining], cap)
+        .await
+        .unwrap();
+    assert!(fresh["items"][0]["answers"].is_object(), "{fresh}");
+    assert_eq!(rig.sent(), 2);
 }

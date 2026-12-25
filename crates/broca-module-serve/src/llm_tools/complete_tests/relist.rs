@@ -63,7 +63,10 @@ fn rig_with_list(
     rig
 }
 
-async fn prepared(tag: &str, stalls: bool) -> (std::path::PathBuf, Arc<SendList>, Arc<Lists>) {
+async fn prepared(
+    tag: &str,
+    stalls: bool,
+) -> (std::path::PathBuf, Arc<SendList>, Arc<Lists>, TestTrust) {
     let root = broca_test_support::scratch_root().join(format!("completion-relist-{tag}"));
     std::fs::create_dir_all(&root).unwrap();
     let trust = TestTrust::open(&root, verified(A));
@@ -92,7 +95,7 @@ async fn prepared(tag: &str, stalls: bool) -> (std::path::PathBuf, Arc<SendList>
     drop(rig);
     trust.answer(Some(verified(B)));
     trust.expire_permission();
-    (root, list, lists)
+    (root, list, lists, trust)
 }
 
 fn row(rig: &Rig) -> broca_store::system_one::StoredBatch {
@@ -108,7 +111,7 @@ fn row(rig: &Rig) -> broca_store::system_one::StoredBatch {
 
 #[tokio::test]
 async fn completion_relist_gets_a_new_routing_price_and_replays() {
-    let (root, list, lists) = prepared("succeeds", false).await;
+    let (root, list, lists, _) = prepared("succeeds", false).await;
     let price = Price::metered(RatesPerMtok::new(number("7"), number("23")));
     let mut ended = completed("Blue", Some(10), Some(5));
     ended["usage"]["by_model"][0]["model"] = json!("claude-opus");
@@ -187,7 +190,7 @@ async fn completion_relist_joins_a_started_key_without_refreshing_its_price() {
 
 #[tokio::test]
 async fn completion_relist_cannot_substitute_another_model_under_approval() {
-    let (root, list, _) = prepared("approval", false).await;
+    let (root, list, _, _) = prepared("approval", false).await;
     let rig = rig_with_list(
         &root,
         "approved",
@@ -248,7 +251,7 @@ async fn completion_relist_rechecks_routing_and_the_ceiling() {
             "no_route",
         ),
     ] {
-        let (root, list, _) = prepared(tag, false).await;
+        let (root, list, _, _) = prepared(tag, false).await;
         let rig = rig_with_list(
             &root,
             "second",
@@ -269,7 +272,7 @@ async fn completion_relist_rechecks_routing_and_the_ceiling() {
 
 #[tokio::test]
 async fn completion_relist_does_not_wait_for_a_stalled_refresh() {
-    let (root, list, _) = prepared("stalls", true).await;
+    let (root, list, _, _) = prepared("stalls", true).await;
     let rig = rig_with_list(
         &root,
         "second",
@@ -288,4 +291,106 @@ async fn completion_relist_does_not_wait_for_a_stalled_refresh() {
     assert!(rig.select.asked.lock().unwrap().is_empty());
     assert!(rig.sessions.sent().is_empty());
     assert_eq!(row(&rig).spent_nanos, 0);
+}
+
+#[tokio::test]
+async fn completion_relist_checks_the_new_provider_before_replacing_the_row() {
+    #[derive(Default)]
+    struct PrivateContent(Mutex<Vec<String>>);
+
+    #[async_trait]
+    impl Gate for PrivateContent {
+        async fn admit(&self, _: &SendScope, provider: &str) -> Result<(), Vec<u8>> {
+            self.0.lock().unwrap().push(provider.into());
+            if provider == "openai" {
+                Err(br#"{"code":"private_content_refused"}"#.to_vec())
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    let (root, list, _, _) = prepared("private-content", false).await;
+    let rig = rig_with_list(
+        &root,
+        "second",
+        FakeSelect::answering(Ok(route("openai", "gpt-5", Some(metered())))),
+        FakeSessions::ending(vec![completed("Blue", Some(10), Some(5))]),
+        list,
+    );
+    let before = row(&rig);
+    let gate = PrivateContent::default();
+    let refused = rig
+        .complete
+        .answer(
+            Some(&principal()),
+            &flow_scope(),
+            &arguments(text_call()),
+            Some(KEY),
+            &gate,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refusal(&refused)["code"], "private_content_refused");
+    assert_eq!(*gate.0.lock().unwrap(), ["openai"]);
+    assert_eq!(rig.select.asked.lock().unwrap().len(), 1);
+    assert_relist_did_not_send_or_replace(&rig, &before);
+}
+
+#[tokio::test]
+async fn completion_relist_refuses_if_the_list_changes_after_selection() {
+    struct ChangesList<'a>(&'a Lists, &'a TestTrust);
+
+    #[async_trait]
+    impl Gate for ChangesList<'_> {
+        async fn admit(&self, _: &SendScope, _: &str) -> Result<(), Vec<u8>> {
+            let Self(lists, trust) = self;
+            assert!(lists.refreshed.load(Ordering::Acquire));
+            lists.refreshed.store(false, Ordering::Release);
+            trust.answer(Some(verified(A)));
+            trust.expire_permission();
+            Ok(())
+        }
+    }
+
+    let (root, list, lists, trust) = prepared("list-changes", false).await;
+    let rig = rig_with_list(
+        &root,
+        "second",
+        FakeSelect::answering(Ok(route("anthropic", "claude-opus", Some(metered())))),
+        FakeSessions::ending(vec![completed("Blue", Some(10), Some(5))]),
+        list,
+    );
+    let before = row(&rig);
+    let refused = refusal(
+        &rig.complete
+            .answer(
+                Some(&principal()),
+                &flow_scope(),
+                &arguments(text_call()),
+                Some(KEY),
+                &ChangesList(&lists, &trust),
+                None,
+            )
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(refused["code"], "provider_error");
+    assert_eq!(refused["message"], list_admission::UNAVAILABLE);
+    assert_eq!(refused["detail"]["class"], "transient");
+    assert_eq!(refused["detail"]["no_spend"], true);
+    assert_eq!(rig.select.asked.lock().unwrap().len(), 1);
+    assert_relist_did_not_send_or_replace(&rig, &before);
+}
+
+fn assert_relist_did_not_send_or_replace(rig: &Rig, before: &broca_store::system_one::StoredBatch) {
+    let after = row(rig);
+    assert_eq!(after.frozen_row, before.frozen_row);
+    assert_eq!(after.trust_id.as_deref(), Some(A));
+    assert_eq!(after.model, before.model);
+    assert_eq!(after.spent_nanos, 0);
+    assert!(after.outcomes.is_empty());
+    assert!(!after.running);
+    assert!(rig.sessions.sent().is_empty());
 }
