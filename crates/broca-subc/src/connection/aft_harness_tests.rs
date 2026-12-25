@@ -244,17 +244,48 @@ async fn aft_unknown_bind_refusal_returns_the_original_when_runner_is_refused() 
 
 #[tokio::test]
 async fn aft_daemon_permanent_refusals_do_not_fallback() {
-    for code in DAEMON_PERMANENT_OPEN_REFUSALS {
-        let (conn, _, mut daemon) = SubcConnection::in_process_for_test(1, 1);
-        let snapshot = catalog(true);
-        let (result, ()) = tokio::join!(open(&conn, &snapshot), async {
-            let request = request_harness(&mut daemon, "broca").await;
-            assert!(daemon.refuse(&request, code));
-        });
-        assert_eq!(result.unwrap_err().code(), Some(*code));
-        assert!(snapshot.aft_harness.accepts_broca());
-        assert!(daemon.take_written_for_test().is_empty());
-    }
+    tokio::time::timeout(broca_test_support::EVENT_HANG_GUARD, async {
+        // Name the wire codes independently of the fallback classifier so a missing entry fails.
+        for code in [
+            "unknown_module",
+            "module_removed",
+            "permission_denied",
+            "scope_not_live",
+            "scope_ended",
+            "scope_epoch_required",
+            "scope_not_carrier",
+            "scope_unsupported",
+            "scope_bind_proof_required",
+            "scope_bind_proof_invalid",
+            "scope_bind_proof_mismatch",
+            "target_flow_unsupported",
+            "target_agent_run_unsupported",
+            "target_federated_unsupported",
+            "federated_stamp_required",
+            "session_address_ambiguous",
+        ] {
+            let (conn, _, mut daemon) = SubcConnection::in_process_for_test(1, 1);
+            let snapshot = catalog(true);
+            let opening = open(&conn, &snapshot);
+            tokio::pin!(opening);
+            tokio::select! {
+                result = &mut opening => panic!("open ended before the refusal: {result:?}"),
+                () = async {
+                    let request = request_harness(&mut daemon, "broca").await;
+                    assert!(daemon.refuse(&request, code));
+                } => {}
+            }
+            let result = tokio::select! {
+                result = &mut opening => result,
+                _ = daemon.next_request() => panic!("{code} must not fall back to runner"),
+            };
+            assert_eq!(result.unwrap_err().code(), Some(code));
+            assert!(snapshot.aft_harness.accepts_broca());
+            assert!(daemon.take_written_for_test().is_empty());
+        }
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -268,8 +299,10 @@ async fn aft_temporary_refusals_stay_with_existing_retry() {
         || open(&conn, &snapshot),
     );
     let (result, ()) = tokio::join!(retry, async {
-        let request = request_harness(&mut daemon, "broca").await;
-        assert!(daemon.refuse(&request, "module_warming"));
+        for code in ["module_warming", "scope_not_synced", "scope_changed"] {
+            let request = request_harness(&mut daemon, "broca").await;
+            assert!(daemon.refuse(&request, code));
+        }
         let retried = request_harness(&mut daemon, "broca").await;
         accept(&daemon, &retried, 7);
     });

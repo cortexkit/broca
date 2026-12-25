@@ -59,6 +59,7 @@ const REBUILD_RETRY: Duration = Duration::from_secs(30);
 /// One route per provider module, opened on the consumer-identity connection.
 pub struct FeedRoutes {
     conn: Arc<broca_subc::SubcConnection>,
+    scope_describer: Arc<dyn broca_subc::ScopeDescriber>,
     identity: BindIdentity,
     feeds: Mutex<HashMap<String, Arc<broca_subc::LateResultsFeed>>>,
 }
@@ -66,9 +67,14 @@ pub struct FeedRoutes {
 impl FeedRoutes {
     /// `identity` names each feed route; the custodian itself comes from the connection's
     /// consumer identity, so every module's feed shares this one bind.
-    pub fn new(conn: Arc<broca_subc::SubcConnection>, identity: BindIdentity) -> Self {
+    pub fn new(
+        conn: Arc<broca_subc::SubcConnection>,
+        identity: BindIdentity,
+        scope_describer: Arc<dyn broca_subc::ScopeDescriber>,
+    ) -> Self {
         Self {
             conn,
+            scope_describer,
             identity,
             feeds: Mutex::new(HashMap::new()),
         }
@@ -163,7 +169,13 @@ impl broca_module::held_slots::HeldReleaseTransport for FeedRoutes {
         release: &broca_core::tool_plane::HeldRelease,
         guard: &broca_core::tool_plane::HeldReleaseGuard,
     ) -> broca_core::tool_plane::HeldReleaseDelivery {
-        broca_subc::subc_plane::release_held_call(&self.conn, release, guard).await
+        broca_subc::subc_plane::release_held_call(
+            &self.conn,
+            self.scope_describer.as_ref(),
+            release,
+            guard,
+        )
+        .await
     }
 }
 
