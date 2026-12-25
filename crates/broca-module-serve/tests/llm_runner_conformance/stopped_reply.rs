@@ -34,7 +34,7 @@ pub(super) fn pins() -> impl Iterator<Item = (&'static str, CaseOutcome)> {
         (
             "stopped_reply_dropped",
             CaseOutcome::PassedWithInapplicableRule {
-                reason: "this adapter gives no view of session.entries, the runner's store, so the kit didn't search it for text from before the hooks".into(),
+                reason: "this adapter gives no view of session.entries, so the kit didn't search it for text from before the hooks".into(),
             },
         ),
         (

@@ -296,7 +296,8 @@ pub(super) fn output_reader(composition: &Value) -> Option<Value> {
 /// AFT, so its routes, for which the outputs are saved, carry the harness `runner`.
 pub(super) fn saved_output_place(live: &Live, session: &str) -> SavedOutputPlace {
     let root = live.state_root.parent().expect("a fixture root");
-    let data_folder = root.join("data-home/cortexkit");
+    // Joined name by name: the runner names the file to the model with Windows' own separators.
+    let data_folder = root.join("data-home").join("cortexkit");
     SavedOutputPlace::new(data_folder, "broca", "runner", session)
 }
 
