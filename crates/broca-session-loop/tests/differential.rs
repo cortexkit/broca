@@ -11726,7 +11726,7 @@ async fn a_missing_start_without_a_repair_ends_the_run() {
         let error = format!("{:?}", refused.expect_err("the run ends"));
         let expected = "names run x but the session holds no start for it";
         assert!(error.contains(expected), "{error}");
-        // The run met it before it asked who sent the earlier messages, which refuses it too.
+        // The run ends before it asks who sent the earlier messages. Asking refuses it as well.
         let decided = broca_session_loop::enroll::decide(&session, 0).await;
         let error = format!("{:?}", decided.expect_err("nothing is decided"));
         assert!(error.contains(expected), "{error}");
