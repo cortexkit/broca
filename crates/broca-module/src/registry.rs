@@ -385,7 +385,7 @@ pub trait LineageOpener: Send + Sync {
         match self.store_holding(key)? {
             Some(store) => store.check_move(key, write),
             None => match self.store_slot().runtime().filter(|_| write) {
-                Some(store) => store.check_part_arrives(key),
+                Some(store) => store.check_arrives(key),
                 None => Ok(()),
             },
         }

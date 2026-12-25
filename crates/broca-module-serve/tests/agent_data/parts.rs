@@ -630,19 +630,6 @@ async fn an_activation_that_stops_anywhere_starts_no_left_session_and_is_finishe
     use broca_session_store::session::moves::stops;
     use cortexkit_role_llm_runner::sealed::ReleasePartRequest;
 
-    fn copy(from: &std::path::Path, to: &std::path::Path) {
-        std::fs::create_dir_all(to).unwrap();
-        for entry in std::fs::read_dir(from).unwrap() {
-            let entry = entry.unwrap();
-            let target = to.join(entry.file_name());
-            if entry.file_type().unwrap().is_dir() {
-                copy(&entry.path(), &target);
-            } else {
-                std::fs::copy(entry.path(), target).unwrap();
-            }
-        }
-    }
-
     let mut chat = switched("activation-stops").await;
     let params = chat.seal().await;
     let before = messages(&chat.away, &chat.now).await;
@@ -664,17 +651,10 @@ async fn an_activation_that_stops_anywhere_starts_no_left_session_and_is_finishe
     let sessions = [chat.lived.clone(), chat.between.clone(), chat.now.clone()];
     let nothing_runs = async |rig: &Rig, step: usize| {
         for session in &sessions {
-            let kept = rig.registry.store_runtime().unwrap().holds(session);
-            let kept = kept.unwrap();
-            // The chat itself is no part, and is refused from the moment it is here.
-            if kept || session != &sessions[2] {
-                let refused = rig.registry.check_move(session, true);
-                assert!(refused.is_err(), "step {step}: {}", session.session);
-            }
-            if kept {
-                let opened = rig.registry.actor_for(session).await;
-                assert!(opened.is_err(), "step {step}: {}", session.session);
-            }
+            let refused = rig.registry.check_move(session, true);
+            assert!(refused.is_err(), "step {step}: {}", session.session);
+            let opened = rig.registry.actor_for(session).await;
+            assert!(opened.is_err(), "step {step}: {}", session.session);
         }
         for part in &parts {
             let scope = broca_protocol::SendScope::Unstamped;
@@ -687,7 +667,7 @@ async fn an_activation_that_stops_anywhere_starts_no_left_session_and_is_finishe
     let mut step = 0;
     loop {
         let here = root("activation-stops-at");
-        copy(&imported, &here);
+        copy_tree(&imported, &here);
         chat.home = rig(here, chat.door.clone(), deployment_key()).await;
         stops::after(Some(step));
         let activated = {

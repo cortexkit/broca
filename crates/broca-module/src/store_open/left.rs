@@ -103,22 +103,32 @@ impl StoreRuntime {
         }
     }
 
-    /// Refuses to write the session `key` while a move is bringing it here as a part of a chat,
-    /// whether or not anything of it is here yet. The mark that it was left is the first thing the
-    /// move puts in place, and a crash before that must not let it run, or let another session
-    /// begin where it goes.
-    pub(crate) fn check_part_arrives(&self, key: &BindIdentity) -> Result<(), OpenError> {
+    /// Refuses to write the session `key` while a move is bringing it here, as a chat that goes
+    /// on or as a part of one, whether or not anything of it is here yet. A move that stopped
+    /// before the session's head was in place is finished later: a session that began here
+    /// meanwhile would be replaced then, and one that was left would run before the mark says so.
+    pub(crate) fn check_arrives(&self, key: &BindIdentity) -> Result<(), OpenError> {
+        let root = key.project_root.to_string_lossy();
         let addr = SessionAddr(broca_core::session_addr(key));
-        match self.part_arrives_with(&addr, &triple(key)) {
-            Ok(Some(cut_id)) => Err(OpenError::SessionMoving { cut_id }),
-            Ok(None) => Ok(()),
-            Err(error) => {
-                tracing::warn!(session = %addr.0, %error, "look for a move that brings a part here");
-                Err(OpenError::Open(
-                    "broca could not check whether this session has moved. Try again.".into(),
-                ))
+        let named = [
+            broca_wire::agent_data::session_ref(&key.harness, &root, &key.session),
+            // A mover that registered the session long ago names it by its old ref.
+            broca_core::session_refs::legacy_session_ref(&key.harness, &root, &key.session),
+            broca_session_store::session::PartSession::locator(&addr, &triple(key)),
+        ];
+        for reference in &named {
+            match broca_records::move_fence::cut_fence(&self.state_root, reference) {
+                Ok(Some(cut_id)) => return Err(OpenError::SessionMoving { cut_id }),
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(session = %addr.0, %error, "look for a move that brings a session here");
+                    return Err(OpenError::Open(
+                        "broca could not check whether this session has moved. Try again.".into(),
+                    ));
+                }
             }
         }
+        Ok(())
     }
 
     /// The incarnation of the session at `addr` in lowercase hex, or `None` when no root holds

@@ -503,6 +503,21 @@ async fn store_session_with(
     writer.close().await.unwrap();
 }
 
+/// Copies the folder `from` to `to`: a computer's state as it was when it stopped.
+#[cfg(feature = "test-clock")]
+fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
 fn flags() -> Flags {
     Flags::new(false, Priority::Interactive, false)
 }

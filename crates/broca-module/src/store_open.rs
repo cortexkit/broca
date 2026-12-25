@@ -645,11 +645,6 @@ impl StoreRuntime {
             self.refuse_left(&SessionAddr(broca_core::session_addr(key)))?;
         }
         let write = access == MoveAccess::Write;
-        let reference = broca_wire::agent_data::session_ref(
-            &key.harness,
-            &key.project_root.to_string_lossy(),
-            &key.session,
-        );
         let sidecar = self
             .state_root
             .join("session-store-moves/fences")
@@ -711,12 +706,7 @@ impl StoreRuntime {
                     cut_id: freeze.cut_id,
                 });
             }
-            if let Some(cut_id) =
-                broca_records::move_fence::cut_fence(&self.state_root, &reference).map_err(read)?
-            {
-                return Err(OpenError::SessionMoving { cut_id });
-            }
-            self.check_part_arrives(key)?;
+            self.check_arrives(key)?;
         }
         let Some(head) = head()? else {
             return Ok(());

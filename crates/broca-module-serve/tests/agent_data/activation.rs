@@ -749,3 +749,93 @@ async fn activation_keeps_a_live_setup_copy_only_when_it_holds_the_same_part() {
         assert_eq!(&*read, plain.as_slice());
     }
 }
+
+/// A session that arrives on a computer that never held it can't be started there under the same
+/// name while its activation isn't finished, wherever it stopped: the activation would replace
+/// what began.
+#[cfg(feature = "test-clock")]
+#[tokio::test]
+async fn a_session_that_arrives_for_the_first_time_refuses_sends_until_its_activation_is_done() {
+    let door = Arc::new(FakeDoor::default());
+    let source = Rig::new("first-arrival-source", door.clone()).await;
+    let session = source.session("arrives");
+    source.seed(&session, true).await;
+    let named = source.params(CUT, std::slice::from_ref(&session));
+    let root_name = session.project_root.to_string_lossy();
+    // A mover may still name the session by the ref it had before refs left the folder out.
+    let mut named_before = named.clone();
+    named_before["refs"][0]["ref"] = json!(broca_core::session_refs::legacy_session_ref(
+        &session.harness,
+        &root_name,
+        &session.session
+    ));
+    let send = json!({"prompt": "hi", "model": {"provider": "stub", "model": "m"}});
+    let refused = async |rig: &Rig, at: &str| {
+        let before = rig.stored(&session);
+        let mut client = Wire::new(rig, Value::Null, false).await;
+        client.bind_session(&session).await;
+        let sent = client.management("session.send", send.clone()).await;
+        assert_eq!(sent.expect_err(at)["code"], "session_moving", "{at}");
+        assert!(matches!(
+            rig.registry.check_move(&session, true),
+            Err(OpenError::SessionMoving { cut_id }) if cut_id != ""
+        ));
+        assert!(rig.registry.actor_for(&session).await.is_err(), "{at}");
+        assert_eq!(rig.stored(&session), before, "{at}");
+    };
+    for (cut, mut params) in [(CUT, named), (BACK, named_before)] {
+        params["cutId"] = json!(cut);
+        let mut from = Wire::new(&source, entorhinal(), true).await;
+        from.call("prepare", params.clone()).await.unwrap();
+        from.call("export", params.clone()).await.unwrap();
+        door.seal(cut);
+        from.call("abort", params.clone()).await.unwrap();
+        let receiver = Rig::new("first-arrival-receiver", door.clone()).await;
+        {
+            let mut to = Wire::new(&receiver, entorhinal(), true).await;
+            to.call("import", params.clone()).await.unwrap();
+        }
+        // An import installs nothing yet and can still be called off, so it holds no name.
+        receiver.registry.check_move(&session, true).unwrap();
+        let (mut step, mut before_its_head) = (0, 0);
+        loop {
+            let here = root("first-arrival-stops");
+            copy_tree(&receiver.root, &here);
+            let mut rig = rig(here, door.clone(), deployment_key()).await;
+            moves::stops::after(Some(step));
+            let activated = {
+                let mut to = Wire::new(&rig, entorhinal(), true).await;
+                to.call("activate", params.clone()).await
+            };
+            moves::stops::after(None);
+            let finished = activated.is_ok();
+            if let Err(refusal) = activated {
+                assert!(
+                    refusal.to_string().contains("stopped by a test"),
+                    "{refusal}"
+                );
+                let held = rig.registry.store_runtime().unwrap();
+                before_its_head += usize::from(!held.holds(&session).unwrap());
+                refused(&rig, &format!("stopped at step {step}")).await;
+                rig = rig.reopen().await;
+                refused(&rig, &format!("restarted after step {step}")).await;
+                rig.service.reconcile_boot().await.unwrap();
+            }
+            rig.registry.check_move(&session, true).unwrap();
+            let read = async |rig: &Rig| {
+                let mut client = Wire::new(rig, Value::Null, false).await;
+                client.bind_session(&session).await;
+                client.management("session.read", json!({})).await.unwrap()["messages"].clone()
+            };
+            assert_eq!(read(&rig).await, read(&source).await, "step {step}");
+            if finished {
+                break;
+            }
+            step += 1;
+        }
+        assert!(
+            before_its_head > 0 && step > before_its_head,
+            "{step} steps"
+        );
+    }
+}
