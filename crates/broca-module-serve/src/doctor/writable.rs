@@ -66,10 +66,13 @@ fn targets(root: &Path) -> Vec<PathBuf> {
         };
         targets.extend(entries.flatten().map(|entry| entry.path()));
     }
-    // A link's target may lie outside the data folder.
+    // A link's target may lie outside the data folder. The Doctor lease is optional for startup.
+    let doctor_lease = root.join(broca_module_serve::state_root_lock::DOCTOR_LEASE_FILE);
     targets.retain(|path| {
-        std::fs::symlink_metadata(path).is_ok_and(|found| found.is_file() || found.is_dir())
-            || path == root
+        path == root
+            || (path != &doctor_lease
+                && std::fs::symlink_metadata(path)
+                    .is_ok_and(|found| found.is_file() || found.is_dir()))
     });
     targets
 }
@@ -159,6 +162,11 @@ mod tests {
         set_mode(&lock, 0o400);
         assert_eq!(summary(&fixture.check(Mode::Quick)), Some(NO_RIGHT));
         set_mode(&lock, 0o600);
+        assert_eq!(summary(&fixture.check(Mode::Quick)), None);
+
+        let doctor_lease = state.join(broca_module_serve::state_root_lock::DOCTOR_LEASE_FILE);
+        std::fs::write(&doctor_lease, b"").unwrap();
+        set_mode(&doctor_lease, 0o400);
         assert_eq!(summary(&fixture.check(Mode::Quick)), None);
     }
 

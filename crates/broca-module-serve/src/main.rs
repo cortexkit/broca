@@ -1565,6 +1565,7 @@ fn lock_state_root(state_root: &std::path::Path) -> Result<(), ServeIoError> {
     match broca_module_serve::state_root_lock::acquire(state_root) {
         Ok(lock) => {
             lock.hold_until_exit();
+            broca_module_serve::state_root_lock::advertise_to_doctor(state_root);
             Ok(())
         }
         Err(error) => {

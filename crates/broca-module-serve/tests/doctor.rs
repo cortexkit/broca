@@ -1,11 +1,15 @@
-use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use cortexkit_doctor::runner::{self, Options};
-use cortexkit_doctor::{CheckOutput, FindingId, Mode};
+use cortexkit_doctor::runner::Options;
+use cortexkit_doctor::{CheckOutput, FindingId};
 use cortexkit_doctor_conformance::{Adapter, Outcome};
+
+#[path = "doctor/snapshot.rs"]
+mod snapshot;
+#[path = "doctor/stores.rs"]
+mod stores;
 
 struct Fixture {
     root: PathBuf,
@@ -71,115 +75,6 @@ fn doctor_dispatches_before_startup_and_ignores_explicit_store_overrides() {
         .any(|finding| finding.id().as_str() == "state.not_initialized"));
     assert!(!fixture.state().exists());
     assert!(!outside.exists());
-}
-
-#[test]
-fn full_check_leaves_both_homes_byte_for_byte_unchanged_with_live_wal_stores() {
-    let fixture = Fixture::new("wal-read-only");
-    let state = fixture.state();
-    std::fs::create_dir_all(&state).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    let database = state.join("run-index.db");
-    let connection = rusqlite::Connection::open(&database).unwrap();
-    connection
-        .execute_batch(
-            "PRAGMA journal_mode = WAL;
-             CREATE TABLE fixture (id INTEGER PRIMARY KEY, body TEXT);
-             INSERT INTO fixture (body) VALUES ('committed in WAL');",
-        )
-        .unwrap();
-    assert!(state.join("run-index.db-wal").exists());
-    assert!(state.join("run-index.db-shm").exists());
-    // A running broca holds its lock on the folder.
-    let lock = broca_module_serve::state_root_lock::acquire(&state).unwrap();
-    let before = snapshot_pair(fixture.data(), fixture.config()).unwrap();
-    let output = runner::check(
-        env!("CARGO_BIN_EXE_ck-broca"),
-        Mode::Full,
-        &fixture.options(),
-    )
-    .unwrap();
-    assert!(output
-        .findings()
-        .iter()
-        .any(|finding| finding.id().as_str() == "store.in_use"));
-    let after = snapshot_pair(fixture.data(), fixture.config()).unwrap();
-    assert_eq!(before, after);
-    // Once broca has stopped, the store is checked on a copy, and still nothing here changes.
-    drop(lock);
-    let before = snapshot_pair(fixture.data(), fixture.config()).unwrap();
-    let output = runner::check(
-        env!("CARGO_BIN_EXE_ck-broca"),
-        Mode::Full,
-        &fixture.options(),
-    )
-    .unwrap();
-    assert!(output
-        .findings()
-        .iter()
-        .all(|finding| !finding.id().as_str().starts_with("store.")));
-    assert_eq!(
-        before,
-        snapshot_pair(fixture.data(), fixture.config()).unwrap()
-    );
-    drop(connection);
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum SnapshotEntry {
-    Directory,
-    File(Vec<u8>),
-    /// A file whose bytes nobody else can read while its holder locks them, with its length.
-    #[cfg(windows)]
-    Locked(u64),
-    #[cfg(unix)]
-    Symlink(std::ffi::OsString),
-}
-
-fn snapshot_pair(data: PathBuf, config: PathBuf) -> io::Result<BTreeMap<String, SnapshotEntry>> {
-    let mut entries = BTreeMap::new();
-    for (label, root) in [("data", data), ("config", config)] {
-        snapshot(&root, &root, label, &mut entries)?;
-    }
-    Ok(entries)
-}
-
-fn snapshot(
-    root: &Path,
-    path: &Path,
-    prefix: &str,
-    entries: &mut BTreeMap<String, SnapshotEntry>,
-) -> io::Result<()> {
-    let metadata = std::fs::symlink_metadata(path)?;
-    let relative = path.strip_prefix(root).unwrap();
-    let name = format!("{prefix}/{}", relative.to_string_lossy());
-    if metadata.file_type().is_symlink() {
-        #[cfg(unix)]
-        entries.insert(
-            name,
-            SnapshotEntry::Symlink(std::fs::read_link(path)?.into_os_string()),
-        );
-        return Ok(());
-    }
-    if metadata.is_dir() {
-        entries.insert(name, SnapshotEntry::Directory);
-        for entry in std::fs::read_dir(path)? {
-            snapshot(root, &entry?.path(), prefix, entries)?;
-        }
-    } else if metadata.is_file() {
-        let entry = match std::fs::read(path) {
-            // ERROR_LOCK_VIOLATION: a running broca locks the bytes of its lock file.
-            #[cfg(windows)]
-            Err(error) if error.raw_os_error() == Some(33) => SnapshotEntry::Locked(metadata.len()),
-            read => SnapshotEntry::File(read?),
-        };
-        entries.insert(name, entry);
-    }
-    Ok(())
 }
 
 struct BrocaAdapter {
