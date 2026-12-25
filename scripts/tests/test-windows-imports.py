@@ -19,7 +19,9 @@ class WindowsImports(unittest.TestCase):
         steps = workflow['jobs']['build']['steps']
         package, = [i for i, step in enumerate(steps) if '7z a -tzip' in step.get('run', '')]
         check, = [i for i, step in enumerate(steps) if 'check_windows_imports.py' in step.get('run', '')]
-        upload, = [i for i, step in enumerate(steps) if step.get('uses', '').startswith('actions/upload-artifact@')]
+        # The other upload is the Mac programs for our own computers.
+        upload, = [i for i, step in enumerate(steps) if step.get('uses', '').startswith('actions/upload-artifact@')
+                   and step['with']['name'].startswith('release-')]
         self.assertLess(package, check)
         self.assertLess(check, upload)
         self.assertEqual(steps[check]['if'], "runner.os == 'Windows'")
