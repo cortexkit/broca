@@ -207,6 +207,61 @@ async fn spend_limit_audit_a_cold_open_refusal_is_the_pause_answer() {
     }
 }
 
+/// Every question that opens the hold or finds it again names the run's second admission. The
+/// questions about its steps keep the run id.
+#[tokio::test]
+async fn spend_limit_a_second_admission_names_each_question_that_opens_the_hold() {
+    const SECOND: &str = "example-run:0123456789abcdef";
+    let admitted_twice = |owner: &Arc<Owner>| {
+        let run = RunBudget::new(owner.clone(), session());
+        run.hold_request_id.set(SECOND.into()).unwrap();
+        Arc::new(run)
+    };
+    let asked = |owner: &Arc<Owner>| -> Vec<String> {
+        let requests = owner.requests.lock().unwrap();
+        requests.iter().map(|ask| ask.request_id.clone()).collect()
+    };
+
+    let owner = Owner::new([held(), held()]);
+    let run = admitted_twice(&owner);
+    let paused = run.check(None, RUN, &selection(), 1, cost(21), None).await;
+    assert!(paused.is_none());
+    assert_eq!(asked(&owner), [SECOND, "example-run:step-1"]);
+
+    let owner = Owner::new([held(), held()]);
+    let run = admitted_twice(&owner);
+    assert!(
+        run.reserve_fallback(None, RUN, 1, 1, &selection(), 21)
+            .await
+    );
+    assert_eq!(asked(&owner), [SECOND, "example-run:step-1:fallback-1"]);
+
+    // The pause keeps the id of the question that was refused, and waking repeats it.
+    let owner = Owner::new([refuse(), held(), held()]);
+    let run = admitted_twice(&owner);
+    let paused = run.check(None, RUN, &selection(), 1, cost(21), None).await;
+    assert_eq!(paused.unwrap().request_id, SECOND);
+    let held_quote = run.held_request(1).unwrap();
+    assert!(matches!(
+        run.recheck(None, RUN, 1, held_quote).await,
+        Recheck::Ready
+    ));
+    assert_eq!(asked(&owner), [SECOND, SECOND, "example-run:step-1"]);
+
+    // A run that ends in another process than it started in looks its hold up first.
+    let owner = Owner::new([held()]);
+    let run = admitted_twice(&owner);
+    let account = || async {
+        Ok(Some(ReleaseAccount {
+            scope: None,
+            selection: selection(),
+        }))
+    };
+    run.release(RUN, account).await;
+    assert_eq!(asked(&owner), [SECOND]);
+    assert!(!run.has_hold());
+}
+
 #[tokio::test]
 async fn spend_limit_audit_cold_extension_wakes_when_open_finds_no_limit() {
     let owner = Owner::new([unlimited()]);

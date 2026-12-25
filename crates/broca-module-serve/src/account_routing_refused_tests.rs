@@ -172,6 +172,67 @@ async fn only_an_ordinary_spend_refusal_keeps_its_request() {
     }
 }
 
+/// A pause keeps a refused request only if it was made under the run id. `RoutingAdmission` checks
+/// that when the pause is recorded, and the runner then logs an error, because a request that can't
+/// be kept is a fault there. A request under a new id is no fault, so it isn't kept to begin with.
+#[tokio::test]
+async fn a_request_under_a_new_admission_id_is_not_kept() {
+    let router = Router::new(true, refusal(SPEND_LIMIT_REACHED));
+    let client = client(&router).for_unstarted_run();
+    let key = json!({"id": "apikey:example", "type": "apikey", "categories": ["llm"],
+        "serves": [], "state": "active", "record_version": 1, "operations": ["read"],
+        "auth_method": "apikey", "provider_ids": ["example"]});
+    let listing = Arc::new(ScopedList {
+        credentials: vec![serde_json::from_value(key).unwrap()],
+        grants: 1,
+        grant_tuples: vec![],
+        view: "example-view".into(),
+    });
+    let ask = || async {
+        let mut kept = None;
+        let refused = choose_account_keeping_refused(
+            &client,
+            ChoiceInputs {
+                catalog_serves: &|_: &str| true,
+                account_route: None,
+                pool: None,
+                credential_id: None,
+                service_tier: None,
+                decision_id: None,
+                hold_cap: Default::default(),
+                conversation_key: None,
+                inherited_conversation_key: None,
+                static_credential: &CredentialId::parse("apikey:example").unwrap(),
+                caller_named_account: false,
+                model: "example-model",
+                session: &BindIdentity::new("/example", "runner", "session"),
+                send_id: None,
+                run_id: "run",
+                initial_input_bytes: 42,
+                head_turn: false,
+                warm_credential: None,
+            },
+            async { Some(listing.clone()) },
+            deadline(),
+            None,
+            &mut kept,
+        )
+        .await;
+        assert!(
+            matches!(&refused, Err(ChoiceRefusal::Refused(refusal))
+                if refusal.routing_code == SPEND_LIMIT_REACHED),
+            "{refused:?}"
+        );
+        kept
+    };
+    assert!(ask().await.is_some(), "a request under the run id is kept");
+    client.new_ids.renew("run");
+    assert!(ask().await.is_none(), "a request under a new id isn't");
+    let sent = router.sent();
+    assert_eq!(sent[0]["admission_id"], "run");
+    assert_ne!(sent[1]["admission_id"], "run");
+}
+
 /// The record a spend refusal keeps is byte for byte the golden record older builds read, and
 /// its `Debug` names none of its private values.
 #[tokio::test]

@@ -94,6 +94,10 @@ super::fact_wire::usage_fact! {
 pub struct AttemptFact (legacy_overrides = false) {
     pub fact_id: String,
     pub run_id: RunId,
+    /// The id that the run's spending hold was placed under, when that isn't `run_id`, as on
+    /// the run's segments ([`SpendSegment::admission_id`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -447,6 +451,8 @@ struct RunContext {
     /// The run's config from each seq on, in seq order: its starts and refreezes.
     configs: Vec<(u64, RunConfig)>,
     session: Option<BindIdentity>,
+    /// The `admission_id` of the run's facts, from its start.
+    admission_id: Option<String>,
     scope: Option<broca_protocol::SessionScope>,
     /// The seq of each refused step's refusal.
     refused_at: HashMap<u64, u64>,
@@ -478,11 +484,13 @@ impl RunContext {
     fn observe(&mut self, framed: &BillingRecord, attempts: &[AttemptEvidence]) {
         match &framed.event {
             BillingEvent::RunStarted {
+                run_id,
                 session,
                 config,
                 scope,
                 ..
             } => {
+                self.admission_id = super::admission_id_at_start(config, run_id);
                 self.configs.push((framed.seq, (**config).clone()));
                 self.session = Some(session.clone());
                 self.scope = scope.clone();
@@ -608,6 +616,7 @@ fn attempt_fact(
     AttemptFact {
         fact_id: attempt_fact_id(source_instance_id, session, run_id, attempt.seq),
         run_id: run_id.clone(),
+        admission_id: context.admission_id.clone(),
         agent_id: context
             .scope
             .as_ref()

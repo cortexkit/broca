@@ -9,6 +9,7 @@ use tokio::sync::oneshot;
 
 mod old_list;
 mod queued;
+mod recorded;
 mod refusals;
 
 /// Routing as its contract describes it: the same admission id with the same request gets the first
@@ -24,6 +25,8 @@ struct Accounts {
     /// What routing was asked and told, in order.
     log: Vec<String>,
     refusals: VecDeque<Value>,
+    /// Routing takes the reports of a run's end without answering them.
+    answers_no_finish: bool,
     /// What runs that started are answered when they ask for another account, oldest first. With
     /// none, routing says that it doesn't answer such questions.
     move_refusals: Option<VecDeque<Value>>,
@@ -59,10 +62,16 @@ impl RoutingTransport for Router {
         let params = &request["params"];
         let id = params["admission_id"].as_str().unwrap_or_default();
         if params["kind"] == "run_finished" {
-            let mut accounts = self.0.lock().unwrap();
-            accounts.log.push(format!("finished {id}"));
-            for granted in &mut accounts.granted {
-                granted.finished |= granted.id == id;
+            let silent = {
+                let mut accounts = self.0.lock().unwrap();
+                accounts.log.push(format!("finished {id}"));
+                for granted in &mut accounts.granted {
+                    granted.finished |= granted.id == id;
+                }
+                accounts.answers_no_finish
+            };
+            if silent {
+                std::future::pending::<()>().await;
             }
         }
         if params["kind"] == "transient_backoff" {
@@ -600,13 +609,65 @@ async fn a_send_repeated_after_a_restart_asks_under_a_new_id_when_routing_knows_
         .assert_only_live(&broca, "again", "apikey:key-a")
         .await;
     let new = router.live()[0].0.clone();
-    let log = router.log();
+    // The earlier admission is given back beside the new ask, which doesn't wait for that.
+    broca_test_support::wait_until("the earlier admission is given back again", || async {
+        let log = router.log();
+        let finished = log.iter().filter(|line| *line == "finished again");
+        (finished.count() == 2)
+            .then_some(())
+            .ok_or(format!("{log:?}"))
+    })
+    .await;
+    let mut asked = router.log();
+    asked.retain(|line| line.starts_with("asked"));
     assert_eq!(
-        log[log.len() - 2..],
+        asked[1..],
         ["asked again".to_owned(), format!("asked {new}")]
     );
     assert_eq!(runs_to_its_end(&broca, &mut model, "again").await, 1111);
     router.assert_none_live().await;
+    stop(broca).await;
+}
+
+/// Routing's refusal at a limit that the person has to raise.
+fn at_a_spending_limit() -> Value {
+    let limit = json!({"scope": "overall", "period": "day", "limit_nanos": 20,
+        "spent_nanos": 20, "resets_at_ms": 4_102_444_800_000_u64});
+    json!({"code": "spend_limit_reached", "message": "limit reached",
+        "detail": {"limit": limit, "card_id": "card"}})
+}
+
+/// A runner that checks what its runs spend.
+async fn start_metered(
+    computer: &Computer,
+    model: &Model,
+    router: &Arc<Router>,
+) -> (Arc<Broca>, Arc<Lists>) {
+    let metered = |executor: LiveLoopExecutor| executor.with_spend_budget(Arc::new(NoVerdicts));
+    start_with(computer, &model.url, verified(A), router, metered).await
+}
+
+/// Routing refuses an ask under the run id at a spending limit. The run starts paused and waits for
+/// the approval.
+#[tokio::test]
+async fn a_spending_limit_under_the_run_id_pauses_the_run() {
+    if !run_catalog_drift_child(
+        "model_list_id::requests::endings::sends::final_check::a_spending_limit_under_the_run_id_pauses_the_run",
+    ) {
+        return;
+    }
+    let _list = install_catalog(list(Some(A), 1111));
+    let computer = Computer::new("final-spending-pause").await;
+    let mut model = Model::start().await;
+    let router = Arc::<Router>::default();
+    let (broca, _lists) = start_metered(&computer, &model, &router).await;
+    router.refuse_next(at_a_spending_limit());
+    let sent = ask(&broca, "paid", "again", QUEUE).await;
+    assert!(is_active(&sent, "paid"), "{sent:?}");
+    let status = broca.status_in("paid", &["paused", "error"]).await;
+    assert_eq!(status["pause_reason"], "spend_limit", "{status}");
+    assert_eq!(router.log(), ["asked paid"]);
+    model.assert_no_request();
     stop(broca).await;
 }
 
@@ -624,20 +685,13 @@ async fn a_spending_limit_under_a_new_id_refuses_the_send_until_it_is_approved()
     let computer = Computer::new("final-spending").await;
     let mut model = Model::start().await;
     let router = Arc::<Router>::default();
-    let metered = |executor: LiveLoopExecutor| executor.with_spend_budget(Arc::new(NoVerdicts));
-    let started = start_with(&computer, &model.url, verified(A), &router, metered);
-    let (broca, _lists) = started.await;
+    let (broca, _lists) = start_metered(&computer, &model, &router).await;
     let (at_the_vault, release) = computer.vault.hold_next_scoped_read();
     let send = asking(&broca, "paid", QUEUE);
     at_the_vault.await.unwrap();
     broca_catalog::install_global_catalog_cache(list(Some(B), 2222));
     turn(&broca.trust, Some(verified(B)));
-    let limit = json!({"scope": "overall", "period": "day", "limit_nanos": 20,
-        "spent_nanos": 20, "resets_at_ms": 4_102_444_800_000_u64});
-    router.0.lock().unwrap().refusals.push_back(json!({
-        "code": "spend_limit_reached", "message": "limit reached",
-        "detail": {"limit": limit, "card_id": "card"},
-    }));
+    router.refuse_next(at_a_spending_limit());
     release.send(()).unwrap();
     let error = send.await.unwrap().unwrap_err();
     assert!(

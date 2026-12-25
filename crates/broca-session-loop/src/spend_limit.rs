@@ -1,7 +1,7 @@
 //! Model-step reservations are held in memory across executor jobs, never in the log.
 
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -11,7 +11,7 @@ use broca_protocol::spend_budget::{
 use broca_protocol::{BindIdentity, SessionScope, Usage};
 use broca_provider::spec::CostSchedule;
 use broca_records::record::AuthSelection;
-use broca_session_store::record::{SpendLimitPause, SpendLimitQuestion};
+use broca_session_store::record::{RunStart, SpendLimitPause, SpendLimitQuestion};
 
 /// How long a question to the spending service may take. Without an answer by then the step goes
 /// on unchecked.
@@ -97,7 +97,7 @@ struct State {
     checked_step: Option<u64>,
     held_request: Option<(u64, Quote)>,
     latest: Option<SpendLimitReached>,
-    // Keep the hold for cleanup, but re-open by run id before authorizing a new step.
+    // Keep the hold for cleanup, but look it up again before authorizing a new step.
     reopen: bool,
     last_checked: Option<HoldLookup>,
 }
@@ -106,6 +106,8 @@ pub struct RunBudget {
     owner: Arc<dyn BudgetOwner>,
     session: BindIdentity,
     state: Mutex<State>,
+    /// The id that the run's hold was placed under, once the run's start was read.
+    hold_request_id: OnceLock<String>,
 }
 
 #[derive(Clone)]
@@ -179,7 +181,34 @@ impl RunBudget {
             owner,
             session,
             state: Mutex::new(State::default()),
+            hold_request_id: OnceLock::new(),
         }
+    }
+
+    /// Notes the id that the run's hold was placed under, from the run's start. That is the run id,
+    /// unless routing admitted the run under a second id: then routing placed the hold under that
+    /// one, and a question under the run id would place another hold beside it, which nothing the
+    /// run costs is matched with. A later move to another account changes nothing here, because the
+    /// run keeps its hold.
+    pub fn started_with(&self, start: &RunStart) {
+        self.hold_request_id.get_or_init(|| {
+            let selection = start.auth_selection.as_ref().and_then(|selection| {
+                serde_json::from_value::<AuthSelection>(selection.clone())
+                    .map_err(|error| {
+                        tracing::warn!(target: "budget", run_id = %start.run_id, %error,
+                            "could not read the account the run started with");
+                    })
+                    .ok()
+            });
+            broca_records::admission_id::hold_id_besides_run_id(selection.as_ref(), &start.run_id)
+                .unwrap_or(&start.run_id)
+                .to_owned()
+        });
+    }
+
+    /// The id of the question that opens the run's hold or finds it again.
+    fn hold_request_id<'a>(&'a self, run_id: &'a str) -> &'a str {
+        self.hold_request_id.get().map_or(run_id, String::as_str)
     }
 
     pub fn learn_hold(&self, hold_id: String) {
@@ -256,7 +285,7 @@ impl RunBudget {
                     Ok(Ok(Some(account))) => {
                         let lookup = HoldLookup {
                             scope: account.scope,
-                            request: request(run_id, &account.selection, 0),
+                            request: request(self.hold_request_id(run_id), &account.selection, 0),
                         };
                         self.state.lock().unwrap().last_checked = Some(lookup.clone());
                         lookup
@@ -475,7 +504,7 @@ impl RunBudget {
         request: &VerdictRequest,
     ) {
         let mut open = request.clone();
-        open.request_id = run_id.to_owned();
+        open.request_id = self.hold_request_id(run_id).to_owned();
         open.hold_id = None;
         open.est_cost_nanos = 0;
         self.state.lock().unwrap().last_checked = Some(HoldLookup {
@@ -497,7 +526,7 @@ impl RunBudget {
             Some(hold) => hold,
             None => {
                 let mut open = quote.request.clone();
-                open.request_id = run_id.to_owned();
+                open.request_id = self.hold_request_id(run_id).to_owned();
                 open.hold_id = None;
                 open.est_cost_nanos = 0;
                 match self.ask(scope, open, question, deadline).await {
@@ -512,7 +541,7 @@ impl RunBudget {
                         Verdict::Allow { .. } => return Authorization::Ready,
                         verdict => {
                             tracing::warn!(target: "budget", %run_id, "budget owner refused or carded a zero-estimate hold lookup");
-                            quote.request.request_id = run_id.to_owned();
+                            quote.request.request_id = self.hold_request_id(run_id).to_owned();
                             return self.park(step, quote, verdict);
                         }
                     },
@@ -564,7 +593,7 @@ impl RunBudget {
         let hold_id = match self.usable_hold() {
             Some(hold) => hold,
             None => {
-                let open = ask(run_id.to_owned(), 0);
+                let open = ask(self.hold_request_id(run_id).to_owned(), 0);
                 match self.ask(scope, open, Question::Dispatch, deadline).await {
                     BudgetReply::Answer(verdict) => match *verdict {
                         Verdict::Allow {

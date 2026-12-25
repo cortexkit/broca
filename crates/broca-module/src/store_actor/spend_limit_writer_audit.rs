@@ -10,7 +10,11 @@ fn refused() -> BudgetReply {
     BudgetReply::answer(Verdict::Refuse { limit: limit(20) })
 }
 
-async fn cut_at(fixture: &mut Fixture, before: impl Fn(&Record) -> bool, tail: Vec<Record>) {
+pub(super) async fn cut_at(
+    fixture: &mut Fixture,
+    before: impl Fn(&Record) -> bool,
+    tail: Vec<Record>,
+) {
     let records: Vec<_> = fixture
         .actor
         .session
@@ -458,7 +462,7 @@ async fn spend_limit_recheck_audit_cleanup_finds_a_metered_selection_between_sub
         Record::AuthRefrozen(AuthRefrozen {
             run_id: RUN.into(),
             ts_ms: Some(START),
-            auth_selection: serde_json::to_value(selection(lane, account)).unwrap(),
+            auth_selection: serde_json::to_value(selection(lane, account, RUN)).unwrap(),
         })
     };
     cut_at(

@@ -272,7 +272,7 @@ const RESPONSE: [&str; 2] = [
 ];
 
 /// A success from the provider that `path` belongs to.
-fn success(path: &str) -> String {
+pub(super) fn success(path: &str) -> String {
     let stream = |events: &[&str]| {
         events
             .iter()

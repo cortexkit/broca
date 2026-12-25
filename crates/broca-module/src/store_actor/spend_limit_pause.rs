@@ -45,7 +45,7 @@ impl<B: SessionBackend> FinishedSpend<B> {
         };
 
         // A plan may have changed while we were down. If no sign-in still looks
-        // metered, the run id and a recorded sign-in can recover the old hold.
+        // metered, the hold's id and a recorded sign-in can recover the old hold.
         let mut fallback = None;
         for selection in [
             config.auth_selection.clone(),
@@ -159,6 +159,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let Some((budget, recovered)) = budget else {
             return;
         };
+        // Some runs end without the run loop, which would have told the budget how the run started.
+        if let Some(start) = finished.and_then(|run| run.start.as_ref()) {
+            budget.started_with(start);
+        }
         let source = finished.filter(|_| !budget.has_hold()).map(|run| {
             Arc::new(FinishedSpend {
                 recovered,

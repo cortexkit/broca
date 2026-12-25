@@ -190,7 +190,8 @@ separate-reasoning normalizer), `usage` (section 3.3), `usage_by_service_tier` (
 step reported a tier; buckets need not sum to `usage`), `retries_used`, `pricing_at_ms`,
 `pricing_at_precision`, `occurred_at_ms`, `occurred_at_precision`, `terminal_reason` (final
 slice only), optional `agent_id` and `agent_run_id` for a daemon-stamped agent run, optional
-`flow_id` for a daemon-stamped flow, optional `warm_outcome` on a keep-warm fact, and
+`flow_id` for a daemon-stamped flow, optional `admission_id` (below), optional `warm_outcome` on a
+keep-warm fact, and
 `usage_in_attempts` (below). `fact_id` is SHA-256 (hex) over the length-prefixed source instance
 id, session triple (project root, harness, session name), run id and segment ordinal.
 
@@ -205,9 +206,16 @@ that answered. For a session whose frozen storage root is exactly `broca-unscope
 `session` object omits `project_root`: the namespace is not a project. Fact ids still hash the
 full storage triple.
 
+**The id of the spending hold.** The spending service matches a run's cost to the hold placed for
+it. The hold carries the id that routing admitted the run under. That is the run id, except for a
+run that asked routing a second time before it started. Then every fact of the run, attempts,
+segments and keep-warm facts, has `admission_id` with that id. It never changes when the run moves
+to another account. Every other fact omits it, and it isn't part of `fact_id`.
+
 **Attempt facts** (`kind: "model_attempt"`): one per provider attempt of a run, failed and
 cut-off attempts included. Fields: `fact_id`, `run_id`, optional `agent_id` and `agent_run_id`,
-optional `flow_id` for a daemon-stamped flow, `session`, `step_id`, `attempt`, optional
+optional `flow_id` for a daemon-stamped flow, optional `admission_id`, `session`, `step_id`,
+`attempt`, optional
 `attempt_id`, optional `reply_mid`, `outcome`, optional `http_status`,
 `provider`, `model`, optional `usage_by_model` (each entry: `provider`, `model`, `usage`,
 optional `served_service_tier`, and the `segment_fact_id` of the segment that also counts it),

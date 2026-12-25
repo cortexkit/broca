@@ -80,7 +80,8 @@ mod account_routing_scope;
 use account_routing_scope::ScopedRouting;
 #[path = "account_routing_admission_ids.rs"]
 mod admission_ids;
-use admission_ids::{is_of_run, AsksFor, NewAdmissionIds};
+use admission_ids::{AsksFor, NewAdmissionIds};
+use broca_records::admission_id::is_of_run;
 #[path = "account_routing_saved.rs"]
 mod account_routing_saved;
 pub use account_routing_saved::replay_saved_admission;
@@ -3019,7 +3020,7 @@ where
     let mut answer = client
         .account_for_inner(request(&admission), deadline, false)
         .await;
-    if let Some(new) = client.id_after_conflict(inputs.run_id, &answer.outcome) {
+    if let Some(new) = client.id_after_conflict(inputs.run_id, &admission, &answer.outcome) {
         answer = client
             .account_for_inner(request(&new), deadline, false)
             .await;

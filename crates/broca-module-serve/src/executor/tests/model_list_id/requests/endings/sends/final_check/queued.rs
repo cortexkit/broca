@@ -4,7 +4,7 @@ use super::*;
 
 /// What the vault lists from now on: the same key, in a listing that is told apart from any
 /// earlier one by `view`. Routing's request names the view, so it isn't the same request again.
-fn list_again(computer: &Computer, view: &str) {
+pub(super) fn list_again(computer: &Computer, view: &str) {
     let key = json!({"id": "apikey:deepseek", "type": "apikey", "categories": ["llm"],
         "serves": [], "state": "active", "record_version": 1, "operations": ["read"],
         "auth_method": "apikey", "provider_ids": ["deepseek"]});
@@ -39,8 +39,8 @@ async fn queued_behind_a_run(broca: &Broca, model: &mut Model) -> OpenResponse {
 }
 
 /// Each time a queued send is asked for, routing grants it an account, and the vault fails for a
-/// moment. The send asks again after a wait, and what it asks with has changed since. It starts
-/// its one run in the end, under the admission granted last.
+/// moment. The send gives the account back and asks again after a wait, under a new id. It starts
+/// its one run in the end, under the admission granted last, which is given back at the run's end.
 #[tokio::test]
 async fn a_queued_send_outlasts_a_vault_that_stumbles_twice() {
     if !run_catalog_drift_child(
@@ -80,24 +80,23 @@ async fn a_queued_send_outlasts_a_vault_that_stumbles_twice() {
         .iter()
         .filter_map(|line| line.strip_prefix("asked waits"))
         .collect();
-    // Each ask after the first is refused under the id before it, then granted under a new one.
-    let ["", "", second, known, third] = asked[..] else {
+    let ["", second, third] = asked[..] else {
         panic!("{log:?}");
     };
-    assert_eq!(known, second);
     assert!(!second.is_empty() && !third.is_empty() && second != third);
-    // The admissions that no run used aren't given back. The run's own one is.
-    let unused = ["waits".to_owned(), format!("waits{second}")];
-    broca_test_support::wait_until("the run's end is reported", || async {
-        let live: Vec<_> = router.live().into_iter().map(|(id, _)| id).collect();
-        (live == unused).then_some(()).ok_or(format!("{live:?}"))
-    })
-    .await;
+    router.assert_none_live().await;
+    let log = router.log();
+    let finished: Vec<_> = log
+        .iter()
+        .filter_map(|line| line.strip_prefix("finished waits"))
+        .collect();
+    assert_eq!(finished, ["", second, third]);
     stop(broca).await;
 }
 
 /// Routing refuses the new id as known, too. The queued send isn't asked for a third time: it ends
-/// with that refusal.
+/// with that refusal. Routing never answers the report that gives the first admission back, and
+/// nothing waits for that.
 #[tokio::test]
 async fn a_second_conflict_in_one_ask_ends_the_queued_send() {
     if !run_catalog_drift_child(
@@ -112,7 +111,12 @@ async fn a_second_conflict_in_one_ask_ends_the_queued_send() {
     let (broca, _lists) = start(&computer, &model.url, verified(A), &router).await;
     let open = queued_behind_a_run(&broca, &mut model).await;
     let conflict = json!({"code": "admission_conflict", "detail": {}});
-    router.0.lock().unwrap().refusals = vec![conflict; 9].into();
+    {
+        let mut accounts = router.0.lock().unwrap();
+        accounts.refusals = vec![conflict; 9].into();
+        accounts.answers_no_finish = true;
+    }
+    let logged = router.log().len();
     open.finish().await;
     let status = broca.ended("waits").await;
     assert_eq!(status["state"], "error", "{status}");
@@ -123,6 +127,24 @@ async fn a_second_conflict_in_one_ask_ends_the_queued_send() {
     );
     assert_eq!(error["class"], "permanent", "{status}");
     assert_eq!(router.0.lock().unwrap().refusals.len(), 7);
+    let given_back = "finished waits".to_owned();
+    broca_test_support::wait_until("the first admission is given back", || async {
+        let log = router.log();
+        log.contains(&given_back)
+            .then_some(())
+            .ok_or(format!("{log:?}"))
+    })
+    .await;
+    let of_the_send: Vec<_> = router.log()[logged..]
+        .iter()
+        .filter(|line| line.contains("waits") && **line != given_back)
+        .cloned()
+        .collect();
+    let [first, second] = &of_the_send[..] else {
+        panic!("two asks, and only the first given back: {of_the_send:?}");
+    };
+    assert_eq!(first, "asked waits");
+    assert!(second.starts_with("asked waits:"), "{second}");
     model.assert_no_request();
     stop(broca).await;
 }
@@ -141,16 +163,11 @@ async fn a_spending_limit_under_a_new_id_ends_the_queued_send() {
     let computer = Computer::new("queued-spending").await;
     let mut model = Model::start().await;
     let router = Arc::<Router>::default();
-    let metered = |executor: LiveLoopExecutor| executor.with_spend_budget(Arc::new(NoVerdicts));
-    let started = start_with(&computer, &model.url, verified(A), &router, metered);
-    let (broca, _lists) = started.await;
+    let (broca, _lists) = start_metered(&computer, &model, &router).await;
     let open = queued_behind_a_run(&broca, &mut model).await;
-    let limit = json!({"scope": "overall", "period": "day", "limit_nanos": 20,
-        "spent_nanos": 20, "resets_at_ms": 4_102_444_800_000_u64});
     router.0.lock().unwrap().refusals = [
         json!({"code": "admission_conflict", "detail": {}}),
-        json!({"code": "spend_limit_reached", "message": "limit reached",
-            "detail": {"limit": limit, "card_id": "card"}}),
+        at_a_spending_limit(),
     ]
     .into();
     open.finish().await;

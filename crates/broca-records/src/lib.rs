@@ -1,6 +1,7 @@
 //! Durable record vocabulary and storage primitives shared by session backends.
 
 pub mod account_identity;
+pub mod admission_id;
 pub mod directory_sync;
 pub mod floor;
 pub mod fs_ops;
