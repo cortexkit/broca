@@ -210,6 +210,9 @@ pub struct Script {
     /// Family-normalized events take precedence over generated steps so wire fixtures retain
     /// their provider metadata through the real run loop and log writer.
     pub normalized_steps: Mutex<VecDeque<Vec<NormalizedEvent>>>,
+    /// Pause the next model stream before this zero-based event until the receiver is released.
+    #[cfg(feature = "test-clock")]
+    pub pause_next_stream_before: Mutex<Option<(usize, tokio::sync::oneshot::Receiver<()>)>>,
     pub refusal_fallback_model: Mutex<Option<broca_protocol::ModelHandle>>,
     /// The prompt each model step was called with, in call order.
     pub prompts: Mutex<Vec<Vec<Message>>>,
@@ -510,6 +513,8 @@ impl Provider for ScriptedProvider {
                     step => step.events(),
                 }
             });
+        #[cfg(feature = "test-clock")]
+        let mut pause = script.pause_next_stream_before.lock().unwrap().take();
         tokio::spawn(async move {
             #[cfg(feature = "test-clock")]
             if let Some(attempt) = sample_attempt {
@@ -518,6 +523,17 @@ impl Provider for ScriptedProvider {
                 }
             }
             for event in events {
+                #[cfg(feature = "test-clock")]
+                match &mut pause {
+                    Some((0, _)) => {
+                        let (_, release) = pause.take().unwrap();
+                        if release.await.is_err() {
+                            return;
+                        }
+                    }
+                    Some((remaining, _)) => *remaining -= 1,
+                    None => {}
+                }
                 if matches!(
                     event,
                     NormalizedEvent::Control(ProviderControl::AssistantMessage { .. })

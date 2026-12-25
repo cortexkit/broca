@@ -7,6 +7,9 @@
 //! HTTP stream.
 
 mod delivery_rig;
+#[cfg(feature = "test-clock")]
+#[path = "stopped_reply/numbered_reply_samples.rs"]
+mod numbered_reply_samples;
 
 use broca_core::DispatchResult;
 use broca_module::{Delivery, ServeHandler, SubscribeFrom};
