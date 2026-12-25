@@ -2325,9 +2325,11 @@ keep their existing behavior and omit this diagnostic.
     (`run_status.provisional_pending.json`);
   - delivered into a run X that was already going (as a steer, with a tool result, or as a
     turn-scoped system message): X's whole status, exactly as `run.status {run_id: X}` answers
-    it, plus `delivered: {as: "step", ref: X}` (`run_status.provisional_delivered_steer.json`,
-    taken after a restart). `run.cancel` on the send's run id answers `not_active` and never
-    cancels X;
+    it, plus `delivered: {as: "step", ref}` naming the stored message
+    (`run_status.provisional_delivered_steer.json`, taken after a restart). The answer has no
+    `run_id`, so once `ref` names the message it doesn't say which run the message joined. Take
+    the run from `session.send_status`. `run.cancel` on the send's run id answers `not_active` and
+    never cancels X;
   - started its own run (`idle_start`, or the plain queue): that run's status, with no
     `delivered` (`run_status.provisional_started.json`);
   - ended undelivered: `{state: "superseded"}`, `{state: "expired"}` or
@@ -2339,30 +2341,28 @@ keep their existing behavior and omit this diagnostic.
     other undelivered reasons in such a record, such as `catalog_withdrawn`, it only reads.
   An identical re-send, `send.status`, and `session.send_status` report the queued send's fate
   (§9 of the llm-runner role contract). Once delivered into X, they answer X's state with `run_id: X` and
-  `delivered: {as: "step", ref: X}`. Once a send starts its own run Y, whether immediately or
+  `delivered: {as: "step", ref}` (below). Once a send starts its own run Y, whether immediately or
   from the queue, `session.send` and the status methods answer Y's state with `run_id: Y` and
   `delivered: {as: "turn", ref: Y}`. These receipts come from durable delivery or start records,
   so a restart never takes them back to `pending` or absent.
-- **A step's receipt that names the message:** the receipts above give the id of the run X in a
-  step's `ref`, while the runner contract (§9) has `ref` name the stored message. The repair is
-  built, but off in this build: `DELIVERED_MESSAGE_RECORDED` in `broca_protocol::delivered_message`
-  turns it on, once every caller that takes the run from a step's `ref` takes it from `run_id`
-  instead. Then:
-  - `delivered: {as: "step", ref}` has in `ref` the `mid` that `session.read` serves for the
-    message. If one send placed several messages, it is the first one's. This holds for a steer, a
-    promoted message, and a queued send delivered in `steer` or `turn_system` mode, in the answers
-    of `session.send`, `session.send_status`, `send.status` and of `run.status` on the send's run id.
+- **A step's receipt (`delivered: {as: "step", ref}`):**
+  - `ref` is the `mid` that `session.read` serves for the message. If one send placed several
+    messages, it is the first one's. This holds for a steer, a promoted message, and a queued send
+    delivered in `steer` or `turn_system` mode, in the answers of `session.send`,
+    `session.send_status`, `send.status` and of `run.status` on the send's run id.
   - A send that rode on a tool result (`tool_result` mode) has in `ref` the `mid` of the message that
     holds the result, beside `call_key`. If that message isn't stored yet, `ref` is absent and is
     added once it is. `run.status` on the send's run id gives `call_key` too, which it doesn't for
     a receipt that names the run.
-  - That `run.status` answer has no `run_id`, so once its `ref` names the message, it no longer says
-    which run the send joined. `session.send` and `session.send_status` do.
-  - `as: "turn"` doesn't change: `ref` is the id of the run the send started.
+  - `run.status` on the run id that a queued message was given has no `run_id`, so when its `ref`
+    names the message that answer doesn't name the run the message joined. `session.send` and
+    `session.send_status` do.
+  - `as: "turn"`: `ref` is the id of the run the send started.
   - The message is stored with the delivery (see [Session storage](session-store.md)), so the
-    receipt stays the same after a restart, a seal and an undo that takes the message away. What
-    was delivered without it keeps answering with the run's id for good, and what was delivered with
-    it keeps naming the message, however the switch stands.
+    receipt stays the same after a restart, a seal and an undo that takes the message away. A
+    delivery recorded without its message keeps answering with the run's id, and one recorded with
+    it keeps naming the message. Take the run from `run_id`, never from the `ref` of a step, since
+    both forms exist in stored sessions.
   - `crates/broca-module-serve/tests/samples/broca-delivered-message-v1` has the recorded answers.
 
 ### Run waits on the new storage

@@ -1,7 +1,6 @@
 //! Sends through the store actor over the new loop and a scripted provider, each reply, stream
-//! and read pinned (see `broca_test_support::pins`). The pins were recorded while these
-//! scenarios still ran today's actor beside the store actor and required the two to agree, so
-//! each pin is what both storages answered.
+//! and read pinned (see `broca_test_support::pins`). A step receipt's `ref` is a minted message
+//! id and is pinned as `<message>` (see `step_ref_minted`).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -137,6 +136,32 @@ fn tweaked(mut step: Step, change: fn(&mut SubmissionRequest)) -> Step {
     step
 }
 
+/// `outcome` with the `ref` of a `step` receipt replaced by `"<message>"`: it names the stored
+/// message, whose id is minted from this session's writer generation and differs every run. A
+/// `turn` receipt's `ref` still names its run.
+fn step_ref_minted(mut outcome: SendOutcome) -> SendOutcome {
+    if let SendOutcome::Finished {
+        delivered: Some(delivered),
+        ..
+    }
+    | SendOutcome::Active {
+        delivered: Some(delivered),
+        ..
+    }
+    | SendOutcome::Paused {
+        delivered: Some(delivered),
+        ..
+    } = &mut outcome
+    {
+        if delivered.r#as == cortexkit_role_llm_runner::send::delivered_as::STEP {
+            if let Some(reference) = delivered.r#ref.as_mut() {
+                *reference = "<message>".into();
+            }
+        }
+    }
+    outcome
+}
+
 /// Runs `steps` on the store actor over the provider script, the first model step gated when
 /// `gated`, and pins each reply (see `broca_test_support::pins`); then pins the session's control
 /// stream, its conversation, what each run's start recorded and its reads. Returns the reply to
@@ -189,7 +214,10 @@ async fn compare_with_render(
                 let reply =
                     super::tests::send_exactly(&commands, run_id, sent, send_key, delivery, class)
                         .await;
-                broca_test_support::pin!(format!("step {index}: reply"), reply);
+                broca_test_support::pin!(
+                    format!("step {index}: reply"),
+                    step_ref_minted(reply.clone())
+                );
                 answers.push(reply);
             }
             Step::Retract(submission_id) => {
