@@ -476,7 +476,15 @@ async fn dispatched_results_keep_codes_and_no_code_results_keep_every_byte() {
 
     // Live/durable subscribe control units carry the exact same stored `ToolResult` JSON.
     let frames = rig
-        .subscribe_collect(9, json!({"from":"start"}), Duration::from_millis(300))
+        .subscribe_collect_until(
+            9,
+            json!({"from":"start"}),
+            Duration::from_millis(30),
+            |frame| {
+                serde_json::from_slice::<Value>(&frame.body)
+                    .is_ok_and(|value| value["unit"]["type"] == "run_finished")
+            },
+        )
         .await;
     let mut units = Vec::new();
     for frame in &frames {
