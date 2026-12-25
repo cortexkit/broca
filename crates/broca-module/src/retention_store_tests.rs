@@ -37,6 +37,8 @@ mod leaving;
 mod ledger_deadline;
 #[path = "retention_store_tests/ledger_position.rs"]
 mod ledger_position;
+#[path = "retention_store_tests/unstarted.rs"]
+mod unstarted;
 
 /// An executor for sessions whose tests run nothing.
 struct NoRuns;
@@ -170,7 +172,9 @@ impl Rig {
         let mut session = Session::create(&backend, addr(key), triple(key), &deployment(), false)
             .await
             .unwrap();
-        session.append(records, true).await.unwrap();
+        if !records.is_empty() {
+            session.append(records, true).await.unwrap();
+        }
         if seal {
             session.seal(None, ENDED_MS).await.unwrap();
         }

@@ -112,6 +112,35 @@ async fn a_model_that_cannot_be_looked_up_yet_is_no_final_refusal() {
     assert!(matches!(taken, StoreOutcome::MovedIn(_)), "{taken:?}");
 }
 
+/// The session that a refused chat didn't get into is given back by whoever asks. A send that
+/// waits in it, or a start that may be lost, makes it somebody's, though no principal is recorded.
+#[tokio::test]
+async fn an_empty_session_is_given_back_unless_it_may_be_somebodys() {
+    use crate::actor::ReleaseOutcome;
+    let anybody = || Some(crate::store_actor::import_tests::core());
+    let mut actor = empty(None).await;
+    let released = actor.release(anybody(), &Default::default(), None).await;
+    assert!(released.is_ok(), "{released:?}");
+
+    let mut actor = empty(None).await;
+    let waiting = crate::store_actor::promote_tests::waiting();
+    actor.append_own(waiting).await.unwrap();
+    let refused = actor.release(anybody(), &Default::default(), None).await;
+    assert!(
+        matches!(refused, Err(ReleaseOutcome::Unowned)),
+        "{refused:?}"
+    );
+
+    // A repair couldn't rule out that the start of a first run was lost.
+    let mut actor = empty(None).await;
+    actor.session.operations.unattributed_risk = true;
+    let refused = actor.release(anybody(), &Default::default(), None).await;
+    assert!(
+        matches!(refused, Err(ReleaseOutcome::Unowned)),
+        "{refused:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_medium_that_is_missing_refuses_the_chat() {
     let packed = samples::sample("pi", json!({"tag_floor": 0}));
