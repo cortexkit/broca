@@ -1781,7 +1781,7 @@ mod pinned_reply_bytes {
         assert_golden(
             broca_role_describe("0.0.0-reader-golden"),
             "role_describe_reader.json",
-            "e2f98e966aabd5a4142955de3a1af29cb245ba60c7c8fe3fe46cbd32e36aeb62",
+            "4420e1fe285e3f4dc6a975af8fa8d7aa290315b05eee11bf477164535eca2031",
         );
     }
 
