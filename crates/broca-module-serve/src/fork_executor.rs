@@ -445,6 +445,10 @@ async fn fork_step_noting(
         }
         usage
     };
+    // What the whole question cost: attempts whose stream was cut, and the step's own usage.
+    let spent = |stopped: &Option<broca_protocol::Usage>, step: Option<broca_protocol::Usage>| {
+        stopped.unwrap_or_default() + step.unwrap_or_default()
+    };
     while let Some(event) = events.recv().await {
         match event {
             NormalizedEvent::Display(display) => streamed.observe(&display),
@@ -458,7 +462,11 @@ async fn fork_step_noting(
                 raw_finish_reason,
                 ..
             }) => {
-                usage = report_usage(&value, service_tier_used.as_ref(), Some(finish_reason));
+                usage = report_usage(
+                    &spent(&stopped_usage, Some(value)),
+                    service_tier_used.as_ref(),
+                    Some(finish_reason),
+                );
                 step_tier = service_tier_used;
                 step_usage = Some(value);
                 raw_finish = raw_finish_reason;
@@ -472,7 +480,11 @@ async fn fork_step_noting(
                     .as_ref()
                     .is_none_or(|usage| *usage == broca_protocol::Usage::default())
                 {
-                    usage = report_usage(&value, step_tier.as_ref(), Some(finish_reason));
+                    usage = report_usage(
+                        &spent(&stopped_usage, Some(value)),
+                        step_tier.as_ref(),
+                        Some(finish_reason),
+                    );
                 }
                 let Some(message) = message else {
                     break;
@@ -488,8 +500,8 @@ async fn fork_step_noting(
             NormalizedEvent::Control(ProviderControl::AttemptFinished { attempt }) => {
                 sent |= attempt.sent_at_ms.is_some();
                 if let Some(stopped) = &attempt.stopped_usage {
-                    // A retry can follow a cut stream that has already reported usage but no
-                    // step finish. Retain the provider's counts, not inferred output.
+                    // A cut stream can have reported usage without a step finish, whether a retry
+                    // follows it or not. Keep the provider's counts, not Broca's estimates.
                     let mut reported = stopped.usage;
                     for field in &stopped.estimated {
                         match field.as_str() {
@@ -511,18 +523,18 @@ async fn fork_step_noting(
                 }
             }
             NormalizedEvent::Control(ProviderControl::Error { error, .. }) => {
-                if list.is_some_and(|list| list.refused(&error)) {
-                    if !sent && step_usage.is_none() {
-                        return ForkCallOutcome::Refused(fork_list_refusal(error));
-                    }
-                    if let Some(stopped) = stopped_usage {
-                        let total = stopped + step_usage.unwrap_or_default();
-                        usage = report_usage(
-                            &total,
-                            step_tier.as_ref().or(stopped_tier.as_ref()),
-                            None,
-                        );
-                    }
+                let refused = list.is_some_and(|list| list.refused(&error));
+                if refused && !sent && step_usage.is_none() {
+                    return ForkCallOutcome::Refused(fork_list_refusal(error));
+                }
+                if stopped_usage.is_some() {
+                    usage = report_usage(
+                        &spent(&stopped_usage, step_usage),
+                        step_tier.as_ref().or(stopped_tier.as_ref()),
+                        None,
+                    );
+                }
+                if refused {
                     return ForkCallOutcome::ModelBlockedAfterSend {
                         usage,
                         error: error.message,

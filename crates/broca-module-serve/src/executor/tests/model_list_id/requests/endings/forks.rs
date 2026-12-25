@@ -422,3 +422,73 @@ async fn fork_trust_block_after_a_sent_attempt_stores_its_usage_and_replays() {
     );
     broca.stop().await;
 }
+
+/// The provider bills what it had read and written when a stream was cut, so the fork reports it
+/// whether the question then fails or a retry answers it.
+#[tokio::test]
+async fn a_fork_reports_what_its_cut_attempts_cost() {
+    if !run_catalog_drift_child(
+        "model_list_id::requests::endings::forks::a_fork_reports_what_its_cut_attempts_cost",
+    ) {
+        return;
+    }
+    let _a = install_catalog(list(Some(A), 1111));
+    let mut computer = Computer::new("fork-cut-attempts").await;
+    let export = Arc::new(broca_store::SqliteStore::open(computer.root.join("export.db")).unwrap());
+    computer.spending = Some(export.clone());
+    let mut model = Model::start().await;
+    let broca = computer.start(&model.url, verified(A)).await;
+    serve_head(&broca, &mut model, "head", 1111).await;
+    let fork = prepare(&broca).await;
+    let manager = ForkManager::new(broca.runtime.clone(), broca_core::Clock::default());
+    let usage = json!({"prompt_tokens": 9, "completion_tokens": 0});
+
+    // Half an answer was shown, so nothing is sent again. The provider hadn't counted its text
+    // yet: only Broca could estimate that, and an estimate isn't reported as measured.
+    let half = json!({"id": "cut", "choices": [{"index": 0, "delta": {"content": "half an answer"}}], "usage": usage});
+    let (reply, ()) = tokio::join!(
+        ask_through(&manager, &fork, "half", "question", ASKER),
+        async { drop(model.next().await.open(format!("data: {half}\n\n")).await) }
+    );
+    let failed = serde_json::to_value(reply.unwrap()).unwrap();
+    assert_eq!(failed["finish"], "model_error");
+    assert_eq!(failed["usage"]["input_tokens"], 9, "{failed}");
+    assert_eq!(failed["usage"]["output_tokens"].as_u64().unwrap_or(0), 0);
+    model.assert_no_request();
+
+    // Nothing was shown, so the request is sent again and answered.
+    let second = prepare(&broca).await;
+    let nothing_yet = json!({"id": "cut", "choices": [], "usage": usage});
+    let (reply, ()) = tokio::join!(
+        ask_through(&manager, &second, "retried", "question", ASKER),
+        async {
+            drop(
+                model
+                    .next()
+                    .await
+                    .open(format!("data: {nothing_yet}\n\n"))
+                    .await,
+            );
+            model.next().await.answering().await.finish().await;
+        }
+    );
+    let answered = serde_json::to_value(reply.unwrap()).unwrap();
+    assert_eq!(answered["answer"], "done");
+
+    use broca_core::ExportIndex as _;
+    let facts = export.read_page(None, 1000).unwrap().facts;
+    let billed = |fork: &str| -> Vec<_> {
+        let session = fork_session(&session(), fork);
+        facts
+            .iter()
+            .filter_map(|fact| fact.segment.as_session())
+            .filter(|segment| segment.session == session)
+            .map(|segment| segment.usage.input_tokens)
+            .collect()
+    };
+    // The answer itself reads one token.
+    assert_eq!(answered["usage"]["input_tokens"], 10, "{answered}");
+    assert_eq!(billed(&fork), [Some(9)]);
+    assert_eq!(billed(&second), [Some(10)]);
+    broca.stop().await;
+}
