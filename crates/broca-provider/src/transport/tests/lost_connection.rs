@@ -411,3 +411,86 @@ async fn only_a_lost_connection_waits_and_the_wait_spends_no_retry_time() {
         assert_eq!(dials.load(Ordering::SeqCst) > 0, waits, "{failure:?}");
     }
 }
+
+/// A network that is away for a while.
+struct AwayBetween(Instant, Instant);
+
+#[async_trait::async_trait]
+impl Dial for AwayBetween {
+    async fn connects(&self, _: &str, _: u16) -> bool {
+        !(self.0..self.1).contains(&Instant::now())
+    }
+}
+
+/// A step may have tried to reach its provider for a long time already when the network goes away.
+/// Once it's back, the provider gets the whole time again, with short pauses first, whether the
+/// request before couldn't connect or lost its connection.
+#[tokio::test(start_paused = true)]
+async fn a_provider_out_of_reach_after_the_wait_gets_the_whole_time_again() {
+    use crate::attempt_policy::BASE_RETRY_DELAY;
+    let request = PreparedHttpRequest::from(HttpRequest {
+        method: HttpMethod::Post,
+        url: "https://api.anthropic.com/v1/messages".into(),
+        headers: Vec::new(),
+        body: Vec::new(),
+    });
+    for lost in [false, true] {
+        let started = Instant::now();
+        let (gone, back) = (started + 20 * MINUTE, started + 40 * MINUTE);
+        let mut client = build_provider_http_client();
+        client.network = Arc::new(Network::new(AwayBetween(gone, back), no_proxy()));
+        let shutdown = chat();
+        let seal = StepSeal {
+            seal: Some(&shutdown),
+            ..crate::transport::attempt_trace_cases::seal()
+        };
+        let (cancel, clock) = (CancellationToken::new(), RetryClock::default());
+        let (tx, _rx) = mpsc::channel(8);
+        let backoff = Backoff {
+            seal: &seal,
+            cancel: &cancel,
+            tx: &tx,
+            clock: &clock,
+        };
+        let mut retry = NetworkRetry::new(&client);
+        let mut last = started;
+        while Instant::now() < gone {
+            last = Instant::now();
+            let unreachable = transport_error("unreachable");
+            let goes_on = retry.wait(&backoff, &request, clock.mark(), unreachable, 2);
+            assert!(goes_on.await.unwrap());
+        }
+        assert!(last.elapsed() > 4 * BASE_RETRY_DELAY, "the pauses grew");
+
+        if lost {
+            retry.observe_recovery(&request);
+            let failure =
+                AttemptFailure::transport(transport_error("lost"), AttemptOutcome::NoStatus);
+            let waited = retry
+                .wait_to_resend(&backoff, &request, &failure, &Default::default(), MINUTE)
+                .await;
+            assert_eq!(waited, Some(Duration::ZERO));
+        } else {
+            let unreachable = transport_error("unreachable");
+            let goes_on = retry.wait(&backoff, &request, clock.mark(), unreachable, 2);
+            assert!(goes_on.await.unwrap());
+        }
+        assert!(Instant::now() >= back, "lost: {lost}");
+
+        let again = Instant::now();
+        let mut pauses = Vec::new();
+        loop {
+            let paused = Instant::now();
+            let unreachable = transport_error("unreachable");
+            let goes_on = retry
+                .wait(&backoff, &request, clock.mark(), unreachable, 2)
+                .await;
+            pauses.push(paused.elapsed());
+            if goes_on.is_err() {
+                break;
+            }
+        }
+        assert!(pauses[0] < 2 * BASE_RETRY_DELAY, "lost: {lost}, {pauses:?}");
+        assert!(again.elapsed() >= 30 * MINUTE, "lost: {lost}");
+    }
+}
