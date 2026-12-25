@@ -11,7 +11,10 @@ for program in ck-broca broca-session; do
   ditto -x -k "$packages/$program-darwin-arm64.zip" "$scratch"
 done
 app="$scratch/Model Runner.app"
-codesign --verify --strict --deep "$app"
+# A plain program can't carry Apple's notarization ticket itself, so its check asks Apple.
+for signed in "$app" "$scratch/broca-session"; do
+  codesign --verify --strict --deep --check-notarization --test-requirement='=notarized' "$signed"
+done
 for program in "$app/Contents/MacOS/ck-broca" "$scratch/broca-session"; do
   said=$("$program" --version)
   if [ "$said" != "$(basename "$program") $version" ]; then
