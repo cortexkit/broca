@@ -3474,8 +3474,8 @@ without reading every head.
 answer, `pending` while a run, a pause or a queued send holds it, and `absent` when no session
 is at the name. Only the principal of the session's first send may release it; another
 principal, a parent scope's owner included, refuses `scope_owner_mismatch`. A session that no
-send has started and that holds nothing, such as a refused import leaves, belongs to nobody, so
-any caller may release it. A release stops
+send has started and that holds nothing belongs to nobody, so any caller may release it. An
+import that is refused leaves such an empty session behind. A release stops
 idle cache warming at once. Until deletion, `session.head` carries `released: {at_ms,
 delete_after_ms}`, reads serve as before, and every send refuses `session_released` with
 `detail.delete_after_ms`.
