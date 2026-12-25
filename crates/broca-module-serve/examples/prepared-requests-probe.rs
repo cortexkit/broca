@@ -940,8 +940,8 @@ where
     Ok(())
 }
 
-/// How `{account_id}` stands in a URL once it's parsed.
-const ACCOUNT_ID: &str = "%7Baccount_id%7D";
+/// The place of the account id in a request's URL.
+const ACCOUNT_ID: &str = "{account_id}";
 
 fn fill_account_id(request: &mut PreparedRequest, account: Option<&str>) -> Result<(), String> {
     if !request.url.contains(ACCOUNT_ID) {
