@@ -134,7 +134,7 @@ async fn a_copied_number_is_never_shown_live() {
         assert_eq!(plain[0].delta(), Some("The entry"), "{plain:?}");
         let blocks: &[(u32, &str)] = if ordered { &[(0, "text")] } else { &[] };
         assert_eq!(starts(&announced), blocks);
-        assert_eq!(stored(&outcome), [written.clone()]);
+        assert_eq!(stored(&outcome), [written.as_str()]);
     }
 }
 

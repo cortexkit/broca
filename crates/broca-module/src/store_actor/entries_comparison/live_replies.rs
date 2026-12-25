@@ -195,7 +195,13 @@ async fn subscribers_see_the_served_text_of_a_reply_live_and_on_attach() {
             SendOutcome::Active { .. } | SendOutcome::Pending { .. }
         ));
         for reader in &mut readers {
-            reader.until(|got| shown(got) == "The entry in").await;
+            reader.until(|got| shown(got).contains("entry in")).await;
+            let label = reader.label;
+            assert_eq!(
+                shown(&reader.got),
+                "The entry in",
+                "{label}, ordered {ordered}"
+            );
         }
         for (label, block_order) in [("plain attached", false), ("block order attached", true)] {
             let mut late = Reader::attach(&side, label, block_order).await;
