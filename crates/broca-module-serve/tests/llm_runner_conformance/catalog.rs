@@ -17,7 +17,7 @@ pub(super) fn catalog(request: &Value) -> Value {
         json!([])
     } else {
         json!([{"name":SCRIPTED_TOOL,"schema_digest":cortexkit_role_tool_provider::catalog::schema_digest(&schema).unwrap(),
-            "semantics":1,"result_format":"tool-result/v1","capabilities":[],"description":"Answers each call with its scripted result.","input_schema":schema,
+            "semantics":1,"result_format":"tool-result/v1","capabilities":[],"description":step_hooks::tool_description(&args["params"]),"input_schema":schema,
             "reference_slots":[{"name":"data","kind":"token"},{"name":"program","kind":"source:rich-ui/1"}]}])
     };
     if routed.is_some() && !tool_free {

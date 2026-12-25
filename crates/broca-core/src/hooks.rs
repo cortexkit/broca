@@ -10,8 +10,11 @@ pub use cortexkit_role_step_transform_provider::{
     hook::{HookCall, Subject},
 };
 use cortexkit_role_step_transform_provider::{
-    answer::{apply_ops, apply_to_result, check_answer, check_post_tool_grant, Operation},
-    grant::{plan_user_grants, UserGrant},
+    answer::{
+        apply_ops, apply_to_result, check_answer, check_post_tool_grant, check_pre_user_grant,
+        Operation,
+    },
+    grant::{is_granted, plan_user_grants, UserGrant},
     subscription::{
         check_reduction, hook_order, Declaration, Hook, OnUnavailable, Op, Phase, Subscription,
     },
@@ -269,6 +272,24 @@ impl HookPlan {
         }
     }
 
+    /// Whether the person allowed the module of `item` to change messages.
+    fn may_change_messages(&self, item: &HookItem) -> bool {
+        is_granted(&self.grants, &item.provider, &Hook::PreUser, None)
+    }
+
+    /// Whether a module that may change messages has a hook on them.
+    pub fn changes_messages(&self) -> bool {
+        self.items.iter().any(|item| {
+            let mut subscriptions = item.subscriptions.iter();
+            self.may_change_messages(item) && subscriptions.any(|sub| sub.hook == Hook::PreUser)
+        })
+    }
+
+    /// The module that compacts the chat.
+    pub fn reduction_owner(&self) -> Option<&str> {
+        self.reduction_owner.as_deref()
+    }
+
     pub fn approves(&self) -> bool {
         self.items.iter().any(|item| {
             item.subscriptions
@@ -316,6 +337,7 @@ impl Trace {
             final_value: (changed && intentless).then_some(final_value),
             ops: self.ops.clone(),
             unavailable: (!self.unavailable.is_empty()).then(|| self.unavailable.clone()),
+            changed_by: Vec::new(),
         }))
     }
 }
@@ -389,7 +411,20 @@ impl HookRuntime<'_> {
         trace: Trace,
         observe: impl FnMut(&ChainOutput) -> bool,
     ) -> ChainOutput {
-        self.run_chain(subject, trace, None, observe).await
+        self.run_chain(subject, trace, None, None, observe).await
+    }
+
+    /// The hooks of a user message: those of the modules that the person allowed to change messages
+    /// (`granted`), or all others. The first are asked first, about every message of a send, so that
+    /// nobody else sees or keeps what they take out.
+    pub async fn pre_user_chain(
+        &self,
+        subject: Subject,
+        trace: Trace,
+        granted: bool,
+    ) -> ChainOutput {
+        self.run_chain(subject, trace, None, Some(granted), |_| true)
+            .await
     }
 
     /// The hooks of a tool result. `subject` names the call, and each hook gets the text of `result`
@@ -401,7 +436,8 @@ impl HookRuntime<'_> {
         gone: Option<ResultCut>,
     ) -> ChainOutput {
         let subject = subject.with_cut(gone);
-        self.run_chain(subject, Trace::default(), Some((result, gone)), |_| true)
+        let result = Some((result, gone));
+        self.run_chain(subject, Trace::default(), result, None, |_| true)
             .await
     }
 
@@ -410,11 +446,15 @@ impl HookRuntime<'_> {
         subject: Subject,
         trace: Trace,
         tool_result: Option<(HookedResult, Option<ResultCut>)>,
+        granted: Option<bool>,
         mut observe: impl FnMut(&ChainOutput) -> bool,
     ) -> ChainOutput {
-        let matching = self
+        let mut matching = self
             .plan
             .matching(&subject, self.plane.accepted_plan().as_deref());
+        if let Some(granted) = granted {
+            matching.retain(|matching| self.plan.may_change_messages(matching.item) == granted);
+        }
         let (tool_result, gone) = tool_result.unzip();
         let gone = gone.flatten();
         let mut output = ChainOutput {
@@ -495,6 +535,14 @@ impl HookRuntime<'_> {
                             .and_then(|tool| self.plan.result_ops.get(tool))
                             .map(Vec::as_slice)
                             .or(Some(&[Op::Prepend, Op::Append])),
+                        answer,
+                    )
+                    .is_ok()
+                    && check_pre_user_grant(
+                        &output.subject,
+                        &item.provider,
+                        self.plan.reduction_owner.as_deref(),
+                        &grants,
                         answer,
                     )
                     .is_ok()

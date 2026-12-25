@@ -75,6 +75,37 @@ A run whose hooks come from another plan than its own names that plan in its sta
 written. An older broca doesn't know the member and takes the hooks of the plan in force. A late
 result goes by the hooks of the chat's latest run in the same way.
 
+## The person's messages
+
+A person can allow a module to change their own messages, for example to take passwords out
+(`user_grants` with `hook: "pre_user"`, `role.describe` group `pre_user_replace`). Broca refuses a
+plan in which another module than the chat's compaction provider subscribes to `replace` on
+`pre_user` without such a grant. Every hook may also subscribe with an empty `ops`: it is asked and
+reads, and can change nothing.
+
+**Nothing keeps the text from before.** What such a module takes out is exactly what must not stay
+anywhere:
+
+- The modules with a grant are asked first, about every message of the send, before anybody else is
+  asked and before anything is written (`pre_user::transform_input`). What they leave is the message
+  from then on. The other modules get that text. When one of them changes the message,
+  `Hooks::original` keeps the text as the last module with a grant left it, never an earlier form.
+- `SentWords::keep_only` then overwrites the send itself. So the record of a queued, ordered or
+  steered message has the new text as its input, the same as the start of a run.
+- An app often makes a title from the first words of a message. When one of the title's words is
+  gone from the message, the title is dropped, too.
+- When a module with a grant can't be used under `on_unavailable: "refuse"`, some messages may still
+  hold what it would have taken out. The send is refused with `pre_user_unavailable` and nothing of
+  it is stored. (When another module refuses, a run starts and ends with that error.)
+- A send that is repeated under its `send_id` is recognised by the digest of the request as it came,
+  never by the stored text.
+
+**The change is visible.** `changed_by` on the message names the modules that changed it, in the
+order in which they did. A module that only added text, or put the same text back, isn't in it, and
+neither is the compaction provider. The record of the send carries the names in
+`Hooks::changed_by`, one list for each user message, until the message is placed. Then they stand in
+the message's own facts.
+
 ## Tool results
 
 A `post_tool` hook sees a tool's answer before broca cuts it to the model's limits (51,200 bytes

@@ -29,7 +29,10 @@ pub const PERSONA_PROVIDER: &str = "prefrontal-core";
 /// The hook groups of the runner contract that this runner serves and that change which plans it
 /// takes. A plan that needs another one is refused, because its hooks would run by rules this runner
 /// doesn't keep.
-const HOOK_GROUPS: &[&str] = &[capabilities::HOOK_STRUCTURED];
+const HOOK_GROUPS: &[&str] = &[
+    capabilities::HOOK_STRUCTURED,
+    capabilities::PRE_USER_REPLACE,
+];
 
 /// `session.send` members a send carrying a plan must not carry: the plan replaces them.
 pub const MEMBERS_REPLACED_BY_PLAN: &[&str] = &["tools", "system", "context_management"];

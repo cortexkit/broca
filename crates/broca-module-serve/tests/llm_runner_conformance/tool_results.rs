@@ -29,8 +29,13 @@ const NEED_ANOTHER_PROVIDER: [&str; 2] = [
     "tool_result_hooks_first_restart_lost_reply",
 ];
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_kits_tool_result_cases_pass() {
+/// The outcomes of the kit's cases whose names begin with one of `prefixes`, on a runner that says it
+/// can do only `capabilities`. `None` when the programs that they need aren't there.
+pub(super) async fn outcomes_of(
+    capabilities: &'static [Capability],
+    prefixes: &[&str],
+    kills: bool,
+) -> Option<Vec<(&'static str, CaseOutcome)>> {
     for (name, env_key) in [
         ("ck-subc", "SUBC_CORE_BIN"),
         ("fake-aft-stub", "FAKE_AFT_STUB_BIN"),
@@ -38,7 +43,7 @@ async fn the_kits_tool_result_cases_pass() {
         if !sibling_bin(name, env_key).exists() {
             assert!(!require_subc(), "{name} is missing");
             println!("SKIP: {name} is missing; BROCA_REQUIRE_SUBC=1 makes that a failure");
-            return;
+            return None;
         }
     }
     std::env::remove_var("SUBC_MODULE_ID");
@@ -48,8 +53,8 @@ async fn the_kits_tool_result_cases_pass() {
     broca_test_support::remove_rig_dir(&scratch);
     std::fs::create_dir_all(&scratch).unwrap();
     let mut subject = BrocaSubject::new(&scratch).await;
-    subject.only = Some(CAPABILITIES);
-    subject.process_kills_disabled = true;
+    subject.only = Some(capabilities);
+    subject.process_kills_disabled = !kills;
     let work_dir = scratch.join("suite");
     std::fs::create_dir_all(&work_dir).unwrap();
     let report = Box::pin(run_suite_with(&subject, &work_dir, SuiteOptions::new()))
@@ -58,14 +63,26 @@ async fn the_kits_tool_result_cases_pass() {
     let outcomes: Vec<_> = report
         .cases
         .iter()
-        .filter(|case| {
-            case.case.starts_with("saved_output_")
-                || case.case.starts_with("tool_result_hooks_first_")
-                || case.case.starts_with("hook_structured_")
-        })
+        .filter(|case| prefixes.iter().any(|prefix| case.case.starts_with(prefix)))
         .map(|case| (case.case, case.outcome.clone()))
         .collect();
     println!("{outcomes:#?}");
+    // Its services still have files open in the folder, which Windows then refuses to delete.
+    drop(subject);
+    broca_test_support::remove_rig_dir(&scratch);
+    Some(outcomes)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_kits_tool_result_cases_pass() {
+    let prefixes = [
+        "saved_output_",
+        "tool_result_hooks_first_",
+        "hook_structured_",
+    ];
+    let Some(outcomes) = outcomes_of(CAPABILITIES, &prefixes, false).await else {
+        return;
+    };
     assert_eq!(outcomes.len(), 24, "the kit has other cases now");
     let failed: Vec<_> = outcomes
         .iter()
@@ -82,7 +99,4 @@ async fn the_kits_tool_result_cases_pass() {
         })
         .collect();
     assert!(failed.is_empty(), "{failed:#?}");
-    // Its services still have files open in the folder, which Windows then refuses to delete.
-    drop(subject);
-    broca_test_support::remove_rig_dir(&scratch);
 }

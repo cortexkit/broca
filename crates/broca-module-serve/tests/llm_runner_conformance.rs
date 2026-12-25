@@ -372,6 +372,9 @@ mod held_late_results;
 #[cfg(feature = "test-clock")]
 #[path = "llm_runner_conformance/keep_warm.rs"]
 mod keep_warm;
+#[cfg(feature = "test-clock")]
+#[path = "llm_runner_conformance/message_hooks.rs"]
+mod message_hooks;
 #[path = "llm_runner_conformance/output_refs.rs"]
 mod output_refs;
 #[path = "llm_runner_conformance/quick_session_direct.rs"]
@@ -3985,6 +3988,9 @@ impl LlmRunnerSubject for BrocaSubject {
             Capability::ToolResultCut,
             // role.describe declares saved_output.
             Capability::SavedOutput,
+            // role.describe declares pre_user_replace and hooks_at_acceptance.
+            Capability::PreUserReplace,
+            Capability::HooksAtAcceptance,
             // role.describe declares hook_structured.
             Capability::HookStructured,
             // Off: Capability::ToolResultHooksFirst. One of its cases expects the error code of a
@@ -5078,6 +5084,24 @@ impl LlmRunnerSubject for BrocaSubject {
         false
     }
 
+    async fn kill_runner(&self, handle: &Live) -> Result<bool, HarnessError> {
+        if self.process_kills_disabled || skip_crash_kills() {
+            return Ok(false);
+        }
+        Ok(handle.stop(true))
+    }
+
+    fn step_hooks_refresh_plan(
+        &self,
+        session: &str,
+    ) -> Option<cortexkit_role_llm_runner_conformance::HookRefreshPlan> {
+        let mut first = self.send_fields_with_plan(session, true, &Map::new())?;
+        let Some(Value::Object(plan)) = first.remove("plan") else {
+            return None;
+        };
+        Some(step_hooks::refresh_plan(plan))
+    }
+
     async fn offer_output_read(&self, session: &str) -> Result<bool, HarnessError> {
         step_hooks::offer_output_read(&self.shared, session);
         Ok(true)
@@ -6046,6 +6070,7 @@ fn expected_native_case_pins() -> Vec<(&'static str, CaseOutcome)> {
         .chain(include_str!("golden/llm_runner_01040.applicability.txt").lines())
         .chain(include_str!("golden/llm_runner_01053.applicability.txt").lines())
         .chain(include_str!("golden/llm_runner_saved_output.applicability.txt").lines())
+        .chain(include_str!("golden/llm_runner_message_hooks.applicability.txt").lines())
         .chain(send_promote::pins())
         .map(|line| {
             let (status, row) = line.split_once(' ').unwrap();
@@ -6111,6 +6136,11 @@ fn conformance_call_outcomes_declares_and_pins_all_cases() {
     assert_eq!(pins, cases);
 }
 
+const NEEDS_KILL_RUNNER: [&str; 2] = [
+    "pre_user_replace_restart",
+    "hooks_at_acceptance_run_removed_restart",
+];
+
 fn check_native_case_pins(
     cases: &[cortexkit_role_llm_runner_conformance::CaseReport],
     no_crash_kills: bool,
@@ -6123,6 +6153,12 @@ fn check_native_case_pins(
         if no_crash_kills && name == "plan_mid_run_apply_restart" {
             expected = CaseOutcome::Inapplicable {
                 reason: "adapter does not opt into plan mid-run apply restart".into(),
+            };
+        }
+        // The kit asks the adapter itself to kill the runner in these two.
+        if no_crash_kills && NEEDS_KILL_RUNNER.contains(&name) {
+            expected = CaseOutcome::Inapplicable {
+                reason: "the adapter can't kill the runner (kill_runner)".into(),
             };
         }
         match cases.iter().find(|case| case.case == name) {
@@ -6254,7 +6290,7 @@ fn runner_contract_cases_pin_exact_native_outcomes() {
         .collect();
     assert_eq!(
         cases.len(),
-        182 + send_promote::pins().count() + stopped_reply::pins().count()
+        198 + send_promote::pins().count() + stopped_reply::pins().count()
     );
     check_native_case_pins(&cases, false).unwrap();
     for index in 0..cases.len() {
@@ -6313,6 +6349,14 @@ fn mid_run_restart_pin_requires_the_exact_no_kill_outcome() {
         .unwrap_err()
         .contains(CASE));
 
+    // Without kills, two more cases can't run. Their pins aren't what this test is about.
+    for case in &mut cases {
+        if NEEDS_KILL_RUNNER.contains(&case.case) {
+            case.outcome = CaseOutcome::Inapplicable {
+                reason: "the adapter can't kill the runner (kill_runner)".into(),
+            };
+        }
+    }
     cases[index].outcome = CaseOutcome::Inapplicable {
         reason: "adapter does not opt into plan mid-run apply restart".into(),
     };

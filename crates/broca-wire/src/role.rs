@@ -625,6 +625,9 @@ pub fn broca_role_describe_with_writers(
         // A refreshed plan says which hooks there are from its acceptance on, and a run that is
         // going on loses at once what it takes away.
         capabilities.push(cortexkit_role_llm_runner::capabilities::HOOKS_AT_ACCEPTANCE.into());
+        // A module that the person allowed may replace the text of their messages, and nothing
+        // keeps what it took out.
+        capabilities.push(cortexkit_role_llm_runner::capabilities::PRE_USER_REPLACE.into());
     }
     if retention_writer {
         capabilities.push(cortexkit_role_llm_runner::capabilities::RETENTION.into());
@@ -1856,7 +1859,9 @@ mod pinned_reply_bytes {
     #[test]
     fn ordered_hook_phases_follow_only_the_installed_hook_writer() {
         use cortexkit_role_llm_runner::{
-            capabilities::{HOOKS_AT_ACCEPTANCE, HOOK_PLAN_ID, ORDERED_HOOK_PHASES},
+            capabilities::{
+                HOOKS_AT_ACCEPTANCE, HOOK_PLAN_ID, ORDERED_HOOK_PHASES, PRE_USER_REPLACE,
+            },
             describe::check_describe,
         };
         for compaction in [false, true] {
@@ -1868,7 +1873,12 @@ mod pinned_reply_bytes {
                     .unwrap();
                     check_describe(&encoded).unwrap_or_else(|error| panic!("{error:?}"));
                     let caps = encoded["capabilities"].as_array().unwrap();
-                    for group in [ORDERED_HOOK_PHASES, HOOK_PLAN_ID, HOOKS_AT_ACCEPTANCE] {
+                    for group in [
+                        ORDERED_HOOK_PHASES,
+                        HOOK_PLAN_ID,
+                        HOOKS_AT_ACCEPTANCE,
+                        PRE_USER_REPLACE,
+                    ] {
                         assert_eq!(caps.contains(&serde_json::json!(group)), hooks, "{group}");
                     }
                     // The hook call sites follow the same writer: all four, or the member is
@@ -1980,7 +1990,7 @@ mod pinned_reply_bytes {
     const SEND_REPLY_PENDING_SHA256: &str =
         "64757351eb175035f70b80cb349f0ecc17f83549bd912d17a739a5351f628772";
     const ROLE_DESCRIBE_SHA256: &str =
-        "93cde93a98e3e32be3e8a211462c24248e008312ac9440d3e4a09079f730fc71";
+        "4e0185984d597f5a737007c98722511997de902e73ddea6f5128720d394797e8";
     const RUN_TOOL_CALLS_PAGE_SHA256: &str =
         "6978763bd48c30edffbf61a4b4a0966d7efdfc146b94023f4a36cca4bda0881d";
     const DELIVERED_STEP_SHA256: &str =

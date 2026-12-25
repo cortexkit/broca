@@ -26,6 +26,7 @@ fn saved_edit(input: &[Message]) -> Value {
             note: None,
         }],
         unavailable: None,
+        changed_by: Vec::new(),
     }})
 }
 
