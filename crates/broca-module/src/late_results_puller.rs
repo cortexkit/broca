@@ -967,6 +967,9 @@ impl LateResultsIntake {
         };
         let mut settled = 0usize;
         let mut pinned = Vec::new();
+        // The entries that need no delivery. Their receipts are written together before this
+        // returns, and so before anything of the page can be acked.
+        let mut undelivered = Vec::new();
         for entry in entries {
             let key = entry.intake_key(module);
             let kind = self
@@ -976,6 +979,9 @@ impl LateResultsIntake {
             if !kind.settles() {
                 pinned.push(key);
                 continue;
+            }
+            if matches!(kind, Classified::NoOp) {
+                undelivered.push((key.clone(), entry.kind.clone()));
             }
             if matches!(kind, Classified::Delivered) {
                 // A delivery is this module's only settlement that needs the run, so it is
@@ -1024,6 +1030,9 @@ impl LateResultsIntake {
                 settled += 1;
             }
         }
+        self.store
+            .record_receipts(&undelivered, Disposition::NoOp)
+            .map_err(FeedError::Retryable)?;
         if settled > 0 {
             self.store
                 .set_ack_owed(module, true)
@@ -1039,7 +1048,6 @@ impl LateResultsIntake {
         rows: &[RegistrationRow],
         views: &mut HashMap<BindIdentity, LineageView>,
     ) -> Result<Classified, String> {
-        let key = entry.intake_key(module);
         let kind = self.classify(module, entry, rows, views).await?;
         let session_address = rows
             .iter()
@@ -1049,10 +1057,6 @@ impl LateResultsIntake {
             })
             .map(|row| broca_core::session_addr(&row.call.bind));
         match kind {
-            Classified::NoOp => {
-                self.store
-                    .record_receipt(&key, &entry.kind, Disposition::NoOp)?;
-            }
             Classified::Blocked(ref reason) => {
                 tracing::info!(
                     target: "late_results",
@@ -1076,7 +1080,7 @@ impl LateResultsIntake {
                     "late-results entry waits for its call's terminal or held record"
                 );
             }
-            Classified::Delivered => {}
+            Classified::Delivered | Classified::NoOp => {}
         }
         Ok(kind)
     }

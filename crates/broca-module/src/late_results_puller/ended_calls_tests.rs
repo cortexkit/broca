@@ -19,6 +19,8 @@ struct Provider {
     /// While set, a read waits for `go`.
     held_up: AtomicBool,
     go: tokio::sync::Notify,
+    /// Where an entry must have its receipt before it is acknowledged.
+    receipts: std::sync::OnceLock<Arc<LateResultsStore>>,
     /// Serves each page through its JSON text, as the connection does.
     as_json: bool,
 }
@@ -87,11 +89,15 @@ impl LateResultsFeed for Provider {
         Ok(reply(page, seq, more))
     }
 
-    async fn ack(&self, _: &str, through: &Cursor) -> Result<(), FeedError> {
-        self.entries
-            .lock()
-            .unwrap()
-            .retain(|(seq, _)| *seq > through.seq);
+    async fn ack(&self, module: &str, through: &Cursor) -> Result<(), FeedError> {
+        self.entries.lock().unwrap().retain(|(seq, entry)| {
+            let acked = *seq <= through.seq;
+            if let Some(store) = self.receipts.get().filter(|_| acked) {
+                let receipt = store.receipt(&entry.intake_key(module)).unwrap();
+                assert_eq!(receipt, Some(Disposition::NoOp), "entry {seq}");
+            }
+            !acked
+        });
         Ok(())
     }
 }
@@ -273,6 +279,20 @@ async fn no_feed_is_read_for_ended_calls_during_a_drain_or_after_the_stop() {
         assert!(ended.intake.running().is_empty());
         assert_eq!((ended.provider.left(), ended.provider.pulls()), (1, 0));
     }
+}
+
+/// The receipts of a page's entries are written together, so that a long feed doesn't flush the
+/// disk for every entry, and every entry has its receipt when it is acknowledged.
+#[tokio::test]
+async fn a_page_writes_its_receipts_once_and_before_it_is_acknowledged() {
+    use crate::late_results_store::boot_io;
+    let ended = Ended::new("ended-receipts", Provider::with(300, 10)).await;
+    let set = ended.provider.receipts.set(ended.rig.store.clone());
+    assert!(set.is_ok());
+    let before = boot_io::counts().receipt_writes;
+    ended.round(&Puller::new()).await;
+    assert_eq!((ended.provider.left(), ended.provider.pulls()), (0, 3));
+    assert_eq!(boot_io::counts().receipt_writes - before, 3);
 }
 
 /// However long the feed is, one page of it is in memory at a time, also when an entry in the

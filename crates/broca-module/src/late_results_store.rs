@@ -669,10 +669,30 @@ impl LateResultsStore {
         kind: &str,
         disposition: Disposition,
     ) -> Result<(), String> {
-        let connection = self.lock()?;
-        connection
-            .execute(
-                "INSERT INTO receipts (provider, custodian, call_key, event_id, kind, disposition)
+        self.record_receipts(&[(key.clone(), kind.to_owned())], disposition)
+    }
+
+    /// [`Self::record_receipt`] for several entries, each with its kind, in one synced write. A
+    /// page of a feed can hold a hundred entries that need no delivery, and a write for each of
+    /// them would flush the disk as often.
+    pub fn record_receipts(
+        &self,
+        entries: &[(IntakeKey, String)],
+        disposition: Disposition,
+    ) -> Result<(), String> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        #[cfg(test)]
+        boot_io::record(|counts| counts.receipt_writes += 1);
+        let mut connection = self.lock()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        for (key, kind) in entries {
+            transaction
+                .execute(
+                    "INSERT INTO receipts (provider, custodian, call_key, event_id, kind, disposition)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT (provider, custodian, call_key, event_id) DO UPDATE SET
                      kind = excluded.kind,
@@ -680,17 +700,18 @@ impl LateResultsStore {
                          WHEN receipts.disposition = 'delivered' THEN 'delivered'
                          ELSE excluded.disposition
                      END",
-                params![
-                    canonical_module(&key.provider),
-                    key.custodian,
-                    key.call_key,
-                    key.event_id,
-                    kind,
-                    disposition.as_str()
-                ],
-            )
-            .map_err(|error| error.to_string())?;
-        Ok(())
+                    params![
+                        canonical_module(&key.provider),
+                        key.custodian,
+                        key.call_key,
+                        key.event_id,
+                        kind,
+                        disposition.as_str()
+                    ],
+                )
+                .map_err(|error| error.to_string())?;
+        }
+        transaction.commit().map_err(|error| error.to_string())
     }
 
     /// Drop the receipts an ack through `through` covers: those up to that sequence of the
@@ -1139,7 +1160,8 @@ mod tests {
                 opens: 1,
                 reads: 3,
                 writes: 0,
-                schema_batches: 1
+                schema_batches: 1,
+                receipt_writes: 0,
             }
         );
         assert!(!root.join(REGISTRATION_MARKER).exists());
@@ -1529,15 +1551,16 @@ mod tests {
 }
 
 #[cfg(test)]
-mod boot_io {
+pub(crate) mod boot_io {
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct Counts {
         pub opens: usize,
         pub reads: usize,
         pub writes: usize,
         pub schema_batches: usize,
+        pub receipt_writes: usize,
     }
-    thread_local! { static COUNTS: std::cell::Cell<Counts> = const { std::cell::Cell::new(Counts { opens: 0, reads: 0, writes: 0, schema_batches: 0 }) }; }
+    thread_local! { static COUNTS: std::cell::Cell<Counts> = const { std::cell::Cell::new(Counts { opens: 0, reads: 0, writes: 0, schema_batches: 0, receipt_writes: 0 }) }; }
     thread_local! { pub static INTERRUPT_SCHEMA: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
     pub fn record(update: impl FnOnce(&mut Counts)) {
         COUNTS.with(|counts| {
