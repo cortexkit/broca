@@ -59,6 +59,9 @@ struct State {
     generation: u64,
     flight: Option<Ticket>,
     recent: Option<(Ticket, TrustObservation)>,
+    /// The newest generation when the last result was dropped. A check that began by then reads
+    /// again.
+    dropped: u64,
     saved: SavedTrust,
     save_revision: u64,
     confirm_after: u64,
@@ -426,6 +429,18 @@ impl CatalogTrustReader {
         self.changed.send_replace(());
     }
 
+    /// The next check reads the trust record again, because someone else says that the model list is
+    /// withdrawn. That isn't an observation of the record, so what is remembered and saved stays as
+    /// it is. A read that is still going on is new enough.
+    pub(crate) fn forget_result(&self) {
+        let mut state = self.state.lock().unwrap();
+        if state.recent.take().is_some() {
+            state.dropped = state.generation;
+        }
+        drop(state);
+        self.changed.send_replace(());
+    }
+
     /// Wait until this process is durably marked open. Without that, a crash could lose a
     /// withdrawal that only this process saw, so there is no decision at all.
     async fn wait_until_open(&self, deadline: Instant) -> bool {
@@ -480,7 +495,7 @@ impl CatalogTrustReader {
         if !self.wait_until_open(deadline).await {
             return refused;
         }
-        let Some(ticket) = self.begin() else {
+        let Some(mut ticket) = self.begin() else {
             return refused;
         };
         loop {
@@ -514,6 +529,13 @@ impl CatalogTrustReader {
                     .filter(|flight| now < deadline && now < flight.started_at + CHECK_WINDOW)
                 {
                     deadline.min(flight.started_at + CHECK_WINDOW)
+                } else if ticket.generation <= state.dropped && now < deadline {
+                    drop(state);
+                    match self.begin() {
+                        Some(next) => ticket = next,
+                        None => return refused,
+                    }
+                    continue;
                 } else {
                     return TrustCheck {
                         decision: TrustDecision::Unreadable,

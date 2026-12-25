@@ -291,3 +291,70 @@ async fn an_admitted_fresh_run_starts_without_a_pause() {
     assert_eq!(rig.kinds().await, ["start", "pause"]);
     rig.close().await;
 }
+
+/// A run that waits for an approval of its spending asks routing again now and then. It ends when
+/// routing's model list is withdrawn, and without asking when its own list was replaced, because
+/// the approval it waits for would help neither. While its list only can't be checked, it waits on
+/// and doesn't ask.
+#[cfg(feature = "test-clock")]
+#[tokio::test]
+async fn a_recheck_ends_the_run_for_its_model_list_instead_of_waiting_on() {
+    use broca_module_serve::catalog_trust::TestTrust;
+    if !run_catalog_drift_child(
+        "saved_admission::recorded::a_recheck_ends_the_run_for_its_model_list_instead_of_waiting_on",
+    ) {
+        return;
+    }
+    let record = |id: &str, since_ms: u64| {
+        let record = json!({"format": "cortexkit-catalog-trust/v1", "state": "verified",
+            "id": id.repeat(32), "since_ms": since_ms, "key_list_seq": 0, "reason": ""});
+        serde_json::from_value(record).unwrap()
+    };
+    // The run's list has no trust id, so it may be used only while the record never changed.
+    for (name, own, asks, cause) in [
+        ("routing", Some(record("a", 0)), true, None),
+        (
+            "replaced",
+            Some(record("b", 4)),
+            false,
+            Some("model_list_replaced"),
+        ),
+        ("unreadable", None, false, Some("still waits")),
+    ] {
+        let _catalog = install_queued_ultrafast_catalog();
+        let mut rig = Rig::start(&format!("recheck-list-{name}")).await;
+        rig.refused_fresh(None).await;
+        rig.restart_executor().await;
+        let state = rig.root.join("trust");
+        broca_owner_only::create_dir(&state).unwrap();
+        let trust = TestTrust::open(&state, record("a", 0));
+        trust.answer(own);
+        let executor = std::mem::replace(
+            &mut rig.executor,
+            Rig::executor(&rig.root, &rig.vault, &rig.http, &rig.routing).await,
+        );
+        rig.executor = executor.with_catalog_trust(trust.reader.clone());
+        let refused = json!({"code": "catalog_withdrawn", "detail": {"state": "withdrawn"}});
+        rig.routing
+            .answer(Ok(Err(serde_json::to_vec(&refused).unwrap())));
+        let end = rig.recheck(None).await;
+        assert_eq!(rig.routing.asked().len(), 1 + usize::from(asks), "{name}");
+        if name == "unreadable" {
+            rig.assert_still_waiting(end, name).await;
+            rig.close().await;
+            continue;
+        }
+        assert_eq!(end.result.unwrap().reason, RunFinishReason::Error, "{name}");
+        assert_eq!(rig.kinds().await, ["start", "pause", "end"], "{name}");
+        let records = rig.records().await;
+        let error = records.into_iter().find_map(|(_, record)| match record {
+            Record::RunEnd(end) => end.error,
+            _ => None,
+        });
+        let error = error.unwrap().parse();
+        assert_eq!(error["provider_code"], "catalog_withdrawn", "{name}");
+        assert_eq!(error["cause"].as_str(), cause, "{name}");
+        assert!(rig.http.requests.lock().unwrap().is_empty(), "{name}");
+        rig.close().await;
+    }
+}

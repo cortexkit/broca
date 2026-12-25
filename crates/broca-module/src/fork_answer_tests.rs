@@ -55,6 +55,25 @@ fn account_refusals_carry_the_contract_detail() {
     assert_eq!(ForkError::UnknownFork.detail(), None);
 }
 
+/// Without a cause the list is withdrawn, and only then the message says so.
+#[test]
+fn a_withdrawn_list_refuses_an_ask_as_the_contract_words_it() {
+    let refusal = |cause: Option<&str>| {
+        let cause = cause.map(str::to_owned);
+        ForkError::CatalogWithdrawn(CatalogWithdrawn { cause })
+    };
+    let withdrawn = refusal(None);
+    assert_eq!(withdrawn.code(), "catalog_withdrawn");
+    assert_eq!(withdrawn.detail(), Some(json!({})));
+    assert!(withdrawn.message().contains("withdrawn"));
+    let unreadable = refusal(Some("trust_record_unreadable"));
+    assert_eq!(
+        unreadable.detail(),
+        Some(json!({"cause": "trust_record_unreadable"}))
+    );
+    assert!(!unreadable.message().contains("withdrawn"));
+}
+
 /// An ask's hint lowers its answer's effort through the provider's rule, read from the render
 /// config the base's run froze; a run with none lowers nothing.
 #[test]

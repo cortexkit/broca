@@ -19,6 +19,9 @@
 //! * a pick of a credential broca did not offer: the send is refused `routing_unavailable`;
 //! * `auth_required`: the run admits on the static pick and pauses for a fresh login, the same
 //!   path a credential the vault reports as needing re-login takes;
+//! * `catalog_withdrawn`: routing's model list isn't trusted now. Where this runner checks its own
+//!   list too, the send is refused `catalog_withdrawn` and a run that started ends with it, like
+//!   when the runner finds its own list withdrawn; elsewhere it is one of the other refusals;
 //! * any other refusal: the send is refused with routing's code and detail. Account limits use
 //!   `account_limit_exhausted`; other codes use `account_selection_refused`, classified by
 //!   [`classify_refusal`]. An account refusal writes no run records.
@@ -56,6 +59,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use broca_core::run::CatalogWithdrawn;
 use broca_core::{AccountDecision, AccountSelectionRefusal, AuthSelection, RoutingUnavailable};
 use broca_protocol::{
     AttemptOutcome, BindIdentity, ErrorClass, ModelAttempt, PauseReason, ProviderError,
@@ -66,6 +70,7 @@ use broca_provider::GOOGLE_TOS_VIOLATION;
 use broca_records::record::{ACCOUNT_DECISION_ROUTED, ACCOUNT_DECISION_UNREACHABLE};
 use broca_session_store::fold::operations::Run;
 use broca_subc::vault::{ScopedCredential, ScopedList};
+use cortexkit_role_llm_runner::errors::CATALOG_WITHDRAWN;
 use cortexkit_role_routing::account::BudgetHold;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -88,6 +93,7 @@ mod tier;
 pub use tier::TierRefusal;
 
 use crate::auth_routing::{AuthMethod, CredentialId};
+use crate::catalog_trust::CatalogTrustReader;
 
 /// Choose the account for one admission.
 pub const ACCOUNT_FOR_OP: &str = "route.account_for";
@@ -862,6 +868,9 @@ pub enum AccountForOutcome {
     /// (`code`: `scope_ended`, `scope_not_live` or `scope_parent_ended`). Routing was never
     /// asked, so this is not routing being unreachable.
     ScopeEnded { code: String },
+    /// Routing's model list is withdrawn, so it chooses nothing. Only for a client that follows this
+    /// runner's own trust in its list (see [`RoutingClient::follow_list_trust`]).
+    CatalogWithdrawn,
     /// Routing can't approve the service level the run named, or answered one the request does
     /// not allow. Final, unlike an unusable answer.
     TierRefused(TierRefusal),
@@ -905,6 +914,7 @@ impl AccountForOutcome {
             AccountForOutcome::NoDecisionWithinBudget => "no_decision_within_budget",
             AccountForOutcome::Unreachable(_) => "unreachable",
             AccountForOutcome::ScopeEnded { .. } => "scope_ended",
+            AccountForOutcome::CatalogWithdrawn => CATALOG_WITHDRAWN,
             AccountForOutcome::TierRefused(refusal) => refusal.code(),
         }
     }
@@ -925,6 +935,7 @@ pub fn classify_refusal(code: &str) -> ErrorClass {
         | "account_quota_unknown"
         | "account_selection_unavailable"
         | "routing_not_ready"
+        | CATALOG_WITHDRAWN
         | SPEND_LIMIT_REACHED
         | "pin_generation_conflict"
         | "store_error"
@@ -1608,6 +1619,8 @@ pub struct RoutingClient {
     route_fact_outbox: std::sync::OnceLock<Arc<dyn crate::route_facts::RouteFactOutbox>>,
     new_ids: Arc<NewAdmissionIds>,
     asks_for: AsksFor,
+    /// This runner's own trust in its model list, once it stops work whose list isn't trusted.
+    list_trust: OnceLock<Arc<CatalogTrustReader>>,
 }
 
 /// One `route.account_for` exchange, with what the caller needs beyond its outcome.
@@ -1802,7 +1815,26 @@ impl RoutingClient {
             route_fact_outbox: std::sync::OnceLock::new(),
             new_ids: Arc::default(),
             asks_for: AsksFor::default(),
+            list_trust: OnceLock::new(),
         }
+    }
+
+    /// From now on routing's `catalog_withdrawn` counts like a withdrawal this runner finds itself,
+    /// and makes `trust` read its record again.
+    pub fn follow_list_trust(&self, trust: Arc<CatalogTrustReader>) {
+        let _ = self.list_trust.set(trust);
+    }
+
+    /// Whether routing refused with `code` because its model list is withdrawn, for a client that
+    /// follows this runner's own trust. Routing can know that before this runner does, so the
+    /// runner's last answer isn't used again. It says nothing about the runner's own record, so
+    /// it isn't remembered as a withdrawal.
+    fn refused_for_list(&self, code: &str) -> bool {
+        let Some(trust) = self.list_trust.get().filter(|_| code == CATALOG_WITHDRAWN) else {
+            return false;
+        };
+        trust.forget_result();
+        true
     }
 
     /// Also publish each observation as a route fact through `publisher` (see `route_facts`).
@@ -1988,6 +2020,11 @@ impl RoutingClient {
                     Some(check) => checked_account_for_reply(reply, check),
                 },
             };
+        if matches!(&outcome, AccountForOutcome::Refused(refusal)
+            if self.refused_for_list(&refusal.routing_code))
+        {
+            outcome = AccountForOutcome::CatalogWithdrawn;
+        }
         if matches!(&outcome, AccountForOutcome::Refused(r)
             if r.routing_code == SPEND_LIMIT_REACHED && r.routing_detail.is_none())
         {
@@ -2762,6 +2799,8 @@ pub enum ChoiceRefusal {
     /// reused: answered as `transient`, since a new send under the scope's live epoch can be
     /// admitted. This send can't, so a queued one doesn't wait.
     ScopeEnded { code: String },
+    /// Routing's model list is withdrawn; answered as `catalog_withdrawn` without a cause.
+    CatalogWithdrawn,
     /// The run's service level can't be approved as asked: refused as a permanent error, never
     /// answered with the session's previous account.
     ServiceTier(TierRefusal),
@@ -2775,6 +2814,9 @@ impl From<ChoiceRefusal> for broca_core::RunError {
             }
             ChoiceRefusal::Unavailable(unavailable) => {
                 broca_core::RunError::RoutingUnavailable(unavailable)
+            }
+            ChoiceRefusal::CatalogWithdrawn => {
+                broca_core::RunError::CatalogWithdrawn(CatalogWithdrawn { cause: None })
             }
             ChoiceRefusal::ServiceTier(refusal) => {
                 broca_core::RunError::Config(refusal.to_string())
@@ -3155,6 +3197,19 @@ where
                 Some(admission),
                 decision_id,
             )))
+        }
+        AccountForOutcome::CatalogWithdrawn => {
+            record_diagnostic_refusal(provider, CATALOG_WITHDRAWN);
+            client.counters.bump("refused");
+            client.counters.bump("refused.catalog_withdrawn");
+            tracing::warn!(
+                target: "routing",
+                session = %broca_core::session_addr(inputs.session),
+                send_id = inputs.send_id.unwrap_or("<none>"),
+                run_id = inputs.run_id,
+                "routing chose no account because its model list is withdrawn"
+            );
+            Err(ChoiceRefusal::CatalogWithdrawn)
         }
         AccountForOutcome::Refused(refusal) => {
             record_diagnostic_refusal(provider, &refusal.routing_code);
@@ -3796,11 +3851,13 @@ impl RunReporter {
 
     /// Report an uncleared transient using the final attempt's receipt time. Account limits
     /// have their own reports; other transients use the structured retry delay or five seconds.
-    /// Exhausted transport failures use their shared transient classification.
+    /// Exhausted transport failures use their shared transient classification. A run that ended for
+    /// its model list says nothing about the account, so the account isn't held back for it.
     /// The executor calls this only for an error finish on a run admitted by routing.
     pub fn terminal_transient(&self, wal_seq: u64, error: &broca_protocol::ProviderError) {
         if error.class.shared_class() == ErrorClass::Transient
             && !error.is_account_limit_exhausted()
+            && error.provider_code.as_deref() != Some(CATALOG_WITHDRAWN)
         {
             let _ = self.tx.send(ReportEvent::Backoff {
                 wal_seq,
@@ -4155,6 +4212,8 @@ pub enum ContinueOutcome {
     Unreachable(String),
     /// No answer before the budget ran out.
     NoAnswerWithinBudget,
+    /// Routing's model list is withdrawn (see [`AccountForOutcome::CatalogWithdrawn`]).
+    CatalogWithdrawn,
 }
 
 /// The continue request for a usage wall or sign-in loss, in routing's types: the run, its
@@ -4310,16 +4369,35 @@ impl RoutingClient {
             Ok(None) => ContinueOutcome::NotDeclared,
             Ok(Some(Err(_))) if !started.load(Ordering::Acquire) => ContinueOutcome::NotAsked,
             Ok(Some(Err(cause))) => ContinueOutcome::Unreachable(cause),
-            Ok(Some(Ok(reply))) => classify_continue_reply(reply),
+            Ok(Some(Ok(reply))) => match classify_continue_reply(reply) {
+                ContinueOutcome::Answered(answer)
+                    if continue_code(&answer).is_some_and(|code| self.refused_for_list(code)) =>
+                {
+                    ContinueOutcome::CatalogWithdrawn
+                }
+                outcome => outcome,
+            },
         };
         self.counters.bump(match &outcome {
-            ContinueOutcome::Answered(_) => "continue_answered",
+            ContinueOutcome::Answered(_) | ContinueOutcome::CatalogWithdrawn => "continue_answered",
             ContinueOutcome::NotDeclared => "continue_not_declared",
             ContinueOutcome::Unreachable(_) => "continue_unreachable",
             ContinueOutcome::NoAnswerWithinBudget => "continue_no_answer_within_budget",
             ContinueOutcome::NotAsked => "continue_unreachable",
         });
         outcome
+    }
+}
+
+/// Routing's code on an answer that offers no account.
+fn continue_code(
+    answer: &cortexkit_role_routing::account_continue::ContinueAnswer,
+) -> Option<&str> {
+    use cortexkit_role_routing::account_continue::ContinueAnswer;
+    match answer {
+        ContinueAnswer::Refuse(refusal) => Some(&refusal.routing_code),
+        ContinueAnswer::Hold(hold) => Some(&hold.routing_code),
+        _ => None,
     }
 }
 

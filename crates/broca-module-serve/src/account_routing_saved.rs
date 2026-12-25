@@ -255,6 +255,10 @@ pub async fn replay_saved_admission(
             client.counters.bump("refused");
             Err(ChoiceRefusal::Refused(refusal))
         }
+        AccountForOutcome::CatalogWithdrawn => {
+            client.counters.bump("refused");
+            Err(ChoiceRefusal::CatalogWithdrawn)
+        }
         AccountForOutcome::NoDecisionWithinBudget => Err(ChoiceRefusal::Unavailable(
             RoutingUnavailable::no_decision_within_budget(ADMISSION_BUDGET.as_millis() as u64),
         )),

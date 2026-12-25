@@ -174,6 +174,17 @@ fn a_resume_routing_gives_no_account_keeps_the_recorded_one() {
         resumed_choice(Err(refusal("account_pinned")), &mut fresh, &run_id),
         Err(RunError::AccountSelectionRefused(_))
     ));
+    // A withdrawn model list ends the run, whatever account it has.
+    let withdrawn = broca_core::run::CatalogWithdrawn { cause: None };
+    let mut asks = true;
+    assert!(matches!(
+        resumed_choice(
+            Err(RunError::CatalogWithdrawn(withdrawn)),
+            &mut asks,
+            &run_id
+        ),
+        Err(RunError::CatalogWithdrawn(_))
+    ));
     let decision: broca_core::AccountDecision = serde_json::from_value(serde_json::json!({
         "path": "routed", "admission_id": "resumed", "decision_id": "decision-b",
     }))

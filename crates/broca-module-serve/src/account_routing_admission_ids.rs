@@ -6,12 +6,12 @@
 //! for again under that id: the send's next ask gets a new one. The id that a run started with is
 //! part of its account decision, which every later report and question reads it from.
 //!
-//! A run that hasn't started can be asked for again with another request, too: a queued send whose
-//! sign-in couldn't be read for a moment asks again after a wait, and the accounts it offers or
-//! the time it would wait for one can have changed. Routing then answers `admission_conflict`. No
-//! run uses the earlier admission, so it's given back, and the same ask goes out once more under a
-//! new id. Routing takes the admission id alone for that: the run never reported its start, and
-//! after a restart this process no longer knows what the earlier admission granted.
+//! Routing can also know the id of a run that hasn't started when this process doesn't: its answer
+//! came too late, or the process restarted since. When the send asks again, the accounts it offers
+//! or the time it would wait for one can have changed, and then routing answers
+//! `admission_conflict`. No run uses the earlier admission, so it's given back, and the same ask
+//! goes out once more under a new id. Routing takes the admission id alone for that: the run never
+//! reported its start, and this process doesn't know what the admission granted.
 //!
 //! New ids are remembered in memory only. After a restart a repeated send asks under its run id
 //! again. If its request changed since, that is such a conflict. If it didn't, routing repeats its

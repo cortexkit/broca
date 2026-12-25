@@ -87,12 +87,17 @@ async fn recover_sign_in(
     reply: broca_module_serve::account_routing::RoutingReply,
 ) -> StoreSession {
     rig.routing.replies.lock().unwrap().push_back(reply);
+    let session = look_for_sign_in(rig, backend).await;
+    assert_signed_out_question(&rig.routing, 1);
+    session
+}
+
+/// Opens the session, which looks for the sign-in by itself, until that has settled.
+async fn look_for_sign_in(rig: &SignedOutRig, backend: &'static MemoryBackend) -> StoreSession {
     let (commands, task) = rig.actor(rig.reopen(backend).await);
     actor_idle(&commands).await;
     drop(commands);
-    let session = task.await.unwrap();
-    assert_signed_out_question(&rig.routing, 1);
-    session
+    task.await.unwrap()
 }
 
 fn assert_keeps_sign_in_pause(session: &StoreSession) {

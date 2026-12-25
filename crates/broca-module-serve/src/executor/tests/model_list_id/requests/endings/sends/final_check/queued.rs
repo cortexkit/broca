@@ -18,7 +18,7 @@ pub(super) fn list_again(computer: &Computer, view: &str) {
 
 /// From now on the vault fails to read the key, as when it has a temporary problem, or can read it
 /// again.
-pub(super) fn vault_stumbles(computer: &Computer, stumbles: bool) {
+fn vault_stumbles(computer: &Computer, stumbles: bool) {
     let failure = json!({"result": {"error": {"class": "transient", "code": "refresh_failed"}}});
     let mut vault = computer.vault.record.lock().unwrap();
     vault.credential_replies.clear();
@@ -39,9 +39,8 @@ async fn queued_behind_a_run(broca: &Broca, model: &mut Model) -> OpenResponse {
 }
 
 /// Each time a queued send is asked for, routing grants it an account, and the vault fails for a
-/// moment. The send asks again after a wait, and what it asks with has changed since. It starts
-/// its one run in the end, under the admission granted last. Each admission is given back once: the
-/// unused ones when the send asks anew, and the run's own at its end.
+/// moment. The send gives the account back and asks again after a wait, under a new id. It starts
+/// its one run in the end, under the admission granted last, which is given back at the run's end.
 #[tokio::test]
 async fn a_queued_send_outlasts_a_vault_that_stumbles_twice() {
     if !run_catalog_drift_child(
@@ -81,11 +80,9 @@ async fn a_queued_send_outlasts_a_vault_that_stumbles_twice() {
         .iter()
         .filter_map(|line| line.strip_prefix("asked waits"))
         .collect();
-    // Each ask after the first is refused under the id before it, then granted under a new one.
-    let ["", "", second, known, third] = asked[..] else {
+    let ["", second, third] = asked[..] else {
         panic!("{log:?}");
     };
-    assert_eq!(known, second);
     assert!(!second.is_empty() && !third.is_empty() && second != third);
     router.assert_none_live().await;
     let log = router.log();

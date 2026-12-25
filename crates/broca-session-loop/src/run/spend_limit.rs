@@ -469,6 +469,8 @@ pub(super) enum Wake<P> {
     Waiting,
     Ready(Option<Box<Move<P>>>),
     RoutingAdmitted,
+    /// The run ends with this error instead of waiting on.
+    Ended(Box<ProviderError>),
 }
 
 // Price the original request when waking. A missing price must not strand the
@@ -711,6 +713,7 @@ pub(super) async fn wake<W: Writer, P: Provider, T>(
                     }
                     Wake::Waiting
                 }
+                Some(AtWall::Ended(error)) => Wake::Ended(error),
                 _ => Wake::Waiting,
             }
         }

@@ -149,6 +149,9 @@ pub enum ForkCallRefusal {
     },
     /// Any other routing refusal. Answered non-retryable `fork_account_blocked {routing_code}`.
     AccountBlocked { routing_code: String },
+    /// Routing's model list is withdrawn, so it admits nothing. Answered retryable
+    /// `catalog_withdrawn` without a cause.
+    CatalogWithdrawn,
     /// This executor can't serve the fork: no fork support, or a head config it can't send
     /// again. Answered `fork_unsupported`.
     Unsupported(String),

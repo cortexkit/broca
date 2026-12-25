@@ -28,6 +28,12 @@ pub trait ModelCallReady: Send + Sync {
     async fn may_resume_sign_in(&self) -> Result<(), ProviderError> {
         Ok(())
     }
+
+    /// Asked when a run paused for any reason is resumed, before the resume asks or writes
+    /// anything. An error is known by then, and ends the paused run in place of its resume.
+    async fn may_resume(&self) -> Result<(), ProviderError> {
+        Ok(())
+    }
 }
 
 /// Why the run may not start its next step. A cancel, a stop or a drain needs no answer: the
@@ -46,6 +52,18 @@ pub(super) async fn step_refused<W: Writer, P, T>(
         _ = seams.stop.cancelled() => None,
         answer = ready.may_start_step() => answer.err(),
     }
+}
+
+/// Ends a paused run whose resume was refused before it began.
+pub(super) async fn refused_resume_end<W: Writer, P, T>(
+    writer: &mut W,
+    seams: &Seams<'_, P, T>,
+    run_id: &str,
+) -> Result<Option<Finished>, LoopError> {
+    let Some(ready) = &seams.model_call_ready else {
+        return Ok(None);
+    };
+    end_if_refused(writer, seams, run_id, ready.may_resume()).await
 }
 
 /// Ends a run paused for a sign-in that may not go on, before its resume asks anything of the

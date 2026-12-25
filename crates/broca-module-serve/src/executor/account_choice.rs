@@ -32,18 +32,21 @@ pub(super) fn resume_asks_routing(
 
 /// A moved run can replace its frozen account only with a routed offer. An unusable answer
 /// clears `resume_asks`, so credential resolution and reporting keep the recorded account.
-/// A spending refusal passes through because the recorded account must not bypass the limit.
+/// A spending refusal passes through because the recorded account must not bypass the limit, and
+/// so does a withdrawn model list, which ends the run whatever its account.
 /// When the request wasn't a resume, its admission result passes through unchanged.
 pub(super) fn resumed_choice(
     chosen: Result<AccountChoice, RunError>,
     resume_asks: &mut bool,
     run_id: &broca_protocol::RunId,
 ) -> Result<AccountChoice, RunError> {
-    if matches!(&chosen, Err(RunError::AccountSelectionRefused(refusal)) if refusal.routing_code == SPEND_LIMIT_REACHED)
-    {
-        return chosen;
-    }
     match chosen {
+        Err(RunError::AccountSelectionRefused(refusal))
+            if refusal.routing_code == SPEND_LIMIT_REACHED =>
+        {
+            Err(RunError::AccountSelectionRefused(refusal))
+        }
+        Err(withdrawn @ RunError::CatalogWithdrawn(_)) => Err(withdrawn),
         Ok(routed @ AccountChoice::Routed { .. }) => Ok(routed),
         unusable if *resume_asks => {
             let answer = match &unusable {

@@ -26,6 +26,9 @@ struct Accounts {
     refusals: VecDeque<Value>,
     /// Routing takes the reports of a run's end without answering them.
     answers_no_finish: bool,
+    /// What runs that started are answered when they ask for another account, oldest first. With
+    /// none, routing says that it doesn't answer such questions.
+    move_refusals: Option<VecDeque<Value>>,
     held: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
 }
 
@@ -38,6 +41,21 @@ struct Granted {
 
 #[async_trait::async_trait]
 impl RoutingTransport for Router {
+    async fn capability(
+        &self,
+        name: &str,
+    ) -> broca_module_serve::routing_capabilities::CapabilitySupport {
+        use broca_module_serve::routing_capabilities::CapabilitySupport;
+        match self.0.lock().unwrap().move_refusals {
+            Some(_) if name.starts_with("account_continue") => CapabilitySupport::Declared,
+            _ => CapabilitySupport::Unknown,
+        }
+    }
+
+    async fn observe_backoff_supported(&self) -> Result<bool, String> {
+        Ok(true)
+    }
+
     async fn request(&self, body: Vec<u8>) -> RoutingReply {
         let request: Value = serde_json::from_slice(&body).unwrap();
         let params = &request["params"];
@@ -55,8 +73,20 @@ impl RoutingTransport for Router {
                 std::future::pending::<()>().await;
             }
         }
+        if params["kind"] == "transient_backoff" {
+            let mut accounts = self.0.lock().unwrap();
+            accounts.log.push(format!("held back for {id}"));
+        }
         if request["method"] != "route.account_for" {
             return Ok(Ok(br#"{"result":{}}"#.to_vec()));
+        }
+        if params["mode"] == "continue" {
+            let run = params["run_id"].as_str().unwrap();
+            let mut accounts = self.0.lock().unwrap();
+            accounts.log.push(format!("moving {run}"));
+            let refusals = accounts.move_refusals.as_mut().unwrap();
+            let refusal = refusals.pop_front().expect("a refusal is scripted");
+            return Ok(Err(serde_json::to_vec(&refusal).unwrap()));
         }
         let held = self.0.lock().unwrap().held.take();
         if let Some((arrived, resume)) = held {
@@ -91,7 +121,7 @@ impl RoutingTransport for Router {
         let answer = json!({"result": {"account": {
             "provider": params["provider"], "account_id": account, "credential_id": account,
             "method": method,
-        }}});
+        }, "reason": {"decision_id": "decision"}}});
         Ok(Ok(serde_json::to_vec(&answer).unwrap()))
     }
 }
@@ -107,6 +137,18 @@ impl Router {
 
     pub(super) fn log(&self) -> Vec<String> {
         self.0.lock().unwrap().log.clone()
+    }
+
+    /// Refuses the next new admission with `refusal`.
+    pub(super) fn refuse_next(&self, refusal: Value) {
+        self.0.lock().unwrap().refusals.push_back(refusal);
+    }
+
+    /// Answers runs that ask for another account from now on, the next one with `refusal` if any.
+    pub(super) fn refuse_next_move(&self, refusal: impl IntoIterator<Item = Value>) {
+        let mut accounts = self.0.lock().unwrap();
+        let refusals = accounts.move_refusals.get_or_insert_default();
+        refusals.extend(refusal);
     }
 
     /// Gives the next admission the offered sign-in at `pick`.
@@ -189,7 +231,7 @@ async fn start_with(
     (Arc::new(broca.await), lists)
 }
 
-fn asking(broca: &Arc<Broca>, id: &str, how: How) -> waits::Asking {
+pub(super) fn asking(broca: &Arc<Broca>, id: &str, how: How) -> waits::Asking {
     let (broca, id) = (broca.clone(), id.to_owned());
     tokio::spawn(async move { ask(&broca, &id, "again", how).await })
 }
@@ -214,7 +256,7 @@ pub(super) async fn runs_to_its_end(broca: &Broca, model: &mut Model, id: &str) 
     limit
 }
 
-async fn assert_written(broca: &Broca, exists: bool) {
+pub(super) async fn assert_written(broca: &Broca, exists: bool) {
     broca_test_support::wait_until("the refused send's session is gone", || async {
         let written = broca.registry.session_written(&session()).unwrap();
         (written == exists)
@@ -663,9 +705,9 @@ async fn chatgpt_computer(label: &str) -> Computer {
     Computer {
         vault: CapturingVaultDaemon::start_scripted(&root, accept, false, reports, expiry).await,
         root,
-        billing: None,
         vault_limit: Duration::from_secs(2),
         sign_ins: listed_credentials([]),
+        spending: None,
     }
 }
 
