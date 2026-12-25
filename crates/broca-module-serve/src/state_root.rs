@@ -297,7 +297,7 @@ mod tests {
         );
     }
 
-    /// The data-home rungs match the golden shipped by cortexkit-store-types 0.2.3 at
+    /// The data-home resolution order matches the golden shipped by cortexkit-store-types 0.2.4 at
     /// `tests/golden/data_home_resolution.json`, vendored byte for byte into this crate.
     /// Refresh the fixture and its SHA-256 when that dependency is bumped, so broca's
     /// state directory stays aligned with the supervisor's resolver.
@@ -305,7 +305,7 @@ mod tests {
     fn data_home_rungs_match_the_shared_supervisor_golden() {
         use sha2::{Digest, Sha256};
         let bytes = include_bytes!(
-            "../tests/fixtures/cortexkit-store-types-0.2.3/data_home_resolution.json"
+            "../tests/fixtures/cortexkit-store-types-0.2.4/data_home_resolution.json"
         );
         assert_eq!(
             format!("{:x}", Sha256::digest(bytes)),
