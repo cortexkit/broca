@@ -242,6 +242,15 @@ struct Chat {
     bind: BindIdentity,
 }
 
+/// Until the run's batch waits for its scope.
+async fn waits(plane: &Plane) {
+    let waits = plane.waits.notified();
+    broca_test_support::wait_for("the batch waits for its scope", waits, || {
+        "it did not".to_owned()
+    })
+    .await;
+}
+
 /// What can end a wait from outside.
 #[derive(Default)]
 struct Ends {
@@ -322,6 +331,7 @@ impl Chat {
         let request: SubmissionRequest = serde_json::from_value(serde_json::json!({
             "model": {"provider_module_id": "stub", "model_id": "m"},
             "input": [{"role": "user", "content": [{"type": "text", "text": "work"}]}],
+            "policy_allowed": ["work"],
             "tools": [{"name": "work", "description": "", "execution_mode": mode,
                 "input_schema": {"type": "object"}}],
         }))
@@ -413,7 +423,7 @@ async fn a_restart_during_the_wait_keeps_the_calls_for_the_next_process() {
         let plane = Plane::starting([Start::Waits]);
         let ends = Ends::default();
         let (paused, ()) = tokio::join!(chat.run(&model, &plane, &ends, false), async {
-            plane.waits.notified().await;
+            waits(&plane).await;
             if drains { &ends.drain } else { &ends.stop }.cancel();
         });
         assert_eq!(paused.paused, Some(PauseReason::Restart), "drain: {drains}");
@@ -448,7 +458,7 @@ async fn a_persons_stop_during_the_wait_ends_the_run_cancelled() {
     let plane = Plane::starting([Start::Waits]);
     let ends = Ends::default();
     let (ended, ()) = tokio::join!(chat.run(&model, &plane, &ends, false), async {
-        plane.waits.notified().await;
+        waits(&plane).await;
         ends.cancel.cancel();
     });
     assert_eq!(
@@ -471,7 +481,8 @@ async fn a_late_result_is_taken_without_a_route() {
         ..Default::default()
     };
     let paused = chat.run(&model, &plane, &Ends::default(), false).await;
-    assert_eq!(paused.paused, Some(PauseReason::ToolHeld));
+    let results = chat.results().await;
+    assert_eq!(paused.paused, Some(PauseReason::ToolHeld), "{results:?}");
     assert_eq!(*plane.sends_nothing.lock().unwrap(), [false]);
 
     let plane = Plane::default();
@@ -543,7 +554,7 @@ async fn a_stop_during_the_wait_leaves_a_held_batch_as_it_is() {
     let (paused, ()) = tokio::join!(
         crate::run::resume(&mut chat.session, &chat.parts, &seams),
         async {
-            plane.waits.notified().await;
+            waits(&plane).await;
             ends.stop.cancel();
         }
     );

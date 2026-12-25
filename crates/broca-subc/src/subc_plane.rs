@@ -60,6 +60,7 @@ use crate::route_close::{CloseTarget, RouteCloser};
 
 mod daemon_upgrade;
 mod held_release;
+pub(crate) use held_release::later_epoch_selector;
 pub use held_release::release_held_call;
 mod run_transport;
 pub(crate) use run_transport::keep_admitted as keep_admitted_transport;

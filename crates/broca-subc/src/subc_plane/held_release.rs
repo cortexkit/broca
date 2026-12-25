@@ -246,6 +246,17 @@ pub async fn release_held_call(
     before_delivery(guard)
 }
 
+/// The selector of the later live epoch that a call of `scope` may be asked about under, if
+/// there is one.
+pub(crate) async fn later_epoch_selector(
+    describer: &dyn ScopeDescriber,
+    scope: &SessionScope,
+) -> Option<ScopeSelector> {
+    later_release_selector(describer, scope, &HeldReleaseGuard::default())
+        .await
+        .ok()
+}
+
 async fn later_release_selector(
     describer: &dyn ScopeDescriber,
     scope: &SessionScope,

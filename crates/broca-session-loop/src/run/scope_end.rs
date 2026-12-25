@@ -1,10 +1,8 @@
 //! How a run ends when its session's scope has ended and hasn't come back while the run waited
-//! for it (llm-runner §9, `scope_end_wait`), and how a restart interrupts that wait.
+//! for it, and how a restart interrupts that wait.
 
 use super::*;
-
-/// The provider code of a run that ended because its session's scope is gone.
-pub const SCOPE_ENDED: &str = "scope_ended";
+use cortexkit_role_llm_runner::errors::provider_codes::SCOPE_ENDED;
 
 /// The error such a run ends with. The same run can't go on later, so it isn't retried: the
 /// session's next send starts a new one, under the scope that is live by then.

@@ -1,6 +1,6 @@
 //! Records what readers see of a run that ended because its session's scope is gone, from the
 //! in-process module's serve connection: how such a run ends now, and how it ended before release
-//! 0.4.286, which stored chats still hold.
+//! 0.4.287, which stored chats still hold.
 #![cfg(all(debug_assertions, feature = "test-clock"))]
 
 mod delivery_rig;
@@ -164,6 +164,9 @@ fn fixed(body: &[u8], run: &str, head: &Value) -> String {
             text = text.replace(id, "00000000000000000000000000000001");
         }
     }
+    // Each message id begins with one that the store makes for its file.
+    let file = Regex::new(r"\bg[0-9a-f]{16}\b").unwrap();
+    let text = file.replace_all(&text, "g0000000000000001");
     let version = Regex::new(r#""history_version":\d+"#).unwrap();
     let text = version.replace_all(&text, r#""history_version":1"#);
     let time = Regex::new(r#"("[a-z_]+":)1[6-9]\d{11}\b"#).unwrap();

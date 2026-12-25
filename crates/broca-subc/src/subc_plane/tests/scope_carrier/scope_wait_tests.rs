@@ -210,7 +210,8 @@ async fn a_cancel_a_stop_or_a_drain_ends_the_wait_at_once() {
 async fn calls_that_wait_on_one_scope_wait_together() {
     let (_, plane, _) = rig(Vec::new());
     let alone = Timeline::install(&plane, vec![(0, ended(1))]);
-    start(&plane, &ToolOpenGuard::default()).await;
+    let (_, _, started) = start(&plane, &ToolOpenGuard::default()).await;
+    assert_eq!(refusal(started), SCOPE_ENDED);
 
     let (_, plane, _) = rig(Vec::new());
     let together = Timeline::install(&plane, vec![(0, ended(1))]);

@@ -1404,7 +1404,7 @@ may not follow). The time counts only while the answer says `owner_synced: true`
   route that closed under such a call ends no run.
 - After the minute the calls that weren't sent are stored as not run, and the run ends `error`
   with `class: "permanent"` and `provider_code: "scope_ended"`. It isn't retried or resumed; a
-  new send under a live scope starts a new run. Broca before 0.4.286 ended such a run at once, as
+  new send under a live scope starts a new run. Broca before 0.4.287 ended such a run at once, as
   `interrupted` with the reason `scope_ended`, `scope_not_live` or `scope_parent_ended`, and
   stored runs keep reading so.
 - A person's stop ends the wait and the run at once, as `cancelled`. A drain or a stop of broca
@@ -3192,7 +3192,9 @@ of the rebuild fence. An unreadable session keeps the rebuild fence pinned until
 succeeds.
 
 After a held run's cancel seal is synced, `tool.withdraw` is sent on the original provider's
-tool route with its frozen scope, under broca's carrier identity. The cancellation outcome
+tool route with its frozen scope, under broca's carrier identity. Only if the daemon refuses that
+open with `scope_ended` does it follow a live later epoch of the same scope, once, as a release
+does. The cancellation outcome
 does not wait for withdrawal. A private SQLite outbox retains registrations independently of
 intake pruning and records attempts and replies, so recovery retries the seal-to-send crash
 gap without reopening or dispatching the call. Transport failures and transient route refusals
@@ -3205,7 +3207,7 @@ by itself, and a call that completed before its sibling was cancelled is not wit
 registry's stop signal suppresses new withdrawal attempts and retries during drain; an earlier
 request may already have reached the provider. Health exposes pending/failed withdrawals and
 their refusal codes. Route refusals `scope_not_live` and `scope_ended` mean withdrawal is
-impossible under the original scope, not that the held call was cancelled or its outcome is
+impossible under the call's scope, not that the held call was cancelled or its outcome is
 known. They count in `provider_held.withdrawals.scope_gone`, not `failed`, and do not degrade
 health; `scope_gone_details` retains at most ten diagnostics with the same `code`, `answer`
 and `reason` fields as `failure_details`. All other refusals and errors still count as failures.

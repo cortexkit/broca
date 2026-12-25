@@ -5,7 +5,7 @@ that the chat's scope. When the scope ends while a run still needs a tool, the r
 for it to come back. When it doesn't, the call is stored as never run and the run ends.
 
 Both sets show the same chat: one question, one tool call, no answer. `now.*` is how such a run
-ends from release 0.4.286 on, `before.*` how it ended until then. Stored chats still hold the
+ends from release 0.4.287 on, `before.*` how it ended until then. Stored chats still hold the
 older end, so a reader needs both.
 
 | File | Meaning |
@@ -32,7 +32,8 @@ runs again by itself: the next message starts a new run once the chat's scope is
 The replies and frames come from Model Runner's real serve connection, in one process. The test
 answers for the model and says that the scope is gone, without the minute's wait. For `before.*`
 it takes the chat as it was before the end and stores the older end after it. That takes one more
-record than the older release wrote, so `wal_seq` is one higher there from the tool's result on.
+record than the older release wrote, so each cursor's `wal_seq`, the number of a record in the
+chat's log, is one higher there from the tool's result on.
 The chat, its text and the ids are synthetic. The recorder keeps the bytes as they were sent,
 except that it fixes the ids, the cursors' digests, the history version and every time: each
 time reads 1800000000000.

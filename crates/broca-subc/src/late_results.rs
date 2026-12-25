@@ -21,8 +21,12 @@ use crate::connection::{ConnError, RouteHandle, SubcConnection};
 
 /// Withdraw on the original call's frozen scope and carrier connection, not the unscoped
 /// late-results route. The provider rejects a scoped record reached through another scope.
+/// When the daemon refuses the route because the scope's epoch has ended, and `describer` names
+/// a later live one of the same scope, the withdrawal goes there, once: a call that waited for
+/// its scope was sent under that epoch, and one from before belongs to the same session.
 pub async fn withdraw_held_call(
     conn: &SubcConnection,
+    describer: &dyn crate::ScopeDescriber,
     call: &broca_core::tool_plane::LateResultRegistration,
     session_identity: bool,
 ) -> (
@@ -61,10 +65,26 @@ pub async fn withdraw_held_call(
         &call.module,
         session_identity,
     );
-    let route = match conn
-        .route_open_tool_provider_with_policy(&call.module, &call.bind, selector, policy)
-        .await
-    {
+    let open = |selector| {
+        conn.route_open_tool_provider_with_policy(
+            &call.module,
+            &call.bind,
+            selector,
+            policy.clone(),
+        )
+    };
+    let route = match (open(selector).await, &call.scope) {
+        (Err(ConnError::Rejected(refusal)), Some(scope))
+            if refusal.code() == crate::subc_plane::SCOPE_ENDED =>
+        {
+            match crate::subc_plane::later_epoch_selector(describer, scope).await {
+                Some(later) => open(Some(later)).await,
+                None => Err(ConnError::Rejected(refusal)),
+            }
+        }
+        (opened, _) => opened,
+    };
+    let route = match route {
         Ok(route) => route,
         Err(error) => return withdraw_error(federated, error),
     };

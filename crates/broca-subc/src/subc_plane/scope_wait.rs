@@ -5,7 +5,7 @@
 //!   and past it the answer is "can't tell";
 //! - the scope has ended. Its owner may bring it back at a later epoch, seconds or minutes
 //!   after a move of the session was called off or the daemon was updated. A run waits
-//!   [`SCOPE_END_WAIT`] for that before it ends (llm-runner §9, `scope_end_wait`).
+//!   [`SCOPE_END_WAIT`] for that before it ends.
 
 use super::*;
 use std::sync::atomic::{AtomicU64, Ordering};

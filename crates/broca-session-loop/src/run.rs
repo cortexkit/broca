@@ -121,7 +121,6 @@ use stops::{
 };
 mod scope_end;
 mod sealing;
-pub use scope_end::SCOPE_ENDED;
 use scope_end::{finish_scope_ended, is_stopping};
 mod submit;
 pub use sealing::{continues_after_cut, seal, RESTART_RESENDS};
