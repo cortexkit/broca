@@ -1,0 +1,6 @@
+{"request":{"method":"budget.release","params":{"hold_id":"example-hold-1"}},"reply":{"result":{"released":true}}}
+{"request":{"method":"budget.verdict","params":{"credential_id":"apikey:example-paid","est_cost_nanos":4478000,"hold_id":"example-hold-2","kind":"model","request_id":"example-run:step-1"}},"reply":{"result":{"decision":"allow","hold_expires_at_ms":1800000000000,"hold_id":"example-hold-2"}}}
+{"request":{"method":"budget.verdict","params":{"credential_id":"apikey:example-paid","est_cost_nanos":3000,"hold_id":"example-hold-2","kind":"model","request_id":"example-run:step-2"}},"reply":{"result":{"decision":"allow","hold_expires_at_ms":1800000000000,"hold_id":"example-hold-2"}}}
+{"request":{"method":"budget.verdict","params":{"credential_id":"apikey:example-paid","est_cost_nanos":0,"kind":"model","request_id":"example-run:00000000000000a1"}},"reply":{"result":{"decision":"allow","hold_expires_at_ms":1800000000000,"hold_id":"example-hold-2"}}}
+{"request":{"method":"budget.verdict","params":{"credential_id":"apikey:example-paid","est_cost_nanos":3000,"hold_id":"example-hold-2","kind":"model","request_id":"example-run:step-2"}},"reply":{"result":{"decision":"allow","hold_expires_at_ms":1800000000000,"hold_id":"example-hold-2"}}}
+{"request":{"method":"budget.release","params":{"hold_id":"example-hold-2"}},"reply":{"result":{"released":true}}}

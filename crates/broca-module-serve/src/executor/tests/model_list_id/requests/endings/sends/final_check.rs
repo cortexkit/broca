@@ -9,6 +9,7 @@ use tokio::sync::oneshot;
 
 mod old_list;
 mod queued;
+mod recorded;
 mod refusals;
 
 /// Routing as its contract describes it: the same admission id with the same request gets the first
