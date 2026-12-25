@@ -183,6 +183,35 @@ impl CutArtifacts for Artifacts {
 }
 
 #[tokio::test]
+async fn prepare_refuses_undeclared_others_before_freezing_or_saving_a_cut() {
+    let root = root("prepare-others");
+    let store = CutStore::new(&root);
+    let artifacts = Artifacts::new(root);
+    let mut request = params();
+    request["others"] = json!([{"ref_kind":"broca-session", "ref":"another-session"}]);
+    assert!(Request::decode(Op::Prepare.method(), &request).is_ok());
+
+    let error = store
+        .execute(
+            contract::ADMITTED_CALLER,
+            Op::Prepare.method(),
+            &request,
+            &artifacts,
+        )
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.code.as_str(), "invalid_request");
+    assert_eq!(
+        error.message,
+        "unknown field `others`, expected one of `refs`, `cutId`, `sourceCutId`, `carried`"
+    );
+    assert_eq!(artifacts.locks.load(Ordering::SeqCst), 0);
+    assert_eq!(artifacts.calls.load(Ordering::SeqCst), 0);
+    assert!(!store.path(CUT).exists());
+}
+
+#[tokio::test]
 async fn status_keeps_prepare_intent_byte_identical_and_repeat_rolls_forward_all_refs() {
     let root = root("prepare");
     let store = CutStore::new(&root);
