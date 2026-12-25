@@ -353,7 +353,8 @@ in the store that holds them, and its own messages start at the number after the
   move, so it runs nothing, and leaving it again marks it again.
 - **Who needs a part.** `part-names/<address of the part's session>/<address of the session that
   needs it>` is an empty file, written before the session that needs the part exists. A part is
-  deleted only when none of these sessions has a head any more. The folder is only an index of the
+  deleted only when none of these sessions has a head any more, or their heads say that they
+  moved to another computer or into an archive. The folder is only an index of the
   heads, and its existence says that it is complete. When it is missing, as after a restore from a
   backup, broca reads the durable sessions' heads once after it starts and creates it. While a head
   can't be read the folder isn't created, and no part is released. Sessions whose files came back
@@ -365,9 +366,14 @@ in the store that holds them, and its own messages start at the number after the
   then its deletion. A process that ends in between finds the release at its next start and deletes
   the session, or does so when the abort is repeated. With the head gone, its name no longer holds
   a part. Once a message was sent to the new session, the abort is refused `harness_move_started`.
-- **What isn't carried yet.** A session with earlier parts, or one that was left, is refused
-  `sealed_history_not_carried` by moves to another computer, archives and restores, because the
-  copy would lose the older messages.
+- **Copies of the chat.** A move to another computer and an archive take the chat with all of its
+  parts, or refuse it with the reason `sealed_history_not_carried` (see
+  [parts of a chat](agent-data-inventory.md#parts-of-a-chat)). While a move copies a part, a hold
+  beside the store's roots keeps its files from being deleted.
+- **Restoring from a backup.** `session.restore_from_backup` reports a session that was left as
+  kept when everything it names is there. One that lacks a file is refused: a repair would take it
+  back to an older state, and the chat that needs it would miss messages. It can't tell whether
+  every part of a chat came back, since some may be in another module's store.
 
 ## Tests that hold these rules
 

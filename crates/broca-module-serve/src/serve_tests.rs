@@ -162,6 +162,35 @@ fn refused_session_send_logs_identity_code_and_class_without_error_text() {
     assert!(!format!("{:?}", log.fields).contains("private prompt and argument content"));
 }
 
+/// The log gives a refusal the class its reply has, so one worth retrying isn't logged as final.
+#[test]
+fn a_send_refused_for_its_model_list_is_logged_as_transient() {
+    use broca_core::run::CatalogWithdrawn;
+    for (error, code, class) in [
+        (
+            ServeError::CatalogWithdrawn(CatalogWithdrawn { cause: None }),
+            "catalog_withdrawn",
+            "transient",
+        ),
+        (
+            ServeError::CatalogWithdrawn(CatalogWithdrawn {
+                cause: Some("trust_record_unreadable".into()),
+            }),
+            "catalog_withdrawn",
+            "transient",
+        ),
+        (
+            ServeError::Transient("again".into()),
+            "transient",
+            "transient",
+        ),
+        (ServeError::UnknownSend, "unknown_send", "permanent"),
+    ] {
+        assert_eq!(refused_send_code(&error), code, "{error}");
+        assert_eq!(refused_send_class(&error), class, "{error}");
+    }
+}
+
 #[test]
 fn refused_session_send_names_the_refused_field_without_the_message() {
     use tracing_subscriber::prelude::*;

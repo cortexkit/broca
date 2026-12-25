@@ -25,6 +25,15 @@ impl Commands {
         }
     }
 
+    /// [`Self::recv`]. While the active run has not `started`, the end of the channel is left for
+    /// later: the actor closes only after the run's start was decided.
+    pub(super) async fn recv_beside(&mut self, started: bool) -> Option<LineageCmd> {
+        match self.recv().await {
+            None if !started => std::future::pending().await,
+            command => command,
+        }
+    }
+
     pub(super) fn try_recv(&mut self) -> Option<LineageCmd> {
         self.deferred.take().or_else(|| match &mut self.receiver {
             CommandReceiver::Bounded(commands) => commands.try_recv().ok(),

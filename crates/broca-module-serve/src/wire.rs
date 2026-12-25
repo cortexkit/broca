@@ -271,6 +271,7 @@ impl SendParamsExt for SendParams {
             client_message_id,
         };
         Ok(SendRequest {
+            list_wait: Default::default(),
             session_class,
             retention,
             stop_sequences_named: false,

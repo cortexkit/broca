@@ -3,6 +3,12 @@ use cortexkit_role_routing::price::RatesPerMtok;
 use cortexkit_role_routing::select::{RouteRef, RunnerAuth, RunnerRef};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[path = "complete_tests/relist.rs"]
+mod relist;
+
+#[path = "complete_withdrawal_tests.rs"]
+mod withdrawal;
+
 fn number(text: &str) -> serde_json::Number {
     serde_json::from_str(text).unwrap()
 }
@@ -99,6 +105,8 @@ pub(crate) struct FakeSessions {
     retracted: Mutex<Vec<SubmissionId>>,
     /// The next sends are refused with these, in order.
     refusals: Mutex<std::collections::VecDeque<ServeError>>,
+    /// What the next status read learns about an ended send, instead of seeing a run.
+    status_refusal: Mutex<Option<ServeError>>,
 }
 
 impl FakeSessions {
@@ -208,6 +216,9 @@ impl Sessions for FakeSessions {
         _send_id: &str,
         _principal: Option<&BindPrincipal>,
     ) -> Result<broca_wire::SendResult, ServeError> {
+        if let Some(refusal) = self.status_refusal.lock().unwrap().take() {
+            return Err(refusal);
+        }
         let sent = self.sent.lock().unwrap();
         if !sent.iter().any(|send| &send.session == session) {
             return Err(ServeError::UnknownSend);
@@ -359,6 +370,135 @@ impl Rig {
 
 fn refusal(body: &[u8]) -> Value {
     serde_json::from_slice(body).unwrap()
+}
+
+#[tokio::test]
+async fn completion_list_block_reports_no_spend_if_no_run_started_on_either_send() {
+    let sessions = Arc::new(FakeSessions::default());
+    for _ in 0..2 {
+        sessions
+            .refusals
+            .lock()
+            .unwrap()
+            .push_back(ServeError::CatalogWithdrawn(
+                broca_core::run::CatalogWithdrawn { cause: None },
+            ));
+    }
+    let rig = rig(
+        FakeSelect::answering(Ok(route("anthropic", "claude-sonnet", Some(metered())))),
+        sessions.clone(),
+    );
+    for _ in 0..2 {
+        let body = rig.call(text_call(), Some("list-block")).await.unwrap_err();
+        let answer = refusal(&body);
+        assert_eq!(answer["code"], "provider_error", "{answer}");
+        assert_eq!(answer["detail"]["class"], "transient", "{answer}");
+        assert_eq!(answer["detail"]["no_spend"], true, "{answer}");
+        assert!(answer["detail"].get("retry_after_ms").is_none());
+    }
+    assert!(sessions.sent().is_empty());
+    assert!(sessions.refusals.lock().unwrap().is_empty());
+    let key = admit(
+        Some(&principal()),
+        &flow_scope(),
+        &arguments(text_call()),
+        Some("list-block"),
+    )
+    .unwrap()
+    .key;
+    let row = rig.store.lookup(STORE_ROLE, &key).unwrap().unwrap();
+    assert_eq!(row.spent_nanos, 0);
+    assert!(row.outcomes.is_empty());
+}
+
+#[tokio::test]
+async fn completion_routing_list_block_does_not_start_a_run_or_record_spend() {
+    use crate::account_routing::{RoutingClient, RoutingReply, RoutingTransport};
+    use crate::catalog_trust::{FrozenListId, TestTrust};
+    use fusiform_protocol::{CatalogTrust, CatalogTrustFormat, CatalogTrustState};
+
+    struct Router(AtomicUsize);
+
+    #[async_trait]
+    impl RoutingTransport for Router {
+        async fn request(&self, body: Vec<u8>) -> RoutingReply {
+            let request: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(request["method"], "route.select");
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(Err(serde_json::to_vec(&json!({
+                "code": cortexkit_role_llm_runner::errors::CATALOG_WITHDRAWN,
+                "message": "routing refused the list",
+                "detail": {"retry_after_ms": 60000},
+            }))
+            .unwrap()))
+        }
+    }
+
+    let temp = broca_test_support::scratch_root().join("completion-routing-list-block");
+    std::fs::create_dir_all(&temp).unwrap();
+    let path = temp.join("system-one.db");
+    let store = Arc::new(SystemOneStore::open(&path).unwrap());
+    let router = Arc::new(Router(AtomicUsize::new(0)));
+    let routing = Arc::new(RoutingClient::new(router.clone(), Default::default()));
+    let trust = TestTrust::open(
+        &temp,
+        CatalogTrust {
+            format: CatalogTrustFormat::V1,
+            state: CatalogTrustState::Verified,
+            id: "b5c5d3e41310b47d2bf2e7e3663c8c4f".into(),
+            since_ms: 0,
+            key_list_seq: 0,
+            reason: String::new(),
+        },
+    );
+    let check = trust.reader.request_check(FrozenListId::known(None));
+    check.check().await.unwrap();
+    let reads = trust.reads();
+    routing.follow_list_trust(trust.reader.clone());
+    let sessions = Arc::new(FakeSessions::default());
+    let tool = Arc::new(Complete::new(
+        store.clone(),
+        "test-owner",
+        routing,
+        sessions.clone(),
+        "broca",
+    ));
+    let (principal, scope, args) = (principal(), flow_scope(), arguments(text_call()));
+    let body = tool
+        .answer(
+            Some(&principal),
+            &scope,
+            &args,
+            Some("blocked"),
+            &Allow,
+            None,
+        )
+        .await
+        .unwrap_err();
+    let answer = refusal(&body);
+    assert_eq!(answer["code"], "provider_error", "{answer}");
+    assert_eq!(answer["detail"]["class"], "transient", "{answer}");
+    assert_eq!(answer["detail"]["no_spend"], true, "{answer}");
+    assert!(answer["detail"].get("retry_after_ms").is_none());
+    assert!(answer["message"]
+        .as_str()
+        .unwrap()
+        .contains("model list was withdrawn"));
+    assert!(sessions.sent().is_empty());
+    assert_eq!(router.0.load(Ordering::SeqCst), 1);
+    let key = admit(Some(&principal), &scope, &args, Some("blocked"))
+        .unwrap()
+        .key;
+    assert!(store.lookup(STORE_ROLE, &key).unwrap().is_none());
+    assert!(SystemOneStore::open(&path)
+        .unwrap()
+        .lookup(STORE_ROLE, &key)
+        .unwrap()
+        .is_none());
+    trust.answer_legacy();
+    check.check().await.unwrap();
+    // The folder stays: the reader of the trust record may still be writing in it.
+    assert_eq!(trust.reads(), reads + 1);
 }
 
 /// A text completion asks routing as its caller and scope kind, sends the caller's text on the
@@ -1346,6 +1486,7 @@ fn passing_refusals() -> Vec<ServeError> {
         ServeError::RoutingUnavailable(broca_core::RoutingUnavailable::unreachable()),
         ServeError::HistoryRewriting,
         ServeError::Transient("try again".into()),
+        ServeError::CatalogWithdrawn(broca_core::run::CatalogWithdrawn { cause: None }),
         ServeError::Open("disk".into(), None),
     ]
 }

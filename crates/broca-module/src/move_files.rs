@@ -11,12 +11,39 @@ use broca_wire::agent_data::{errors::ErrorBody, refs::Refs, request::Request, Op
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
+/// What a ref of a cut names here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefKind {
+    /// A session. The ref is the digest of its identity.
+    Session,
+    /// A part of a chat: a session that was left, for the messages it holds. The ref is the part's
+    /// locator.
+    SealedPart,
+}
+
+impl RefKind {
+    pub const ALL: [Self; 2] = [Self::Session, Self::SealedPart];
+
+    /// The kind that `ref_kind` names on the wire, if a cut can bring it here.
+    pub fn of(ref_kind: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.name() == ref_kind)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Session => broca_wire::agent_data::BROCA_SESSION_REF_KIND,
+            Self::SealedPart => broca_wire::agent_data::SEALED_PART_REF_KIND,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct PlannedSession {
+    pub kind: RefKind,
     /// Where a source cut appends its newest export in the device-local stream copy.
     /// Receiver plans already name a sealed prefix and leave this absent.
     pub store_prefix: Option<u64>,
@@ -29,7 +56,6 @@ pub struct PlannedSession {
     /// a held local copy without a verified incoming cut, but cannot report that
     /// the local bytes are a verified prefix of the incoming cut (at_cut).
     pub sealed_digest: Option<String>,
-    pub format: String,
     pub lineage_id: String,
     /// Verified archive-member bytes, never an archive container.
     pub local_archive: Option<Vec<u8>>,
@@ -37,8 +63,35 @@ pub struct PlannedSession {
     pub divergence: Option<LocalDivergence>,
     /// Safe reason a cut could not be verified for an unknown divergence answer.
     pub divergence_reason: Option<String>,
+    /// The hold that `prepare` takes on a part, with where its copy goes in the part's stream.
+    pub hold: Option<move_fence::hold::Hold>,
     /// Run named by a `run_active` reason from the stored session snapshot.
     pub busy_run_id: Option<RunId>,
+}
+
+impl PlannedSession {
+    /// The session-door stream that carries it.
+    pub fn stream_ref(&self) -> String {
+        broca_wire::agent_data::stream_ref(self.kind.name(), &self.reference)
+    }
+
+    fn is_part(&self) -> bool {
+        self.kind == RefKind::SealedPart
+    }
+
+    /// Whether the session it resolved to is the one that its ref names.
+    fn matches_its_ref(&self) -> bool {
+        let session = &self.session;
+        match self.kind {
+            RefKind::Session => broca_wire::agent_data::matches_session_ref(
+                &self.reference,
+                &session.harness,
+                &session.project_root.to_string_lossy(),
+                &session.session,
+            ),
+            RefKind::SealedPart => self.reference == parts::locator_of(session),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -73,6 +126,7 @@ impl From<Vec<PlannedSession>> for MovePlans {
 
 #[derive(Clone)]
 pub struct MoveObservation {
+    pub kind: RefKind,
     pub reference: String,
     pub busy_reason: Option<String>,
     pub busy_run_id: Option<RunId>,
@@ -82,7 +136,7 @@ pub struct MoveObservation {
 }
 
 /// The service bridge resolves requested session references across live and
-/// archived sessions. Import plans derive format and identities from authenticated
+/// archived sessions. Import plans derive identities from authenticated
 /// log bytes and require the door's sealed digest before publishing staging.
 /// Divergence plans omit absent local sessions; the adapter marks them at_cut
 /// because they have no local bytes that the incoming cut could overwrite.
@@ -103,8 +157,19 @@ pub trait MoveDriver: Send + Sync {
     ) -> Result<(), ErrorBody> {
         Err(unavailable("store move verifier is unavailable"))
     }
-    async fn plan(&self, cut_id: &str, refs: &Refs, op: Op) -> Result<MovePlans, ErrorBody>;
+    /// `others` is what a `prepare` says about the rest of the cut.
+    async fn plan(
+        &self,
+        cut_id: &str,
+        refs: &Refs,
+        others: Option<&Refs>,
+        op: Op,
+    ) -> Result<MovePlans, ErrorBody>;
     async fn export(&self, reference: &str, frozen: &[u8]) -> Result<(), ErrorBody>;
+    /// Admits the copy of a part that `cut` prepared.
+    async fn export_part(&self, _cut: &str, _plan: &PlannedSession) -> Result<(), ErrorBody> {
+        Err(unavailable("this computer sends no parts of chats"))
+    }
     fn reply(
         &self,
         op: Op,
@@ -143,17 +208,19 @@ pub struct FileCutArtifacts {
     plans: Arc<Mutex<HashMap<String, LockedPlans>>>,
 }
 
+pub mod parts;
 pub mod store;
 
 fn unavailable(e: impl std::fmt::Display) -> ErrorBody {
     refusal("unavailable", e.to_string(), Value::Null)
 }
 pub fn busy_ref(
+    kind: RefKind,
     reference: &str,
     code: &str,
     reason: &str,
 ) -> broca_wire::agent_data::errors::BusyRef {
-    broca_wire::agent_data::errors::BusyRef::new("broca-session", reference, reason)
+    broca_wire::agent_data::errors::BusyRef::new(kind.name(), reference, reason)
         .with_reason_code(code)
 }
 pub fn busy(refs: Vec<broca_wire::agent_data::errors::BusyRef>, message: &str) -> ErrorBody {
@@ -171,7 +238,7 @@ fn cut_id(request: &Request) -> Result<String, ErrorBody> {
 fn released_source(plan: &PlannedSession, message: String) -> ErrorBody {
     use broca_wire::agent_data::errors::{Detail, RefusalCode, UnknownRefDetail};
     let mut error = ErrorBody::with_typed_detail(
-        Detail::UnknownRef(UnknownRefDetail::new("broca-session", &plan.reference)),
+        Detail::UnknownRef(UnknownRefDetail::new(plan.kind.name(), &plan.reference)),
         message,
     );
     error.code = RefusalCode::UnknownRef;
@@ -224,6 +291,7 @@ fn foreign_owner(
     }
     busy(
         vec![busy_ref(
+            plan.kind,
             &plan.reference,
             "moving",
             &format!("session is frozen by cut {owner_cut}"),
@@ -309,40 +377,31 @@ impl CutArtifacts for FileCutArtifacts {
         &self,
         cut_id: &str,
         refs: &Refs,
+        others: Option<&Refs>,
         op: Op,
     ) -> Result<Box<dyn CutGuard>, ErrorBody> {
-        let resolved = self.driver.plan(cut_id, refs, op).await?;
+        let resolved = self.driver.plan(cut_id, refs, others, op).await?;
         let mut plans = resolved.sessions;
         let references = serde_json::to_value(refs).map_err(unavailable)?;
         let wanted = references
             .as_array()
             .ok_or_else(|| unavailable("invalid ref set"))?;
+        let names = |r: &Value, p: &PlannedSession| {
+            r["ref_kind"] == p.kind.name() && r["ref"] == p.reference
+        };
         if (!matches!(op, Op::Abort | Op::Diverged) && wanted.len() != plans.len())
             && op != Op::Busy
             || (!matches!(op, Op::Abort | Op::Diverged)
-                && wanted.iter().any(|r| {
-                    !plans
-                        .iter()
-                        .any(|p| r["ref_kind"] == "broca-session" && r["ref"] == p.reference)
-                }))
+                && wanted.iter().any(|r| !plans.iter().any(|p| names(r, p))))
                 && op != Op::Busy
-            || plans.iter().any(|p| {
-                !wanted
-                    .iter()
-                    .any(|r| r["ref_kind"] == "broca-session" && r["ref"] == p.reference)
-            })
+            || plans.iter().any(|p| !wanted.iter().any(|r| names(r, p)))
         {
             return Err(unavailable(
                 "resolved plans do not cover the entire cut ref set",
             ));
         }
         for plan in &plans {
-            if !broca_wire::agent_data::matches_session_ref(
-                &plan.reference,
-                &plan.session.harness,
-                &plan.session.project_root.to_string_lossy(),
-                &plan.session.session,
-            ) {
+            if !plan.matches_its_ref() {
                 return Err(refusal(
                     "invalid_request",
                     "resolved session does not match its ref",
@@ -352,7 +411,7 @@ impl CutArtifacts for FileCutArtifacts {
         }
         plans = wanted
             .iter()
-            .filter_map(|r| plans.iter().find(|p| r["ref"] == p.reference).cloned())
+            .filter_map(|r| plans.iter().find(|p| names(r, p)).cloned())
             .collect();
         // Prepare, release and abort publish or remove the source's move markers. For
         // those, an idle actor whose writer owns its tenure closes that writer and hands
@@ -363,10 +422,17 @@ impl CutArtifacts for FileCutArtifacts {
         } else {
             crate::registry::CutLockMode::Inspect
         };
+        // Nothing changes a part of a chat, so asking whether it is busy locks nothing. Only a
+        // move has it.
+        let asked_only = |p: &PlannedSession| op == Op::Busy && p.is_part();
         let sessions = self
             .registry
             .lock_move_sessions_with_mode(
-                &plans.iter().map(|p| p.session.clone()).collect::<Vec<_>>(),
+                &plans
+                    .iter()
+                    .filter(|p| !asked_only(p))
+                    .map(|p| p.session.clone())
+                    .collect::<Vec<_>>(),
                 false,
                 mode,
             )
@@ -382,12 +448,30 @@ impl CutArtifacts for FileCutArtifacts {
         let mut leases = Vec::new();
         let mut observations = Vec::new();
         for plan in &plans {
+            if asked_only(plan) {
+                observations.push(MoveObservation {
+                    kind: plan.kind,
+                    reference: plan.reference.clone(),
+                    busy_reason: None,
+                    busy_run_id: None,
+                    moving_cut: match move_fence::cut_fence(&self.state_root, &plan.reference)
+                        .map_err(unavailable)?
+                    {
+                        None => parts::held_by(&self.state_root, plan)?.map(|hold| hold.cut_id),
+                        cut => cut,
+                    },
+                    tombstone: None,
+                    open_actor: false,
+                });
+                continue;
+            }
             let live = self.move_sidecar(plan);
             let moving = move_fence::read_json::<Freeze>(&live.with_extension("moving"))
                 .map_err(unavailable)?;
             let tombstone = move_fence::read_json::<Tombstone>(&live.with_extension("moved"))
                 .map_err(unavailable)?;
             let mut observation = MoveObservation {
+                kind: plan.kind,
                 reference: plan.reference.clone(),
                 busy_reason: sessions
                     .busy
@@ -462,6 +546,7 @@ impl CutArtifacts for FileCutArtifacts {
                         .filter(|o| o.busy_reason.is_some())
                         .map(|o| {
                             busy_ref(
+                                o.kind,
                                 &o.reference,
                                 o.busy_reason.as_deref().unwrap_or(&reason),
                                 "session has pending work",
@@ -480,6 +565,7 @@ impl CutArtifacts for FileCutArtifacts {
                     .filter(|o| o.open_actor)
                     .map(|o| {
                         busy_ref(
+                            o.kind,
                             &o.reference,
                             "actor_open",
                             "receiver session has an open actor",
@@ -503,7 +589,7 @@ impl CutArtifacts for FileCutArtifacts {
                 "busy-{}",
                 NEXT_READ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             );
-            let _guard = self.lock_refs(&key, &request.refs, Op::Busy).await?;
+            let _guard = self.lock_refs(&key, &request.refs, None, Op::Busy).await?;
             let locked = self.locked(&key)?;
             use broca_wire::agent_data::busy::{BusyEntry, BusyReply, BusyState};
             let held: BusyReply = serde_json::from_value(self.driver.reply(
@@ -541,7 +627,9 @@ impl CutArtifacts for FileCutArtifacts {
         let op = request.op();
         // An abort's store step runs inside `rollback`, per plan, before that plan's
         // streams and staging are removed; applying it here as well would run it twice.
-        if op != Op::Abort {
+        if op == Op::Activate {
+            self.activate_all(&cut_id, &locked.plans, request).await?;
+        } else if op != Op::Abort {
             for plan in &locked.plans {
                 self.store_apply(&cut_id, plan, op, request).await?;
             }
@@ -549,7 +637,11 @@ impl CutArtifacts for FileCutArtifacts {
         match op {
             Op::Export => {
                 for plan in &locked.plans {
-                    self.driver.export(&plan.reference, &plan.bytes).await?;
+                    if plan.is_part() {
+                        self.driver.export_part(&cut_id, plan).await?;
+                    } else {
+                        self.driver.export(&plan.reference, &plan.bytes).await?;
+                    }
                 }
             }
             Op::Abort => {
@@ -593,18 +685,26 @@ impl CutArtifacts for FileCutArtifacts {
         let cut_id = cut_id(request)?;
         let locked = self.locked(&cut_id)?;
         for plan in &locked.plans {
-            self.store_apply(&cut_id, plan, Op::Abort, request).await?;
-            move_fence::unlink(
-                &self
-                    .state_root
-                    .join("session-store-moves/streams")
-                    .join(broca_core::session_addr(&plan.session))
-                    .with_extension(&cut_id),
-            )
-            .map_err(unavailable)?;
+            // The session that holds a part isn't touched, whether the part would leave or arrive.
+            if plan.is_part() {
+                parts::end_source(&self.state_root, &cut_id, plan)?;
+            } else {
+                self.store_apply(&cut_id, plan, Op::Abort, request).await?;
+                move_fence::unlink(
+                    &self
+                        .state_root
+                        .join("session-store-moves/streams")
+                        .join(broca_core::session_addr(&plan.session))
+                        .with_extension(&cut_id),
+                )
+                .map_err(unavailable)?;
+            }
             let staged = self.store_staged(&cut_id, plan);
             if staged.exists() {
                 std::fs::remove_dir_all(&staged).map_err(unavailable)?;
+            }
+            if plan.is_part() {
+                continue;
             }
             move_fence::abort_freeze(&self.move_sidecar(plan), &cut_id).map_err(unavailable)?;
         }

@@ -45,7 +45,7 @@ impl RunExecutor for RealTransport {
     }
 }
 
-async fn request(listener: &TcpListener) -> TcpStream {
+pub(super) async fn request(listener: &TcpListener) -> TcpStream {
     let (mut socket, _) = listener.accept().await.unwrap();
     let mut request = BufReader::new(&mut socket);
     let mut line = String::new();
@@ -71,7 +71,7 @@ async fn request(listener: &TcpListener) -> TcpStream {
     socket
 }
 
-async fn reply(mut socket: TcpStream, status: &str, headers: &str, body: &str) {
+pub(super) async fn reply(mut socket: TcpStream, status: &str, headers: &str, body: &str) {
     let response = format!(
         "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n{body}",
         body.len()

@@ -7,6 +7,7 @@ use broca_session_store::session::SessionError;
 use broca_wire::head_import::InstallViewReply;
 
 use super::{border::CutRefusal, StoreActor};
+use crate::executor::ModelFactsError;
 use crate::store_import::{
     delete_sources, newest_of_entry, page_moves, payload_digest, read_source, reply_of,
     seed_with_source_map, ImportCommand, ImportRefusal, InstallViewCommand, SeedFacts,
@@ -332,7 +333,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             }
             match self.executor.move_setup(request).await {
                 Ok(setup) => Some((source, setup)),
-                Err(message) => {
+                // Refused for good, the caller would give up a move that works in a moment.
+                Err(ModelFactsError::NotYet(message)) => {
+                    return (StoreOutcome::Transient(message), false)
+                }
+                Err(ModelFactsError::NoSuchModel(message)) => {
                     return (
                         StoreOutcome::Refused(
                             ImportRefusal::new("invalid_params", message)

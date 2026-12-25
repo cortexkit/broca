@@ -1,0 +1,22 @@
+{
+  "method": "agent_data.release",
+  "params": {
+    "cutId": "fedcba9876543210fedcba9876543210",
+    "holder": "the other computer",
+    "holderBox": "11111111111111111111111111111111",
+    "refs": [
+      {
+        "ref": "p1.2ab556816354499b.cb2624cafa6af64646c198b106f7ee2f369e228c9a7dd8c07820c869396f24ca",
+        "ref_kind": "broca-sealed-part"
+      },
+      {
+        "ref": "p1.ee0dd77f5e6ecbed.cb7655427acc2ba074207a89abb98d2820793ee8270604863f953f5f0adde513",
+        "ref_kind": "broca-sealed-part"
+      },
+      {
+        "ref": "9f014f6b5470785371ec8d27b4d241c6",
+        "ref_kind": "broca-session"
+      }
+    ]
+  }
+}

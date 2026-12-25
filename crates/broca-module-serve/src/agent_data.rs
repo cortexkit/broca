@@ -15,7 +15,7 @@ use broca_module::{
     cut_state::{refusal, CutStore},
     move_files::{
         store::incompatible_version, FileCutArtifacts, MoveDriver, MoveObservation, MovePlans,
-        PlannedSession,
+        PlannedSession, RefKind,
     },
     LineageRegistry,
 };
@@ -53,6 +53,32 @@ pub trait SessionDoor: Send + Sync {
         })?;
         self.export(reference, &bytes).await
     }
+    /// Admits `[verified, end)` of the stream, whose bytes from `base` on are in the file at
+    /// `path`. As for [`Self::export_file`], the caller checked what the door has up to
+    /// `verified`.
+    async fn admit_copy(
+        &self,
+        reference: &str,
+        path: &std::path::Path,
+        base: u64,
+        verified: u64,
+    ) -> Result<(), SessionDoorError> {
+        let _ = (reference, path, base, verified);
+        Err(not_offered())
+    }
+    /// The first page that the door still holds of the stream in the cut `cut_id`.
+    async fn read_retained(
+        &self,
+        reference: &str,
+        cut_id: &str,
+    ) -> Result<DoorRead, SessionDoorError> {
+        self.read(reference, 0, cut_id).await
+    }
+    /// Discards what the door holds of the stream, which goes on at the end answered.
+    async fn discard(&self, reference: &str) -> Result<u64, SessionDoorError> {
+        let _ = reference;
+        Err(not_offered())
+    }
     /// The door's durable byte end for `reference`: where an export resumes. Zero for a ref the
     /// door has never seen.
     async fn durable_offset(&self, reference: &str) -> Result<u64, SessionDoorError>;
@@ -70,6 +96,14 @@ pub trait SessionDoor: Send + Sync {
         cut_id: &str,
     ) -> Result<DoorRead, SessionDoorError>;
 }
+
+fn not_offered() -> SessionDoorError {
+    SessionDoorError {
+        message: "this door doesn't offer the operation".into(),
+        door_code: None,
+    }
+}
+
 #[async_trait::async_trait]
 impl SessionDoor for SessionDoorClient {
     async fn export_file(
@@ -86,6 +120,30 @@ impl SessionDoor for SessionDoorClient {
         )
         .await
         .map(|_| ())
+    }
+    async fn admit_copy(
+        &self,
+        reference: &str,
+        path: &std::path::Path,
+        base: u64,
+        verified: u64,
+    ) -> Result<(), SessionDoorError> {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        self.admit_copy_from(reference, path, base, verified, deadline)
+            .await
+            .map(|_| ())
+    }
+    async fn read_retained(
+        &self,
+        reference: &str,
+        cut_id: &str,
+    ) -> Result<DoorRead, SessionDoorError> {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        SessionDoorClient::read_retained(self, reference, cut_id, deadline).await
+    }
+    async fn discard(&self, reference: &str) -> Result<u64, SessionDoorError> {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        SessionDoorClient::discard(self, reference, deadline).await
     }
     async fn durable_offset(&self, reference: &str) -> Result<u64, SessionDoorError> {
         self.offsets(reference, Instant::now() + Duration::from_secs(60))
@@ -142,6 +200,8 @@ pub struct AgentDataService {
     root: PathBuf,
     cuts: CutStore,
     artifacts: FileCutArtifacts,
+    driver: Arc<Driver>,
+    used_streams: Arc<part_stream::UsedStreams>,
     inventory_readiness: Arc<dyn broca_module::registry::SessionInventoryReadiness>,
     op_counts: [AtomicU64; 10],
 }
@@ -166,7 +226,9 @@ impl AgentDataService {
         ));
         Self {
             cuts: CutStore::new(&root),
-            artifacts: FileCutArtifacts::new(root.clone(), registry, index, driver),
+            artifacts: FileCutArtifacts::new(root.clone(), registry, index, driver.clone()),
+            driver,
+            used_streams: Default::default(),
             root,
             inventory_readiness,
             op_counts: std::array::from_fn(|_| AtomicU64::new(0)),
@@ -191,7 +253,9 @@ impl AgentDataService {
         ));
         Self {
             cuts: CutStore::new(&root),
-            artifacts: FileCutArtifacts::new(root.clone(), registry, index, driver),
+            artifacts: FileCutArtifacts::new(root.clone(), registry, index, driver.clone()),
+            driver,
+            used_streams: Default::default(),
             root,
             inventory_readiness,
             op_counts: std::array::from_fn(|_| AtomicU64::new(0)),
@@ -214,6 +278,7 @@ impl AgentDataService {
                 error
             })?;
         self.inventory_readiness.start();
+        self.used_streams.discard(&self.driver);
         Ok(())
     }
 
@@ -222,7 +287,9 @@ impl AgentDataService {
     /// only after boot. Run once the key has loaded. A cut with nothing pending is left alone, so
     /// running this again changes nothing.
     pub async fn reconcile_pending_cuts(&self) -> Result<(), ErrorBody> {
-        self.cuts.reconcile_boot(&self.artifacts).await
+        let reconciled = self.cuts.reconcile_boot(&self.artifacts).await;
+        self.used_streams.discard(&self.driver);
+        reconciled
     }
 }
 
@@ -319,6 +386,14 @@ pub(crate) async fn dispatch(
         .cuts
         .execute(caller, &rpc.method, &rpc.params, &service.artifacts)
         .await;
+    // One of these may have ended the last need for a part's stream.
+    if result.is_ok()
+        && ["release", "activate", "abort"]
+            .iter()
+            .any(|op| rpc.method.strip_prefix("agent_data.") == Some(op))
+    {
+        service.used_streams.discard(&service.driver);
+    }
     // The mover shows only a refusal's code, so the reason is kept here, on the computer that
     // refused: many codes (`unavailable` above all) stand for several causes.
     if let Err(refusal) = &result {
@@ -349,6 +424,10 @@ struct Driver {
 }
 
 mod door_prefix;
+#[doc(hidden)]
+pub mod part;
+mod part_stream;
+mod running_digest;
 mod snapshot;
 mod store;
 mod stream;
@@ -503,6 +582,9 @@ impl MoveDriver for Driver {
     ) -> Result<(), ErrorBody> {
         self.cache_stream(cut, plan, op).await
     }
+    async fn export_part(&self, cut: &str, plan: &PlannedSession) -> Result<(), ErrorBody> {
+        self.admit_part(cut, plan).await
+    }
     async fn verify_store(
         &self,
         plan: &PlannedSession,
@@ -523,7 +605,7 @@ impl MoveDriver for Driver {
         let (_, version) = export
             .head(&addr, runtime.deployment())
             .map_err(broca_module::move_files::store::failure)?;
-        let actual = broca_session_store::session::moves::Export::pinned(
+        let mut actual = broca_session_store::session::moves::Export::pinned(
             &broca_session_store::backend::LocalBackend::new(staged),
             &addr,
             version,
@@ -532,6 +614,7 @@ impl MoveDriver for Driver {
         )
         .await
         .map_err(broca_module::move_files::store::failure)?;
+        actual.header.left = export.header.left.clone();
         let checks = snapshot::store_snapshot(&actual, runtime.deployment())
             .await
             .map_err(unavailable)?;
@@ -544,7 +627,18 @@ impl MoveDriver for Driver {
         }
         Ok(())
     }
-    async fn plan(&self, cut_id: &str, refs: &Refs, op: Op) -> Result<MovePlans, ErrorBody> {
+    async fn plan(
+        &self,
+        cut_id: &str,
+        refs: &Refs,
+        others: Option<&Refs>,
+        op: Op,
+    ) -> Result<MovePlans, ErrorBody> {
+        let cut = store::Cut {
+            id: cut_id,
+            refs,
+            others,
+        };
         // Empty move probes must not depend on the projection or touch any session.
         if refs.iter().next().is_none() {
             return Ok(MovePlans::default());
@@ -593,9 +687,16 @@ impl MoveDriver for Driver {
         let mut plans = Vec::new();
         for reference in refs.iter() {
             let session = sessions.get(&reference.r#ref);
+            if RefKind::of(&reference.ref_kind) == Some(RefKind::SealedPart) {
+                let planned = self
+                    .part_plan(&reference.r#ref, session, cut_id, op, receipt.as_ref())
+                    .await?;
+                plans.extend(planned);
+                continue;
+            }
             if let Some(session) = session {
                 match self
-                    .store_plan(&reference.r#ref, session, cut_id, op, receipt.as_ref())
+                    .store_plan(&reference.r#ref, session, cut, op, receipt.as_ref())
                     .await
                 {
                     Ok(Some(plan)) => {
@@ -607,7 +708,11 @@ impl MoveDriver for Driver {
                     // its divergence is unknown, and the other refs are still answered.
                     Err(error) if op == Op::Diverged => {
                         tracing::error!(session_ref = %reference.r#ref, cut_id, error = %error.message, "agent-data cannot read a held ref to compare it with the cut");
-                        plans.push(store::unreadable_divergence(&reference.r#ref, session));
+                        plans.push(store::unreadable_divergence(
+                            RefKind::Session,
+                            &reference.r#ref,
+                            session,
+                        ));
                         continue;
                     }
                     Err(error) => return Err(error),
@@ -661,15 +766,23 @@ impl MoveDriver for Driver {
                         .incoming(&reference.r#ref, cut_id, op)
                         .await
                         .map_err(|error| error.refusal)?;
-                    plans.push(self.incoming_store_plan(&reference.r#ref, incoming).await?);
+                    plans.push(
+                        self.incoming_store_plan(RefKind::Session, &reference.r#ref, incoming)
+                            .await?,
+                    );
                 }
                 Op::Activate => {
                     // An activation the import recorded checks its staging, missing or not, in
                     // the store check; a missing folder is missing data, not a passing failure.
                     if let Some(receipt) = &receipt {
                         plans.push(
-                            self.activation_plan(&reference.r#ref, cut_id, receipt)
-                                .await?,
+                            self.activation_plan(
+                                RefKind::Session,
+                                &reference.r#ref,
+                                cut_id,
+                                receipt,
+                            )
+                            .await?,
                         );
                         continue;
                     }
@@ -687,7 +800,10 @@ impl MoveDriver for Driver {
                         .incoming(&reference.r#ref, cut_id, op)
                         .await
                         .map_err(|error| error.refusal)?;
-                    plans.push(self.incoming_store_plan(&reference.r#ref, incoming).await?);
+                    plans.push(
+                        self.incoming_store_plan(RefKind::Session, &reference.r#ref, incoming)
+                            .await?,
+                    );
                 }
                 _ => {
                     return Err(refusal(
@@ -749,13 +865,13 @@ impl MoveDriver for Driver {
                     .iter()
                     .map(|p| {
                         contract::prepare::PreparedItem::new(
-                            contract::BROCA_SESSION_REF_KIND,
+                            p.kind.name(),
                             &p.reference,
-                            &p.reference,
+                            p.stream_ref(),
                             "reserved:broca",
                             p.end_offset,
                             &p.digest,
-                            &p.format,
+                            contract::written_format(),
                             true,
                         )
                     })
@@ -764,10 +880,10 @@ impl MoveDriver for Driver {
             ))
             .map_err(unavailable)?,
             Op::Export => {
-                json!({"items":plans.iter().map(|p|json!({"sessionRef":p.reference,"endOffset":p.end_offset})).collect::<Vec<_>>()})
+                json!({"items":plans.iter().map(|p|json!({"sessionRef":p.stream_ref(),"endOffset":p.end_offset})).collect::<Vec<_>>()})
             }
             Op::Import => {
-                json!({"items":plans.iter().map(|p|json!({"sessionRef":p.reference,"endOffset":p.end_offset,"digest":p.digest})).collect::<Vec<_>>()})
+                json!({"items":plans.iter().map(|p|json!({"sessionRef":p.stream_ref(),"endOffset":p.end_offset,"digest":p.digest})).collect::<Vec<_>>()})
             }
             Op::Release => json!({"enforced":true}),
             Op::Activate | Op::Abort => json!({}),
@@ -789,7 +905,7 @@ impl MoveDriver for Driver {
                         return json!({"state":"busy","reason_code":reason,"reason":"session is frozen for a harness move"});
                     }
                     if reason == broca_module::move_files::store::NOT_CARRIED {
-                        return json!({"state":"busy","reason_code":reason,"reason":"the chat's older messages are in other sessions, which a copy doesn't carry yet"});
+                        return json!({"state":"busy","reason_code":reason,"reason":"the chat went on in another session, and this one moves only as a part of it"});
                     }
                     if reason == contract::busy::reason_codes::RUN_ACTIVE {
                         if let Some(run_id) = &observation.busy_run_id {

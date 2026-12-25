@@ -1,21 +1,86 @@
 use super::{
-    family_for_method, AdmissionList, AuthMethod, AuthMode, LiveLoopExecutor, WireFamilyId,
-    FALLBACK_METHOD,
+    family_for_method, AdmissionList, AuthMethod, AuthMode, LiveLoopExecutor, RunError,
+    WireFamilyId, FALLBACK_METHOD,
 };
 use broca_catalog::live::{self, EpisodeRenderConfig, ResolveOptions};
+use broca_catalog::CatalogSnapshot;
 use broca_core::{compaction_provider::notice::HistoryEditCost, compaction_v2::host};
+use broca_module::executor::ModelFactsError;
 use broca_module::move_in::SignatureForm;
 use broca_module::store_import::MoveSetup;
+use broca_module_serve::auth_routing::default_method;
 use broca_protocol::request::ModelHandle;
 use broca_provider::policy::ReasoningEchoFormat;
 use broca_provider::wire::FrozenRenderConfig;
 use broca_wire::head_import::SealMoveList;
 use serde::Deserialize as _;
 
+/// How the first send with a model would find it, known without admitting one.
+pub(super) struct FirstSendModel {
+    /// The provider under whose name the catalog lists the model. It is another than the one
+    /// asked for when that one, such as a company's gateway, borrows a catalog provider's rows.
+    pub provider: String,
+    /// The sign-in method of the provider that was asked for.
+    pub method: Option<AuthMethod>,
+    /// The model list the two were found with. `None` only on the mock endpoint, which also
+    /// serves models that no list has.
+    catalog: Option<CatalogSnapshot>,
+}
+
 impl LiveLoopExecutor {
+    /// Finds `model` of `account_provider` as the first send with it does. It reads only the
+    /// model list and the vault's listing: no secret is read, no account is chosen and no
+    /// connection opened.
+    pub(super) async fn first_send_model(
+        &self,
+        account_provider: &str,
+        model: &str,
+    ) -> Result<FirstSendModel, ModelFactsError> {
+        self.list_is_proven()
+            .await
+            .map_err(ModelFactsError::NotYet)?;
+        let catalog = match broca_catalog::catalog() {
+            Ok(catalog) => Some(catalog),
+            Err(_) if self.provider_base_url.is_some() => None,
+            Err(error) => return Err(ModelFactsError::NotYet(error.to_string())),
+        };
+        let served = match self
+            .served_provider_for(account_provider, catalog.as_ref())
+            .await
+        {
+            Ok(served) => served,
+            // No key says whose rows the provider borrows, so it is looked up under its own
+            // name, and the caller hears from the catalog that it has no such model.
+            Err(RunError::Config(_)) => None,
+            Err(error) => return Err(ModelFactsError::NotYet(error.to_string())),
+        };
+        let (provider, method) = match served {
+            // The rows are borrowed, the way to sign in isn't: a gateway's key isn't sent as the
+            // catalog provider's own keys are.
+            Some(served) => {
+                let listing = self.cached_selection_listing();
+                let method = listing
+                    .and_then(|listing| default_method(&listing, account_provider))
+                    .unwrap_or(FALLBACK_METHOD);
+                (served, Some(method))
+            }
+            None => {
+                let method = self
+                    .default_compaction_auth_method(account_provider, model)
+                    .map_err(ModelFactsError::NoSuchModel)?;
+                (account_provider.to_owned(), method)
+            }
+        };
+        Ok(FirstSendModel {
+            provider,
+            method,
+            catalog,
+        })
+    }
+
     /// Infers the wire family from configuration alone. A move has
     /// not admitted a send yet and must not allocate an account or look up a secret.
-    pub(super) fn default_compaction_auth_method(
+    fn default_compaction_auth_method(
         &self,
         provider: &str,
         model: &str,
@@ -40,11 +105,16 @@ impl LiveLoopExecutor {
     pub(super) async fn resolve_move_setup(
         &self,
         request: &SealMoveList,
-    ) -> Result<MoveSetup, String> {
+    ) -> Result<MoveSetup, ModelFactsError> {
+        let first = self
+            .first_send_model(&request.model.provider, &request.model.model)
+            .await?;
         let model = ModelHandle::new(&request.model.provider, &request.model.model);
         let variant = request.model.variant.as_deref();
         let media_limits = self.provider_declares_media_limits(&request.reader).await;
-        let resolved = self.resolve_for_move(&model, variant, media_limits)?;
+        let resolved = self
+            .resolve_for_move(&first, &model.model_id, variant, media_limits)
+            .map_err(ModelFactsError::NoSuchModel)?;
         let config = resolved.provider.render_config_blob();
         let conditions = host::conditions_of(
             &host::Frozen {
@@ -64,7 +134,8 @@ impl LiveLoopExecutor {
             None,
             &|_| None,
             None,
-        )?;
+        )
+        .map_err(ModelFactsError::NoSuchModel)?;
         Ok(MoveSetup {
             runner: self.runner_module.clone(),
             context_window: conditions.context_window,
@@ -75,13 +146,18 @@ impl LiveLoopExecutor {
 
     /// How the requests of a chat that goes on with `model` send its signatures back. The family
     /// that the first send would freeze decides it, because one provider can have several.
-    pub(super) fn resolve_signature_form(
+    pub(super) async fn resolve_signature_form(
         &self,
         model: &ModelHandle,
-    ) -> Result<Option<SignatureForm>, String> {
-        let resolved = self.resolve_for_move(model, None, false)?;
+    ) -> Result<Option<SignatureForm>, ModelFactsError> {
+        let first = self
+            .first_send_model(&model.provider_module_id, &model.model_id)
+            .await?;
+        let resolved = self
+            .resolve_for_move(&first, &model.model_id, None, false)
+            .map_err(ModelFactsError::NoSuchModel)?;
         let config = FrozenRenderConfig::deserialize(resolved.provider.render_config_blob())
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| ModelFactsError::NoSuchModel(error.to_string()))?;
         Ok(match config.family_id {
             // Bedrock takes back the signatures of Anthropic's models and no others.
             WireFamilyId::AnthropicMessages | WireFamilyId::BedrockConverse => {
@@ -98,19 +174,19 @@ impl LiveLoopExecutor {
         })
     }
 
-    /// What a first send with `model` would resolve to, from configuration alone.
+    /// What the first send that `first` describes would resolve to, from configuration alone.
     fn resolve_for_move(
         &self,
-        model: &ModelHandle,
+        first: &FirstSendModel,
+        model: &str,
         variant: Option<&str>,
         compaction_media_limits: bool,
     ) -> Result<live::ProviderResolution, String> {
-        let id = format!("{}/{}", model.provider_module_id, model.model_id);
-        let auth_method =
-            self.default_compaction_auth_method(&model.provider_module_id, &model.model_id)?;
-        let family_override = auth_method.and_then(family_for_method);
+        let id = format!("{}/{model}", first.provider);
+        let family_override = first.method.and_then(family_for_method);
         let options = ResolveOptions {
-            auth_method,
+            catalog: first.catalog.as_ref(),
+            auth_method: first.method,
             family_override,
             variant,
             media: true,
@@ -118,7 +194,7 @@ impl LiveLoopExecutor {
             ..Default::default()
         };
         let render = EpisodeRenderConfig {
-            base_url: self.provider_overrides.base_url(&model.provider_module_id),
+            base_url: self.provider_overrides.base_url(&first.provider),
             ..Default::default()
         };
         // No provider can call the network here. The pause-only ChatGPT constructor freezes

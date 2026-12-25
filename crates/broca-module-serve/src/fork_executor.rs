@@ -4,8 +4,18 @@ impl LiveLoopExecutor {
         &self,
         job: broca_module::executor::ForkCallJob,
     ) -> broca_module::executor::ForkCallOutcome {
+        use broca_core::provider::BeforeAttempt;
         use broca_module::executor::{ForkCallOutcome, ForkCallRefusal};
         use broca_module_serve::account_routing::{AccountForOutcome, ADMISSION_BUDGET};
+        let list = self
+            .catalog_trust
+            .as_ref()
+            .map(|reader| reader.fork_check(job.base.config.trust_id.as_deref()));
+        if let Some(list) = &list {
+            if let Err(error) = list.check().await {
+                return ForkCallOutcome::Refused(fork_list_refusal(error));
+            }
+        }
         let routing = self
             .routing
             .as_ref()
@@ -72,18 +82,25 @@ impl LiveLoopExecutor {
                             mismatch: None,
                         }
                     } else {
-                        ForkCallRefusal::AccountBlocked { routing_code: refusal.routing_code }
+                        ForkCallRefusal::AccountBlocked {
+                            routing_code: refusal.routing_code,
+                        }
                     })
                 }
-                AccountForOutcome::AuthRequired { .. } => {
-                    Some(ForkCallRefusal::AccountBlocked { routing_code: "auth_required".into() })
-                }
+                AccountForOutcome::AuthRequired { .. } => Some(ForkCallRefusal::AccountBlocked {
+                    routing_code: "auth_required".into(),
+                }),
                 AccountForOutcome::SelectionDisabled { .. } => {
-                    Some(ForkCallRefusal::AccountBlocked { routing_code: "account_selection_disabled".into() })
+                    Some(ForkCallRefusal::AccountBlocked {
+                        routing_code: "account_selection_disabled".into(),
+                    })
                 }
-                AccountForOutcome::TierRefused(refusal) => {
-                    Some(ForkCallRefusal::AccountBlocked { routing_code: refusal.code().into() })
-                }
+                AccountForOutcome::TierRefused(refusal) => Some(ForkCallRefusal::AccountBlocked {
+                    routing_code: refusal.code().into(),
+                }),
+                AccountForOutcome::CatalogWithdrawn => Some(ForkCallRefusal::CatalogWithdrawn(
+                    broca_core::run::CatalogWithdrawn { cause: None },
+                )),
                 AccountForOutcome::ScopeEnded { .. } => {
                     // The routing route never opened, so routing admitted nothing to release.
                     Some(ForkCallRefusal::AccountHeld {
@@ -118,7 +135,7 @@ impl LiveLoopExecutor {
         // Keep all post-admission failures inside this boundary so even a render or vault
         // failure releases the fork's admission before returning to its manager.
         let mut retired = None;
-        let outcome = self.send_fork(&job, &mut retired).await;
+        let outcome = self.send_fork(&job, list, &mut retired).await;
         if let (Some(routing), Some((account, credential))) = (routing, &admitted_account) {
             // A provider's statement that the admitted model is retired is reported under the
             // fork's own admission, before that admission is released.
@@ -175,6 +192,7 @@ impl LiveLoopExecutor {
     async fn send_fork(
         &self,
         job: &broca_module::executor::ForkCallJob,
+        list: Option<Arc<broca_module_serve::catalog_trust::ForkListCheck>>,
         retired: &mut Option<Box<broca_protocol::ModelAttempt>>,
     ) -> broca_module::executor::ForkCallOutcome {
         use broca_module::executor::{ForkCallOutcome, ForkCallRefusal};
@@ -189,7 +207,9 @@ impl LiveLoopExecutor {
                     )))
                 }
             };
-        if let Err(error) = broca_module_serve::frozen_tier::check_run(config, job.base.route.is_some()) {
+        if let Err(error) =
+            broca_module_serve::frozen_tier::check_run(config, job.base.route.is_some())
+        {
             return ForkCallOutcome::Refused(ForkCallRefusal::Unsupported(error));
         }
         if provider_id == "opencode-go" {
@@ -228,6 +248,11 @@ impl LiveLoopExecutor {
                 error: pause.message,
             };
         }
+        let client = self.provider_client.clone();
+        let client = match &list {
+            Some(check) => client.with_send_check(check.clone()),
+            None => client,
+        };
         let provider = match broca_catalog::live::provider_for_recorded_config_with_quota_observer(
             provider_id,
             &config.model.model_id,
@@ -237,7 +262,7 @@ impl LiveLoopExecutor {
             resolution.method,
             selection.and_then(|selection| selection.account_ref.as_deref()),
             resolution.account_id.as_deref(),
-            self.provider_client.clone(),
+            client,
             &self.clock,
             broca_module_serve::usage_observe::observer(
                 provider_id,
@@ -267,7 +292,19 @@ impl LiveLoopExecutor {
                 "the frozen base no longer renders to its recorded digest".into(),
             ));
         }
-        fork_step_noting(provider.as_ref(), job, retired).await
+        fork_step_noting(provider.as_ref(), job, list.as_deref(), retired).await
+    }
+}
+
+fn fork_list_refusal(
+    error: broca_protocol::error::ProviderError,
+) -> broca_module::executor::ForkCallRefusal {
+    use broca_module::executor::ForkCallRefusal;
+    use cortexkit_role_llm_runner::errors::provider_codes::CATALOG_WITHDRAWN;
+    if error.provider_code.as_deref() == Some(CATALOG_WITHDRAWN) {
+        ForkCallRefusal::CatalogWithdrawn(broca_core::run::CatalogWithdrawn { cause: error.cause })
+    } else {
+        ForkCallRefusal::Transient(error.message)
     }
 }
 
@@ -356,7 +393,7 @@ async fn fork_step(
     provider: &dyn broca_core::Provider,
     job: &broca_module::executor::ForkCallJob,
 ) -> broca_module::executor::ForkCallOutcome {
-    fork_step_noting(provider, job, &mut None).await
+    fork_step_noting(provider, job, None, &mut None).await
 }
 
 /// Runs the fork's one step. `retired` receives the first of its attempts that carries a
@@ -364,6 +401,7 @@ async fn fork_step(
 async fn fork_step_noting(
     provider: &dyn broca_core::Provider,
     job: &broca_module::executor::ForkCallJob,
+    list: Option<&broca_module_serve::catalog_trust::ForkListCheck>,
     retired: &mut Option<Box<broca_protocol::ModelAttempt>>,
 ) -> broca_module::executor::ForkCallOutcome {
     use broca_module::executor::ForkCallOutcome;
@@ -373,6 +411,9 @@ async fn fork_step_noting(
     let mut message = None;
     let mut usage = RunUsage::default();
     let mut step_usage = None;
+    let mut sent = false;
+    let mut stopped_usage: Option<broca_protocol::Usage> = None;
+    let mut stopped_tier = None;
     let mut step_tier: Option<String> = None;
     let mut raw_finish: Option<String> = None;
     let mut streamed = StreamedText::default();
@@ -404,6 +445,10 @@ async fn fork_step_noting(
         }
         usage
     };
+    // What the whole question cost: attempts whose stream was cut, and the step's own usage.
+    let spent = |stopped: &Option<broca_protocol::Usage>, step: Option<broca_protocol::Usage>| {
+        stopped.unwrap_or_default() + step.unwrap_or_default()
+    };
     while let Some(event) = events.recv().await {
         match event {
             NormalizedEvent::Display(display) => streamed.observe(&display),
@@ -417,7 +462,11 @@ async fn fork_step_noting(
                 raw_finish_reason,
                 ..
             }) => {
-                usage = report_usage(&value, service_tier_used.as_ref(), Some(finish_reason));
+                usage = report_usage(
+                    &spent(&stopped_usage, Some(value)),
+                    service_tier_used.as_ref(),
+                    Some(finish_reason),
+                );
                 step_tier = service_tier_used;
                 step_usage = Some(value);
                 raw_finish = raw_finish_reason;
@@ -431,7 +480,11 @@ async fn fork_step_noting(
                     .as_ref()
                     .is_none_or(|usage| *usage == broca_protocol::Usage::default())
                 {
-                    usage = report_usage(&value, step_tier.as_ref(), Some(finish_reason));
+                    usage = report_usage(
+                        &spent(&stopped_usage, Some(value)),
+                        step_tier.as_ref(),
+                        Some(finish_reason),
+                    );
                 }
                 let Some(message) = message else {
                     break;
@@ -444,16 +497,53 @@ async fn fork_step_noting(
                     usage,
                 );
             }
-            NormalizedEvent::Control(ProviderControl::AttemptFinished { attempt })
-                if retired.is_none() && attempt.account_observation.model_retired.is_some() =>
-            {
-                *retired = Some(Box::new(attempt));
+            NormalizedEvent::Control(ProviderControl::AttemptFinished { attempt }) => {
+                sent |= attempt.sent_at_ms.is_some();
+                if let Some(stopped) = &attempt.stopped_usage {
+                    // A cut stream can have reported usage without a step finish, whether a retry
+                    // follows it or not. Keep the provider's counts, not Broca's estimates.
+                    let mut reported = stopped.usage;
+                    for field in &stopped.estimated {
+                        match field.as_str() {
+                            "output_tokens" => reported.output_tokens = None,
+                            "reasoning_tokens" => reported.reasoning_tokens = None,
+                            _ => {}
+                        }
+                    }
+                    if reported != broca_protocol::Usage::default() {
+                        *stopped_usage.get_or_insert_default() += reported;
+                        stopped_tier = attempt
+                            .tier_observation
+                            .as_ref()
+                            .and_then(|tier| tier.service_tier_used.clone());
+                    }
+                }
+                if retired.is_none() && attempt.account_observation.model_retired.is_some() {
+                    *retired = Some(Box::new(attempt));
+                }
             }
             NormalizedEvent::Control(ProviderControl::Error { error, .. }) => {
+                let refused = list.is_some_and(|list| list.refused(&error));
+                if refused && !sent && step_usage.is_none() {
+                    return ForkCallOutcome::Refused(fork_list_refusal(error));
+                }
+                if stopped_usage.is_some() {
+                    usage = report_usage(
+                        &spent(&stopped_usage, step_usage),
+                        step_tier.as_ref().or(stopped_tier.as_ref()),
+                        None,
+                    );
+                }
+                if refused {
+                    return ForkCallOutcome::ModelBlockedAfterSend {
+                        usage,
+                        error: error.message,
+                    };
+                }
                 return ForkCallOutcome::ModelFailed {
                     usage,
                     error: error.message,
-                }
+                };
             }
             _ => {}
         }
@@ -568,7 +658,10 @@ fn fork_reply(
 
 /// The `finish` of a fork answer that holds no tool call, or `None` when the reply is a failed
 /// model call (`model_error`).
-fn fork_finish(finish_reason: broca_protocol::FinishReason, raw: Option<&str>) -> Option<&'static str> {
+fn fork_finish(
+    finish_reason: broca_protocol::FinishReason,
+    raw: Option<&str>,
+) -> Option<&'static str> {
     use broca_protocol::FinishReason;
     match finish_reason {
         FinishReason::Stop => Some("end_turn"),
@@ -580,7 +673,10 @@ fn fork_finish(finish_reason: broca_protocol::FinishReason, raw: Option<&str>) -
         // response that failed or was cancelled, and a Gemini image safety stop.
         FinishReason::Other => match raw {
             Some(
-                "failed" | "cancelled" | "IMAGE_SAFETY" | "IMAGE_PROHIBITED_CONTENT"
+                "failed"
+                | "cancelled"
+                | "IMAGE_SAFETY"
+                | "IMAGE_PROHIBITED_CONTENT"
                 | "IMAGE_RECITATION",
             ) => None,
             _ => Some("end_turn"),

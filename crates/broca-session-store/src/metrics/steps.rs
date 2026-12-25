@@ -361,7 +361,7 @@ mod tests {
         spent.add(&mark);
         assert!(spent.steps[Step::Read as usize] >= Duration::from_millis(20));
         assert!(spent.steps[Step::Recovery as usize] < spent.steps[Step::Read as usize]);
-        assert_eq!(spent.named, spent.steps.iter().sum());
+        assert_eq!(spent.named, spent.steps.iter().sum::<Duration>());
     }
 
     /// Two tasks take turns on one thread, one inside a slow phase and one folder sync each.

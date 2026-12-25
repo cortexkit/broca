@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Draft, verify and publish are separate workflow jobs. Only publish changes visibility.
+# Draft, verify and publish are separate workflow jobs. Only publish changes visibility. A trial
+# does what publish does up to that step, and deletes the draft instead.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 source scripts/lib/exit-guard.sh
@@ -35,7 +36,7 @@ case "${1:-}" in
         [[ $id =~ ^[1-9][0-9]*$ ]]
         printf 'release_id=%s\n' "$id" >> "${GITHUB_OUTPUT:?missing Actions output file}"
         ;;
-    verify|publish)
+    verify|publish|trial)
         id=${RELEASE_ID:?missing draft release id}
         [[ $id =~ ^[1-9][0-9]*$ ]]
         endpoint="repos/$repo/releases/$id"
@@ -78,10 +79,18 @@ case "${1:-}" in
             # make the release public once the address its text links to answers 200,
             # and only with the title and text the release-text step wrote.
             gh api "$endpoint" | python3 "$helper" draft-text "$tag" release-text/title.txt release-text/text.md
-            python3 "$helper" check-docs "$docs_url"
-            gh api --method PATCH "$endpoint" -F draft=false --jq '.html_url'
+            if [[ $1 == trial ]]; then
+                # draft-text has just refused anything but a draft.
+                python3 "$helper" check-docs "$docs_url" ||
+                    echo 'release: a real release would stop here, until the docs page answers' >&2
+                gh api --method DELETE "$endpoint"
+                echo "release: trial passed for $tag; its draft is deleted and nothing was published"
+            else
+                python3 "$helper" check-docs "$docs_url"
+                gh api --method PATCH "$endpoint" -F draft=false --jq '.html_url'
+            fi
         fi
         ;;
-    *) echo 'usage: github-assets.sh check|draft|verify|publish' >&2; exit 2 ;;
+    *) echo 'usage: github-assets.sh check|draft|verify|publish|trial' >&2; exit 2 ;;
 esac
 BROCA_EXIT_GUARD_FINISHED=1

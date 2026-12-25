@@ -3,9 +3,10 @@
 //! needs isn't there for a moment. The send stays queued and its run is asked for again.
 //!
 //! The wait is the actor's, not the executor's: until a run's start is durable the actor serves
-//! no command, and a person must be able to take the message back meanwhile. Only a wait for a
-//! restarting credential vault is stored (see [`vault_wait`](super::vault_wait)): its end holds
-//! over a restart. After a restart the queue drains and asks again for a send still in it.
+//! few commands or none, and a person must be able to take the message back meanwhile. Only a
+//! wait for a restarting credential vault is stored (see [`vault_wait`](super::vault_wait)): its
+//! end holds over a restart. After a restart the queue drains and asks again for a send still in
+//! it.
 
 use super::*;
 use broca_core::saved_reset_wait::{ask_again_at, refusal_asks_again_at, LATEST_MS};
@@ -209,11 +210,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     }
 
     /// When the waiting send's run is asked for again; `None` while the module stops, which
-    /// starts no run. The actor waits for this time only while it has no run.
+    /// starts no run, and while the send waits for its model list, which is part of asking. The
+    /// actor waits for this time only while it has no run.
     pub(super) fn queued_send_deadline(&self) -> Option<u64> {
         self.queued_send_wait
             .as_ref()
-            .filter(|_| !self.stopping && !self.is_accepting_drain())
+            .filter(|_| !self.stopping && !self.is_accepting_drain() && !self.due_list_awaited())
             .map(|wait| wait.ask_again_ms)
     }
 
@@ -225,11 +227,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         // send's end can't be written any more.
         // The next try is put off, so a time already past doesn't wake the actor at once again.
         let now = (self.now_ms)();
-        if let Some(wait) = self
-            .queued_send_wait
-            .as_mut()
-            .filter(|_| self.run.is_none())
-        {
+        let asks = self.run.is_some() || self.due_list_awaited();
+        if let Some(wait) = self.queued_send_wait.as_mut().filter(|_| !asks) {
             if wait.ask_again_ms <= now {
                 wait.ask_again_ms = now.saturating_add(LATEST_MS);
             }

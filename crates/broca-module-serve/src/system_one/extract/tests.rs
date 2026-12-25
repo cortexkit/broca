@@ -851,6 +851,6 @@ async fn an_extraction_keeps_the_id_of_the_list_that_priced_it() {
         assert_eq!(resumed.trust_id.as_deref(), trust_id);
         assert_eq!(resumed.frozen_row, live.frozen_row);
         drop(rig);
-        std::fs::remove_dir_all(root).unwrap();
+        broca_test_support::remove_rig_dir(root);
     }
 }

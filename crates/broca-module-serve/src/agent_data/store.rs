@@ -16,6 +16,15 @@ use broca_session_store::{
 };
 use broca_wire::agent_data::errors::RefusalCode;
 
+/// The cut that a plan is for.
+#[derive(Clone, Copy)]
+pub(super) struct Cut<'a> {
+    pub(super) id: &'a str,
+    pub(super) refs: &'a Refs,
+    /// What a `prepare` says about the rest of the cut.
+    pub(super) others: Option<&'a Refs>,
+}
+
 pub(super) fn stream_lost(error: impl std::fmt::Debug) -> ErrorBody {
     tracing::warn!(error = ?error, "session move stream copy could not be verified");
     refusal(
@@ -25,9 +34,9 @@ pub(super) fn stream_lost(error: impl std::fmt::Debug) -> ErrorBody {
     )
 }
 
-/// What a cut's completed `import` recorded for each session it staged: the end and digest of the
-/// sealed stream it checked, read back from the import reply the cut state keeps. Activation
-/// installs a session only when the door still serves exactly that stream.
+/// What a cut's completed `import` recorded for each session or part it staged, by the stream that
+/// brought it: the end and digest of the sealed stream it checked, read back from the import reply
+/// the cut state keeps. Activation installs it only when the door still serves exactly that stream.
 pub(super) struct ImportReceipt {
     items: BTreeMap<String, (u64, String)>,
     /// An activation of the cut was already under way, so some of its files may be live.
@@ -57,8 +66,11 @@ impl ImportReceipt {
             }
         }
         let bound = state.refs.as_ref().unwrap_or(refs);
-        let wanted: BTreeSet<&str> = bound.iter().map(|r| r.r#ref.as_str()).collect();
-        if wanted.len() != bound.iter().count() || !items.keys().map(String::as_str).eq(wanted) {
+        let wanted: BTreeSet<String> = bound
+            .iter()
+            .map(|r| contract::stream_ref(&r.ref_kind, &r.r#ref))
+            .collect();
+        if wanted.len() != bound.iter().count() || !items.keys().eq(&wanted) {
             return Err(import_receipt_invalid());
         }
         Ok(Self {
@@ -79,6 +91,9 @@ impl Driver {
         op: Op,
     ) -> Result<(), ErrorBody> {
         use std::io::Write as _;
+        if plan.kind == RefKind::SealedPart {
+            return self.keep_part_copy(cut, plan);
+        }
         let addr = SessionAddr(broca_core::session_addr(&plan.session));
         let path = self.root.join("session-store-moves/streams").join(&addr.0);
         let _stream = self.streams.lock(&path).await;
@@ -167,6 +182,7 @@ impl Driver {
     }
     pub(super) async fn incoming_store_plan(
         &self,
+        kind: RefKind,
         reference: &str,
         incoming: Incoming,
     ) -> Result<PlannedSession, ErrorBody> {
@@ -188,15 +204,31 @@ impl Driver {
             harness: header.triple.harness.clone(),
             session: header.triple.session.clone(),
         };
-        if !contract::matches_session_ref(
-            reference,
-            &session.harness,
-            &session.project_root.to_string_lossy(),
-            &session.session,
-        ) {
+        let matches = match kind {
+            RefKind::Session => contract::matches_session_ref(
+                reference,
+                &session.harness,
+                &session.project_root.to_string_lossy(),
+                &session.session,
+            ),
+            RefKind::SealedPart => {
+                reference == broca_module::move_files::parts::locator_of(&session)
+            }
+        };
+        if !matches {
             return Err(refusal(
                 "invalid_request",
                 "store triple does not match ref",
+                Value::Null,
+            ));
+        }
+        // A session that was left never arrives as one that goes on, nor one that goes on as a
+        // part, which nothing here would let run again.
+        let left = header.left.as_ref();
+        if left.map(|left| left.own_part) != (kind == RefKind::SealedPart).then_some(true) {
+            return Err(refusal(
+                "invalid_request",
+                "store export and ref disagree on whether the session was left",
                 Value::Null,
             ));
         }
@@ -231,22 +263,21 @@ impl Driver {
                 Value::Null,
             ));
         }
-        let (head, _) = export.head(&addr, runtime.deployment()).map_err(failure)?;
-        let format = format!("{};features={}", moves::FORMAT, head.features.join(","));
         Ok(PlannedSession {
             store_prefix: None,
+            hold: None,
             reference: reference.into(),
             session,
             end_offset: end,
             digest: digest.clone(),
             sealed_digest: Some(digest),
             bytes,
-            format,
             lineage_id: broca_session_store::codec::hex(&head.session_id.0),
             local_archive: None,
             divergence: None,
             divergence_reason: None,
             busy_run_id: None,
+            kind,
         })
     }
 
@@ -256,11 +287,13 @@ impl Driver {
     /// it, so if this broca can't read it, this broca is the older reader.
     pub(super) async fn activation_plan(
         &self,
+        kind: RefKind,
         reference: &str,
         cut: &str,
         receipt: &ImportReceipt,
     ) -> Result<PlannedSession, ErrorBody> {
-        let Some((end, digest)) = receipt.items.get(reference) else {
+        let stream = contract::stream_ref(kind.name(), reference);
+        let Some((end, digest)) = receipt.items.get(&stream) else {
             return Err(import_receipt_invalid());
         };
         let refused = |error: ErrorBody| match error.code {
@@ -268,22 +301,26 @@ impl Driver {
             RefusalCode::DigestMismatch => staging_mismatch(receipt.resuming),
             _ => error,
         };
-        let page = self
-            .door
-            .read(reference, 0, cut)
-            .await
-            .map_err(|error| refused(door_failure(Op::Activate, error).refusal))?;
+        let page = match kind {
+            RefKind::Session => self.door.read(&stream, 0, cut).await,
+            RefKind::SealedPart => self.door.read_retained(&stream, cut).await,
+        };
+        let page = page.map_err(|error| refused(door_failure(Op::Activate, error).refusal))?;
         if page.stream_end != *end || page.digest != *digest {
             return Err(staging_mismatch(receipt.resuming));
         }
-        if !page.bytes.starts_with(b"broca-store-export/") {
-            return Err(reader_too_old());
-        }
-        let incoming = self
-            .incoming_store(reference, cut, page, Op::Activate)
-            .await
-            .map_err(|error| refused(error.refusal))?;
-        self.incoming_store_plan(reference, incoming)
+        let incoming = match kind {
+            RefKind::SealedPart => {
+                self.incoming_part_from(&stream, cut, page, Op::Activate)
+                    .await
+            }
+            RefKind::Session if !page.bytes.starts_with(b"broca-store-export/") => {
+                return Err(reader_too_old())
+            }
+            RefKind::Session => self.incoming_store(&stream, cut, page, Op::Activate).await,
+        };
+        let incoming = incoming.map_err(|error| refused(error.refusal))?;
+        self.incoming_store_plan(kind, reference, incoming)
             .await
             .map_err(refused)
     }
@@ -292,10 +329,11 @@ impl Driver {
         &self,
         reference: &str,
         session: &BindIdentity,
-        cut: &str,
+        whole: Cut<'_>,
         op: Op,
         receipt: Option<&ImportReceipt>,
     ) -> Result<Option<PlannedSession>, ErrorBody> {
+        let cut = whole.id;
         let Some(runtime) = self.store() else {
             return Ok(None);
         };
@@ -315,21 +353,7 @@ impl Driver {
                     .join(&addr)
                     .exists())
         {
-            return Ok(Some(PlannedSession {
-                store_prefix: None,
-                reference: reference.into(),
-                session: session.clone(),
-                end_offset: 0,
-                digest: String::new(),
-                sealed_digest: None,
-                bytes: vec![],
-                format: moves::FORMAT.into(),
-                lineage_id: String::new(),
-                local_archive: None,
-                divergence: None,
-                divergence_reason: None,
-                busy_run_id: None,
-            }));
+            return Ok(Some(named_only(RefKind::Session, reference, session)));
         }
         let Some(class) = held else {
             return Ok(None);
@@ -337,7 +361,7 @@ impl Driver {
         if matches!(op, Op::Import | Op::Activate) {
             if let (Op::Activate, Some(receipt)) = (op, receipt) {
                 return self
-                    .activation_plan(reference, cut, receipt)
+                    .activation_plan(RefKind::Session, reference, cut, receipt)
                     .await
                     .map(Some);
             }
@@ -345,12 +369,15 @@ impl Driver {
                 .incoming(reference, cut, op)
                 .await
                 .map_err(|error| error.refusal)?;
-            return self.incoming_store_plan(reference, bytes).await.map(Some);
+            return self
+                .incoming_store_plan(RefKind::Session, reference, bytes)
+                .await
+                .map(Some);
         }
         let backend = LocalBackend::for_state_root(class.store_root(&self.root), &self.root);
         let addr = SessionAddr(addr);
-        // Before every other reason not to move it, and before anything is written: a session
-        // that is only a part of its chat stays so, so waiting changes nothing.
+        // Before every other reason not to move it, and before anything is written: waiting brings
+        // no part of the chat into this cut.
         if op == Op::Prepare {
             let (stored, _) = backend
                 .read_stored_head(&addr)
@@ -359,8 +386,10 @@ impl Driver {
             let (head, _) = broca_session_store::head::open(&stored, runtime.deployment())
                 .map_err(|e| unavailable(format!("{e:?}")))?;
             runtime
-                .check_carried(session, &head)
-                .map_err(|why| not_carried(reference, why))?;
+                .check_carried(session, &head, |wanted| {
+                    broca_module::cut_state::cut_holds(whole.refs, whole.others, wanted)
+                })
+                .map_err(|why| not_carried(op, reference, why))?;
         }
         // A session kept with retention lives in the ephemeral class and is deleted when its
         // deadline passes; a move would keep a copy of it beyond that on another computer.
@@ -470,6 +499,7 @@ impl Driver {
         if let (Op::Prepare, Some(reason)) = (op, busy) {
             return Err(broca_module::move_files::busy(
                 vec![broca_module::move_files::busy_ref(
+                    RefKind::Session,
                     reference,
                     reason,
                     "source has pending work",
@@ -493,7 +523,7 @@ impl Driver {
             Some(self.streams.lock(&cached).await)
         };
         let (bytes, end_offset, digest, store_prefix) = if op == Op::Busy || streamless {
-            // A busy answer names only the session's state and format, never a stream.
+            // A busy answer names only the session's state, never a stream.
             (Vec::new(), 0, String::new(), None)
         } else if op == Op::Prepare {
             // Prepare reports the digest of the copy up to the door's durable end plus the new
@@ -572,14 +602,15 @@ impl Driver {
             None
         };
         Ok(Some(PlannedSession {
+            kind: RefKind::Session,
             store_prefix,
+            hold: None,
             reference: reference.into(),
             session: session.clone(),
             end_offset,
             digest,
             sealed_digest: None,
             bytes,
-            format: format!("{};features={}", moves::FORMAT, head.features.join(",")),
             lineage_id: broca_session_store::codec::hex(&head.session_id.0),
             local_archive: None,
             divergence,
@@ -592,7 +623,7 @@ impl Driver {
         }))
     }
 
-    /// Why the session can't move now: it is only a part of its chat, a freeze for a harness move,
+    /// Why the session can't move now: its chat went on in another one, a freeze for a harness move,
     /// the work its own state shows, or a call that runs on at its provider and whose result only
     /// this computer can write into the session.
     async fn busy_reason<B: broca_session_store::backend::SessionBackend>(
@@ -601,10 +632,13 @@ impl Driver {
         view: &Session<B>,
     ) -> Result<Option<&'static str>, ErrorBody> {
         if let Some(runtime) = self.store() {
-            match runtime.check_carried(session, view.head()) {
+            // Whether a cut holds the chat's parts only its `prepare` can say.
+            match runtime.check_not_left(session) {
                 Ok(()) => {}
-                Err(broca_module::store_open::NotCarried::Parts) => return Ok(Some(NOT_CARRIED)),
-                Err(why) => return Err(not_carried("the session", why)),
+                Err(broca_module::store_open::NotCarried::Unknown(error)) => {
+                    return Err(unavailable(error))
+                }
+                Err(_) => return Ok(Some(NOT_CARRIED)),
             }
         }
         if view.operations.harness_freeze.is_some() {
@@ -620,9 +654,9 @@ impl Driver {
     }
 
     /// The plan a `busy` probe needs for a stored session without a machine cut: its state
-    /// read from a view of the session's open window and its format from the head. A probe never
-    /// builds an export, so it costs what reading the session's window costs, whatever the
-    /// length of the history behind it.
+    /// read from a view of the session's open window. A probe never builds an export, so it
+    /// costs what reading the session's window costs, whatever the length of the history behind
+    /// it.
     async fn busy_store_plan(
         &self,
         reference: &str,
@@ -640,49 +674,45 @@ impl Driver {
         )
         .await
         .map_err(|e| unavailable(format!("{e:?}")))?;
-        let (stored, _) = backend
-            .read_stored_head(addr)
-            .map_err(|e| unavailable(format!("{e:?}")))?
-            .ok_or_else(|| unavailable("store head missing"))?;
-        let (head, _) = broca_session_store::head::open(&stored, deployment)
-            .map_err(|e| unavailable(format!("{e:?}")))?;
         let busy = self.busy_reason(session, &view).await?;
         Ok(PlannedSession {
-            store_prefix: None,
-            reference: reference.into(),
-            session: session.clone(),
-            end_offset: 0,
-            digest: String::new(),
-            sealed_digest: None,
-            bytes: Vec::new(),
-            format: format!("{};features={}", moves::FORMAT, head.features.join(",")),
-            lineage_id: broca_session_store::codec::hex(&head.session_id.0),
-            local_archive: None,
-            divergence: None,
             divergence_reason: busy.map(str::to_owned),
             busy_run_id: store_busy_run_id(&view, busy),
+            ..named_only(RefKind::Session, reference, session)
         })
     }
 }
 
-/// The sequence number the next record of the session at `addr` would take, as the last export
-/// in the move stream `stream` holds it.
-/// The plan `diverged` answers for a held session it can't read: its divergence unknown.
-pub(super) fn unreadable_divergence(reference: &str, session: &BindIdentity) -> PlannedSession {
+/// A plan that says only what `reference` names here, with nothing of what a cut holds: enough to
+/// undo a cut, or to say that nothing is going on.
+pub(super) fn named_only(kind: RefKind, reference: &str, session: &BindIdentity) -> PlannedSession {
     PlannedSession {
+        kind,
         store_prefix: None,
+        hold: None,
         reference: reference.into(),
         session: session.clone(),
         end_offset: 0,
         digest: String::new(),
         sealed_digest: None,
         bytes: vec![],
-        format: moves::FORMAT.into(),
         lineage_id: String::new(),
         local_archive: None,
-        divergence: Some(LocalDivergence::Unknown),
+        divergence: None,
         divergence_reason: None,
         busy_run_id: None,
+    }
+}
+
+/// The plan `diverged` answers for something held here that can't be read: its divergence unknown.
+pub(super) fn unreadable_divergence(
+    kind: RefKind,
+    reference: &str,
+    session: &BindIdentity,
+) -> PlannedSession {
+    PlannedSession {
+        divergence: Some(LocalDivergence::Unknown),
+        ..named_only(kind, reference, session)
     }
 }
 
@@ -706,6 +736,8 @@ async fn same_files(
         .map_err(|error| format!("{error:?}"))
 }
 
+/// The sequence number the next record of the session at `addr` would take, as the last export
+/// in the move stream `stream` holds it.
 async fn exported_next_seq(
     stream: &[u8],
     addr: &SessionAddr,

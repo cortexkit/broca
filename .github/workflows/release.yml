@@ -8,6 +8,19 @@ on:
         description: Already tagged broca version (X.Y.Z)
         required: true
         type: string
+      build_run:
+        description: The successful "Release rehearsal" run of the tagged commit whose packages were tested
+        required: true
+        type: string
+      packages:
+        description: The digest of those packages (scripts/release/release.py packages FOLDER)
+        required: true
+        type: string
+      publish:
+        description: Publish the release. Without it, everything runs up to that step and the draft is deleted
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -41,6 +54,9 @@ jobs:
     needs: gate
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - name: Match the existing tag, dispatched commit, crate version, notes and manifest
@@ -56,6 +72,14 @@ jobs:
             exit 1
           fi
           python3 scripts/release/release.py inputs "$VERSION"
+      - name: Require that the packages come from a rehearsal of this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_RUN: ${{ inputs.build_run }}
+        run: |
+          [[ $BUILD_RUN =~ ^[1-9][0-9]*$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN" > build-run.json
+          python3 scripts/release/release.py check-build-run "$GITHUB_SHA" < build-run.json
 
   draft:
     needs: verify
@@ -100,25 +124,10 @@ jobs:
           path: release-text/
           if-no-files-found: error
 
-  build:
-    needs: draft
-    # The check on macOS 15 downloads the package that this run has built.
-    permissions:
-      contents: read
-      actions: read
-    uses: ./.github/workflows/release-build.yml
-    with:
-      version: ${{ inputs.version }}
-    secrets:
-      DEVELOPER_ID_APPLICATION_CERTIFICATE_BASE64: ${{ secrets.DEVELOPER_ID_APPLICATION_CERTIFICATE_BASE64 }}
-      DEVELOPER_ID_APPLICATION_CERTIFICATE_PASSWORD: ${{ secrets.DEVELOPER_ID_APPLICATION_CERTIFICATE_PASSWORD }}
-      APP_STORE_CONNECT_API_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY }}
-      APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
-      APP_STORE_CONNECT_API_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
-
+  # A second build would give people files that nobody has tried, so none is made here.
   verify-assets:
-    name: Upload to draft and verify downloaded assets
-    needs: [draft, build]
+    name: Upload the tested packages to the draft and verify them
+    needs: draft
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
@@ -128,13 +137,18 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
-      - name: Download build artifacts into the shared asset directory
+      - name: Download the rehearsal's packages into the shared asset directory
         env:
           GH_TOKEN: ${{ github.token }}
+          BUILD_RUN: ${{ inputs.build_run }}
         run: |
           for platform in darwin-arm64 linux-x64 linux-arm64 windows-x64 windows-arm64; do
-            python3 -B scripts/download-ci-artifact.py "release-$platform" assets
+            python3 -B scripts/download-ci-artifact.py --run "$BUILD_RUN" "release-$platform" assets
           done
+      - name: Refuse any packages but the tested ones
+        env:
+          PACKAGES: ${{ inputs.packages }}
+        run: python3 scripts/release/release.py check-packages assets "$PACKAGES"
       - name: Attach the module page and verify the exact asset inventory and hashes from GitHub Releases
         env:
           GH_TOKEN: ${{ github.token }}
@@ -164,7 +178,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 -B scripts/download-ci-artifact.py release-text release-text
       - name: Publish only the verified draft
+        if: ${{ inputs.publish }}
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_ID: ${{ needs.draft.outputs.release_id }}
         run: bash scripts/release/github-assets.sh publish
+      - name: Check the draft as if to publish it, and delete it
+        if: ${{ !inputs.publish }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ needs.draft.outputs.release_id }}
+        run: bash scripts/release/github-assets.sh trial

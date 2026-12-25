@@ -64,6 +64,7 @@ mod run_admission;
 pub mod run_outcomes;
 pub mod sealed_history;
 mod send_fate;
+mod send_list;
 mod sender_admission;
 pub mod serve;
 pub mod session_class;
@@ -107,6 +108,7 @@ pub use executor::{RunExecutor, RunKind, WarmError, WarmJob};
 pub use fanout::Delivery;
 pub use opener::DefaultOpener;
 pub use registry::{LineageKey, LineageRegistry};
+pub use send_list::{AccountTime, SendListWait, DUE_TURN_LIST_LIMIT, SEND_LIST_LIMIT};
 pub use serve::{
     CancelResponse, RetractResponse, SendRequest, SendResponse, ServeError, ServeHandler,
     SessionImportRequest, SessionImportResponse, SessionReadLineageState, SessionReadMessage,

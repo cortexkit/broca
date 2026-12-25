@@ -12,6 +12,7 @@ use cortexkit_role_step_transform_provider::answer::{apply_to_message, AnswerPro
 
 use crate::session_cmd::SendOutcome;
 
+#[derive(Clone)]
 pub(crate) struct PreparedInput {
     pub at_ms: Option<u64>,
     pub input: Vec<broca_protocol::Message>,

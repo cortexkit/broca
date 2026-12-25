@@ -7,7 +7,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::{
     backend::{BackendError, LocalBackend, SessionAddr, SessionBackend, Version},
-    codec::{hex, Message as _},
+    codec::{hex, Id128, Message as _},
     head::{self, Head, MoveResidence, Residence, SessionTriple},
     keys::{Cipher, DeploymentKey},
 };
@@ -17,6 +17,20 @@ const MAGIC: &[u8] = b"broca-store-export/1\0";
 pub const STREAM: &[u8] = b"broca-store-export/1\n";
 
 crate::message! {
+    /// The mark that a session was left (`broca_records::move_fence::left`), as an export carries
+    /// it. The mark is a file outside the session, so the session's own files don't say it.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct LeftMark {
+        1 req move_id: String,
+        2 req request_key: String,
+        3 req left_at_ms: u64,
+        /// The incarnation the mark is about: the exported head's own.
+        4 req incarnation: Id128,
+        5 req own_part: bool,
+    }
+}
+
+crate::message! {
     /// Catalog information needed before a receiver writes any files.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct Header {
@@ -24,6 +38,9 @@ crate::message! {
         2 req class: String,
         3 req cipher: Cipher,
         4 opt deployment_key: u16,
+        /// Set when the session's chat went on in another session: the files are then only a part
+        /// of a chat's history. A reader that skipped it would install a session that runs again.
+        5 opt [must] left: LeftMark,
     }
 }
 
@@ -33,6 +50,8 @@ pub enum Error {
     Invalid(String),
     DeploymentKeyMissing(u16),
     SetupKeyUnavailable,
+    /// The session here is in the middle of a move, a creation or a recovery, which passes.
+    Unsettled,
 }
 
 impl From<BackendError> for Error {
@@ -130,6 +149,7 @@ impl Export {
             class: class.into(),
             cipher: head.cipher.unwrap_or(Cipher::XChaCha20Poly1305),
             deployment_key,
+            left: None,
         };
         let export = Self {
             header,
@@ -231,6 +251,16 @@ impl Export {
                 .is_some_and(|id| !head.keys.iter().any(|wrap| wrap.deployment == id))
         {
             return Err(invalid("export header differs from local head"));
+        }
+        if self
+            .header
+            .left
+            .as_ref()
+            .is_some_and(|left| left.incarnation != head.incarnation)
+        {
+            return Err(invalid(
+                "the mark that the session was left names another one",
+            ));
         }
         let current = format!("heads/{}/head", addr.0);
         let pinned = format!("heads/{}/v/{version}", addr.0);
@@ -351,8 +381,12 @@ fn string<'a>(bytes: &mut &'a [u8]) -> Result<&'a [u8], Error> {
 }
 
 mod files;
+mod held;
+#[cfg(any(test, feature = "fs-override"))]
+pub use files::stops;
 pub use files::{
-    abort, freeze, release, release_to_archive, save_stream, StagedCheck, StagedFiles,
+    abort, activation_step, freeze, release, release_to_archive, save_stream, StagedCheck,
+    StagedFiles,
 };
 mod stream;
 pub use stream::{

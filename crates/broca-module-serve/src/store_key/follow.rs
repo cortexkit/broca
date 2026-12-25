@@ -50,16 +50,22 @@ impl KeyLoader {
                         }
                         listed = source.list() => listed,
                     };
-                    if let Ok(listed) = listed {
-                        listing.store_listed(ticket, listed);
-                        delay = self.backoff.first;
-                        // Early enough that the next listing lands before this one stops
-                        // answering for the charge basis; at once when it was superseded.
-                        next = listing.refresh_due_in();
-                    } else {
-                        // A malformed reply can contain credential data. Never echo it.
-                        not_before = Instant::now() + next;
-                        delay = (delay * 2).min(self.backoff.max);
+                    match listed {
+                        Ok(listed) => {
+                            listing.store_listed(ticket, listed);
+                            delay = self.backoff.first;
+                            // Early enough that the next listing lands before this one stops
+                            // answering for the charge basis; at once when it was superseded.
+                            next = listing.refresh_due_in();
+                        }
+                        Err(error) => {
+                            // A malformed reply can contain credential data. Never echo it.
+                            if matches!(error, broca_subc::VaultError::VaultLocked) {
+                                self.slot.set_vault_locked(true);
+                            }
+                            not_before = Instant::now() + next;
+                            delay = (delay * 2).min(self.backoff.max);
+                        }
                     }
                     listing.end_refresh();
                 }
@@ -112,8 +118,12 @@ impl KeyLoader {
                 .as_ref()
                 .map_or_else(BTreeSet::new, |(rows, _)| granted_keys(rows));
             if current.is_some() {
-                if granted.is_empty() && !warned_no_grants {
-                    warn_no_key(KeyUnavailable::NotFound);
+                if granted.is_empty() {
+                    // No read follows that could say whether the vault is still locked.
+                    self.slot.set_vault_locked(false);
+                    if !warned_no_grants {
+                        warn_no_key(KeyUnavailable::NotFound);
+                    }
                 }
                 warned_no_grants = granted.is_empty();
             }
@@ -156,6 +166,8 @@ impl KeyLoader {
                         .map_err(|_| KeyUnavailable::Open),
                     Err(error) => Err(error),
                 };
+                self.slot
+                    .set_vault_locked(matches!(result, Err(KeyUnavailable::Locked)));
                 match result {
                     Ok(()) => {
                         loaded = true;

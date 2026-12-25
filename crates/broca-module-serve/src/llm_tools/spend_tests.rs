@@ -319,7 +319,7 @@ const SITES: &[(&str, &str, usize, &str)] = &[
     (
         "classify.rs",
         "Slot::Unsent(MarkedItemError::new(",
-        2,
+        3,
         "marked item errors",
     ),
     (

@@ -105,6 +105,8 @@ impl RoutingAdmission {
             return Err(InvalidRoutingAdmission);
         }
         let params = &envelope.params;
+        // Every request that gets here was made under the run id: when a send asked under another
+        // admission id and is refused at a spending limit, it starts no run that could pause.
         if run_id.is_empty()
             || params.admission_id != run_id
             || params.admission_id.chars().nth(128).is_some()

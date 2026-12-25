@@ -16,7 +16,10 @@ impl OutcomeDisplayFact {
         let result = reply.map(|reply| &reply.result);
         let (name, unanswered) = match outcome.outcome {
             CallOutcome::Completed => completed(outcome, result),
-            CallOutcome::Interrupted if cancel_requested_before_outcome => {
+            // A person who stops a turn reads that the call was cancelled, also when it had been
+            // sent and nobody knows what it did. The result stored for the model says that its
+            // effect is unknown.
+            CallOutcome::Interrupted | CallOutcome::Unknown if cancel_requested_before_outcome => {
                 ("cancelled", Some(Unanswered::Interrupted))
             }
             CallOutcome::Interrupted | CallOutcome::Unknown => {

@@ -29,6 +29,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use broca_core::provider::BeforeAttempt;
+use broca_provider::{build_provider_http_client, ProviderHttpClient};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
@@ -57,8 +59,9 @@ pub const CLEF_FLASH_MODEL_PATH: &str = "@cf/cloudflare/clef-flash";
 pub const NO_CREDENTIAL_ACCOUNT: &str = "no-credential";
 
 /// The Workers AI client for one model.
+#[derive(Clone)]
 pub struct WorkersAi {
-    http: reqwest::Client,
+    http: ProviderHttpClient,
     base: url::Url,
     model_path: &'static str,
     credential: Arc<dyn CredentialSource>,
@@ -82,9 +85,7 @@ impl WorkersAi {
             return Err(format!("Workers AI base URL {base_text:?} names no host"));
         }
         Ok(Self {
-            http: broca_provider::transport::build_provider_http_client()
-                .without_response_decoding()
-                .clone(),
+            http: build_provider_http_client(),
             base,
             model_path,
             credential,
@@ -173,6 +174,12 @@ impl ClassifierProvider for WorkersAi {
     ) -> Option<Arc<dyn ClassifierProvider>> {
         Some(Arc::new(self.with_source(credential)))
     }
+    fn with_send_check(
+        &self,
+        check: Arc<dyn BeforeAttempt>,
+    ) -> Option<Arc<dyn ClassifierProvider>> {
+        Some(Arc::new(self.checked_by(check)))
+    }
     fn egress_host(&self) -> String {
         self.base.host_str().unwrap_or_default().to_owned()
     }
@@ -213,11 +220,16 @@ impl WorkersAi {
     /// The same client for the same model, sending with `credential` instead.
     pub(super) fn with_source(&self, credential: Arc<dyn CredentialSource>) -> Self {
         Self {
-            http: self.http.clone(),
-            base: self.base.clone(),
-            model_path: self.model_path,
             credential,
-            attempt_timeout: self.attempt_timeout,
+            ..self.clone()
+        }
+    }
+
+    /// The same client, asking `check` right before each request.
+    pub(super) fn checked_by(&self, check: Arc<dyn BeforeAttempt>) -> Self {
+        Self {
+            http: self.http.clone().with_send_check(check),
+            ..self.clone()
         }
     }
 
@@ -256,11 +268,17 @@ impl WorkersAi {
         }
         let mut request = self
             .http
+            .without_response_decoding()
             .post(endpoint)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(body);
         if let Some(token) = token {
             request = request.bearer_auth(token);
+        }
+        // The credential read above may have waited, so nothing is awaited between a yes here and
+        // the send.
+        if let Err(error) = self.http.ask_send_check().await {
+            return Err(Box::new(ProviderReply::Withheld(error.message)));
         }
         let attempt = async {
             let response = request.send().await?;

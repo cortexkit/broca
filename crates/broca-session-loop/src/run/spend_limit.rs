@@ -377,6 +377,9 @@ pub(super) async fn check<W: Writer, P: Provider, T>(
     if !budget.needs_check(selection) {
         return Ok(None);
     }
+    if let Some(start) = &run_state(writer).start {
+        budget.started_with(start);
+    }
     let routed = route.fallback_target();
     let priced = Priced::step(admission, routed.as_ref());
     let tier = priced.tier();
@@ -466,6 +469,8 @@ pub(super) enum Wake<P> {
     Waiting,
     Ready(Option<Box<Move<P>>>),
     RoutingAdmitted,
+    /// The run ends with this error instead of waiting on.
+    Ended(Box<ProviderError>),
 }
 
 // Price the original request when waking. A missing price must not strand the
@@ -551,6 +556,9 @@ pub(super) async fn wake<W: Writer, P: Provider, T>(
         return Ok(Wake::Waiting);
     };
     let run = run_state(writer);
+    if let Some(start) = &run.start {
+        budget.started_with(start);
+    }
     let step = run.completed_steps + 1;
     let result = match evidence.question {
         SpendLimitQuestion::RoutingAdmission => {
@@ -705,6 +713,7 @@ pub(super) async fn wake<W: Writer, P: Provider, T>(
                     }
                     Wake::Waiting
                 }
+                Some(AtWall::Ended(error)) => Wake::Ended(error),
                 _ => Wake::Waiting,
             }
         }

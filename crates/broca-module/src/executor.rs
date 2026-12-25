@@ -32,6 +32,23 @@ pub enum CreatingPlanSelectionError {
 
 pub type CreatingPlanSelection = Result<Option<PlanModel>, CreatingPlanSelectionError>;
 
+/// Why a question about the model that a chat goes on with has no answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelFactsError {
+    /// This runner has no such model, or no facts of it that a chat could go on with.
+    NoSuchModel(String),
+    /// What the answer is read from isn't there yet, such as the vault's credential listing just
+    /// after a start. The same question may be answered a moment later.
+    NotYet(String),
+}
+
+impl std::fmt::Display for ModelFactsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::NoSuchModel(message) | Self::NotYet(message)) = self;
+        f.write_str(message)
+    }
+}
+
 /// Which start mode a run uses (the coordinator decides; the executor obeys).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunKind {
@@ -43,6 +60,23 @@ pub enum RunKind {
     AppendEpisode,
     /// Continue a run that paused awaiting re-auth (after the credential refreshed).
     ResumeAfterAuth,
+}
+
+/// Decides whether a new send, or a queued one whose turn has come, may be admitted under the
+/// model list this process holds now.
+#[async_trait]
+pub trait SendListCheck: Send + Sync {
+    /// How much longer the last check permits the list. `None` when it has to be checked again.
+    fn permitted_for(&self) -> Option<std::time::Duration>;
+
+    /// The trust id of the list this process holds, `None` when it has none.
+    fn list_id(&self) -> Option<String>;
+
+    /// Reads the list again first when it may not be used as it is. Refuses with
+    /// [`RunError::CatalogWithdrawn`], or with [`RunError::Transient`] where a missing list is
+    /// refused, and answers within `left` either way. With no time left, the answer is what is
+    /// known now.
+    async fn may_admit(&self, left: std::time::Duration) -> Result<(), RunError>;
 }
 
 /// Drives ONE agentic run to a terminal under an already-held lease, emitting its
@@ -57,6 +91,8 @@ pub trait RunExecutor: Send + Sync + 'static {
     /// Normalize an explicit joining temperature only for compatibility comparison. The outer
     /// `None` means model facts are unavailable and the actor must compare the value literally;
     /// `Some(None)` means this model omits temperature. This never changes the running request.
+    /// `model` names the provider whose rows the catalog lists it in, also where the run
+    /// borrowed them.
     fn joining_temperature(
         &self,
         _model: &broca_protocol::request::ModelHandle,
@@ -71,6 +107,12 @@ pub trait RunExecutor: Send + Sync + 'static {
         &self,
         _model: &cortexkit_role_llm_runner::head_selection::PlanModel,
     ) -> Option<String> {
+        None
+    }
+
+    /// Asked before a new send, or a queued one whose turn has come, reads anything from the model
+    /// list. `None` admits sends without asking.
+    fn send_list_check(&self) -> Option<Arc<dyn SendListCheck>> {
         None
     }
 
@@ -122,16 +164,18 @@ pub trait RunExecutor: Send + Sync + 'static {
     async fn move_setup(
         &self,
         _request: &broca_wire::head_import::SealMoveList,
-    ) -> Result<crate::store_import::MoveSetup, String> {
-        Err("this runner can't resolve compaction Setup for a harness move".into())
+    ) -> Result<crate::store_import::MoveSetup, ModelFactsError> {
+        Err(ModelFactsError::NoSuchModel(
+            "this runner can't resolve compaction Setup for a harness move".into(),
+        ))
     }
 
     /// How a request for `model` sends its provider's signatures back, or `None` when none can
-    /// be. An error says that this runner has no such model.
+    /// be.
     async fn signature_form(
         &self,
         _model: &broca_protocol::ModelHandle,
-    ) -> Result<Option<broca_neutral::SignatureForm>, String> {
+    ) -> Result<Option<broca_neutral::SignatureForm>, ModelFactsError> {
         Ok(None)
     }
 
@@ -368,6 +412,10 @@ pub struct StoreRunJob {
     /// The abstract service tier level the send admitted: routing may choose another, and a fresh
     /// run's admission applies it to the request it freezes.
     pub queued_service_tier: Option<String>,
+    /// For a new send's own run: the wait for its model list, which is checked once more right
+    /// before the run's start is written. When the list may not be used then, the run is refused
+    /// after [`crate::SendListWait::decide_again`], and the actor has the send decided again.
+    pub list_wait: Option<crate::SendListWait>,
     /// What warms the prompt cache while the run waits on tool calls, for a run whose keep-warm
     /// is `auto` (`broca_session_loop::run::Seams::keep_warm`). `None` warms nothing.
     pub keep_warm: Option<
@@ -511,6 +559,7 @@ fn warm_failure(failure: broca_core::WarmFailure) -> WarmError {
             WarmError::AccountChanged { frozen, served }
         }
         broca_core::WarmFailure::Provider(error) => WarmError::Provider(error),
+        broca_core::WarmFailure::Withheld(error) => WarmError::Withheld(error),
     }
 }
 
@@ -654,6 +703,8 @@ pub enum WarmError {
     },
     /// The warm was sent and the provider refused it.
     Provider(Box<broca_protocol::error::ProviderError>),
+    /// The check before the send held the warm back, because its model list may not be used now.
+    Withheld(Box<broca_protocol::error::ProviderError>),
     /// A dependency, such as the credential source, failed before anything was sent.
     Unavailable(String),
 }

@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Publish a chosen, already-tagged deploy; do not bump, land, tag or deploy.
+# Publish a chosen, already-tagged deploy; do not bump, land, tag, build or deploy.
+# What gets published is the packages in FOLDER: the files of a rehearsal run, whose number is in
+# the folder's build-run.txt. The workflow takes them from that run and refuses any others.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source scripts/lib/exit-guard.sh
@@ -17,12 +19,15 @@ refuse() { printf 'release: %s\n' "$*" >&2; exit 2; }
 trap 'refuse interrupted' INT TERM
 
 version="${1:-}"
+folder="${2:-}"
 dry_run=0
-if [[ $# == 2 && $2 == --dry-run ]]; then
+if [[ $# == 3 && $3 == --dry-run ]]; then
     dry_run=1
-elif [[ $# != 1 ]]; then
-    refuse 'usage: scripts/release.sh X.Y.Z [--dry-run]'
+elif [[ $# != 2 ]]; then
+    refuse 'usage: scripts/release.sh X.Y.Z FOLDER [--dry-run]'
 fi
+[[ -d $folder ]] || refuse "not a folder: $folder"
+folder=$(cd "$folder" && pwd)
 python=""
 for candidate in python3 python3.14 python3.13 python3.12 python3.11 /opt/homebrew/bin/python3; do
     if "$candidate" -c 'import tomllib' >/dev/null 2>&1; then python="$candidate"; break; fi
@@ -65,6 +70,12 @@ check_available() {
 check_available
 bash scripts/release-ci-gate.sh "$sha"
 
+[[ -f $folder/build-run.txt ]] || refuse "$folder has no build-run.txt with the rehearsal's run number"
+build_run=$(<"$folder/build-run.txt")
+[[ $build_run =~ ^[1-9][0-9]*$ ]] || refuse "$folder/build-run.txt must hold only a run number"
+"$OPERATOR_GH" api "repos/$repo/actions/runs/$build_run" | "$python" "$helper" check-build-run "$sha"
+packages=$("$python" "$helper" packages "$folder")
+
 case "$(uname -s)" in
     Darwin) os=darwin ;;
     Linux) os=linux ;;
@@ -78,9 +89,11 @@ esac
 mkdir -p target/scratch
 scratch=$(mktemp -d "$PWD/target/scratch/public-release.XXXXXX")
 asset="ck-subc-$os-$arch.zip"
-# The public release index follows new core versions. Fetch the declared minimum
-# core from its immutable tag so the tests exercise that version, not the latest.
-core_url="https://github.com/cortexkit/subconscious/releases/download/subc-core-v$floor/$asset"
+# The public release index follows new core versions. Fetch the oldest public core that the
+# declared minimum allows, from its immutable tag, so the tests exercise that one, not the latest.
+"$OPERATOR_GH" api --paginate --slurp 'repos/cortexkit/subconscious/releases?per_page=100' > "$scratch/cores.json"
+core=$("$python" "$helper" oldest-core "$floor" < "$scratch/cores.json")
+core_url="https://github.com/cortexkit/subconscious/releases/download/subc-core-v$core/$asset"
 curl --fail --location --silent --show-error --max-time 120 "$core_url" -o "$scratch/$asset"
 curl --fail --location --silent --show-error --max-time 60 "$core_url.sha256" -o "$scratch/$asset.sha256"
 core_bin=$("$python" "$helper" unpack-core "$scratch/$asset" "$scratch")
@@ -89,7 +102,7 @@ if [[ ${RUSTC_WRAPPER+x} && -z $RUSTC_WRAPPER ]]; then unset RUSTC_WRAPPER; fi
 if [[ ${CARGO_BUILD_RUSTC_WRAPPER+x} && -z $CARGO_BUILD_RUSTC_WRAPPER ]]; then unset CARGO_BUILD_RUSTC_WRAPPER; fi
 nice -n 10 env CARGO_INCREMENTAL=0 cargo check --locked -p broca-module-serve --bin ck-broca
 nice -n 10 env CARGO_INCREMENTAL=0 cargo check --locked -p broca-module-serve --bin broca-session
-echo "release: testing daemon launch, seal and respawn against public core $floor ($asset)"
+echo "release: testing daemon launch, seal and respawn against public core $core ($asset), the oldest one that requires_core $floor allows"
 nice -n 10 env CARGO_INCREMENTAL=0 SUBC_CORE_BIN="$core_bin" BROCA_REQUIRE_SUBC=1 \
     cargo nextest run --locked -p broca-module-serve --no-tests=fail \
     -E 'binary(it) & test(seal_line_is_filterable_e2e::)'
@@ -97,7 +110,7 @@ nice -n 10 env CARGO_INCREMENTAL=0 SUBC_CORE_BIN="$core_bin" BROCA_REQUIRE_SUBC=
 check_checkout
 check_available
 if [[ $dry_run == 1 ]]; then
-    echo "release: dry run passed for $tag; no commits, tags, workflows or releases changed"
+    echo "release: dry run passed for $tag and the packages of run $build_run ($packages); no commits, tags, workflows or releases changed"
     BROCA_EXIT_GUARD_FINISHED=1
     exit 0
 fi
@@ -106,7 +119,9 @@ fi
 # a concurrent dispatch for the same tag.
 release_state="workflow dispatch for $tag attempted"
 run=$("$OPERATOR_GH" api --method POST "repos/$repo/actions/workflows/release.yml/dispatches" \
-    -f "ref=$tag" -f "inputs[version]=$version" -F return_run_details=true --jq '.workflow_run_id')
+    -f "ref=$tag" -f "inputs[version]=$version" -f "inputs[build_run]=$build_run" \
+    -f "inputs[packages]=$packages" -f 'inputs[publish]=true' \
+    -F return_run_details=true --jq '.workflow_run_id')
 [[ $run =~ ^[1-9][0-9]*$ ]] || refuse "GitHub did not return the release workflow run ID for $tag"
 release_state="GitHub release workflow run $run"
 bash scripts/release/wait-workflow.sh "$repo" "$run"

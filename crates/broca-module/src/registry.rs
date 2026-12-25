@@ -110,6 +110,10 @@ pub enum OpenError {
     LeaseHeld(String),
     /// The lease store / log / replay failed while opening.
     Open(String),
+    /// The session's damaged log must be repaired before anything can be read from it. A kind of
+    /// its own, since a request has the log repaired on meeting it, and a request that has waited
+    /// for a running repair is refused in similar words.
+    NeedsRecovery,
     /// broca is stopping, so it opens no session. Nothing was written for the request.
     ModuleStopping,
     /// A read failure whose typed cause is still available.
@@ -152,6 +156,9 @@ impl std::fmt::Display for OpenError {
             OpenError::LeaseHeld(s) => write!(f, "session '{s}' held by a live writer"),
             OpenError::Open(s) | OpenError::Classified { reason: s, .. } => {
                 write!(f, "open failed: {s}")
+            }
+            OpenError::NeedsRecovery => {
+                write!(f, "open failed: {}", crate::store_open::NEEDS_RECOVERY)
             }
             OpenError::ModuleStopping => f.write_str("open failed: module is stopping"),
             OpenError::NotServedOnNewStorage { feature } => {
@@ -295,6 +302,11 @@ enum Entry {
 /// executor) so the admission concurrency is deterministically testable.
 #[async_trait]
 pub trait LineageOpener: Send + Sync {
+    /// See [`crate::executor::RunExecutor::send_list_check`].
+    fn send_list_check(&self) -> Option<Arc<dyn crate::executor::SendListCheck>> {
+        None
+    }
+
     async fn check_creating_plan_selection(
         &self,
         plan: &serde_json::Value,
@@ -379,7 +391,10 @@ pub trait LineageOpener: Send + Sync {
     fn check_move(&self, key: &LineageKey, write: bool) -> Result<(), OpenError> {
         match self.store_holding(key)? {
             Some(store) => store.check_move(key, write),
-            None => Ok(()),
+            None => match self.store_slot().runtime().filter(|_| write) {
+                Some(store) => store.check_arrives(key),
+                None => Ok(()),
+            },
         }
     }
     /// [`check_move`](Self::check_move) for a request that only asks what became of a message
@@ -474,12 +489,13 @@ mod adopt;
 pub mod exporting;
 mod harness_move;
 mod idle_warm;
-pub(crate) use idle_warm::{HARNESS_FROZEN, RELEASED_OR_MOVING};
+pub(crate) use idle_warm::{HARNESS_FROZEN, RELEASED_OR_MOVING, WARM_WITHHELD};
 pub mod leaving;
 pub(crate) mod media_head;
 mod moving_in;
 mod parked;
 mod reopen;
+pub(crate) mod repair;
 mod run_event_fetch;
 pub mod store_move;
 pub mod store_restore;
@@ -988,6 +1004,30 @@ impl LineageRegistry {
         .map_err(|error| error.to_string())?
     }
 
+    /// Refuses the first send of a session whose address an owner's scoped bind reserved for
+    /// somebody else. A reservation that cannot be read refuses the send as transient, never as
+    /// "not reserved", which would let anyone start the session. broca's own sends pass.
+    pub(crate) async fn check_first_send_scope(
+        &self,
+        key: &LineageKey,
+        principal: Option<&broca_protocol::BindPrincipal>,
+        scope: &broca_protocol::SendScope,
+    ) -> Result<(), crate::serve::ServeError> {
+        use crate::serve::ServeError;
+        if *scope == broca_protocol::SendScope::Internal {
+            return Ok(());
+        }
+        let ownership = broca_core::SessionOwnershipV1 {
+            reservation: self
+                .scope_reservation(key)
+                .await
+                .map_err(ServeError::Transient)?,
+            ..Default::default()
+        };
+        broca_core::scope_admission::check_scope_reservation(&ownership, principal, scope)
+            .map_err(ServeError::ScopeRefused)
+    }
+
     /// `ownership` with [`broca_core::SessionOwnershipV1::reservation`] filled in from the
     /// inventory while the session has no episode. A session with episodes is returned as it
     /// is, without a read: its history decides who owns it.
@@ -1008,6 +1048,22 @@ impl LineageRegistry {
     ) -> Result<Option<Box<broca_provider::media_profile::MediaProfile>>, broca_core::RunError>
     {
         self.inner.opener.media_profile(request).await
+    }
+
+    pub(crate) fn send_list_check(&self) -> Option<Arc<dyn crate::executor::SendListCheck>> {
+        self.inner.opener.send_list_check()
+    }
+
+    /// Where the sends to `key` wait for their model list.
+    pub(crate) fn send_line(&self, key: &LineageKey) -> Arc<crate::send_list::SendLine> {
+        let mut lines = self.inner.send_lines.lock().unwrap();
+        if let Some(line) = lines.get(key).and_then(std::sync::Weak::upgrade) {
+            return line;
+        }
+        lines.retain(|_, line| line.strong_count() != 0);
+        let line = Arc::default();
+        lines.insert(key.clone(), Arc::downgrade(&line));
+        line
     }
 
     pub(crate) async fn check_creating_plan_selection(
@@ -1382,6 +1438,7 @@ impl LineageRegistry {
                 harness_switch: std::sync::OnceLock::new(),
                 owners: Mutex::new(HashMap::new()),
                 restore_fences: Default::default(),
+                repairs: Default::default(),
                 store_restorer: std::sync::OnceLock::new(),
                 #[cfg(test)]
                 close_started: tokio::sync::watch::channel(0).0,
@@ -1389,6 +1446,7 @@ impl LineageRegistry {
                 slots: Mutex::new(HashMap::new()),
                 cut_gates: Mutex::new(HashMap::new()),
                 change_gates: Mutex::new(HashMap::new()),
+                send_lines: Mutex::new(HashMap::new()),
                 next_gen: AtomicU64::new(1),
                 store_eligible: Mutex::new(HashMap::new()),
                 opener,
@@ -1591,13 +1649,15 @@ impl LineageRegistry {
     }
 
     /// Cancel/retract ownership from a live reader, a checkpoint plus its durable suffix, or
-    /// the complete log when no checkpoint is usable. Never open an actor to obtain it.
+    /// the complete log when no checkpoint is usable. Never open an actor to obtain it. Refused
+    /// while a repair may have lost who owns the session: its records would admit everybody.
     pub(crate) async fn owner_ownership(
         &self,
         key: &LineageKey,
     ) -> Result<broca_core::SessionOwnershipV1, OpenError> {
         self.check_authorization_expired(key).await?;
-        Ok(self.durable_ownership_checks(key).await?.owner)
+        let checks = self.durable_ownership_checks(key).await?;
+        Ok(checks.with_known_owner()?.owner)
     }
 
     /// Whether the caller may cancel a run of the session or retract a message, as its owner.
@@ -1712,7 +1772,7 @@ impl LineageRegistry {
         key: &LineageKey,
     ) -> Result<crate::store_authorization::OwnershipChecks, OpenError> {
         self.check_authorization_expired(key).await?;
-        self.durable_ownership_checks(key).await
+        self.durable_ownership_checks(key).await?.with_known_owner()
     }
 
     async fn durable_ownership_checks(
@@ -2152,6 +2212,48 @@ impl LineageRegistry {
         stop_sequences_named: bool,
         order: Option<broca_protocol::DeliveryOrder>,
     ) -> Result<crate::actor::SendOutcome, OpenError> {
+        // Boxed, because this future would otherwise hold the send twice on every caller's stack.
+        Box::pin(self.route_waiting_submission(
+            Default::default(),
+            key,
+            run_id,
+            request,
+            kind,
+            send_key,
+            skip_materialization,
+            delivery,
+            plan,
+            conversation_key,
+            title,
+            retention,
+            session_class,
+            stop_sequences_named,
+            order,
+        ))
+        .await
+    }
+
+    /// [`Self::route_submission_with_order`] for a send that may already have waited for its model
+    /// list. It keeps its place among the session's waiting sends until it is answered.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn route_waiting_submission(
+        &self,
+        list_wait: crate::SendListWait,
+        key: &LineageKey,
+        run_id: impl Into<Option<RunId>>,
+        request: broca_protocol::request::SubmissionRequest,
+        kind: crate::executor::RunKind,
+        send_key: crate::actor::SendKey,
+        skip_materialization: bool,
+        delivery: broca_protocol::Delivery,
+        plan: Option<crate::actor::SendPlan>,
+        conversation_key: Option<String>,
+        title: Option<String>,
+        retention: Option<u64>,
+        session_class: Option<String>,
+        stop_sequences_named: bool,
+        order: Option<broca_protocol::DeliveryOrder>,
+    ) -> Result<crate::actor::SendOutcome, OpenError> {
         use crate::actor::{LineageCmd, SendOutcome};
         let run_id = run_id.into();
         if let Some(class) = &session_class {
@@ -2239,6 +2341,10 @@ impl LineageRegistry {
                 return Err(OpenError::UnknownSession);
             }
         }
+        let list_check = self.send_list_check();
+        if list_check.is_some() {
+            list_wait.follow(self.send_line(key));
+        }
         loop {
             let handle = self
                 .actor_for_mode(key, retention, session_class.clone(), false, Some(creation))
@@ -2248,6 +2354,7 @@ impl LineageRegistry {
             let tx = handle?.tx;
             let (reply, rx) = tokio::sync::oneshot::channel();
             let cmd = LineageCmd::Send {
+                list_wait: list_wait.clone(),
                 session_class: session_class.clone(),
                 retention,
                 stop_sequences_named,
@@ -2269,6 +2376,14 @@ impl LineageRegistry {
             }
             match rx.await {
                 Ok(SendOutcome::Reopen) => continue,
+                Ok(SendOutcome::WaitsForList) => {
+                    let check = list_check
+                        .as_deref()
+                        .expect("only this check makes it wait");
+                    if let Err(at) = list_wait.wait(self, check).await {
+                        return Ok(SendOutcome::ModuleStopping(at));
+                    }
+                }
                 Ok(other) => {
                     crate::store_timing::reply_wait(key, "session.send", sent);
                     return Ok(other);
@@ -2841,7 +2956,7 @@ impl LineageRegistry {
                 // A closed session's actor answers once opened, when it needs recovering; any
                 // other closed session, or one the store doesn't hold, has nothing running.
                 if let Some(store) = self.store_holding(key)? {
-                    if crate::store_status::status_needs_actor(&store, key).await? {
+                    if crate::store_status::status_needs_actor(self, &store, key).await? {
                         self.actor_for_mode(key, None, None, true, None).await?;
                         continue;
                     }
@@ -3805,9 +3920,9 @@ impl LineageRegistry {
             .retention
             .get()
             .map_or(0, |service| service.clock.now_ms());
-        let actor_open = self.open_handle(key).is_some();
-        let read = runtime
-            .expiry_with_position(
+        let check = || {
+            let actor_open = self.open_handle(key).is_some();
+            runtime.expiry_with_position(
                 key,
                 run,
                 now_ms,
@@ -3815,7 +3930,16 @@ impl LineageRegistry {
                 self.inner.retention.get().map(|service| service.as_ref()),
                 class,
             )
-            .await?;
+        };
+        let mut read = check().await?;
+        if read.needs_repair {
+            match self.repair_damaged(key).await {
+                Ok(()) => read = check().await?,
+                Err(repair::NotRepaired::Running) => return Err(repair::still_repairing()),
+                // The operation's own read of the session refuses it.
+                Err(repair::NotRepaired::Failed(_)) => {}
+            }
+        }
         if let Some(expired_at_ms) = read.deadline {
             return Err(crate::store_open::StoreRuntime::expired_refusal(
                 expired_at_ms,
@@ -3865,6 +3989,8 @@ struct Inner {
     /// The sessions a move into the session store holds (see `store_move`), by address, and the
     /// reads in flight per address that take no session lease, which such a move waits out.
     restore_fences: store_move::RestoreFences,
+    /// The damaged logs being repaired for the requests that need them (see [`repair`]).
+    repairs: repair::Repairs,
     /// What runs `session.restore_from_backup`, installed by the daemon with its stores.
     store_restorer: std::sync::OnceLock<Arc<dyn store_restore::StoreRestorer>>,
     session_address_inventory: std::sync::OnceLock<Arc<dyn broca_store::SessionAddressResolver>>,
@@ -3890,6 +4016,7 @@ struct Inner {
     cut_gates: Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
     /// Serialize refresh fetches without blocking sends or the actor's running episode.
     change_gates: Mutex<HashMap<LineageKey, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+    send_lines: Mutex<HashMap<LineageKey, std::sync::Weak<crate::send_list::SendLine>>>,
     retention: std::sync::OnceLock<Arc<crate::retention::RetentionService>>,
     /// The late-results intake, which reads sessions through this registry and so is held weakly.
     late_results:

@@ -5,6 +5,9 @@ pub(crate) fn current_temperature(
     frozen: &serde_json::Value,
     requested: f64,
 ) -> Option<Option<f64>> {
+    if model.provider_module_id != super::super::tests::LENDS {
+        return None;
+    }
     let supported = match model.model_id.as_str() {
         "temperature-clamped" => true,
         "temperature-omitted" => false,
@@ -27,6 +30,11 @@ pub(crate) fn current_temperature(
 fn clamped(request: &mut SubmissionRequest) {
     request.model = broca_protocol::request::ModelHandle::new("xai", "temperature-clamped");
     request.generation.temperature = Some(2.0);
+}
+
+fn clamped_on_borrowed_rows(request: &mut SubmissionRequest) {
+    clamped(request);
+    request.model.provider_module_id = super::super::tests::BORROWS.into();
 }
 
 fn omitted(request: &mut SubmissionRequest) {
@@ -71,6 +79,12 @@ async fn repeated_temperature_joins(
 #[tokio::test]
 async fn temperature_join_repeating_a_clamped_request_joins_on_both_storages() {
     repeated_temperature_joins(clamped, None).await;
+}
+
+/// The range of a model whose provider borrows its rows is the lending provider's.
+#[tokio::test]
+async fn temperature_join_repeating_a_clamped_request_joins_on_borrowed_rows() {
+    repeated_temperature_joins(clamped_on_borrowed_rows, None).await;
 }
 
 #[tokio::test]

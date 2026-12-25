@@ -3,6 +3,7 @@ use super::{
     PreparedHttpRequest, RequestDigest,
 };
 use broca_protocol::{AttemptTierObservation, ProviderError};
+use broca_records::record::AttemptSent;
 
 impl AttemptTrace {
     /// Ask the caller whether this attempt may still be sent, right before it is. A refusal is
@@ -27,7 +28,10 @@ impl AttemptTrace {
         billing_outcome: Option<BillingAttemptOutcome>,
     ) -> Result<(), ProviderError> {
         if let (Some(hook), Some(id)) = (&self.attempt_hook, self.attempt_id.take()) {
+            let never_sent = self.never_sent();
             let billing_outcome = billing_outcome.unwrap_or_else(|| match outcome {
+                // A request that never left has no answer to fail, whatever ended its attempt.
+                _ if never_sent => BillingAttemptOutcome::Cancelled,
                 AttemptOutcome::SocketSilent => BillingAttemptOutcome::IdleTimeout,
                 // Unfamiliar attempt outcomes remain unknown for billing.
                 _ => serde_json::from_value(serde_json::Value::String(outcome.as_str().into()))
@@ -39,19 +43,20 @@ impl AttemptTrace {
             // Settlement drains the response evidence before the transport publishes its attempt.
             self.settled_tier_observation
                 .clone_from(&attempt.tier_observation);
-            hook.finished(
-                id,
-                attempt,
-                billing_outcome,
-                Some(response_envelope(
-                    self.response_evidence
-                        .as_ref()
-                        .map(|evidence| std::mem::take(&mut *evidence.lock().unwrap()))
-                        .unwrap_or_default(),
-                    self.vendor_request_id.take(),
-                )),
-            )
-            .await?;
+            let mut response = response_envelope(
+                self.response_evidence
+                    .as_ref()
+                    .map(|evidence| std::mem::take(&mut *evidence.lock().unwrap()))
+                    .unwrap_or_default(),
+                self.vendor_request_id.take(),
+            );
+            if never_sent {
+                // Said outright, so that no reader takes the reservation for a possible send.
+                response.sent = AttemptSent::No;
+                response.outcome = billing_outcome;
+            }
+            hook.finished(id, attempt, billing_outcome, Some(response))
+                .await?;
         }
         Ok(())
     }

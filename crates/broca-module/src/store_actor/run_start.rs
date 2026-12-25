@@ -323,6 +323,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         };
         let control = RunControl {
             asked_by,
+            sender_retry: mode != StoreRunMode::Fresh && reply.is_some(),
             steer_yields: Some(broca_core::tool_plane::SteerYields(steer_yields_seen)),
             clock: self.retention_clock.clone(),
             conversation_key,
@@ -431,6 +432,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             mode,
             media,
             queued_service_tier,
+            list_wait: prepared.list_wait.clone(),
             keep_warm,
         };
         let resume = mode != StoreRunMode::Fresh;
@@ -459,9 +461,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             executor.execute_on_store(job, out).await
         }));
         let submission = drained.map(|drained| drained.submission);
+        let no_end = prepared.list_wait.is_some().then_some(u64::MAX);
         let start_by = submission
             .as_ref()
-            .and_then(|submission| self.vault_start_limit(submission));
+            .and_then(|submission| self.vault_start_limit(submission).or(no_end));
         self.run = Some(ActiveRun {
             restart_from_seq: self.restart_admitting.then(|| self.session.next_seq()),
             cancelling_pause,
@@ -473,6 +476,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             writer_gone: false,
             cancel,
             admitting: reply,
+            list_wait: prepared.list_wait,
             started: resume,
             history_reconcile: prepared.history_reconcile,
             submission,

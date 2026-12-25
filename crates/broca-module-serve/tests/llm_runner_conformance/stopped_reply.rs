@@ -12,16 +12,6 @@
 use super::*;
 use cortexkit_role_llm_runner_conformance::Script;
 
-pub(super) const CAPABILITIES: &[Capability] = &[
-    Capability::StoppedReply,
-    Capability::RenderedModelInput,
-    Capability::RunCancel,
-    Capability::TranscriptReads,
-    Capability::HostHistory,
-    Capability::HistoryDisplay,
-    Capability::Streaming,
-];
-
 /// The kit names its sessions `cf-<case name>-<n>`; a dropped reply leaves no assistant
 /// message in the next request, so the scripted model must count requests, not assistant
 /// messages, to choose turn 1 for the second prompt.
@@ -48,7 +38,7 @@ pub(super) fn pins() -> impl Iterator<Item = (&'static str, CaseOutcome)> {
 }
 
 #[test]
-fn stopped_reply_pins_cover_every_kit_case_and_the_focused_capabilities_run_them() {
+fn stopped_reply_pins_cover_every_kit_case() {
     let kit_cases: Vec<&str> = cortexkit_role_llm_runner_conformance::CASES
         .iter()
         .filter(|spec| spec.name.starts_with("stopped_reply_"))
@@ -65,16 +55,6 @@ fn stopped_reply_pins_cover_every_kit_case_and_the_focused_capabilities_run_them
             matches!(outcome, CaseOutcome::PassedWithInapplicableRule { .. }),
             "{name} must pass every rule the case checks"
         );
-        let spec = cortexkit_role_llm_runner_conformance::CASES
-            .iter()
-            .find(|spec| spec.name == *name)
-            .unwrap();
-        for required in spec.requires {
-            assert!(
-                CAPABILITIES.contains(required),
-                "{name} requires {required:?}, which the focused run must declare so the case runs"
-            );
-        }
     }
     assert_eq!(
         Capability::StoppedReply.group(),
@@ -136,17 +116,16 @@ async fn the_kits_stopped_reply_cases_pass() {
     broca_test_support::remove_rig_dir(&scratch);
     std::fs::create_dir_all(&scratch).unwrap();
     let mut subject = BrocaSubject::new(&scratch).await;
-    subject.stopped_reply_only = true;
     subject.process_kills_disabled = true;
     let work_dir = scratch.join("suite");
     std::fs::create_dir_all(&work_dir).unwrap();
-    let report = Box::pin(run_suite_with(&subject, &work_dir, SuiteOptions::new()))
+    let options = SuiteOptions::new().only(|case| case.starts_with("stopped_reply_"));
+    let report = Box::pin(run_suite_with(&subject, &work_dir, options))
         .await
         .expect("the suite set up");
     let stopped: Vec<_> = report
         .cases
         .iter()
-        .filter(|case| case.case.starts_with("stopped_reply_"))
         .map(|case| (case.case, case.outcome.clone()))
         .collect();
     let expected: Vec<(&str, CaseOutcome)> = pins().collect();

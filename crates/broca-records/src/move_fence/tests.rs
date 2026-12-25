@@ -637,6 +637,37 @@ fn absent_staging_parents_still_sync_the_nearest_existing_directory() {
     );
 }
 
+/// A part of a chat is fenced by its locator, with the index and without it, and a cut that names
+/// something else as one is refused rather than overlooked.
+#[test]
+fn a_part_that_arrives_is_fenced_by_its_locator() {
+    let root = root("part-fence");
+    std::fs::create_dir_all(root.join("agent-data/cuts")).unwrap();
+    let part = format!("p1.0123456789abcdef.{}", "a".repeat(64));
+    let other = format!("p1.0123456789abcdef.{}", "b".repeat(64));
+    let cut = root.join("agent-data/cuts/cut.json");
+    let pending = |reference: &str| {
+        serde_json::json!({"intent": {"op": "activate"},
+            "refs": [{"ref_kind": "broca-sealed-part", "ref": reference}]})
+    };
+    for indexed in [false, true] {
+        if indexed {
+            rebuild_fence_index(&root).unwrap();
+        }
+        atomic_json(&root, &cut, &pending(&part)).unwrap();
+        assert_eq!(cut_fence(&root, &part).unwrap().as_deref(), Some("cut"));
+        assert_eq!(cut_fence(&root, &other).unwrap(), None);
+        atomic_json(&root, &cut, &serde_json::json!({"intent": null})).unwrap();
+        assert_eq!(cut_fence(&root, &part).unwrap(), None);
+    }
+    for wrong in ["../../elsewhere", "p1.0123456789abcdef", "ready"] {
+        assert!(
+            atomic_json(&root, &cut, &pending(wrong)).is_err(),
+            "{wrong}"
+        );
+    }
+}
+
 #[test]
 fn indexed_fences_track_intent_publication_completion_and_restart() {
     let root =

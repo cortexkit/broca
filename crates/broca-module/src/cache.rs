@@ -48,7 +48,8 @@ pub trait CacheDeclarer: Send + Sync {
 
     /// Whether the model catalog says a change of reasoning effort keeps `model`'s cached prefix
     /// (`capability.effort_change_cache`), as admission will freeze it into a run on that model.
-    /// Unknown answers `false`, so the change is treated as losing the cache.
+    /// Unknown answers `false`, so the change is treated as losing the cache. `model` names the
+    /// provider whose rows the catalog lists it in, also where the run borrowed them.
     fn effort_change_keeps_cache(&self, model: &broca_protocol::ModelHandle) -> bool {
         let _ = model;
         false
@@ -57,6 +58,7 @@ pub trait CacheDeclarer: Send + Sync {
     /// Whether the model catalog says `model`'s route takes a system-role turn in the middle of
     /// the conversation, the only form plan notes go out in (llm-runner `plan_notes`). Unknown
     /// answers `false`: a change of system text then applies in full rather than as a note.
+    /// `model` names its provider as for [`Self::effort_change_keeps_cache`].
     fn turn_system_form(&self, model: &broca_protocol::ModelHandle) -> bool {
         let _ = model;
         false

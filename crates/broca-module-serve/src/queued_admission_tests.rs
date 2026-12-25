@@ -1,7 +1,7 @@
 use super::*;
 
 #[tokio::test]
-async fn routing_admission_refusal_keeps_direct_send_reply_bytes() {
+async fn routing_and_model_list_refusals_keep_direct_send_reply_bytes() {
     let account = broca_core::AccountSelectionRefusal {
         routing_code: "account_hold".into(),
         retry_after_s: Some(17),
@@ -35,6 +35,16 @@ async fn routing_admission_refusal_keeps_direct_send_reply_bytes() {
                 Some(1500),
             ))
             .unwrap(),
+        ),
+        (
+            ServeError::CatalogWithdrawn(broca_core::run::CatalogWithdrawn { cause: None }),
+            br#"{"code":"catalog_withdrawn","message":"The model list was withdrawn. Nothing was sent.","detail":{}}"#.to_vec(),
+        ),
+        (
+            ServeError::CatalogWithdrawn(broca_core::run::CatalogWithdrawn {
+                cause: Some("trust_record_unreadable".into()),
+            }),
+            br#"{"code":"catalog_withdrawn","message":"The model list could not be checked. Nothing was sent.","detail":{"cause":"trust_record_unreadable"}}"#.to_vec(),
         ),
     ] {
         let (tx, mut rx) = broca_diagnostics::channel(1, Arc::default());

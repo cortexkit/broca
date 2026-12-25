@@ -14,6 +14,8 @@ use crate::{
     serve::{ServeHandler, SubscribeFrom},
 };
 
+mod catalog_withdrawn;
+mod held_back_request;
 mod retry_samples;
 
 pub(super) fn sample(name: &str, bytes: &[u8]) {

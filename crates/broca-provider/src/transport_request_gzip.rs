@@ -144,7 +144,7 @@ impl RequestGzipPolicy {
     }
 
     /// A policy with its own latch, so one test's refusal cannot turn gzip off for another.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-harness"))]
     pub(crate) fn isolated(enabled: bool) -> Self {
         Self {
             enabled,

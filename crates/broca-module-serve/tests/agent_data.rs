@@ -36,6 +36,13 @@ struct FakeDoor {
     /// besides the stream's current end.
     record_ends: Mutex<BTreeMap<String, std::collections::BTreeSet<u64>>>,
     sealed: Mutex<BTreeMap<(String, String), Vec<u8>>>,
+    /// Where a stream that was discarded begins, and where it began when a cut was sealed.
+    floors: Mutex<BTreeMap<String, u64>>,
+    sealed_floors: Mutex<BTreeMap<(String, String), u64>>,
+    /// The sealed cuts that aren't over, whose streams can't be discarded.
+    reserving: Mutex<std::collections::BTreeSet<String>>,
+    /// The calls that sent bytes of a copy that begins inside its stream.
+    copies: Mutex<Vec<(String, u64)>>,
     refusal: Mutex<Option<String>>,
     digest: Mutex<Option<String>>,
     calls: AtomicUsize,
@@ -45,15 +52,48 @@ struct FakeDoor {
     read_limit: AtomicUsize,
     drift: AtomicBool,
     fail_cover_once: AtomicBool,
+    /// Holds the next `durable_offset` call back.
+    pause: Mutex<Option<Pause>>,
+}
+/// A call to the door that says when it came, and waits until it may go on.
+struct Pause {
+    came: tokio::sync::oneshot::Sender<()>,
+    go_on: tokio::sync::oneshot::Receiver<()>,
 }
 impl FakeDoor {
     fn seal(&self, cut: &str) {
+        self.reserving.lock().unwrap().insert(cut.into());
+        for (reference, floor) in self.floors.lock().unwrap().iter() {
+            let named = (cut.into(), reference.clone());
+            self.sealed_floors.lock().unwrap().insert(named, *floor);
+        }
         for (reference, bytes) in self.streams.lock().unwrap().iter() {
             self.sealed
                 .lock()
                 .unwrap()
                 .insert((cut.into(), reference.clone()), bytes.clone());
         }
+    }
+    /// The mover released the cut: its streams can be discarded.
+    fn end_cut(&self, cut: &str) {
+        self.reserving.lock().unwrap().remove(cut);
+    }
+    fn sealed_floor(&self, cut: &str, reference: &str) -> u64 {
+        let named = (cut.to_owned(), reference.to_owned());
+        let floors = self.sealed_floors.lock().unwrap();
+        floors.get(&named).copied().unwrap_or(0)
+    }
+    fn floor(&self, reference: &str) -> u64 {
+        self.floors
+            .lock()
+            .unwrap()
+            .get(reference)
+            .copied()
+            .unwrap_or(0)
+    }
+    /// The stream that a cut serves for `reference`.
+    fn sealed_at(&self, cut: &str, reference: &str) -> Vec<u8> {
+        self.sealed.lock().unwrap()[&(cut.to_owned(), reference.to_owned())].clone()
     }
     fn plant(&self, cut: &str, reference: &str, bytes: Vec<u8>) {
         self.sealed
@@ -66,6 +106,11 @@ impl FakeDoor {
 impl SessionDoor for FakeDoor {
     async fn durable_offset(&self, reference: &str) -> Result<u64, SessionDoorError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        let pause = self.pause.lock().unwrap().take();
+        if let Some(Pause { came, go_on }) = pause {
+            came.send(()).unwrap();
+            go_on.await.unwrap();
+        }
         if self.fail_cover_once.swap(false, Ordering::SeqCst) {
             return Err(SessionDoorError {
                 door_code: Some("unavailable".into()),
@@ -125,7 +170,8 @@ impl SessionDoor for FakeDoor {
         Ok(DoorDigest {
             end,
             digest: broca_records::move_fence::digest(&stream[..end as usize]),
-            floor: 0,
+            floor: self.floor(reference),
+            midstate: Some(midstate(&stream[..self.floor(reference) as usize])),
         })
     }
     async fn read_stream(
@@ -141,6 +187,9 @@ impl SessionDoor for FakeDoor {
                 door_code: Some("offset_out_of_range".into()),
                 message: "session.read refused: offset_out_of_range".into(),
             });
+        }
+        if offset < self.floor(reference) {
+            return Err(below_floor());
         }
         let configured = self.read_limit.load(Ordering::SeqCst);
         let limit = if configured == 0 {
@@ -176,6 +225,10 @@ impl SessionDoor for FakeDoor {
                 door_code: Some("not_found".into()),
                 message: "cut is not published".into(),
             })?;
+        let floor = self.sealed_floor(cut, reference);
+        if offset < floor {
+            return Err(below_floor());
+        }
         let configured = self.read_limit.load(Ordering::SeqCst);
         let limit = if configured == 0 {
             MAX_CALL_BYTES
@@ -197,8 +250,85 @@ impl SessionDoor for FakeDoor {
                     .clone()
                     .unwrap_or_else(|| broca_records::move_fence::digest(bytes))
             },
+            floor,
+            midstate: Some(midstate(&bytes[..floor as usize])),
         })
     }
+    async fn admit_copy(
+        &self,
+        reference: &str,
+        path: &std::path::Path,
+        base: u64,
+        verified: u64,
+    ) -> Result<(), SessionDoorError> {
+        self.copies
+            .lock()
+            .unwrap()
+            .push((reference.into(), verified));
+        let mut stream = self
+            .streams
+            .lock()
+            .unwrap()
+            .get(reference)
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(stream.len() as u64, verified);
+        let copy = std::fs::read(path).unwrap();
+        stream.extend_from_slice(&copy[(verified - base) as usize..]);
+        self.export(reference, &stream).await
+    }
+    async fn read_retained(
+        &self,
+        reference: &str,
+        cut: &str,
+    ) -> Result<DoorRead, SessionDoorError> {
+        self.read(reference, self.sealed_floor(cut, reference), cut)
+            .await
+    }
+    async fn discard(&self, reference: &str) -> Result<u64, SessionDoorError> {
+        let reserving = self.reserving.lock().unwrap();
+        let sealed = self.sealed.lock().unwrap();
+        if reserving
+            .iter()
+            .any(|cut| sealed.contains_key(&(cut.clone(), reference.to_owned())))
+        {
+            return Err(SessionDoorError {
+                door_code: Some("trim_cut_reserved".into()),
+                message: "a cut needs the stream".into(),
+            });
+        }
+        let streams = self.streams.lock().unwrap();
+        let end = streams.get(reference).map_or(0, |bytes| bytes.len() as u64);
+        self.floors.lock().unwrap().insert(reference.into(), end);
+        Ok(end)
+    }
+}
+
+fn below_floor() -> SessionDoorError {
+    SessionDoorError {
+        door_code: Some("below_floor".into()),
+        message: "the start of the stream was discarded".into(),
+    }
+}
+
+/// The SHA-256 state after `bytes`, as the door hands it out.
+fn midstate(bytes: &[u8]) -> broca_subc::session_door::DoorMidstate {
+    let mut words: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let (blocks, tail) = bytes.as_chunks::<64>();
+    let tail = broca_session_store::codec::hex(tail);
+    for block in blocks {
+        sha2::compress256(
+            &mut words,
+            &[*sha2::digest::generic_array::GenericArray::from_slice(
+                block,
+            )],
+        );
+    }
+    let chaining = words.iter().map(|word| format!("{word:08x}")).collect();
+    broca_subc::session_door::DoorMidstate { chaining, tail }
 }
 /// A participant on a computer: broca's state root with its session store open, the move
 /// service over it, and the door it reads cuts from and exports them to.
@@ -213,6 +343,9 @@ struct Rig {
 struct NoRuns;
 #[async_trait]
 impl broca_module::executor::RunExecutor for NoRuns {}
+
+/// The store of another module, whose parts a rig reads from the folder of that name in its root.
+const THEIR_STORE: &str = "thalamus-harness";
 
 /// The deployment key every rig's session store uses unless a test names another.
 fn deployment_key() -> broca_session_store::keys::DeploymentKey {
@@ -234,7 +367,11 @@ async fn rig(
             std::time::Duration::from_secs(60),
         )
         .await
-        .unwrap(),
+        .unwrap()
+        .with_part_folders(vec![broca_module::chat_parts::PartFolder {
+            store: THEIR_STORE,
+            root: path.join(THEIR_STORE),
+        }]),
     );
     let index = Arc::new(broca_store::SqliteStore::open(path.join("run-index.db")).unwrap());
     // Boot's census: every session already stored here is in the session-ref index.
@@ -403,6 +540,11 @@ fn seed_history(terminal: bool) -> Seed {
     } else {
         include_str!("agent_data/fixtures/running.json")
     };
+    recorded(text)
+}
+
+/// The history that the fixture `text` holds.
+fn recorded(text: &str) -> Seed {
     let fixture: Value = serde_json::from_str(text).unwrap();
     let bytes = |value: &Value| -> Vec<u8> {
         let text = value.as_str().unwrap();
@@ -492,6 +634,25 @@ async fn store_session_with(
     }
     writer.append(&seeded.records, true).await.unwrap();
     writer.close().await.unwrap();
+}
+
+/// Copies the folder `from` to `to`, as of a computer's state when it stopped. Windows doesn't let a
+/// locked file be read; only lock files and databases that are open here are, and a rig makes its
+/// own.
+fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            match std::fs::copy(entry.path(), target) {
+                Err(error) if cfg!(windows) && error.raw_os_error() == Some(33) => {}
+                copied => drop(copied.unwrap()),
+            }
+        }
+    }
 }
 
 fn flags() -> Flags {
@@ -665,6 +826,30 @@ fn recorded_sessions(sessions: &[BindIdentity]) -> BTreeMap<String, BindIdentity
         })
         .collect()
 }
+/// A mover archives only what `prepare` names in the format that `describe` says its kind is
+/// written in, as the same text.
+async fn assert_format_as_described(wire: &mut Wire, prepared: &Value) {
+    let described = wire.call("describe", json!({})).await.unwrap();
+    let items = prepared["items"].as_array().unwrap();
+    assert!(!items.is_empty(), "{prepared}");
+    for item in items {
+        let written = &described["formats"]["writes"][item["ref_kind"].as_str().unwrap()];
+        assert!(written.is_string(), "{described}");
+        assert_eq!(&item["format"], written, "{item}");
+    }
+}
+
+/// Stops the rig and deletes its folder. The runtime goes on meanwhile, because the tasks of a
+/// dropped connection hold the rig's database until they ran once more and ended.
+#[cfg(feature = "test-clock")]
+async fn remove(rig: Rig) {
+    let root = rig.root.clone();
+    drop(rig);
+    tokio::task::spawn_blocking(move || broca_test_support::remove_rig_dir(root))
+        .await
+        .unwrap();
+}
+
 fn assert_code(result: Result<Value, Value>, code: &str) -> Value {
     let error = result.unwrap_err();
     assert_eq!(error["code"], code, "{error}");
@@ -991,6 +1176,7 @@ async fn status_keeps_a_partial_prepare_intent_byte_identical_until_repeat() {
     }
     let params = rig.params(CUT, &sessions);
     let state = CutState {
+        others: None,
         step: contract::step::Step::None,
         refs: Some(serde_json::from_value(params["refs"].clone()).unwrap()),
         intent: Some(Intent {
@@ -1098,6 +1284,7 @@ async fn contract_step_vectors_pass_through_internal_serve() {
     for case in cases["transitions"].as_array().unwrap() {
         let rig = Rig::new("step-vector", Arc::new(FakeDoor::default())).await;
         let state = CutState {
+            others: None,
             step: serde_json::from_value(case["from"].clone()).unwrap(),
             refs: Some(contract::refs::Refs::new(vec![]).unwrap()),
             intent: None,
@@ -1189,6 +1376,7 @@ async fn contract_ref_set_vectors_are_checked_before_artifacts() {
     for case in vectors("ref-sets.json")["cases"].as_array().unwrap() {
         let rig = Rig::new("ref-set-vector", Arc::new(FakeDoor::default())).await;
         let state = CutState {
+            others: None,
             step: serde_json::from_value(case["step"].clone()).unwrap(),
             refs: case["started_with"]
                 .as_array()
@@ -1301,6 +1489,8 @@ mod archive;
 mod door_prefix;
 #[path = "agent_data/late_notice.rs"]
 mod late_notice;
+#[path = "agent_data/parts.rs"]
+mod parts;
 #[path = "agent_data/store_moves.rs"]
 mod store_moves;
 
@@ -1404,6 +1594,7 @@ async fn source_tombstone_case(op: contract::Op) {
     .unwrap();
     let mut params = rig.params(CUT, std::slice::from_ref(&session));
     let state = CutState {
+        others: None,
         step: match op {
             contract::Op::Prepare => contract::step::Step::None,
             contract::Op::Export => contract::step::Step::Prepared,
@@ -1801,6 +1992,7 @@ async fn pending_import_abort_uses_only_owned_staging_and_never_the_door() {
         std::fs::create_dir_all(&other).unwrap();
         std::fs::write(other.join("other-cut"), b"other cut").unwrap();
         let state = CutState {
+            others: None,
             step: contract::step::Step::None,
             refs: Some(serde_json::from_value(params["refs"].clone()).unwrap()),
             intent: Some(Intent {
@@ -1838,6 +2030,7 @@ async fn boot_keeps_an_unreadable_cut_pending_and_status_read_only() {
     use broca_module::cut_state::{CutState, CutStore, Intent};
     let (rig, params, _) = incoming_rig("boot-unavailable").await;
     let state = CutState {
+        others: None,
         step: contract::step::Step::None,
         refs: Some(serde_json::from_value(params["refs"].clone()).unwrap()),
         intent: Some(Intent {
@@ -2073,6 +2266,7 @@ async fn diverged_unheld_ref_does_not_read_the_door_or_complete_a_pending_import
     );
     assert_eq!(rig.door.calls.load(Ordering::SeqCst), 0);
     let state = CutState {
+        others: None,
         step: contract::step::Step::None,
         refs: Some(serde_json::from_value(params["refs"].clone()).unwrap()),
         intent: Some(Intent {

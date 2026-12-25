@@ -30,7 +30,7 @@ pub(super) async fn sign_in_at_start<W: Writer, P: Provider, T: ToolPlane>(
 ) -> Result<Finished, LoopError> {
     let step_id = run_state(writer).completed_steps.saturating_add(1);
     let mut refused = sign_in_refused(writer, seams, admission, &error, step_id).await?;
-    let sign_in = match crate::account_move::signed_out(
+    let at_wall = crate::account_move::signed_out(
         writer,
         parts,
         seams,
@@ -39,8 +39,8 @@ pub(super) async fn sign_in_at_start<W: Writer, P: Provider, T: ToolPlane>(
         &error,
         &mut refused,
     )
-    .await?
-    {
+    .await?;
+    let sign_in = match at_wall {
         Some(crate::account_move::AtWall::Moved(moved)) => {
             crate::account_move::record_move(writer, seams, admission, &moved).await?;
             seams.provider.close_run_transport();
@@ -65,27 +65,14 @@ pub(super) async fn sign_in_at_start<W: Writer, P: Provider, T: ToolPlane>(
             transport.finished(&finished);
             return Ok(finished);
         }
-        Some(crate::account_move::AtWall::Held(answer)) => {
-            let outcome = Some(crate::account_move::SignInOutcome::hold(
-                answer.until_ms,
-                (seams.now_ms)(),
-            ));
-            error.account_continue = Some(Box::new(answer));
-            outcome
-        }
-        Some(crate::account_move::AtWall::Stayed(answer)) => {
-            let outcome = Some(if answer.is_some() {
-                crate::account_move::SignInOutcome::Refuse
-            } else {
-                crate::account_move::SignInOutcome::Unreachable
-            });
-            error.account_continue = answer.map(Box::new);
-            outcome
+        Some(crate::account_move::AtWall::Ended(end)) => {
+            let run_id = &admission.run_id;
+            return end_with_error(writer, seams, run_id, RunFinishReason::Error, &end).await;
         }
         Some(crate::account_move::AtWall::Stopped) if seams.cancel.is_cancelled() => {
             return finish(writer, seams, &admission.run_id, RunFinishReason::Cancelled).await
         }
-        _ => None,
+        at_wall => crate::account_move::sign_in_outcome(at_wall, &mut error, (seams.now_ms)()),
     };
     let mut finished = pause_for_sign_in(writer, seams, admission, error).await?;
     finished.sign_in = sign_in;

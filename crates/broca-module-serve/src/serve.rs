@@ -1956,11 +1956,11 @@ async fn handle_control_request(
             if bus_connector.is_some_and(NatsConnector::bus_unreachable) {
                 details.push("bus_unreachable".into());
             }
-            let summary =
-                crate::store_key::key_missing(vault.state == VaultGauge::CONNECTED).then(|| {
-                    details.push(crate::store_key::NO_KEY.into());
-                    crate::store_key::NO_KEY.to_owned()
-                });
+            let summary = crate::store_key::key_missing(vault.state == VaultGauge::CONNECTED);
+            let summary = summary.map(|sentence| {
+                details.push(sentence.into());
+                sentence.to_owned()
+            });
             let (status, detail) = health_status_and_detail(details, catalog_info);
             let (stale_epoch_drops, unmatched_terminal_drops) = broca_subc::FRAME_DROPS.counts();
             // EVERY FIGURE BELOW IS THIS PROCESS DESCRIBING ITSELF: in-memory counters and
@@ -3627,6 +3627,9 @@ fn refused_send_code(error: &ServeError) -> String {
         }
         ServeError::SendIdReuse { .. } => "send_id_reuse".into(),
         ServeError::Transient(_) | ServeError::TagsAwaitSetup => "transient".into(),
+        ServeError::CatalogWithdrawn(_) => {
+            cortexkit_role_llm_runner::errors::CATALOG_WITHDRAWN.into()
+        }
         // Answered on the wire as the contract's `transient` code (see `admission_refusal`).
         ServeError::ModuleStopping(_) => "transient".into(),
         ServeError::Import(_) => "import_rejected".into(),
@@ -3682,6 +3685,7 @@ fn refused_send_class(error: &ServeError) -> &'static str {
         ServeError::RoutingUnavailable(_)
         | ServeError::CredentialsUnavailable
         | ServeError::Transient(_)
+        | ServeError::CatalogWithdrawn(_)
         | ServeError::ModuleStopping(_)
         | ServeError::TagsAwaitSetup
         | ServeError::HarnessFrozen
@@ -3919,6 +3923,7 @@ async fn send_serve_error(
         | ServeError::MediaTooLarge(_)
         | ServeError::SendIdReuse { .. }
         | ServeError::Transient(_)
+        | ServeError::CatalogWithdrawn(_)
         | ServeError::ModuleStopping(_)
         | ServeError::InvalidParams { .. }
         | ServeError::AccountSelectionRefused(_)

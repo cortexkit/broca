@@ -11,9 +11,13 @@ use std::process::{Child, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use broca_module_serve::state_root_lock::{self, StateRootLockError, LOCK_FILE};
+use broca_module_serve::state_root_lock::{self, StateRootLockError, DOCTOR_LEASE_FILE, LOCK_FILE};
+use cortexkit_lease::FileLeaseStore;
+
+mod doctor_stores;
 
 const HELD: &str = "another broca process holds the state root";
+const TRUST_STATE: &str = "catalog-trust-state.json";
 
 struct Machine(PathBuf);
 
@@ -84,13 +88,17 @@ impl Machine {
 
     /// Every log line the processes on this machine wrote that reports the held lock.
     fn held_log_lines(&self) -> Vec<String> {
+        self.log_lines_containing(HELD)
+    }
+
+    fn log_lines_containing(&self, message: &str) -> Vec<String> {
         let logs = self.0.join("data/cortexkit/broca/logs");
         let mut lines = Vec::new();
         for entry in std::fs::read_dir(&logs).into_iter().flatten().flatten() {
             let text = std::fs::read_to_string(entry.path()).unwrap_or_default();
             lines.extend(
                 text.lines()
-                    .filter(|line| line.contains(HELD))
+                    .filter(|line| line.contains(message))
                     .map(str::to_owned),
             );
         }
@@ -154,6 +162,11 @@ fn a_second_broca_on_a_held_root_exits_at_once_and_writes_nothing() {
     // A root that has served before: the state a racing boot recovery would touch.
     std::fs::create_dir_all(root.join("session-store")).unwrap();
     std::fs::write(root.join("run-index.db"), b"index").unwrap();
+    std::fs::write(
+        root.join(TRUST_STATE),
+        br#"{"format":"broca-catalog-trust-state/v1","last_trust":"unobserved","legacy_confirmed":true,"ever_observed":false,"remembered_withdrawal":false,"process_open":true,"verification_required":false}"#,
+    )
+    .unwrap();
     let holder = state_root_lock::acquire(&root).expect("lock the root as a running broca");
     let before = tree(&root);
 
@@ -186,6 +199,40 @@ fn a_second_broca_on_a_held_root_exits_at_once_and_writes_nothing() {
         "{lines:?}"
     );
     drop(holder);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_second_broca_on_a_held_root_does_not_open_the_trust_store() {
+    let machine = Machine::new("trust-read");
+    let root = machine.state_root();
+    let _holder = state_root_lock::acquire(&root).expect("lock the root as a running broca");
+    let trust = root.join(TRUST_STATE);
+    // Nothing opens the write end. A contender that tries to read trust before it obtains
+    // the lock would hang on this FIFO instead of returning the lock refusal.
+    assert!(std::process::Command::new("mkfifo")
+        .arg(&trust)
+        .status()
+        .unwrap()
+        .success());
+
+    let mut second = machine.spawn("second");
+    let status = broca_test_support::wait_until_sync("the state-root lock refusal", || {
+        second.0.try_wait().unwrap().ok_or_else(|| {
+            format!(
+                "the contender is still running: {}",
+                machine.stderr("second")
+            )
+        })
+    });
+    let stderr = machine.stderr("second");
+    assert!(!status.success(), "{stderr}");
+    assert!(stderr.contains(HELD), "{stderr}");
+    use std::os::unix::fs::FileTypeExt;
+    assert!(std::fs::symlink_metadata(trust)
+        .unwrap()
+        .file_type()
+        .is_fifo());
 }
 
 /// The root lock dies with its holder, even under SIGKILL (TerminateProcess on Windows): the
@@ -265,6 +312,12 @@ async fn a_killed_holder_frees_the_root_for_the_next_boot() {
         state_root_lock::acquire(&root),
         Err(StateRootLockError::Held { .. })
     ));
+    let lease = root.join(DOCTOR_LEASE_FILE);
+    assert!(
+        lease.is_file(),
+        "Doctor must know the name of the optional lease"
+    );
+    assert!(FileLeaseStore::new(&root).any_held().unwrap());
 
     // A real second broca while the real first one serves.
     let second = machine.run("second");
@@ -279,6 +332,12 @@ async fn a_killed_holder_frees_the_root_for_the_next_boot() {
         state_root_lock::acquire(&root)
             .expect("the kernel released the killed holder's lock on the root"),
     );
+    assert!(!FileLeaseStore::new(&root).any_held().unwrap());
+
+    // A directory at the lease path makes it unwritable even for a privileged test runner.
+    // The failed observation lease must not keep the next process from booting.
+    std::fs::remove_file(&lease).unwrap();
+    std::fs::create_dir(&lease).unwrap();
 
     // Let the stand-in finish counting any handshake the killed process completed before it
     // died, so the count below moves only for the next process.
@@ -306,6 +365,10 @@ async fn a_killed_holder_frees_the_root_for_the_next_boot() {
     assert!(root.join(LOCK_FILE).is_file());
     next.0.kill().unwrap();
     next.0.wait().unwrap();
+    let warnings =
+        machine.log_lines_containing("could not advertise the state root lease to Doctor");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains(" WARN "), "{warnings:?}");
     server.abort();
 }
 

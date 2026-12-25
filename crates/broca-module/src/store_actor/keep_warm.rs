@@ -281,12 +281,13 @@ impl StoreWarmer {
         // Check the margin after the quota query, which may outlast the cached prompt: a warm too
         // close to cache expiry would write the prefix again in full.
         let margin = 5_000.min(timing.ttl_ms / 10);
-        if timing.after_send_ms.is_none()
-            && self.clock.read().is_none_or(|reading| {
+        let expired = || {
+            self.clock.read().is_none_or(|reading| {
                 reading.last_sent_at_ms.saturating_add(timing.ttl_ms)
                     <= crate::actor::epoch_ms().saturating_add(margin)
             })
-        {
+        };
+        if timing.after_send_ms.is_none() && expired() {
             return stop("unsupported", "cache_expired".into());
         }
         // A warm counts under the step whose tool wait it runs in. When that isn't the step whose
@@ -362,6 +363,14 @@ impl StoreWarmer {
                     "quota",
                     broca_protocol::error::ACCOUNT_LIMIT_EXHAUSTED.into(),
                 );
+            }
+            // Skipped without a report. It is due again shortly, so a model list that may be used
+            // again in time still keeps the cache.
+            Err(crate::executor::WarmError::Withheld(_)) if !expired() => {
+                return WarmTick::Skipped;
+            }
+            Err(crate::executor::WarmError::Withheld(_)) => {
+                return stop("unsupported", "cache_expired".into());
             }
             Err(error) => {
                 tracing::warn!(target: "cache_warm", session = %self.session.session, run_id = %run_id.0, ?error,

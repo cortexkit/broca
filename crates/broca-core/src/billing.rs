@@ -132,6 +132,12 @@ fact_wire::usage_fact! {
 #[serde(rename = "SpendSegment")]
 pub struct SpendSegment (legacy_overrides = true) {
     pub run_id: RunId,
+    /// The id that the run's spending hold was placed under, when that isn't `run_id`: the
+    /// admission that the run started with, on every fact of the run, also after it moved to
+    /// another account. Absent on every other run, whose facts keep their bytes. Not part of
+    /// `fact_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission_id: Option<String>,
     /// The agent ID from the scope saved on `RunStarted`, never inferred from a session name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
@@ -280,11 +286,22 @@ pub struct RunBilling {
     pub shares: Vec<ModelShare>,
 }
 
+/// The `admission_id` of the facts of run `run_id`, which started under `config`.
+fn admission_id_at_start(
+    config: &broca_records::record::RunConfig,
+    run_id: &RunId,
+) -> Option<String> {
+    broca_records::admission_id::hold_id_besides_run_id(config.auth_selection.as_ref(), &run_id.0)
+        .map(str::to_owned)
+}
+
 #[derive(Debug)]
 struct OpenRun {
     source_instance_id: String,
     run_id: RunId,
     session: BindIdentity,
+    /// From the config at the run's start; an account the run moves to doesn't change it.
+    admission_id: Option<String>,
     config: broca_records::record::RunConfig,
     scope: Option<broca_protocol::SessionScope>,
     segments: Vec<SpendSegment>,
@@ -324,6 +341,7 @@ impl OpenRun {
     ) -> Self {
         Self {
             source_instance_id: source_instance_id.to_string(),
+            admission_id: admission_id_at_start(&config, &run_id),
             run_id,
             session,
             config,
@@ -495,6 +513,7 @@ impl OpenRun {
         );
         self.segments.push(SpendSegment {
             run_id: self.run_id.clone(),
+            admission_id: self.admission_id.clone(),
             agent_id: self.scope.as_ref().and_then(|scope| scope.agent_id.clone()),
             agent_run_id: self.scope.as_ref().and_then(|scope| scope.run_id.clone()),
             flow_id: self.scope.as_ref().and_then(|scope| scope.flow_id.clone()),
@@ -628,7 +647,8 @@ fn compute_segments_matching(
     // The next attempt not yet placed in the segment that was open when it was recorded.
     let mut next_attempt = 0;
     let mut closed_retries_used = 0u32;
-    // Every episode's session and effective config (refreezes applied), by run id, tracked even
+    // Every episode's session, effective config (refreezes applied), scope and the admission id
+    // it started under, by run id, tracked even
     // when only another run's facts are wanted, plus which episode is the latest. A cache warm is
     // billed under the config of the run whose request it re-sent, which may have ended, and may
     // even be followed by a newer episode, before the warm's record was written.
@@ -638,6 +658,7 @@ fn compute_segments_matching(
             BindIdentity,
             broca_records::record::RunConfig,
             Option<broca_protocol::SessionScope>,
+            Option<String>,
         ),
     > = std::collections::HashMap::new();
     let mut latest_run: Option<RunId> = None;
@@ -667,7 +688,12 @@ fn compute_segments_matching(
             } => {
                 episodes.insert(
                     run_id.clone(),
-                    (session.clone(), (**config).clone(), scope.clone()),
+                    (
+                        session.clone(),
+                        (**config).clone(),
+                        scope.clone(),
+                        admission_id_at_start(config, run_id),
+                    ),
                 );
                 latest_run = Some(run_id.clone());
                 if let Some(previous) = open.take() {
@@ -692,7 +718,7 @@ fn compute_segments_matching(
                 ts_ms,
                 frozen_render_config,
             } => {
-                if let Some((_, config, _)) =
+                if let Some((_, config, ..)) =
                     latest_run.as_ref().and_then(|run| episodes.get_mut(run))
                 {
                     config.renderer_version = *renderer_version;
@@ -712,7 +738,7 @@ fn compute_segments_matching(
                 ts_ms,
                 auth_selection,
             } => {
-                if let Some((_, config, _)) =
+                if let Some((_, config, ..)) =
                     latest_run.as_ref().and_then(|run| episodes.get_mut(run))
                 {
                     config.auth_selection = Some(auth_selection.clone());
@@ -811,7 +837,7 @@ fn compute_segments_matching(
             } => {
                 // A warm is billed under the run whose request it re-sent. A warm naming a run
                 // this log holds no start of has no config to bill it with, and yields no fact.
-                if let Some((session, config, scope)) = episodes.get(run_id) {
+                if let Some((session, config, scope, admission_id)) = episodes.get(run_id) {
                     if target_run.is_none_or(|target| target == run_id) {
                         // A late manual source warm historically followed its step's committed
                         // fallback route. Only explicitly tagged new source maintenance may
@@ -841,6 +867,7 @@ fn compute_segments_matching(
                                 .unwrap_or(*sent_at_ms),
                             envelope.as_deref().map(|e| e.outcome),
                         );
+                        segment.admission_id = admission_id.clone();
                         segment.agent_id = scope.as_ref().and_then(|scope| scope.agent_id.clone());
                         segment.agent_run_id =
                             scope.as_ref().and_then(|scope| scope.run_id.clone());
@@ -959,6 +986,7 @@ fn warm_segment(
         agent_id: None,
         agent_run_id: None,
         flow_id: None,
+        admission_id: None,
         run_id: run_id.clone(),
         session: session.clone(),
         segment_ordinal: wal_seq,

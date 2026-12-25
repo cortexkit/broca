@@ -518,7 +518,7 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     catalog_trust.attach_status(catalog_conn.clone(), catalog_identity.clone());
     // Overrides the catalog does not serve are named once, against a loaded catalog: now when
     // a last-known-good copy is loaded, otherwise after the first successful refresh.
-    let catalog_poller = provider_overrides.report_unserved(
+    let catalog_poller = Arc::new(provider_overrides.report_unserved(
         &catalog_cache,
         CatalogPoller::new(
             catalog_conn,
@@ -527,8 +527,8 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
             Some(catalog_trust.clone()),
         ),
         broca_module_serve::provider_overrides::warn_unserved_provider_override,
-    );
-    let _catalog_poll = spawn_catalog_poll(Arc::new(catalog_poller));
+    ));
+    let _catalog_poll = spawn_catalog_poll(catalog_poller.clone());
     startup.finished("catalog_snapshot_and_consumer");
 
     // The retired method file is only checked for presence, never opened.
@@ -574,6 +574,16 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     executor_impl = executor_impl.with_anthropic_fallbacks(anthropic_fallbacks);
     executor_impl =
         executor_impl.with_max_same_account_wait(account_limit_pause.max_same_account_wait);
+    let send_list = if broca_module_serve::catalog_trust::ENFORCED {
+        use broca_module_serve::catalog_trust::SendList;
+        let send_list = SendList::new(catalog_trust.clone(), catalog_poller);
+        executor_impl = executor_impl
+            .with_catalog_trust(catalog_trust.clone())
+            .with_send_list(send_list.clone());
+        Some(send_list)
+    } else {
+        None
+    };
     // One log of each sign-in's vault charge-basis answer, shared by the listing cache and
     // System One's own vault client so neither repeats a line the other already wrote.
     let charge_basis_log = Arc::new(broca_module_serve::account_routing::ChargeBasisLog::default());
@@ -1000,6 +1010,13 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
                 service.with_tool_billing(Arc::new(move |id: &str| listing.charge_basis(id)))
             }
             None => service,
+        };
+        let service = if let Some(list) = send_list {
+            service
+                .with_catalog_trust(catalog_trust.clone())
+                .with_send_list(list)
+        } else {
+            service
         };
         let service = Arc::new(service);
         startup.finished("classifier_providers");
@@ -1548,6 +1565,7 @@ fn lock_state_root(state_root: &std::path::Path) -> Result<(), ServeIoError> {
     match broca_module_serve::state_root_lock::acquire(state_root) {
         Ok(lock) => {
             lock.hold_until_exit();
+            broca_module_serve::state_root_lock::advertise_to_doctor(state_root);
             Ok(())
         }
         Err(error) => {

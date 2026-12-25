@@ -355,7 +355,7 @@ impl broca_core::provider::Provider for Gated {
 /// Runs each store job through the new loop's admission and run, over a scripted provider.
 pub(super) struct LoopExecutor {
     pub(super) provider: Gated,
-    admission_error: Option<RunError>,
+    pub(super) admission_error: Option<RunError>,
     pub(super) next_render_config: std::sync::Mutex<Option<serde_json::Value>>,
     pub(super) next_readiness_error: std::sync::Mutex<Option<broca_protocol::ProviderError>>,
     /// Override admission's stored run-start time, including an unknown historical time.
@@ -363,7 +363,7 @@ pub(super) struct LoopExecutor {
     /// When set, a run drained from the queue signals the first `Notify` and waits on the second
     /// before its admission, so a test can act while the drain has started a run whose start
     /// isn't durable yet.
-    drain_gate: Option<(Arc<Notify>, Arc<Notify>)>,
+    pub(super) drain_gate: Option<(Arc<Notify>, Arc<Notify>)>,
     /// The planes the executor offers the session's runs.
     pub(super) planes: Planes,
     pub(super) tool_dispatches: Option<Arc<std::sync::Mutex<Vec<String>>>>,
@@ -445,6 +445,8 @@ pub(super) struct Planes {
     pub(super) major_changed: Option<serde_json::Value>,
     /// The request each fork question was asked on, in order. Every question is answered.
     pub(super) fork_bases: Arc<std::sync::Mutex<Vec<broca_protocol::CallOptions>>>,
+    /// What new sends ask about their model list; none by default.
+    pub(super) send_list: Option<Arc<dyn crate::executor::SendListCheck>>,
 }
 
 /// The test executors' tool plane: the stub plane answering the `read` tool with `text`, whose
@@ -545,6 +547,11 @@ impl broca_core::tool_plane::ToolPlane for GatedTools {
     }
 }
 
+/// A provider that no catalog carries. The test executor's runs on it borrow the rows of
+/// [`LENDS`].
+pub(super) const BORROWS: &str = "borrows-rows";
+pub(super) const LENDS: &str = "xai";
+
 pub(super) fn executor(
     steps: Vec<Vec<NormalizedEvent>>,
     gate: Option<Arc<Notify>>,
@@ -583,7 +590,7 @@ impl RunExecutor for LoopExecutor {
     async fn move_setup(
         &self,
         request: &broca_wire::head_import::SealMoveList,
-    ) -> Result<crate::store_import::MoveSetup, String> {
+    ) -> Result<crate::store_import::MoveSetup, crate::executor::ModelFactsError> {
         Ok(super::move_in_tests::setup_for(request))
     }
 
@@ -616,6 +623,10 @@ impl RunExecutor for LoopExecutor {
 
     fn hook_plane(&self) -> Option<Arc<dyn broca_core::HookPlane>> {
         self.planes.hooks.clone()
+    }
+
+    fn send_list_check(&self) -> Option<Arc<dyn crate::executor::SendListCheck>> {
+        self.planes.send_list.clone()
     }
 
     fn compaction_plane(&self) -> Option<Arc<dyn broca_core::CompactionPlane>> {
@@ -677,6 +688,9 @@ impl LoopExecutor {
         // the send names one.
         control.admitted_context_limit = control.admitted_context_limit.or(req.context_limit);
         if mode == StoreRunMode::Fresh {
+            if req.model.provider_module_id == BORROWS {
+                control.served_provider = Some(LENDS.into());
+            }
             self.rebuild_points
                 .lock()
                 .unwrap()
@@ -1048,6 +1062,7 @@ pub(super) async fn send_exactly(
     let (reply, answer) = oneshot::channel();
     commands
         .send(LineageCmd::Send {
+            list_wait: Default::default(),
             session_class: session_class.map(str::to_owned),
             retention: None,
             stop_sequences_named: false,
@@ -1336,6 +1351,7 @@ async fn a_refused_send_writes_nothing() {
     refused.stop_when = vec![StopCondition::StepCount { n: 0 }];
     commands
         .send(LineageCmd::Send {
+            list_wait: Default::default(),
             session_class: None,
             retention: None,
             stop_sequences_named: false,
@@ -1374,6 +1390,7 @@ async fn a_retained_send_records_its_policy() {
     let (reply, answer) = oneshot::channel();
     commands
         .send(LineageCmd::Send {
+            list_wait: Default::default(),
             session_class: None,
             retention: Some(3_600),
             stop_sequences_named: false,
@@ -1483,6 +1500,7 @@ async fn a_cancel_behind_a_send_lands_after_the_runs_start() {
     let (reply, sent) = oneshot::channel();
     commands
         .send(LineageCmd::Send {
+            list_wait: Default::default(),
             session_class: None,
             retention: None,
             stop_sequences_named: false,
@@ -1937,7 +1955,7 @@ async fn a_refused_queued_send_ends_and_the_next_one_runs() {
         .expect("the refused send's retraction carries its refusal");
     assert_eq!(failure["run_id"], "r2");
     assert!(session.operations().queue.is_empty());
-    // A refused send ends as before: this build only reads an undelivered send's end.
+    // Only a send refused because its model list may not be used ends undelivered.
     for (_, record) in &records {
         if let Record::Retraction(retraction) = record {
             assert!(retraction.ended.is_none());
@@ -2648,6 +2666,7 @@ pub(super) async fn send_planned(
     let (reply, answer) = oneshot::channel();
     commands
         .send(LineageCmd::Send {
+            list_wait: Default::default(),
             session_class: None,
             retention: None,
             stop_sequences_named: false,
@@ -2782,7 +2801,7 @@ async fn a_planned_session_runs_on_the_manifests_tools_and_system_text() {
 
 /// Sends `request` exactly as given as `run_id`, ordered to start its run on an idle session,
 /// carrying the plan `manifest` when given. Returns the channel its answer comes on.
-fn send_idle_start(
+pub(super) fn send_idle_start(
     commands: &mpsc::UnboundedSender<LineageCmd>,
     run_id: &str,
     request: SubmissionRequest,
@@ -2801,6 +2820,7 @@ fn send_ordered(
     let (reply, answer) = oneshot::channel();
     commands
         .send(LineageCmd::Send {
+            list_wait: Default::default(),
             session_class: None,
             retention: None,
             stop_sequences_named: false,

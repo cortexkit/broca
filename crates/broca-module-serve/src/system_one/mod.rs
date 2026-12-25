@@ -28,6 +28,7 @@ mod classify;
 mod extract;
 pub(crate) use extract::extraction_refusal_body;
 mod images;
+pub(crate) mod list_admission;
 mod routed;
 pub use images::ImageResolver;
 pub(crate) use images::PreparedImages;
@@ -46,6 +47,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use broca_catalog::ModelBatchRow;
+use broca_core::provider::BeforeAttempt;
 use broca_store::SystemOneStore;
 use cortexkit_role_classifier::{
     describe::{ImageSupport, Limits, ModelEntry, Price, RoleDescribe},
@@ -53,6 +55,8 @@ use cortexkit_role_classifier::{
 };
 use serde_json::value::RawValue;
 use tokio::sync::Semaphore;
+
+use crate::catalog_trust::{CatalogTrustReader, FrozenListId};
 
 #[cfg(test)]
 type AfterFallbackRelease = Box<dyn FnOnce(Arc<SystemOneStore>) + Send>;
@@ -220,6 +224,9 @@ pub enum ProviderReply {
     /// A model tool's credential gate refused the sign-in the adapter was about to send with:
     /// the vault does not currently list it as billed per token. Nothing was sent.
     Unbillable(String),
+    /// The check before the send held the request back, because the model list its batch was
+    /// priced from may not be used now. This attempt sent nothing.
+    Withheld(String),
 }
 
 /// Usage and attribution from a response whose answer could not be decoded.
@@ -247,6 +254,14 @@ pub trait ClassifierProvider: Send + Sync {
     fn with_credential(
         &self,
         _credential: Arc<dyn credential::CredentialSource>,
+    ) -> Option<Arc<dyn ClassifierProvider>> {
+        None
+    }
+    /// The same adapter, asking `check` right before each request it sends and answering
+    /// [`ProviderReply::Withheld`] when the check says no. `None` for an adapter that can't ask.
+    fn with_send_check(
+        &self,
+        _check: Arc<dyn BeforeAttempt>,
     ) -> Option<Arc<dyn ClassifierProvider>> {
         None
     }
@@ -418,6 +433,9 @@ pub struct SystemOne {
     /// How the vault bills each sign-in, consulted only by the model tools. Unset, no vault
     /// sign-in is eligible for a model tool.
     tool_billing: Option<credential::ChargeBasisLookup>,
+    /// Asked right before each provider request. `None` sends without asking.
+    catalog_trust: Option<Arc<CatalogTrustReader>>,
+    send_list: Option<Arc<crate::catalog_trust::SendList>>,
     /// Tests only: when set, the next store release made from a hold's `Drop` (the fallback
     /// for a panicked or dropped call) waits until the sender side is dropped. A test holds
     /// it shut to prove that a call which ends normally never leaves its release to that
@@ -436,8 +454,8 @@ pub struct SystemOne {
     routing_journal_writes: AtomicUsize,
 }
 
-/// Pricing accepted before private-content admission. Keeping this snapshot with a delayed
-/// call prevents a catalog refresh from changing what was already admitted.
+/// Pricing accepted before private-content admission, with the list needed to check it again
+/// if the call was held.
 #[derive(Clone)]
 pub(crate) struct ToolAdmission {
     pub(crate) frozen_row: String,
@@ -525,6 +543,8 @@ impl SystemOne {
             export: None,
             fact_flush: Arc::default(),
             tool_billing: None,
+            catalog_trust: None,
+            send_list: None,
             #[cfg(test)]
             fallback_release_gate: Mutex::new(None),
             #[cfg(test)]
@@ -554,6 +574,44 @@ impl SystemOne {
         self.tool_billing = Some(billing);
         self.rebind_extractor();
         self
+    }
+
+    /// Stop every provider request of a batch whose model list `reader` no longer permits. The
+    /// extractor and the forks for the tools inherit it. In the server the executor installs
+    /// the same reader on the shared routing client.
+    pub fn with_catalog_trust(mut self, reader: Arc<CatalogTrustReader>) -> Self {
+        self.catalog_trust = Some(reader);
+        self.rebind_extractor();
+        self
+    }
+
+    /// Resolve new System One work only from an installed list that trust permits.
+    pub fn with_send_list(mut self, list: Arc<crate::catalog_trust::SendList>) -> Self {
+        self.send_list = Some(list);
+        self.rebind_extractor();
+        self
+    }
+
+    /// The check for the requests of a batch priced from the model list with the id `trust_id`.
+    fn send_check(&self, trust_id: Option<&str>) -> Option<Arc<dyn BeforeAttempt>> {
+        self.catalog_trust
+            .as_ref()
+            .map(|reader| reader.request_check(FrozenListId::known(trust_id)))
+    }
+
+    /// `provider`, asking [`Self::send_check`] before each request. An adapter that can't ask is
+    /// refused rather than used unchecked.
+    fn checked_provider(
+        &self,
+        provider: Arc<dyn ClassifierProvider>,
+        trust_id: Option<&str>,
+    ) -> Result<Arc<dyn ClassifierProvider>, Refusal> {
+        match self.send_check(trust_id) {
+            None => Ok(provider),
+            Some(check) => provider
+                .with_send_check(check)
+                .ok_or_else(|| internal_refusal("the adapter cannot check its model list")),
+        }
     }
 
     /// The adapter a model tool sends through in place of `provider`. An adapter that presents
@@ -760,6 +818,8 @@ impl SystemOne {
         service.export = self.export.clone();
         service.fact_flush = self.fact_flush.clone();
         service.tool_billing = self.tool_billing.clone();
+        service.catalog_trust = self.catalog_trust.clone();
+        service.send_list = self.send_list.clone();
         service.image_resolver = self.image_resolver.clone();
         service.routing = self.routing.clone();
         self.fork_tool_extractor(&mut service);
@@ -785,6 +845,7 @@ impl SystemOne {
             "broca",
         )
         .with_clock(self.clock.clone())
+        .with_send_list(self.send_list.clone())
     }
 
     pub(crate) fn admit_tool(
@@ -1286,6 +1347,9 @@ mod workers_ai_tests;
 mod openai_decisions_tests;
 
 #[cfg(test)]
+mod single_request_tests;
+
+#[cfg(test)]
 mod proxy_tests;
 
 #[cfg(test)]
@@ -1293,6 +1357,9 @@ pub(crate) mod test_sign_in;
 
 #[cfg(test)]
 mod tool_billing_tests;
+
+#[cfg(test)]
+mod list_check_tests;
 
 #[cfg(test)]
 mod tool_admission_tests {

@@ -205,6 +205,11 @@ impl Daemon {
         let config_path = config_home.join("cortexkit/subc.jsonc");
         std::fs::create_dir_all(config_path.parent().unwrap()).ok()?;
         std::fs::create_dir_all(&runtime_dir).ok()?;
+        let data_home = runtime_dir.join("data-home");
+        broca_test_support::save_verified_model_list(
+            &data_home,
+            &data_home.join("cortexkit/broca"),
+        );
         // This rig has no vault to hand broca its storage key, so the rig's broca stores
         // sessions unencrypted (`session_storage.encryption: off`).
         let broca_config = dir.join("broca.jsonc");
@@ -243,7 +248,7 @@ impl Daemon {
                 // seal-line counts. Pinning it under the rig keeps the count about production.
                 .env("XDG_CONFIG_HOME", &config_home)
                 .env("XDG_RUNTIME_DIR", &runtime_dir)
-                .env("XDG_DATA_HOME", runtime_dir.join("data-home"))
+                .env("XDG_DATA_HOME", &data_home)
                 // broca's state root defaults to the data home pinned above; an inherited
                 // BROCA_STATE_ROOT would override it and put this rig's session log in the
                 // operator's state.
@@ -263,7 +268,7 @@ impl Daemon {
             &mut daemon.child,
             &daemon.connection_file,
             &daemon.dir,
-            &runtime_dir.join("data-home"),
+            &data_home,
             SubcConnection::connect,
         )
         .await;

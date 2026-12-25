@@ -84,6 +84,8 @@ use close_out::{
     end_with_error, finished, held_close_result, missing_sign_in_end, never_dispatched_close_out,
     open_batch_close_out, run_end, stale_sign_in_end, synced_closed, turn_positions,
 };
+mod call_ready;
+pub use call_ready::ModelCallReady;
 mod call_plan;
 use call_plan::{hook_plan, hook_runtime, plan_calls, CallPlan};
 mod dispatch;
@@ -126,7 +128,9 @@ mod submit;
 pub use sealing::{continues_after_cut, seal, RESTART_RESENDS};
 use submit::{pending_submit, submitted, PendingSubmit};
 mod send_facts;
+mod served;
 pub use send_facts::SendFacts;
+use served::Served;
 mod setup;
 use setup::{store_setup, Setup};
 mod ordered_sends;
@@ -402,14 +406,6 @@ impl<'a, P, T> Seams<'a, P, T> {
     }
 }
 
-/// Something a run's model calls wait for (see [`Seams::model_call_ready`]).
-#[async_trait::async_trait]
-pub trait ModelCallReady: Send + Sync {
-    /// Returns once a model call may be rendered, or why none can be: the step then fails with
-    /// that error, never sending a request.
-    async fn ready(&self) -> Result<(), ProviderError>;
-}
-
 /// The run loop's account reports. Each names the record it reports by `event_id`, the
 /// session's id and the record's seq. The hooks must not block: a reporter queues the event
 /// and returns. An attempt's record is appended without a barrier unless the attempt failed,
@@ -675,6 +671,12 @@ where
             return Ok(done);
         }
     }
+    let run_id = &admission.run_id;
+    if matches!(resolution, Resolution::Paused(_)) && !cancelling_held {
+        if let Some(finished) = call_ready::refused_resume_end(writer, seams, run_id).await? {
+            return Ok(finished);
+        }
+    }
     let (spend_move, spend_admitted) = if resolution == Resolution::Paused(PauseReason::SpendLimit)
     {
         let wake = Box::pin(spend_limit::wake(writer, parts, seams, &admission)).await.unwrap_or_else(|error| {
@@ -683,7 +685,7 @@ where
         });
         match wake {
             _ if seams.cancel.is_cancelled() => {
-                return finish(writer, seams, &admission.run_id, RunFinishReason::Cancelled).await
+                return finish(writer, seams, run_id, RunFinishReason::Cancelled).await
             }
             spend_limit::Wake::Waiting => {
                 return Ok(Finished {
@@ -693,6 +695,9 @@ where
             }
             spend_limit::Wake::Ready(moved) => (moved, false),
             spend_limit::Wake::RoutingAdmitted => (None, true),
+            spend_limit::Wake::Ended(end) => {
+                return end_with_error(writer, seams, run_id, RunFinishReason::Error, &end).await;
+            }
         }
     } else {
         if let Some(pause) = seams
@@ -705,6 +710,9 @@ where
         (None, false)
     };
     if resolution == Resolution::Paused(PauseReason::AuthRequired) && !cancelling_held {
+        if let Some(finished) = call_ready::refused_sign_in_end(writer, seams, run_id).await? {
+            return Ok(finished);
+        }
         if let Some(finished) = stale_sign_in_end(writer, seams, &admission).await? {
             return Ok(finished);
         }
@@ -736,7 +744,7 @@ where
         if let Some(error) = &mut sign_in_error {
             let step_id = run_state(writer).completed_steps.saturating_add(1);
             let mut refused = sign_in_refused(writer, seams, &admission, error, step_id).await?;
-            match crate::account_move::signed_out(
+            let at_wall = crate::account_move::signed_out(
                 writer,
                 parts,
                 seams,
@@ -745,31 +753,21 @@ where
                 error,
                 &mut refused,
             )
-            .await?
-            {
+            .await?;
+            match at_wall {
                 Some(crate::account_move::AtWall::Moved(moved)) => Some(moved),
-                Some(crate::account_move::AtWall::Held(answer)) => {
-                    sign_in = Some(crate::account_move::SignInOutcome::hold(
-                        answer.until_ms,
-                        (seams.now_ms)(),
-                    ));
-                    error.account_continue = Some(Box::new(answer));
-                    None
-                }
-                Some(crate::account_move::AtWall::Stayed(answer)) => {
-                    sign_in = Some(if answer.is_some() {
-                        crate::account_move::SignInOutcome::Refuse
-                    } else {
-                        crate::account_move::SignInOutcome::Unreachable
-                    });
-                    error.account_continue = answer.map(Box::new);
-                    None
+                Some(crate::account_move::AtWall::Ended(end)) => {
+                    return end_with_error(writer, seams, run_id, RunFinishReason::Error, &end)
+                        .await;
                 }
                 Some(crate::account_move::AtWall::Stopped) if seams.cancel.is_cancelled() => {
-                    return finish(writer, seams, &admission.run_id, RunFinishReason::Cancelled)
-                        .await
+                    return finish(writer, seams, run_id, RunFinishReason::Cancelled).await
                 }
-                _ => None,
+                at_wall => {
+                    let now = (seams.now_ms)();
+                    sign_in = crate::account_move::sign_in_outcome(at_wall, error, now);
+                    None
+                }
             }
         } else {
             None
@@ -1022,6 +1020,15 @@ where
         let mut error = error.clone();
         error.provider_code = Some("held_resume_refused".into());
         return close_interrupted(writer, seams, &admission, Some((&error, resumed))).await;
+    }
+    if resolution == Resolution::Paused(PauseReason::AuthRequired)
+        && !refrozen.is_empty()
+        && !cancelling_held
+    {
+        let run_id = &admission.run_id;
+        if let Some(finished) = call_ready::refused_refreeze_end(writer, seams, run_id).await? {
+            return Ok(finished);
+        }
     }
     // The refreezes come first, durable with the resume, so nothing the resume does renders or
     // bills under the old config or account.
@@ -2138,6 +2145,12 @@ where
         debug_assert!(entering
             .as_ref()
             .is_none_or(|entering| entering.step_id == step_id));
+        if entering.is_none() && !replaying_boundary {
+            if let Some(error) = call_ready::step_refused(writer, seams).await {
+                let (run_id, reason) = (&admission.run_id, RunFinishReason::Error);
+                return end_with_error(writer, seams, run_id, reason, &error).await;
+            }
+        }
         // A new step or a cancel places waiting messages with its start or end record. Check
         // for cancellation as the batch is built, before a shutdown pause, which leaves steers
         // for the resume regardless of the run's restart policy.
@@ -3028,22 +3041,17 @@ where
                             });
                             return Ok(finished(writer, RunFinishReason::Interrupted));
                         }
-                        Some(crate::account_move::AtWall::Held(answer)) => {
-                            let outcome = Some(crate::account_move::SignInOutcome::hold(
-                                answer.until_ms,
+                        Some(crate::account_move::AtWall::Ended(end)) => {
+                            return close_out::finish_step_error(
+                                writer,
+                                &admission.run_id,
                                 (seams.now_ms)(),
-                            ));
-                            error.account_continue = Some(Box::new(answer));
-                            outcome
-                        }
-                        Some(crate::account_move::AtWall::Stayed(answer)) => {
-                            let outcome = Some(if answer.is_some() {
-                                crate::account_move::SignInOutcome::Refuse
-                            } else {
-                                crate::account_move::SignInOutcome::Unreachable
-                            });
-                            error.account_continue = answer.map(Box::new);
-                            outcome
+                                &end,
+                                None,
+                                &terminal_provider,
+                                retries,
+                            )
+                            .await;
                         }
                         Some(crate::account_move::AtWall::Stopped)
                             if seams.cancel.is_cancelled() =>
@@ -3056,7 +3064,10 @@ where
                             )
                             .await;
                         }
-                        _ => None,
+                        at_wall => {
+                            let now = (seams.now_ms)();
+                            crate::account_move::sign_in_outcome(at_wall, &mut error, now)
+                        }
                     };
                     let mut finished = pause(
                         writer,
@@ -3252,6 +3263,8 @@ where
                             )
                             .await;
                         }
+                        // The step's costs so far stay recorded; only the reason changes.
+                        Some(crate::account_move::AtWall::Ended(end)) => error = end,
                         Some(
                             crate::account_move::AtWall::Stayed(None)
                             | crate::account_move::AtWall::Ignored,
@@ -4056,87 +4069,13 @@ struct Step {
     usage: Usage,
     usage_owned_by_cut: bool,
     finish_reason: FinishReason,
+    /// The retries made inside the step's provider calls. What the loop itself sends again under
+    /// another account, model or form isn't one of them, unless `client_fallback` sent it.
     retries_used: u32,
     served: Served,
     cuts: Vec<broca_protocol::provider::ToolArgsTrailingGarbage>,
     /// Why the provider refused the step and how it may be retried, on a refused step.
     refusal: Option<broca_protocol::provider::RefusalStop>,
-}
-
-/// What the provider said about how it served a step, from its `StepFinished`, recorded exactly
-/// as reported: absent stays absent, and nothing is filled from the request.
-#[derive(Default)]
-struct Served {
-    /// The provider's own terminal token. A token longer than 64 bytes is left out rather than
-    /// cut.
-    raw_finish_reason: Option<String>,
-    service_tier_used: Option<String>,
-    speed_used: Option<String>,
-    /// The model that answered when the provider handed the request to another model itself.
-    served_model: Option<String>,
-    /// One usage entry per model that ran, when the provider reported them.
-    usage_iterations: Option<Vec<broca_protocol::usage::UsageIteration>>,
-}
-
-impl Served {
-    /// The step end's `fallback` members: the facts the step records about the refusal fallback,
-    /// in the `StepFallback` shape. `None` when there are none.
-    fn members(&self, refusal: crate::refusal::Committed) -> Result<Option<Value>, LoopError> {
-        let fallback = broca_records::record::StepFallback {
-            served_model: self.served_model.clone(),
-            usage_iterations: self.usage_iterations.clone(),
-            route: refusal.route,
-            refusal_fallback: refusal.schedule,
-            refusal_after_tool_use: refusal.after_tool_use,
-        };
-        let Value::Object(mut members) =
-            serde_json::to_value(&fallback).map_err(|e| LoopError::Parts(e.to_string()))?
-        else {
-            return Err(LoopError::Parts(
-                "step fallback facts are not an object".into(),
-            ));
-        };
-        if let Some(reason) = &self.raw_finish_reason {
-            members.insert("raw_finish_reason".into(), json!(reason));
-        }
-        Ok((!members.is_empty()).then_some(Value::Object(members)))
-    }
-
-    /// The step's usage split by the model each part counts under, using
-    /// `StepServing::usage_by_model`, as `StepEnd::by_model` and `StepRefused::by_model` record it:
-    /// `route_model` is the refusal fallback's model when the step was routed there.
-    fn shares(
-        &self,
-        admission: &Admission,
-        route_model: Option<&broca_protocol::request::ModelHandle>,
-        usage: Usage,
-    ) -> Vec<broca_session_store::record::ModelStepUsage> {
-        let serving = broca_core::refusal_fallback::StepServing {
-            route_model,
-            served_model: self.served_model.as_deref(),
-            usage,
-            iterations: self.usage_iterations.as_deref(),
-        };
-        let variant = admission.variant.as_deref().filter(|v| !v.is_empty());
-        serving
-            .usage_by_model(&admission.model, variant)
-            .into_iter()
-            .map(
-                |(provider, model, variant, usage)| broca_session_store::record::ModelStepUsage {
-                    provider: provider.to_owned(),
-                    model: model.to_owned(),
-                    variant: variant.map(str::to_owned),
-                    usage,
-                },
-            )
-            .collect()
-    }
-
-    /// The step's whole usage: the sum over the models that ran when the provider reported
-    /// iterations, else `usage`.
-    fn total(&self, usage: Usage) -> Usage {
-        broca_protocol::usage::step_usage(usage, self.usage_iterations.as_deref())
-    }
 }
 
 enum StepFailure {

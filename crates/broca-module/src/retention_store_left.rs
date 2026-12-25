@@ -3,6 +3,7 @@
 
 use super::*;
 use broca_records::move_fence::left;
+use broca_session_store::head::SessionTriple;
 
 impl RetentionService {
     /// Deletes the session `key`, the incarnation `incarnation` of it that was left, as an
@@ -25,6 +26,14 @@ impl RetentionService {
         let class = broca_records::session_storage::session_storage_class(state_root, &addr.0)
             .map_err(|error| error.to_string())?
             .ok_or("the session is gone")?;
+        // Asked under the lease, which a move holds while it takes its hold.
+        if runtime
+            .part_held_by(&addr)
+            .map_err(|error| error.to_string())?
+            .is_some()
+        {
+            return Err("a move is copying the part; try again once it has ended".into());
+        }
         // Read again under the lease: what isn't marked as left may be running.
         if runtime
             .left_mark(&addr)
@@ -74,7 +83,8 @@ impl RetentionService {
     /// Finishes what [`Self::delete_left_session`] began at `addr` when it stopped after the
     /// session's head was gone: removes the files left of the session, then its mark. With
     /// `incarnation`, only when the mark names that one. Answers whether there was a mark to
-    /// remove. A session that is still there, or that can't be looked for, is left alone.
+    /// remove. A session that is still there, or that can't be looked for, is left alone, and so is
+    /// one that a move is bringing here, whose mark comes before its head, or that a move holds.
     pub(crate) fn finish_left_deletion(
         &self,
         runtime: &StoreRuntime,
@@ -88,6 +98,17 @@ impl RetentionService {
         };
         if incarnation.is_some_and(|incarnation| mark.incarnation != incarnation)
             || runtime.stored_incarnation(addr)?.is_some()
+        {
+            return Ok(false);
+        }
+        let triple = SessionTriple {
+            project_root: mark.triple.project_root.clone(),
+            harness: mark.triple.harness.clone(),
+            session: mark.triple.session.clone(),
+        };
+        let read = |cut: std::io::Result<Option<String>>| cut.map_err(|error| error.to_string());
+        if read(runtime.part_arrives_with(addr, &triple))?.is_some()
+            || read(runtime.part_held_by(addr))?.is_some()
         {
             return Ok(false);
         }

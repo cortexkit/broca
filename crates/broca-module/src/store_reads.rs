@@ -574,7 +574,10 @@ async fn execute_with_actor<B: SessionBackend>(
         StoreReadRequest::AuthorizationChecks => StoreReadReply::AuthorizationChecks(
             broca_session_loop::owner::ownership_with_plan(&session.operations, read_parts)
                 .map(crate::store_authorization::OwnershipChecks::project)
-                .map(Box::new)
+                .map(|mut checks| {
+                    checks.owner_lost = crate::store_authorization::owner_lost(session);
+                    Box::new(checks)
+                })
                 .map_err(|error| format!("the session's stored owner can't be read: {error}")),
         ),
         StoreReadRequest::AuthorizationRead(access) => StoreReadReply::AuthorizationRead(

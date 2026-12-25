@@ -323,6 +323,7 @@ async fn start_rig_with_references(
     std::fs::create_dir_all(&project_root).unwrap();
     let state_root = root.join("broca-state");
     seed_catalog(&state_root, served);
+    broca_test_support::save_verified_model_list(&data_home, &state_root);
     let routing_state = Arc::new(routed::State::new(served));
     let state = Arc::new(StandIn {
         routing: Some(routing_state.clone()),

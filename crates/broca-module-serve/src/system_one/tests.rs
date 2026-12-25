@@ -416,7 +416,7 @@ async fn usage_fact_conflict_does_not_block_classify_or_later_facts() {
     assert_eq!(remaining[0].fact, *old);
     drop(rig);
     drop(export);
-    std::fs::remove_dir_all(root).unwrap();
+    broca_test_support::remove_rig_dir(root);
 }
 
 #[test]

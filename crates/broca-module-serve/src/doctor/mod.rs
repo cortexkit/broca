@@ -81,7 +81,7 @@ fn check_with_env(
     findings.extend(disk::checks(&state_root, root_exists)?);
     findings.extend(permissions::quick_checks(&state_root, &settings_file)?);
     if mode == Mode::Full {
-        findings.extend(stores::checks(&state_root)?);
+        findings.extend(stores::checks(&state_root));
         findings.extend(permissions::full_checks(&state_root)?);
     }
     Ok(findings)

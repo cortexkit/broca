@@ -27,6 +27,8 @@ use crate::LineageRegistry;
 mod closed_view_slots;
 #[path = "retention_store_tests/damaged.rs"]
 mod damaged;
+#[path = "retention_store_tests/damaged_requests.rs"]
+mod damaged_requests;
 #[path = "retention_store_tests/harness_freeze.rs"]
 mod harness_freeze;
 #[path = "retention_store_tests/leaving.rs"]
@@ -35,6 +37,8 @@ mod leaving;
 mod ledger_deadline;
 #[path = "retention_store_tests/ledger_position.rs"]
 mod ledger_position;
+#[path = "retention_store_tests/unstarted.rs"]
+mod unstarted;
 
 /// An executor for sessions whose tests run nothing.
 struct NoRuns;
@@ -90,20 +94,39 @@ impl Rig {
         Self::at(root, idle_ttl, executor).await
     }
 
+    /// [`Rig::new`], without an export of what its sessions' runs spend.
+    async fn without_billing(name: &str) -> Self {
+        let root = broca_test_support::scratch_root()
+            .join(format!("retention-store-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        Self::exporting(root, Duration::from_secs(600), Arc::new(NoRuns), false).await
+    }
+
     /// The module started over the state root `root` as it is.
     async fn at(root: PathBuf, idle_ttl: Duration, executor: Arc<dyn RunExecutor>) -> Self {
+        // The runtime exports spend, as broca's does: only then does owed spend hold a session.
+        Self::exporting(root, idle_ttl, executor, true).await
+    }
+
+    async fn exporting(
+        root: PathBuf,
+        idle_ttl: Duration,
+        executor: Arc<dyn RunExecutor>,
+        exports: bool,
+    ) -> Self {
         let leases = Arc::new(FileLeaseStore::new(root.join("leases")));
         let service = Arc::new(RetentionService::new(&root, leases.clone()).unwrap());
-        // The runtime exports spend, as broca's does: only then does owed spend hold a session.
-        let export = Arc::new(broca_store::SqliteStore::open_in_memory().unwrap());
-        let runtime = Arc::new(
-            StoreRuntime::open(&root, deployment(), executor.clone(), idle_ttl)
-                .await
-                .unwrap()
-                .with_billing(crate::store_billing::StoreBilling {
-                    index: export as Arc<dyn broca_core::ExportIndex>,
-                }),
-        );
+        let mut runtime = StoreRuntime::open(&root, deployment(), executor.clone(), idle_ttl)
+            .await
+            .unwrap();
+        if exports {
+            let export = Arc::new(broca_store::SqliteStore::open_in_memory().unwrap());
+            runtime = runtime.with_billing(crate::store_billing::StoreBilling {
+                index: export as Arc<dyn broca_core::ExportIndex>,
+            });
+        }
+        let runtime = Arc::new(runtime);
         let opener = Arc::new(DefaultOpener::new(
             leases,
             executor,
@@ -149,7 +172,9 @@ impl Rig {
         let mut session = Session::create(&backend, addr(key), triple(key), &deployment(), false)
             .await
             .unwrap();
-        session.append(records, true).await.unwrap();
+        if !records.is_empty() {
+            session.append(records, true).await.unwrap();
+        }
         if seal {
             session.seal(None, ENDED_MS).await.unwrap();
         }

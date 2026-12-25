@@ -136,15 +136,15 @@ impl StoreRestore {
             Ok(named) => named,
             Err(error) => return report.failed(error),
         };
-        // Its bytes are a part of a chat that goes on elsewhere, so nothing repairs them here.
-        match runtime.refuse_left(addr) {
-            Ok(()) => {}
-            Err(OpenError::SessionLeft) => {
-                return report.refused("its chat went on in another session")
-            }
+        let left = match runtime.refuse_left(addr) {
+            Ok(()) => false,
+            Err(OpenError::SessionLeft) => true,
             Err(error) => return report.failed(error.to_string()),
-        }
+        };
         match restore::check(&store, addr, deployment).await {
+            // Whole again, as a part of a chat that goes on elsewhere: it never runs, so it owes
+            // no recovery either.
+            Ok(None) if left => return report.restored(Restored::Kept { version: head.1 }),
             Ok(None) => {
                 let view = broca_module::store_open::load_stored_view(
                     LocalBackend::for_state_root(
@@ -178,6 +178,12 @@ impl StoreRestore {
             }
             Ok(Some(Finding::Refused(reason))) => {
                 return report.restored(Restored::Refused { reason })
+            }
+            // A repair would go back to an older state of it, and the chat would miss the messages
+            // in between without a word.
+            Ok(Some(Finding::Lacks(_))) if left => {
+                return report
+                    .refused("its chat went on in another session, and files of it are missing")
             }
             Ok(Some(Finding::Lacks(_))) => {}
             Err(error) => return report.error(error),

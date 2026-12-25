@@ -2199,12 +2199,6 @@ struct BrocaSubject {
     /// switch also adds `tool_routes` to `role.describe`, so a check of the released describe
     /// bytes turns it off.
     test_tool_routes: bool,
-    /// Runs only the cases of a queued send moved into the running turn: see [`send_promote`].
-    only_send_promote: bool,
-    /// Only the kit's `stopped_reply` cases run against the full capability list they need.
-    stopped_reply_only: bool,
-    /// Only these capabilities, for a test that runs a few of the kit's cases.
-    only: Option<&'static [Capability]>,
     reserved_reader: bool,
     quick_session_direct: bool,
     #[cfg(feature = "test-clock")]
@@ -2234,9 +2228,6 @@ impl BrocaSubject {
             backup_classes: None,
             process_kills_disabled: false,
             test_tool_routes: true,
-            only_send_promote: false,
-            stopped_reply_only: false,
-            only: None,
             reserved_reader: false,
             quick_session_direct: false,
             #[cfg(feature = "test-clock")]
@@ -2309,6 +2300,7 @@ impl BrocaSubject {
             routed_accounts::seed_catalog(&state_root, &self.model_url, session)
                 .map_err(|e| fail(e.to_string()))?;
         }
+        broca_test_support::save_verified_model_list(&data_home, &state_root);
         let config_path = config_home.join("cortexkit").join("subc.jsonc");
         std::fs::create_dir_all(config_path.parent().unwrap()).map_err(|e| fail(e.to_string()))?;
         std::fs::create_dir_all(&runtime_dir).map_err(|e| fail(e.to_string()))?;
@@ -4125,16 +4117,6 @@ impl LlmRunnerSubject for BrocaSubject {
             Capability::MediaRefs,
             Capability::ToolMediaRefs,
         ]);
-        if let Some(only) = self.only {
-            return only.iter().copied().collect();
-        }
-        if self.only_send_promote {
-            // Only what these cases need, so that the suite skips the others.
-            return send_promote::CAPABILITIES.iter().copied().collect();
-        }
-        if self.stopped_reply_only {
-            return stopped_reply::CAPABILITIES.iter().copied().collect();
-        }
         // Two of the cases need an idle session whose queue is held, which only a debug build with
         // the test clock can do.
         if cfg!(all(debug_assertions, feature = "test-clock")) {
@@ -7949,9 +7931,6 @@ mod held_call_tests {
             backup_classes: None,
             process_kills_disabled: true,
             test_tool_routes: false,
-            only_send_promote: false,
-            stopped_reply_only: false,
-            only: None,
             reserved_reader: false,
             quick_session_direct: false,
             #[cfg(feature = "test-clock")]

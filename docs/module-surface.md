@@ -2536,7 +2536,9 @@ Rows cached before display-fact timestamps were recorded omit those facts; the n
 Calls remain in message order. `started_at` is the recorded dispatch time;
 `finished_at` is that call's recorded answer time, not the batch's closing time.
 `unanswered` names a recorded closure without an answer (`interrupted`, `cancelled`,
-`denied` or `not_executed`). Missing facts stay absent. Display-history tool parts
+`denied` or `not_executed`). A call that got no answer after somebody asked for the run's
+cancel has the `outcome` `cancelled`, also when it had been sent and its effect is unknown;
+without such a request it is `interrupted`. Missing facts stay absent. Display-history tool parts
 expose the same times and closure reasons. Default transcript reads and raw history do
 not request these timing facts. Reads containing tools nevertheless load the sidecar's
 exact native outputs to keep envelope notices out of application message content.
@@ -3471,7 +3473,9 @@ without reading every head.
 `session.release {}` answers `{state}`: `deleted` when the session was deleted before the
 answer, `pending` while a run, a pause or a queued send holds it, and `absent` when no session
 is at the name. Only the principal of the session's first send may release it; another
-principal, a parent scope's owner included, refuses `scope_owner_mismatch`. A release stops
+principal, a parent scope's owner included, refuses `scope_owner_mismatch`. A session that no
+send has started and that holds nothing belongs to nobody, so any caller may release it. An
+import that is refused leaves such an empty session behind. A release stops
 idle cache warming at once. Until deletion, `session.head` carries `released: {at_ms,
 delete_after_ms}`, reads serve as before, and every send refuses `session_released` with
 `detail.delete_after_ms`.
@@ -3721,6 +3725,15 @@ principal and the scope that the daemon stamped on the route.
   `harness_move_started`. For any other move it changes nothing and answers `{}`.
 - Every request can be repeated after a lost answer or a restart, and gets the answer it would have
   had.
+- `sealed_history.release_part` doesn't wait for a chat that moved to another computer or into an
+  archive, although the copy that stayed behind still lists the part. It answers `transient` while a
+  move is bringing the part here or copying it to another computer.
+- A chat moves to another computer, or into an archive, only together with all of its parts:
+  `agent_data.prepare` takes the rest of the cut in `others` and refuses the chat
+  `participant_failed` with the reason `sealed_history_not_carried` when one is missing. The rules
+  are in [parts of a chat](agent-data-inventory.md#parts-of-a-chat), and
+  `crates/broca-module-serve/tests/samples/broca-move-with-parts-v1` has the recorded requests and
+  answers of a whole move.
 
 **With the setting off,** broca still answers what ends a move: `harness_move.abort` for a session
 that a move has ever frozen or that a move has brought to broca, `sealed_history.leave` for a
@@ -3946,7 +3959,7 @@ Calls without a known model message position, including programmatic calls,
 omit `step`.
 
 An error `session.head` can carry `last_run_error: {class, retry_after_secs?,
-resets_at_ms?, provider_code?, limit_window?}`. Its values come from the error `run.status` reports
+resets_at_ms?, provider_code?, limit_window?, cause?}`. Its values come from the error `run.status` reports
 for the same named run, with the same caller-facing class mapping. Fractional retry
 delays are preserved; a missing delay remains absent. `provider_code` copies that
 run error's `provider_code` string verbatim, including `billing_exhausted` and
@@ -3954,6 +3967,7 @@ run error's `provider_code` string verbatim, including `billing_exhausted` and
 Only `account_limit_exhausted` errors can carry `limit_window`. It names the
 usage limit when known (`five_hour`, `seven_day`, `monthly`, or `credit`), and
 the head copies it from that run error. It is for display, not retry decisions.
+`cause` copies that run error's `cause` and is absent when the error has none.
 Paused, interrupted, successful and never-written sessions carry no error summary.
 
 Compaction Setup continues to omit `ride_wait_max_ms`, `view_apply` and child-run

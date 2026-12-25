@@ -111,37 +111,39 @@ struct Routing {
     scope_capture: RoutingScopeCapture,
 }
 
-/// What makes two `route.account_for` requests the same admission to routing, as its deployed
-/// fingerprint reads them (prefrontal 3beea1862, `account_selection.rs` `fingerprint`): the
-/// provider, model and affinity model (trimmed and lowercased), the conversation key, whether
-/// the caller is broca, the mode, the expected pin and the requested or preferred account.
-/// Candidates, the vault digest and the size estimate are left out, so a retry of the same send
-/// after a vault re-list is still the same admission.
+/// What makes two `route.account_for` requests the same admission to routing for a request with
+/// `caller`: `provider`, `model`, `affinity_model`, `conversation_key`, `mode`, `expected_pin`,
+/// `requested_account`, `preferred_existing_account`, `pool`, `parent_conversation_key`,
+/// `service_tier`, `warm_credential`, `fork_of` and `head_turn`. Candidates, the vault digest,
+/// `caller` itself and the size and wait estimates are left out, so a retry of the same send after
+/// a vault re-list is still the same admission.
 fn admission_identity(params: &Value) -> Value {
-    let normalized = |value: &Value| {
-        value
-            .as_str()
-            .map(|text| text.trim().to_ascii_lowercase())
-            .unwrap_or_default()
-    };
-    let affinity = if params["affinity_model"].is_string() {
-        &params["affinity_model"]
-    } else {
-        &params["model"]
-    };
-    json!({
-        "provider": normalized(&params["provider"]),
-        "model": normalized(&params["model"]),
-        "affinity_model": normalized(affinity),
-        "conversation_key": params["conversation_key"],
-        "broca": params["caller"]["runner"]
-            .as_str()
-            .is_some_and(|runner| runner.eq_ignore_ascii_case("broca")),
-        "mode": params.get("mode").cloned().unwrap_or(json!("admit")),
-        "expected_pin": params["expected_pin"],
-        "requested_account": params["requested_account"],
-        "preferred_existing_account": params["preferred_existing_account"],
-    })
+    let members = [
+        "provider",
+        "model",
+        "affinity_model",
+        "conversation_key",
+        "mode",
+        "expected_pin",
+        "requested_account",
+        "preferred_existing_account",
+        "pool",
+        "parent_conversation_key",
+        "service_tier",
+        "warm_credential",
+        "fork_of",
+        "head_turn",
+    ];
+    members
+        .into_iter()
+        .map(|member| {
+            (
+                member.to_owned(),
+                params.get(member).unwrap_or(&Value::Null).clone(),
+            )
+        })
+        .collect::<serde_json::Map<String, Value>>()
+        .into()
 }
 
 impl Routing {
@@ -1389,6 +1391,7 @@ impl Rig {
                     }
                 }
         });
+        broca_test_support::save_verified_model_list(&data_home, &state_root);
         modules(&root, &mut daemon_config);
         std::fs::write(
             &config_path,
@@ -3139,8 +3142,9 @@ async fn routing_decides_reports_and_never_blocks_admission_through_the_real_dae
     // 6b. A retry of the same send after a vault re-list is the same admission. The first
     // attempt's chosen credential is not served (scoped not_found), so the send is refused
     // permanently and broca re-lists; the vault's listing has changed by then. The retry sends
-    // the same admission id with a different candidate list and digest, and routing replays
-    // its decision instead of answering admission_conflict.
+    // the same admission with a different candidate list and digest, and routing gives it an
+    // account instead of answering admission_conflict. While the model list's trust is checked, a
+    // refused send also gives its admission back, so the retry asks under a second id of the run.
     rig.routing.set(RoutingMode::Choose {
         account_id: "acct-s",
         credential_id: "oauth:anthropic:spare",
@@ -3179,22 +3183,33 @@ async fn routing_decides_reports_and_never_blocks_admission_through_the_real_dae
     let frames = rig.finished("relisted").await;
     let chosen = selection(&frames);
     assert_eq!(chosen["credential_id"], "oauth:anthropic:spare");
+    let admission = chosen["account_decision"]["admission_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut admissions = vec![run_id.clone()];
+    if broca_module_serve::catalog_trust::ENFORCED {
+        assert_ne!(admission, run_id, "a released admission is not used again");
+        assert!(
+            broca_records::admission_id::is_of_run(&admission, &run_id),
+            "{admission}"
+        );
+        rig.reports(&run_id, &["run_finished"]).await;
+        admissions.push(admission.clone());
+    } else {
+        assert_eq!(admission, run_id, "the retry is the same admission");
+    }
     assert_eq!(
         chosen["account_decision"],
-        json!({ "conversation_key": session_affinity(&frames), "conversation_key_source": "session", "path": "routed", "admission_id": run_id, "decision_id": "acd-e2e", "routed_ref": routed_ref("acct-s", "oauth:anthropic:spare") })
+        json!({ "conversation_key": session_affinity(&frames), "conversation_key_source": "session", "path": "routed", "admission_id": admission, "decision_id": "acd-e2e", "routed_ref": routed_ref("acct-s", "oauth:anthropic:spare") })
     );
-    let asked: Vec<Value> = rig
-        .routing
-        .for_admission(&run_id)
-        .into_iter()
+    let asked: Vec<Value> = admissions
+        .iter()
+        .flat_map(|id| rig.routing.for_admission(id))
         .filter(|(method, ..)| method == "route.account_for")
         .map(|(_, _, params)| params)
         .collect();
-    assert_eq!(
-        asked.len(),
-        2,
-        "the retry asked again, under the same admission id"
-    );
+    assert_eq!(asked.len(), 2, "the retry asked again");
     assert_ne!(
         asked[0]["candidates"], asked[1]["candidates"],
         "the re-list changed what the retry offered"

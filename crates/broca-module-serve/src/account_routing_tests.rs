@@ -4455,6 +4455,64 @@ async fn a_continue_request_is_sent_only_to_a_router_that_serves_continuation() 
     assert_eq!(outcome, ContinueOutcome::NoAnswerWithinBudget);
 }
 
+/// Routing's `catalog_withdrawn` is a passing refusal, as its contract says. A client that follows
+/// this runner's own trust in its list takes it for a withdrawal of the list, for a new admission
+/// and for a run that asks for another account.
+#[tokio::test]
+async fn a_withdrawn_list_is_told_apart_only_by_a_client_that_follows_the_trust() {
+    use fusiform_protocol::{CatalogTrust, CatalogTrustFormat, CatalogTrustState};
+    let state = broca_test_support::scratch_root().join("routing-list-trust");
+    broca_owner_only::create_dir(&state).unwrap();
+    let verified = CatalogTrust {
+        format: CatalogTrustFormat::V1,
+        state: CatalogTrustState::Verified,
+        id: "a".repeat(32),
+        since_ms: 0,
+        key_list_seq: 0,
+        reason: String::new(),
+    };
+    let observed = move || crate::catalog_trust::TrustObservation::Record(verified.clone());
+    let trust = CatalogTrustReader::with_test_source(&state, observed);
+    let selection = continue_selection();
+    let config = continue_config();
+    let request = continue_request(&continue_wall(&selection, &config, &[], false)).unwrap();
+    let refused = json!({"code": "catalog_withdrawn", "message": "the model list is not trusted now",
+        "detail": {"state": "withdrawn"}});
+    for follows in [false, true] {
+        let routing = Arc::new(FakeRouting {
+            declared: Some(vec![
+                "account_continue",
+                crate::routing_capabilities::ACCOUNT_CONTINUE_RESUME,
+            ]),
+            reply: Mutex::new(Some(Ok(Err(serde_json::to_vec(&refused).unwrap())))),
+            ..FakeRouting::default()
+        });
+        let client = client(&routing);
+        if follows {
+            client.follow_list_trust(trust.clone());
+        }
+        let deadline = tokio::time::Instant::now() + ADMISSION_BUDGET;
+        let check = trust.check().await;
+        let admission = client.account_for(json!({"provider": "p"}), deadline).await;
+        assert_eq!(trust.is_current(&check), !follows);
+        let check = trust.check().await;
+        let moved = client.account_continue(true, &request, deadline).await;
+        assert_eq!(trust.is_current(&check), !follows);
+        if follows {
+            assert_eq!(admission, AccountForOutcome::CatalogWithdrawn);
+            assert_eq!(moved, ContinueOutcome::CatalogWithdrawn);
+        } else {
+            let AccountForOutcome::Refused(refusal) = admission else {
+                panic!("{admission:?}");
+            };
+            assert_eq!(refusal.routing_code, "catalog_withdrawn");
+            assert_eq!(refusal.class, ErrorClass::Transient);
+            assert_eq!(refusal.retry_after_s, None);
+            assert!(matches!(moved, ContinueOutcome::Answered(_)), "{moved:?}");
+        }
+    }
+}
+
 /// After a move, routing hears `admission_started` again under the run's original admission,
 /// naming the offered credential and account, after the refused attempt and before any attempt
 /// on the new account.

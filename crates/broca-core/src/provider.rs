@@ -118,12 +118,13 @@ pub struct StepRuntime {
 pub trait BeforeAttempt: Send + Sync {
     /// `Err` ends the call with exactly that error: nothing is sent, nothing is retried, and no
     /// attempt is recorded for the request that was held back.
+    /// `Ok` must still hold as it returns, since the request follows without another await.
     async fn check(&self) -> Result<(), broca_protocol::ProviderError>;
 }
 
 /// Why ChatGPT's models endpoint couldn't be read ([`Provider::read_chatgpt_models`]): it was
-/// unreachable or answered with an error. A caller may retry later.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// unreachable, answered with an error, or may not be asked now. A caller may retry later.
+#[derive(Debug, Clone, PartialEq)]
 pub struct ModelsReadFailure {
     /// What went wrong, naming the endpoint and never the credential.
     pub message: String,
@@ -132,6 +133,8 @@ pub struct ModelsReadFailure {
     /// The sign-in is missing or the endpoint rejected it (401 or 403): no earlier answer
     /// stands in, and the run waits for a usable sign-in.
     pub auth_rejected: bool,
+    /// The error of the caller's check when that check held the read back, so nothing was sent.
+    pub withheld: Option<Box<broca_protocol::ProviderError>>,
 }
 
 #[async_trait]

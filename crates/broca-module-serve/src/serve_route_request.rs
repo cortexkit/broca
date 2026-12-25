@@ -469,18 +469,36 @@ where
                 }
             }
             use broca_module::executor::CreatingPlanSelectionError;
-            let plan_selection =
-                match send_plan::creating_plan_selection(&**handler, session, &req.params).await {
-                    Ok(selection) => selection,
-                    Err(CreatingPlanSelectionError::Invalid(problem)) => {
-                        let body = send_plan::invalid_plan_selection(problem);
-                        return send_error_body(writer, ver, channel, epoch, corr, body).await;
-                    }
-                    Err(CreatingPlanSelectionError::CredentialsUnavailable) => {
-                        let error = ServeError::CredentialsUnavailable;
-                        return send_serve_error(writer, ver, channel, epoch, corr, &error).await;
-                    }
-                };
+            let list_wait = broca_module::SendListWait::default();
+            let plan_selection = match send_plan::creating_plan_selection(
+                &**handler,
+                session,
+                &req.params,
+                bind.principal.as_ref(),
+                &bind.scope,
+                &list_wait,
+            )
+            .await
+            {
+                Ok(Ok(selection)) => selection,
+                Ok(Err(CreatingPlanSelectionError::Invalid(problem))) => {
+                    let body = send_plan::invalid_plan_selection(problem);
+                    return send_error_body(writer, ver, channel, epoch, corr, body).await;
+                }
+                Ok(Err(CreatingPlanSelectionError::CredentialsUnavailable)) => {
+                    let error = ServeError::CredentialsUnavailable;
+                    return send_serve_error(writer, ver, channel, epoch, corr, &error).await;
+                }
+                Err(error) => {
+                    log_refused_send(
+                        &session.session,
+                        params.send_id.as_deref(),
+                        params.legacy_delivery().as_str(),
+                        &error,
+                    );
+                    return send_serve_error(writer, ver, channel, epoch, corr, &error).await;
+                }
+            };
             if params.model.is_none() {
                 if let Some(selection) = &plan_selection {
                     params.model = Some(crate::wire::ModelParams {
@@ -760,6 +778,7 @@ where
             send_req.request.principal = bind.principal.clone();
             send_req.request.scope = bind.scope.clone();
             send_req.plan = plan;
+            send_req.list_wait = list_wait;
             // Measured here, after every serve-side refusal, so only sends that reach the
             // session are counted. Compare against the resolved storage identity.
             if matches!(&bind.scope, broca_protocol::SendScope::Stamped(_)) {

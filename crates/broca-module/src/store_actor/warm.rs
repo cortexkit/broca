@@ -365,7 +365,11 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> St
             Err(error) => {
                 if pending.idle_auto {
                     if let Some(registry) = &self.registry {
-                        registry.stop_idle_warm(&self.key, "warm_failed");
+                        let reason = match error {
+                            WarmError::Withheld(_) => crate::registry::WARM_WITHHELD,
+                            _ => "warm_failed",
+                        };
+                        registry.stop_idle_warm(&self.key, reason);
                     }
                 }
                 let _ = pending.reply.send(crate::actor::warm_error_outcome(

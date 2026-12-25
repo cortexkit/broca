@@ -748,6 +748,7 @@ fn notice_retryable(error: &broca_module::ServeError) -> bool {
     matches!(
         error,
         ServeError::Transient(_)
+            | ServeError::CatalogWithdrawn(_)
             | ServeError::Open(_, Some(broca_protocol::ErrorClass::Transient))
             | ServeError::ModuleStopping(_)
             | ServeError::SessionHeld(_)
@@ -817,6 +818,22 @@ mod tests {
     fn a_notice_refused_by_a_freeze_is_sent_again() {
         assert!(notice_retryable(&broca_module::ServeError::HarnessFrozen));
         assert!(!notice_retryable(&broca_module::ServeError::UnknownSession));
+    }
+
+    /// A model list that can't be used now can be used later, whatever the reason was.
+    #[test]
+    fn a_notice_refused_for_its_model_list_is_sent_again() {
+        for cause in [
+            None,
+            Some("trust_record_unreadable"),
+            Some("model_list_refresh_failed"),
+        ] {
+            let refusal = broca_core::run::CatalogWithdrawn {
+                cause: cause.map(str::to_owned),
+            };
+            let error = broca_module::ServeError::CatalogWithdrawn(refusal);
+            assert!(notice_retryable(&error), "{error}");
+        }
     }
 
     #[test]

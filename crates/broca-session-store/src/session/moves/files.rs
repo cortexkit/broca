@@ -177,6 +177,7 @@ impl Export {
             if setup && destination.exists() {
                 continue;
             }
+            activation_step(state_root)?;
             match std::fs::read(&source) {
                 Ok(actual) if actual == *bytes => {
                     let parent = destination.parent().unwrap();
@@ -196,6 +197,51 @@ impl Export {
             }
         }
         Ok(())
+    }
+}
+
+/// Called before each durable step of an activation, and of what a move does with a part where it
+/// leaves. It does nothing, except in a test that ends the operation there (see `stops`), which
+/// leaves on disk what a crash would.
+pub fn activation_step(state_root: &Path) -> std::io::Result<()> {
+    #[cfg(any(test, feature = "fs-override"))]
+    stops::reached(state_root)?;
+    #[cfg(not(any(test, feature = "fs-override")))]
+    let _ = state_root;
+    Ok(())
+}
+
+/// Ends such an operation before a chosen step, for tests of what a crash there leaves behind.
+#[cfg(any(test, feature = "fs-override"))]
+pub mod stops {
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    /// By state root, since other tests may run in the same process.
+    static LEFT: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
+
+    /// Lets `steps` more steps of the operations under `state_root` happen and fails every one
+    /// after them; with `None`, all of them happen again.
+    pub fn after(state_root: &Path, steps: Option<usize>) {
+        let mut left = LEFT.lock().unwrap();
+        match steps {
+            Some(steps) => left.insert(state_root.to_path_buf(), steps),
+            None => left.remove(state_root),
+        };
+    }
+
+    pub(super) fn reached(state_root: &Path) -> std::io::Result<()> {
+        match LEFT.lock().unwrap().get_mut(state_root) {
+            Some(0) => Err(std::io::Error::other(
+                "the activation was stopped by a test",
+            )),
+            Some(left) => {
+                *left -= 1;
+                Ok(())
+            }
+            None => Ok(()),
+        }
     }
 }
 
@@ -390,7 +436,7 @@ fn same_bytes(path: &Path, expected: &[u8], buffer: &mut [u8]) -> Result<bool, E
     }
 }
 
-fn parse_id(value: &str) -> Result<Id128, Error> {
+pub(super) fn parse_id(value: &str) -> Result<Id128, Error> {
     if value.len() != 32 {
         return Err(invalid("log id length"));
     }

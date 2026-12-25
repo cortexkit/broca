@@ -23,6 +23,7 @@ fn store_run_parent_future_stays_small() {
             todo!(),
             todo!(),
             todo!(),
+            todo!(),
         )
     });
     eprintln!("run_on_store future: {bytes} bytes");
@@ -90,11 +91,6 @@ async fn serve_store_run_spending(
     auth: Option<broca_protocol::AuthRequest>,
     spend_budget: Option<Arc<broca_session_loop::spend_limit::RunBudget>>,
 ) -> broca_module::executor::StoreRunEnd {
-    // The production actor fences fresh logical renders before handing the executor a job.
-    // This driver stands in for that actor; resume keeps the session's existing requirement.
-    if mode == broca_module::executor::StoreRunMode::Fresh && req.service_tier.is_none() {
-        session.require_logical_service_tier().await.unwrap();
-    }
     // The session's image index, handed to the run as its actor hands it over once built.
     let backend: &'static broca_session_store::backend::MemoryBackend = session.backend();
     let mut index = broca_module::store_media::SessionIndex::new(&*session, Some(backend));
@@ -105,6 +101,40 @@ async fn serve_store_run_spending(
     );
     let (media_sent, media) = tokio::sync::oneshot::channel();
     let _ = media_sent.send(index.for_run());
+    serve_store_run_with_media(
+        executor,
+        session,
+        parts,
+        req,
+        mode,
+        control,
+        auth,
+        spend_budget,
+        media,
+    )
+    .await
+}
+
+/// [`serve_store_run_spending`] whose requests wait for `media` before they are rendered.
+#[allow(clippy::too_many_arguments)]
+async fn serve_store_run_with_media(
+    executor: &LiveLoopExecutor,
+    session: &mut broca_session_store::session::Session<
+        &'static broca_session_store::backend::MemoryBackend,
+    >,
+    parts: &broca_session_loop::parts::SharedParts,
+    req: broca_core::RunRequest,
+    mode: broca_module::executor::StoreRunMode,
+    control: broca_core::run::RunControl,
+    auth: Option<broca_protocol::AuthRequest>,
+    spend_budget: Option<Arc<broca_session_loop::spend_limit::RunBudget>>,
+    media: broca_module::store_media::StoreRunMediaWait,
+) -> broca_module::executor::StoreRunEnd {
+    // The production actor fences fresh logical renders before handing the executor a job.
+    // This driver stands in for that actor; resume keeps the session's existing requirement.
+    if mode == broca_module::executor::StoreRunMode::Fresh && req.service_tier.is_none() {
+        session.require_logical_service_tier().await.unwrap();
+    }
     let (writer, mut link) = broca_session_loop::shared::ActorWriter::new(session, None);
     let job = broca_module::executor::StoreRunJob {
         spend_budget,
@@ -116,6 +146,7 @@ async fn serve_store_run_spending(
         mode,
         media: Some(media),
         queued_service_tier: None,
+        list_wait: None,
         keep_warm: None,
     };
     let (out, mut events) = mpsc::channel(256);
@@ -432,6 +463,7 @@ async fn an_idle_start_creating_send_freezes_the_same_cache_as_a_plain_send() {
         );
         commands
             .send(LineageCmd::Send {
+                list_wait: Default::default(),
                 session_class: None,
                 retention: None,
                 stop_sequences_named: false,
@@ -495,7 +527,8 @@ async fn an_idle_start_creating_send_freezes_the_same_cache_as_a_plain_send() {
 
 #[tokio::test]
 async fn a_store_run_with_unresolved_provider_url_is_refused_before_start() {
-    if !run_catalog_drift_child("a_store_run_with_unresolved_provider_url_is_refused_before_start") {
+    if !run_catalog_drift_child("a_store_run_with_unresolved_provider_url_is_refused_before_start")
+    {
         return;
     }
     let server = resume_http_fixture().await;
@@ -512,19 +545,25 @@ async fn a_store_run_with_unresolved_provider_url_is_refused_before_start() {
         "capability.tool_call": true,
     });
     let cache = Arc::new(broca_catalog::CatalogCache::empty());
-    cache.install_for_test(
-        broca_catalog::FusiformCatalogResponse {
-            trust_id: None,
-            source: "test".into(),
-            resolved_at_ms: 1,
-            catalog_version: 1,
-            models: [("deepseek/unresolved-fixture".into(), serde_json::from_value(row).unwrap())].into(),
-            withheld: vec![],
-            uncertain: vec![],
-            wire_corrections: vec![],
-        },
-        broca_catalog::CatalogSource::Fusiform,
-    ).unwrap();
+    cache
+        .install_for_test(
+            broca_catalog::FusiformCatalogResponse {
+                trust_id: None,
+                source: "test".into(),
+                resolved_at_ms: 1,
+                catalog_version: 1,
+                models: [(
+                    "deepseek/unresolved-fixture".into(),
+                    serde_json::from_value(row).unwrap(),
+                )]
+                .into(),
+                withheld: vec![],
+                uncertain: vec![],
+                wire_corrections: vec![],
+            },
+            broca_catalog::CatalogSource::Fusiform,
+        )
+        .unwrap();
     let _catalog = install_catalog(cache);
     let mut session = store_session().await;
     let parts = broca_session_loop::parts::SharedParts::new(Box::new(
@@ -534,23 +573,40 @@ async fn a_store_run_with_unresolved_provider_url_is_refused_before_start() {
     req.model = broca_protocol::request::ModelHandle::new("deepseek", "unresolved-fixture");
     req.input = vec![broca_protocol::Message::new(
         broca_protocol::Role::User,
-        vec![broca_protocol::ContentBlock::Text { text: "hello".into() }],
+        vec![broca_protocol::ContentBlock::Text {
+            text: "hello".into(),
+        }],
     )];
     use broca_module::executor::StoreRunMode;
-    let end = serve_store_run(&executor, &mut session, &parts, req.clone(), StoreRunMode::Fresh).await;
+    let end = serve_store_run(
+        &executor,
+        &mut session,
+        &parts,
+        req.clone(),
+        StoreRunMode::Fresh,
+    )
+    .await;
     let error = match end.result {
         Err(broca_module::executor::StoreRunError::Admission(error)) => error,
         other => panic!("the unresolved URL must be refused before RunStart: {other:?}"),
     };
     assert_eq!(error.admission_error_class(), ErrorClass::Permanent);
-    assert!(matches!(&error, RunError::ProviderUrlUnresolved(refusal)
-        if refusal.provider == "deepseek" && refusal.placeholder == "${FIXTURE_ACCOUNT}"), "{error}");
+    assert!(
+        matches!(&error, RunError::ProviderUrlUnresolved(refusal)
+        if refusal.provider == "deepseek" && refusal.placeholder == "${FIXTURE_ACCOUNT}"),
+        "{error}"
+    );
     let records = session.open_log_records().await.unwrap();
     assert!(
-        !records.iter().any(|(_, record)| matches!(record, broca_session_store::record::Record::RunStart(_))),
+        !records
+            .iter()
+            .any(|(_, record)| matches!(record, broca_session_store::record::Record::RunStart(_))),
         "the refusal must not write RunStart"
     );
-    assert!(server.requests.lock().unwrap().is_empty(), "the refusal must not send a request");
+    assert!(
+        server.requests.lock().unwrap().is_empty(),
+        "the refusal must not send a request"
+    );
 
     // Admission checks the selected URL, not the discarded catalog template.
     let executor = executor.with_provider_overrides(runtime_overrides(&server.url));

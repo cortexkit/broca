@@ -30,6 +30,8 @@ pub(super) struct Routed {
     pub(super) network: Arc<std::sync::atomic::AtomicBool>,
     /// While set, every run asked for gets its answer only once this is notified.
     pub(super) hold: Mutex<Option<Arc<Notify>>>,
+    /// What sends ask about their model list; nothing by default.
+    pub(super) list: Mutex<Option<Arc<dyn crate::executor::SendListCheck>>>,
 }
 
 /// Says whether there is a network as its test decides.
@@ -53,6 +55,10 @@ impl Routed {
 impl RunExecutor for Routed {
     fn network_check(&self) -> Option<Arc<dyn broca_core::network::NetworkCheck>> {
         Some(Arc::new(Switched(Arc::clone(&self.network))))
+    }
+
+    fn send_list_check(&self) -> Option<Arc<dyn crate::executor::SendListCheck>> {
+        self.list.lock().unwrap().clone()
     }
 
     async fn execute_on_store(
@@ -113,8 +119,14 @@ pub(super) struct Serving {
 
 impl Fixture {
     pub(super) fn new(label: &str) -> Self {
-        let root = broca_test_support::scratch_root()
-            .join(format!("saved-reset-{label}-{}", std::process::id()));
+        // Tests that run beside each other in one process may use one label, and the folder holds
+        // the test's clock: two tests in one folder would set each other's time.
+        static FIXTURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let number = FIXTURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let root = broca_test_support::scratch_root().join(format!(
+            "saved-reset-{label}-{}-{number}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(
             root.join("test-clock"),
@@ -157,6 +169,7 @@ impl Fixture {
             asked: Mutex::default(),
             network: Arc::new(true.into()),
             hold: Mutex::default(),
+            list: Mutex::default(),
         });
         let addr = SessionAddr(ADDR.into());
         let session = if reopen {
@@ -247,6 +260,7 @@ impl Serving {
         let (reply, answer) = oneshot::channel();
         self.commands
             .send(LineageCmd::Send {
+                list_wait: Default::default(),
                 session_class: None,
                 retention: None,
                 stop_sequences_named: false,
@@ -768,6 +782,7 @@ impl Direct<'_> {
         let (reply, answer) = oneshot::channel();
         self.actor
             .handle(LineageCmd::Send {
+                list_wait: Default::default(),
                 session_class: None,
                 retention: None,
                 stop_sequences_named: false,

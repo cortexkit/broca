@@ -17,6 +17,7 @@ async fn send_naming(commands: &Commands, auth: Option<&Value>) -> SendOutcome {
     }
     commands
         .send(LineageCmd::Send {
+            list_wait: Default::default(),
             session_class: None,
             retention: None,
             stop_sequences_named: false,

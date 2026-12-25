@@ -80,6 +80,67 @@ async fn a_page_refused_once_is_served_to_the_same_request_later() {
     assert!(matches!(second, StoreOutcome::MovedIn(_)), "{second:?}");
 }
 
+/// A model that this runner doesn't have refuses the chat for good. While the runner can't tell,
+/// the same request may be asked again, and goes through once it can.
+#[tokio::test]
+async fn a_model_that_cannot_be_looked_up_yet_is_no_final_refusal() {
+    let packed = Arc::new(Packed::of(
+        &long_chat(false),
+        &BTreeMap::new(),
+        header(false),
+    ));
+    let mut actor = empty(None).await;
+    let ask = || command(&packed, packed.request(), Told::default());
+    let known = actor.executor.clone();
+
+    actor.executor = Arc::new(Unanswered(ModelFactsError::NoSuchModel("no such".into())));
+    let refused = refusal(asked(&mut actor, ask()).await);
+    assert_eq!(refused.code, "invalid_params");
+    assert_eq!(refused.message, "no such");
+    assert_eq!(refused.detail.unwrap(), json!({"field": "model"}));
+
+    actor.executor = Arc::new(Unanswered(ModelFactsError::NotYet("in a moment".into())));
+    let later = asked(&mut actor, ask()).await;
+    assert!(
+        matches!(&later, StoreOutcome::Transient(said) if said == "in a moment"),
+        "{later:?}"
+    );
+    assert!(actor.empty());
+
+    actor.executor = known;
+    let taken = asked(&mut actor, ask()).await;
+    assert!(matches!(taken, StoreOutcome::MovedIn(_)), "{taken:?}");
+}
+
+/// The session that a refused chat didn't get into is given back by whoever asks. A send that
+/// waits in it, or a start that may be lost, makes it somebody's, though no principal is recorded.
+#[tokio::test]
+async fn an_empty_session_is_given_back_unless_it_may_be_somebodys() {
+    use crate::actor::ReleaseOutcome;
+    let anybody = || Some(crate::store_actor::import_tests::core());
+    let mut actor = empty(None).await;
+    let released = actor.release(anybody(), &Default::default(), None).await;
+    assert!(released.is_ok(), "{released:?}");
+
+    let mut actor = empty(None).await;
+    let waiting = crate::store_actor::promote_tests::waiting();
+    actor.append_own(waiting).await.unwrap();
+    let refused = actor.release(anybody(), &Default::default(), None).await;
+    assert!(
+        matches!(refused, Err(ReleaseOutcome::Unowned)),
+        "{refused:?}"
+    );
+
+    // A repair couldn't rule out that the start of a first run was lost.
+    let mut actor = empty(None).await;
+    actor.session.operations.unattributed_risk = true;
+    let refused = actor.release(anybody(), &Default::default(), None).await;
+    assert!(
+        matches!(refused, Err(ReleaseOutcome::Unowned)),
+        "{refused:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_medium_that_is_missing_refuses_the_chat() {
     let packed = samples::sample("pi", json!({"tag_floor": 0}));

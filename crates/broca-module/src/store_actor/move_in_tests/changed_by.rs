@@ -75,7 +75,7 @@ async fn a_moved_message_keeps_who_changed_it() {
             }
         }
 
-        // It leaves with the chat only once every runner reads it.
+        // It leaves with the chat, also in a package for another runner.
         let out = entries_of(&actor.session).await;
         assert_eq!(named(&out), expected);
         let again = moved(&out, &BTreeMap::new(), border, None, &model).await;
@@ -90,7 +90,7 @@ async fn a_moved_message_keeps_who_changed_it() {
             let parts = MemoryParts::default();
             let package = crate::move_package::build(&actor.session, &parts, &order, &|_| ()).await;
             let (_, entries) = crate::move_package::tests::read(&package.unwrap(), 1_000);
-            assert_eq!(named(&entries), vec![Value::Null; expected.len()]);
+            assert_eq!(named(&entries), expected);
         }
 
         // Neither a cut nor a cold start loses it.

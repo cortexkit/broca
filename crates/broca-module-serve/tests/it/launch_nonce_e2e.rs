@@ -194,6 +194,10 @@ impl Rig {
         let config_path = config_home.join("cortexkit").join("subc.jsonc");
         std::fs::create_dir_all(config_path.parent().unwrap()).expect("create subc config dir");
         std::fs::create_dir_all(&runtime_dir).expect("create runtime dir");
+        broca_test_support::save_verified_model_list(
+            &data_home,
+            &data_home.join("cortexkit/broca"),
+        );
 
         // The wrapper records what the daemon named as the kept descriptor, so a daemon that
         // stopped passing it fails this test by name instead of leaving broca with no means at

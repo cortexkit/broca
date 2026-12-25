@@ -26,6 +26,7 @@ cipher_tests!(
     first_resumed_wait_warms_the_recorded_base,
     resumed_warm_waits_for_the_media_fold,
     mismatched_recorded_digest_never_warms,
+    a_warm_held_back_in_a_tool_wait_is_skipped_without_a_report,
 );
 
 mod idle;
@@ -38,6 +39,9 @@ struct Warming {
     clock: Option<Arc<std::sync::atomic::AtomicU64>>,
     no_cache: bool,
     fail: bool,
+    /// The check before the send holds every warm back.
+    withheld: bool,
+    after_send_ms: Option<u64>,
     store: Option<crate::store_actor::tests::LoopExecutor>,
     /// When set, each warm signals the first notification as it starts, then waits for the
     /// second before it sends.
@@ -70,6 +74,10 @@ impl RunExecutor for Warming {
         })
     }
 
+    fn warm_after_send_ms(&self, _: &broca_records::record::RunConfig) -> Option<u64> {
+        self.after_send_ms
+    }
+
     async fn warm(&self, job: WarmJob) -> Result<broca_core::WarmSent, WarmError> {
         if let Some((started, release)) = &self.gate {
             started.notify_one();
@@ -78,6 +86,11 @@ impl RunExecutor for Warming {
         self.warm_configs.lock().unwrap().push(job.config.clone());
         if self.fail {
             return Err(WarmError::Unavailable("test refusal".into()));
+        }
+        if self.withheld {
+            let error = json!({"class": "transient", "message": "Held back.",
+                "provider_code": "catalog_withdrawn"});
+            return Err(WarmError::Withheld(serde_json::from_value(error).unwrap()));
         }
         let frozen = serde_json::from_value(job.config.frozen_render_config.clone()).unwrap();
         let probe = Probe {
@@ -378,4 +391,49 @@ async fn mismatched_recorded_digest_never_warms(cipher: Cipher) {
     );
     assert!(executor.sent.lock().unwrap().is_empty());
     assert!(warming.records.try_recv().is_err());
+}
+
+/// Whether anything a person reads in the log at its usual level was written.
+fn reported(logs: &broca_test_support::LogCapture) -> bool {
+    logs.events()
+        .iter()
+        .any(|event| event.level <= tracing::Level::INFO)
+}
+
+/// A held-back warm says nothing and is due again shortly, until the cache it would keep has
+/// expired. Nothing is recorded for it.
+async fn a_warm_held_back_in_a_tool_wait_is_skipped_without_a_report(cipher: Cipher) {
+    for expired in [false, true] {
+        let side = super::side(cipher).await;
+        let age_ms = if expired { 3_700_000 } else { 0 };
+        let history = converted_at("open-tool-wait", crate::actor::epoch_ms() - age_ms);
+        let executor = Arc::new(Warming {
+            withheld: true,
+            // Scheduled after each send, so the driver doesn't look at the cache's age first.
+            after_send_ms: Some(1),
+            ..Default::default()
+        });
+        let mut actor = reopened(&side, history, cipher, Arc::clone(&executor)).await;
+        let mut media = Some(actor.run_media().await);
+        let (driver, mut warming) = actor
+            .keep_warm_for(None, StoreRunMode::Resume, &mut media)
+            .await
+            .unwrap();
+        warming.refresh(actor.session.operations.run.as_ref().unwrap(), &actor.parts);
+        finish_media(&mut actor).await;
+        let logs = broca_test_support::LogCapture::new();
+        let run = RunId("r1".into());
+        let tick = logs.scope_future(driver.warm_run(&run)).await;
+        assert_eq!(executor.warm_configs.lock().unwrap().len(), 1);
+        match tick {
+            WarmTick::Skipped => assert!(!expired),
+            WarmTick::Stop { detail, .. } => {
+                assert!(expired);
+                assert_eq!(detail.as_deref(), Some("cache_expired"));
+            }
+            _ => panic!("nothing was sent"),
+        }
+        assert!(!reported(&logs), "{:?}", logs.events());
+        assert!(warming.records.try_recv().is_err());
+    }
 }

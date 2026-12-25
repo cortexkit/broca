@@ -12,6 +12,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::actor::RetiredForCut;
 use crate::executor::RunKind;
+use crate::send_list::SendListWait;
 
 pub(crate) mod pre_user;
 
@@ -127,6 +128,7 @@ pub enum LineageCmd {
     /// Start a run now (idle) or durably queue it (active). The submission payload stays
     /// boxed because it is much larger than the other command variants.
     Send {
+        list_wait: SendListWait,
         session_class: Option<String>,
         retention: Option<u64>,
         stop_sequences_named: bool,
@@ -320,6 +322,9 @@ pub enum ImportOutcome {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum SendOutcome {
+    /// The send isn't decided yet: it first waits for the model list or for an earlier send that
+    /// does (see `send_list`). The registry waits and sends it to the actor again.
+    WaitsForList,
     /// A send asks the session store for `feature`, which it doesn't serve: refused
     /// `not_served_on_new_storage`, permanent, with nothing written.
     NotServedOnNewStorage {
@@ -409,6 +414,8 @@ pub enum SendOutcome {
     ModuleStopping(crate::serve::StoppingAt),
     /// Admission failed before any durable write because a dependency is temporarily unavailable.
     Transient(String),
+    /// The model list may not be used; nothing was written, and the caller may send again.
+    CatalogWithdrawn(broca_core::run::CatalogWithdrawn),
     /// The routing module refused to choose a provider account; nothing was written.
     AccountSelectionRefused(broca_core::AccountSelectionRefusal),
     /// The routing module gave no usable account decision; nothing was written. Transient.

@@ -481,6 +481,44 @@ async fn sealed_move_first_send_requires_model_variant_and_preset_and_ends_pagin
     .await;
 }
 
+/// A move that this runner can't take leaves a session behind that its coordinator gives back.
+/// The name is free again, and the same chat moves there once its model can be found.
+#[tokio::test]
+async fn a_refused_moves_session_is_released_and_its_name_used_again() {
+    let mut rig = Rig::start("sealed-move-refused").await;
+    rig.registry.set_retention_service(Arc::new(
+        broca_module::retention::RetentionService::new(
+            &rig.dir,
+            Arc::new(FileLeaseStore::new(rig.dir.join("leases"))),
+        )
+        .unwrap(),
+    ));
+    rig.bind(1, core(), Some(stamp(core()))).await;
+    let params = move_params(&rig, 0);
+    let onto = |model: &str| {
+        let mut params = params.clone();
+        params["move_list"]["model"] = json!({"provider":"stub","model":model});
+        json!({"method":"session.import","params":params})
+    };
+
+    let refused = body(rig.request(1, onto("unlisted")).await, FrameType::Error);
+    assert_eq!(refused["code"], "invalid_params", "{refused}");
+    assert_eq!(refused["message"], "no such model", "{refused}");
+    assert_eq!(refused["detail"], json!({"field":"move_list.model"}));
+    for state in ["deleted", "absent"] {
+        let released = rig.result(1, "session.release", json!({})).await;
+        assert_eq!(released, json!({"state":state}));
+    }
+
+    let later = body(rig.request(1, onto("not-yet")).await, FrameType::Error);
+    assert_eq!(later["code"], "transient", "{later}");
+    let imported = body(rig.request(1, onto("m")).await, FrameType::Response);
+    assert!(imported["result"]["list"].is_object(), "{imported}");
+    // It is the caller's now, and holds the chat.
+    let page = rig.result(1, "session.read", json!({})).await;
+    assert!(!page["messages"].as_array().unwrap().is_empty(), "{page}");
+}
+
 #[tokio::test]
 async fn legacy_file_import_reply_keeps_its_bytes_without_move_list() {
     let mut rig = Rig::start("sealed-move-legacy-pin").await;

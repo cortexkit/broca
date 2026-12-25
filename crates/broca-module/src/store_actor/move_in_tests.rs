@@ -26,7 +26,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::StoreActor;
 use crate::chat_border::Served;
-use crate::executor::RunExecutor;
+use crate::executor::{ModelFactsError, RunExecutor};
 use crate::move_in::parts::OpenPart;
 use crate::move_in::{
     MoveInCommand, PackageSource, Page, PageError, PageRead, PartStores, Project,
@@ -71,12 +71,32 @@ struct Knows(Option<SignatureForm>);
 
 #[async_trait]
 impl RunExecutor for Knows {
-    async fn move_setup(&self, request: &SealMoveList) -> Result<MoveSetup, String> {
+    async fn move_setup(&self, request: &SealMoveList) -> Result<MoveSetup, ModelFactsError> {
         Ok(setup_for(request))
     }
 
-    async fn signature_form(&self, _model: &ModelHandle) -> Result<Option<SignatureForm>, String> {
+    async fn signature_form(
+        &self,
+        _model: &ModelHandle,
+    ) -> Result<Option<SignatureForm>, ModelFactsError> {
         Ok(self.0)
+    }
+}
+
+/// Knows no model, or can't tell yet whether it does.
+struct Unanswered(ModelFactsError);
+
+#[async_trait]
+impl RunExecutor for Unanswered {
+    async fn move_setup(&self, _: &SealMoveList) -> Result<MoveSetup, ModelFactsError> {
+        Err(self.0.clone())
+    }
+
+    async fn signature_form(
+        &self,
+        _: &ModelHandle,
+    ) -> Result<Option<SignatureForm>, ModelFactsError> {
+        Err(self.0.clone())
     }
 }
 
@@ -401,6 +421,25 @@ pub(crate) fn said(text: &str) -> broca_protocol::SubmissionRequest {
     let mut request = super::tests::request(text);
     request.model = ModelHandle::new("provider", "model");
     request
+}
+
+/// An executor whose model answers each of `texts` in one step, one after the other.
+pub(crate) fn answers(texts: &[&str]) -> std::sync::Arc<dyn crate::executor::RunExecutor> {
+    let steps = texts.iter().enumerate();
+    let steps = steps.map(|(n, text)| super::tests::text_step(&format!("a{n}"), text));
+    std::sync::Arc::new(super::tests::executor(steps.collect(), None))
+}
+
+/// What an adoption that opens a chat with the plan `identity` records of it, its parts put into
+/// `parts`.
+pub(crate) fn opening(
+    parts: &mut SharedParts,
+    identity: &str,
+) -> (Vec<broca_session_store::record::PartRef>, Value) {
+    let plan = super::tests::plan_manifest(identity, json!({"tool_items": []}));
+    let mut setup = Vec::new();
+    let rest = broca_session_loop::run::manifest_parts(&plan, parts, &mut setup);
+    (setup, rest.unwrap().unwrap())
 }
 
 /// Lets an actor of `session` carry `command` out until `cut`, where its process dies.

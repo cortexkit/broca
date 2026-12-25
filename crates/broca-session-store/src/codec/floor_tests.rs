@@ -141,6 +141,14 @@ const MESSAGES: &[MessageCoverage] = &[
     ]),
 ];
 
+/// Must-understand fields of messages that never stand in a session's files, only in the stream
+/// that carries a session to another computer. The floor protects a state root from an older
+/// build; such a stream is refused by the reader that gets it, so these take no floor name.
+const STREAM_MESSAGES: &[(TypeId, &[(u32, &str)])] = &[(
+    TypeId::of::<crate::session::moves::Header>(),
+    &[(5, "left")],
+)];
+
 const KINDS: &[FloorRow] = &[
     // Transcript
     (1, "Input", V1),
@@ -267,9 +275,15 @@ pub(crate) fn check_message<T: Message + 'static>() {
         .iter()
         .find(|message| message.type_id == TypeId::of::<T>())
         .map_or(&[][..], |message| message.fields);
+    let in_a_stream = STREAM_MESSAGES
+        .iter()
+        .find(|(message, _)| *message == TypeId::of::<T>())
+        .map_or(&[][..], |(_, fields)| fields);
     assert_eq!(
         must_fields(T::FIELDS).collect::<Vec<_>>(),
-        numbered_names(rows).collect::<Vec<_>>(),
+        numbered_names(rows)
+            .chain(in_a_stream.iter().copied())
+            .collect::<Vec<_>>(),
         "{}: update the must-understand feature-floor coverage table",
         T::NAME,
     );

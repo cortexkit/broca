@@ -14,6 +14,7 @@ cipher_tests!(
     idle_head_uses_hour_lifetime_and_stops_at_durable_cap,
     idle_warm_rebuilds_after_restart_without_changing_prompt_state,
     idle_warm_failure_and_no_cache_read_stop,
+    an_idle_warm_held_back_ends_warming_without_a_report,
     idle_warm_follows_the_frozen_warming_not_the_class,
     idle_real_run_cancels_timer_and_end_rearms,
     tool_waits_stops_at_run_end,
@@ -487,6 +488,37 @@ async fn idle_warm_failure_and_no_cache_read_stop(cipher: Cipher) {
         assert!(!side.registry.handle().has_idle_warm(&bind()));
         side.registry.stop_and_seal().await;
     }
+}
+
+/// A held-back idle warm ends the chat's idle warming until its next run. The log says nothing at
+/// its usual level, no record is written, and whoever asked for the warm hears why.
+async fn an_idle_warm_held_back_ends_warming_without_a_report(cipher: Cipher) {
+    let side = super::super::side(cipher).await;
+    let clock = Arc::new(AtomicU64::new(crate::actor::epoch_ms()));
+    let executor = Arc::new(Warming {
+        withheld: true,
+        ..Default::default()
+    });
+    let history = converted("finished-head");
+    let mut actor = head(&side, cipher, executor.clone(), history, clock).await;
+    actor.arm_idle_warm().await;
+    let armed = || side.registry.handle().has_idle_warm(&bind());
+    assert!(armed());
+    let records = actor.session.open_log_records().await.unwrap().len();
+    let logs = broca_test_support::LogCapture::new();
+    let answer = logs.scope_future(warm(&mut actor)).await;
+    assert_eq!(executor.warm_configs.lock().unwrap().len(), 1);
+    let crate::actor::WarmOutcome::Transient(message) = answer else {
+        panic!("a held-back warm was not sent: {answer:?}");
+    };
+    assert_eq!(message, "Held back.");
+    assert!(!reported(&logs), "{:?}", logs.events());
+    let kept = actor.session.open_log_records().await.unwrap().len();
+    assert_eq!(kept, records);
+    assert!(!armed());
+    actor.arm_idle_warm().await;
+    assert!(!armed(), "only another run starts it again");
+    side.registry.stop_and_seal().await;
 }
 
 /// Idle warming follows the warming the last finished run froze, whatever the session's class:

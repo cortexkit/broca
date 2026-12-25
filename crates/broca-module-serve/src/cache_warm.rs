@@ -121,7 +121,7 @@ fn warm_prices_as(
     let frozen =
         frozen_render_config(config).map_err(|error| format!("pricing_unavailable: {error}"))?;
     broca_catalog::keep_warm::warm_prices(
-        &config.model.provider_module_id,
+        config.billed_provider(),
         &config.model.model_id,
         prefix_tokens,
         frozen.family_id,
@@ -137,7 +137,7 @@ pub fn responses_warm_cost(
 ) -> Result<f64, String> {
     let (method, _) = frozen_credential(config).ok_or("pricing_unavailable: auth_method")?;
     broca_catalog::keep_warm::responses_warm_cost(
-        &config.model.provider_module_id,
+        config.billed_provider(),
         &config.model.model_id,
         (
             usage.input_tokens.ok_or("pricing_unavailable: usage")?,
@@ -367,7 +367,7 @@ mod automatic_tests {
         config
     }
 
-    fn pricing_catalog() -> broca_catalog::runtime::CatalogSnapshot {
+    fn pricing_cache() -> broca_catalog::CatalogCache {
         let rate = |units: u64| serde_json::json!({"currency":"USD", "exponent":9, "state":"priced", "units":units});
         let row = |input, read, write, output| {
             BTreeMap::from([
@@ -418,7 +418,11 @@ mod automatic_tests {
                 broca_catalog::CatalogSource::Fusiform,
             )
             .unwrap();
-        let snapshot = cache.snapshot().unwrap();
+        cache
+    }
+
+    fn pricing_catalog() -> broca_catalog::runtime::CatalogSnapshot {
+        let snapshot = pricing_cache().snapshot().unwrap();
         assert_eq!(
             snapshot
                 .warm_cost_schedule("anthropic", "source")
@@ -515,6 +519,29 @@ mod automatic_tests {
             error.contains("no schedule for anthropic/missing"),
             "{error}"
         );
+    }
+
+    /// A run on a provider that the catalog doesn't carry is priced from the rows it borrowed.
+    #[test]
+    fn a_borrowed_providers_warm_is_priced_from_the_rows_it_borrowed() {
+        let _gate = broca_catalog::runtime::test_catalog_lock().lock();
+        broca_catalog::install_global_catalog_cache(Arc::new(pricing_cache()));
+        let own = metered_config();
+        let mut borrowed = own.clone();
+        borrowed.model = broca_protocol::request::ModelHandle::new("company-gateway", "source");
+        assert!(automatic_warm_prices(&borrowed, 1000, 300_000).is_err());
+        borrowed.served_provider = Some("anthropic".into());
+        let usage = broca_protocol::Usage {
+            input_tokens: Some(3),
+            cached_input_tokens: Some(4),
+            output_tokens: Some(1),
+            ..Default::default()
+        };
+        assert_eq!(
+            automatic_warm_prices(&borrowed, 1000, 300_000),
+            automatic_warm_prices(&own, 1000, 300_000)
+        );
+        assert_eq!(responses_warm_cost(&borrowed, usage), Ok(112.0));
     }
 
     #[test]

@@ -578,6 +578,7 @@ async fn real_daemon_turn_publishes_run_started_and_run_ended() {
         .unwrap(),
     )
     .unwrap();
+    broca_test_support::save_verified_model_list(&dir.join("data-home"), &state_root);
     // Run events are always on; the module reads the rest of its own config file as in production.
     let broca_config = dir.join("broca.jsonc");
     std::fs::write(

@@ -179,6 +179,7 @@ impl Rig {
         let priced = |units| json!({"currency":"USD","exponent":9,"state":"priced","units":units,"unit_provenance":{"kind":"stated"}});
         let row = json!({"existence":"present","model.kind":"decision","model.name":"Jev 1.13","provider.name":"TypeSafe","rate.output":{"state":"stated_zero"},"rate.input":priced(42_000_000)});
         std::fs::write(state.join("catalog/fusiform-lkg.json"), json!({"catalog_version":1,"resolved_at_ms":1,"source":"models.dev","models":{MODEL:row}}).to_string()).unwrap();
+        broca_test_support::save_verified_model_list(&root.join("data"), &state);
         let provider_state = Arc::new(Provider::default());
         let url = provider(provider_state.clone()).await;
         let config = root.join("config/cortexkit/broca.jsonc");

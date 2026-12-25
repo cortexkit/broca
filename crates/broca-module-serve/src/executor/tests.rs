@@ -38,6 +38,7 @@ mod google_selection;
 mod media_admission;
 mod model_list_id;
 mod model_list_levels;
+mod move_models;
 mod recorded_tier_reader;
 mod route_limits_rollback;
 include!("../workers_ai_chat_tests.rs");
@@ -84,6 +85,8 @@ mod signed_out {
     include!("../signed_out_own_auth_tests.rs");
     include!("../signed_out_window_tests.rs");
     include!("../missing_sign_in_tests.rs");
+    #[cfg(feature = "test-clock")]
+    include!("../sign_in_list_tests.rs");
     include!("../signed_out_audit_tests.rs");
     include!("../signed_out_reaudit_tests.rs");
     #[cfg(feature = "test-clock")]

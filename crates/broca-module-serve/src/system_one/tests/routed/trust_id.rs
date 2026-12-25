@@ -156,7 +156,7 @@ async fn a_batch_keeps_the_id_of_the_list_that_priced_it() {
         let admitted = service.admit_tool(&fixed_request(), None).unwrap();
         assert_eq!(admitted.trust_id.as_deref(), Some(B));
         drop(service);
-        std::fs::remove_dir_all(root).unwrap();
+        broca_test_support::remove_rig_dir(root);
     }
 }
 
@@ -185,7 +185,7 @@ async fn a_batch_with_an_id_is_refused_when_the_feature_floor_cannot_be_raised()
     assert!(!routing.runs.contains(A) && !routing.choice.contains(A));
     assert_eq!(routed_row(&rig).trust_id, None);
     drop((service, rig));
-    std::fs::remove_dir_all(root).unwrap();
+    broca_test_support::remove_rig_dir(root);
 }
 
 /// Routing's choice waits in the batch's journal until an account is admitted, so the journal
@@ -215,7 +215,7 @@ async fn a_routed_choice_keeps_its_id_while_it_waits_for_an_account() {
         call(&rig, &routed_request(&["x"])).await.unwrap();
         assert_row(&routed_row(&rig), first, RATE);
         drop(rig);
-        std::fs::remove_dir_all(root).unwrap();
+        broca_test_support::remove_rig_dir(root);
     }
 }
 
@@ -252,7 +252,7 @@ async fn a_replaced_choice_brings_its_own_id() {
                 "the journal names an id even where the row has none"
             );
             drop(rig);
-            std::fs::remove_dir_all(root).unwrap();
+            broca_test_support::remove_rig_dir(root);
         }
     }
 }
@@ -280,7 +280,7 @@ async fn an_approved_tool_call_stores_the_id_it_was_held_with() {
                 .unwrap();
             assert_row(&row, first, RATE);
             drop(rig);
-            std::fs::remove_dir_all(root).unwrap();
+            broca_test_support::remove_rig_dir(root);
         }
     }
 }

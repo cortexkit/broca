@@ -121,8 +121,10 @@ async fn wait_shown(commands: &Commands) {
 async fn a_question_after_a_long_wait_still_has_time_to_be_answered() {
     let run = SavedResetRun::new("saved-reset-budget").await;
     let hold = |secs| {
-        answer(json!({"kind":"hold", "routing_code":"account_pool_exhausted",
-            "detail":{"waiting_for":"saved_reset"}, "until_ms":run.after(secs)}))
+        answer(
+            json!({"kind":"hold", "routing_code":"account_pool_exhausted",
+            "detail":{"waiting_for":"saved_reset"}, "until_ms":run.after(secs)}),
+        )
     };
     run.rig.routing.replies.lock().unwrap().extend([
         hold(5),
@@ -165,8 +167,10 @@ async fn a_question_after_a_long_wait_still_has_time_to_be_answered() {
 async fn a_run_waits_for_a_saved_reset_and_goes_on_with_its_own_account() {
     let run = SavedResetRun::new("saved-reset-run").await;
     let hold = |secs| {
-        answer(json!({"kind":"hold", "routing_code":"account_pool_exhausted",
-            "detail":{"waiting_for":"saved_reset"}, "until_ms":run.after(secs)}))
+        answer(
+            json!({"kind":"hold", "routing_code":"account_pool_exhausted",
+            "detail":{"waiting_for":"saved_reset"}, "until_ms":run.after(secs)}),
+        )
     };
     run.rig.routing.replies.lock().unwrap().extend([
         Ok(Ok(recorded!("account-continue"))),
@@ -220,7 +224,12 @@ async fn a_run_waits_for_a_saved_reset_and_goes_on_with_its_own_account() {
 #[tokio::test]
 async fn a_stop_ends_a_run_that_waits_for_a_saved_reset() {
     let run = SavedResetRun::new("saved-reset-stop").await;
-    run.rig.routing.replies.lock().unwrap().push_back(answer(json!({
+    run.rig
+        .routing
+        .replies
+        .lock()
+        .unwrap()
+        .push_back(answer(json!({
         "kind":"hold", "routing_code":"account_pool_exhausted",
         "detail":{"waiting_for":"saved_reset"}, "until_ms":run.after(5)})));
     run.rig.status_a.store(429, Ordering::SeqCst);
@@ -274,6 +283,7 @@ async fn a_queued_message_waits_for_a_saved_reset_and_its_turn_runs_once() {
     let (reply, answered) = tokio::sync::oneshot::channel();
     commands
         .send(LineageCmd::Send {
+            list_wait: Default::default(),
             session_class: None,
             retention: None,
             stop_sequences_named: false,

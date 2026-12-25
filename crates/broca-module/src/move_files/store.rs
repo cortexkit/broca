@@ -175,6 +175,9 @@ impl FileCutArtifacts {
                 return Err(foreign_owner(plan, cut, &other, op, state.step));
             }
         }
+        if plan.is_part() && matches!(op, Op::Prepare | Op::Export | Op::Release) {
+            return parts::check_source(&runtime, cut, plan, op, state.step).await;
+        }
         let export = self.store_export(plan)?;
         let addr = SessionAddr(broca_core::session_addr(&plan.session));
         let resuming = state
@@ -224,13 +227,27 @@ impl FileCutArtifacts {
             .map(|(bytes, _)| broca_session_store::head::open(bytes, runtime.deployment()))
             .transpose()
             .map_err(|e| unavailable(format!("{e:?}")))?;
-        // A copy that is only a part of its chat neither leaves nor arrives, and one held here
-        // is not replaced.
-        let (exported, _) = export.head(&addr, runtime.deployment()).map_err(failure)?;
-        for head in std::iter::once(&exported).chain(live.as_ref().map(|(head, _)| head)) {
+        if matches!(op, Op::Prepare | Op::Export | Op::Release) {
+            // A chat whose older messages are in other sessions leaves only with all of them. What
+            // `prepare` found stands for the rest of the cut, since the session is frozen.
+            let holds = |wanted: &broca_wire::agent_data::refs::Ref| match request {
+                Request::Prepare(prepare) => {
+                    crate::cut_state::cut_holds(&prepare.refs, prepare.others.as_ref(), wanted)
+                }
+                _ => state.cut_holds(wanted),
+            };
+            let (exported, _) = export.head(&addr, runtime.deployment()).map_err(failure)?;
+            for head in std::iter::once(&exported).chain(live.as_ref().map(|(head, _)| head)) {
+                runtime
+                    .check_carried(&plan.session, head, holds)
+                    .map_err(|why| not_carried(op, &plan.reference, why))?;
+            }
+        } else if !plan.is_part() {
+            // It arrives, since its parts come along. But a chat that went on in another session
+            // here isn't started again in this one.
             runtime
-                .check_carried(&plan.session, head)
-                .map_err(|why| not_carried(&plan.reference, why))?;
+                .check_not_left(&plan.session)
+                .map_err(|why| not_carried(op, &plan.reference, why))?;
         }
         if matches!(op, Op::Prepare | Op::Export | Op::Release) {
             let target = match request {
@@ -278,7 +295,12 @@ impl FileCutArtifacts {
                     .map_err(|e| unavailable(format!("{e:?}")))?;
                 if let Some(reason) = store_busy(&view) {
                     return Err(busy(
-                        vec![busy_ref(&plan.reference, reason, "source has pending work")],
+                        vec![busy_ref(
+                            plan.kind,
+                            &plan.reference,
+                            reason,
+                            "source has pending work",
+                        )],
                         "source has pending work",
                     ));
                 }
@@ -291,10 +313,11 @@ impl FileCutArtifacts {
                 return Err(unavailable("frozen source store bytes changed"));
             }
         } else if matches!(op, Op::Import | Op::Activate) {
-            if runtime
-                .class_of(&plan.session)
-                .map_err(unavailable)?
-                .is_some_and(|class| class.name() != export.header.class)
+            if !plan.is_part()
+                && runtime
+                    .class_of(&plan.session)
+                    .map_err(unavailable)?
+                    .is_some_and(|class| class.name() != export.header.class)
             {
                 return Err(refusal(
                     "local_advanced",
@@ -313,16 +336,16 @@ impl FileCutArtifacts {
                 match &head.residence {
                     Residence::Moving(_) => {
                         return Err(busy(
-                            vec![busy_ref(&plan.reference, "moving", "receiver is frozen")],
+                            vec![busy_ref(
+                                plan.kind,
+                                &plan.reference,
+                                "moving",
+                                "receiver is frozen",
+                            )],
                             "receiver is frozen",
                         ))
                     }
-                    Residence::Local(())
-                        if state
-                            .intent
-                            .as_ref()
-                            .is_none_or(|intent| intent.op != "activate") =>
-                    {
+                    Residence::Local(()) if !resuming && !plan.is_part() => {
                         let version = local.as_ref().unwrap().1;
                         if !export
                             .matches_pinned(&backend, &addr, version, runtime.deployment())
@@ -338,6 +361,11 @@ impl FileCutArtifacts {
                     }
                     _ => {}
                 }
+            }
+            // An activation under way was checked before it began, and has changed files since.
+            if plan.is_part() && !resuming {
+                parts::check_not_held(&self.state_root, cut, plan, op, state.step)?;
+                parts::check_continues(&runtime, plan, &export).await?;
             }
             // Every session of the cut is checked before the intent is saved and before any
             // session is installed, so one damaged copy installs none. A missing staging
@@ -384,6 +412,15 @@ impl FileCutArtifacts {
                 .map_err(failure)?;
             }
             return Ok(());
+        }
+        if plan.is_part() {
+            match op {
+                Op::Prepare => return self.prepare_part(cut, plan).await,
+                // Its copy lies ready, and `FileCutArtifacts::apply` admits it.
+                Op::Export => return Ok(()),
+                Op::Release => return parts::end_source(&self.state_root, cut, plan),
+                _ => {}
+            }
         }
         let export = self.store_export(plan)?;
         let backend = self.store_backend(plan)?;
@@ -460,7 +497,11 @@ impl FileCutArtifacts {
                 .map_err(unavailable)?;
             }
             Op::Import => {
-                self.driver.cache_store_stream(cut, plan, op).await?;
+                // A later move of a session goes on after the stream it came in. A part's stream
+                // is thrown away after the move.
+                if !plan.is_part() {
+                    self.driver.cache_store_stream(cut, plan, op).await?;
+                }
                 let staged = self.store_staged(cut, plan);
                 export
                     .stage(&staged, &addr, runtime.deployment())
@@ -513,14 +554,19 @@ impl FileCutArtifacts {
                         }
                     }
                 }
-                crate::store_open::recovery::register_candidate(
-                    &class.store_root(&self.state_root),
-                    &addr,
-                )
-                .map_err(unavailable)?;
-                // Its first run here asks routing to keep the account it last ran on.
-                crate::store_open::moved_here::mark(&class.store_root(&self.state_root), &addr)
+                // A part never runs again: it owes no recovery, has no next run and comes due at
+                // no time.
+                let goes_on = !plan.is_part();
+                if goes_on {
+                    crate::store_open::recovery::register_candidate(
+                        &class.store_root(&self.state_root),
+                        &addr,
+                    )
                     .map_err(unavailable)?;
+                    // Its first run here asks routing to keep the account it last ran on.
+                    crate::store_open::moved_here::mark(&class.store_root(&self.state_root), &addr)
+                        .map_err(unavailable)?;
+                }
                 // A later move finds the session by its ref in the session-ref index alone, so
                 // its row is written before the session is published. If the index can't take
                 // it, the guard leaves the index marked incomplete until a census repairs it, so
@@ -535,7 +581,7 @@ impl FileCutArtifacts {
                 // A session that can come due outside the ephemeral root is found by retention's
                 // passes only through its mark, which its actor wrote on the computer it came
                 // from and the move doesn't carry: marked here before it is published.
-                if crate::retention::store::marks::needs_mark(class, &view.operations) {
+                if goes_on && crate::retention::store::marks::needs_mark(class, &view.operations) {
                     crate::retention::store::marks::mark(
                         &class.store_root(&self.state_root),
                         &addr,
@@ -559,7 +605,9 @@ impl FileCutArtifacts {
                 );
                 activated.map_err(failure)?;
                 runtime.forget_sealed_view_summary(&addr);
+                moves::activation_step(&self.state_root).map_err(unavailable)?;
                 move_fence::unlink(&sidecar.with_extension("moved")).map_err(unavailable)?;
+                moves::activation_step(&self.state_root).map_err(unavailable)?;
             }
             _ => {}
         }
@@ -567,19 +615,28 @@ impl FileCutArtifacts {
     }
 }
 
-/// The code, and the `busy` reason, of a session that is only a part of its chat.
+/// The reason of a refusal, and of a `busy` answer, when a copy would lose messages of the chat.
 pub const NOT_CARRIED: &str = cortexkit_role_llm_runner::errors::SEALED_HISTORY_NOT_CARRIED;
 
-/// The refusal of a cut, archive or restore of such a session: the copy would lose the messages
-/// that are in the chat's other parts.
-pub fn not_carried(reference: &str, why: crate::store_open::NotCarried) -> ErrorBody {
-    match why {
-        crate::store_open::NotCarried::Parts => refusal(
-            NOT_CARRIED,
-            format!("the older messages of {reference} are in other sessions, which a copy doesn't carry yet"),
-            Value::Null,
+/// The refusal of `op` on a session whose copy would lose messages that are in other sessions.
+pub fn not_carried(op: Op, reference: &str, why: crate::store_open::NotCarried) -> ErrorBody {
+    use crate::store_open::NotCarried;
+    use broca_wire::agent_data::errors::{may_refuse, ParticipantFailedDetail};
+    let message = match why {
+        NotCarried::Parts => format!(
+            "older messages of {reference} are in parts that this move doesn't carry; nothing was changed"
         ),
-        crate::store_open::NotCarried::Unknown(error) => unavailable(error),
+        NotCarried::Left => format!("the chat of {reference} went on in another session"),
+        NotCarried::Unknown(error) => return unavailable(error),
+    };
+    let refusal = ErrorBody::with_participant_failed_detail(
+        ParticipantFailedDetail::new(NOT_CARRIED),
+        message,
+    );
+    if may_refuse(op, &refusal.code) {
+        refusal
+    } else {
+        unavailable(refusal.message)
     }
 }
 
@@ -589,7 +646,12 @@ pub const HARNESS_FREEZE_BUSY: &str = "moving";
 pub fn harness_freeze_refusal(reference: &str) -> ErrorBody {
     let message = "source is frozen for a harness move";
     busy(
-        vec![busy_ref(reference, HARNESS_FREEZE_BUSY, message)],
+        vec![busy_ref(
+            RefKind::Session,
+            reference,
+            HARNESS_FREEZE_BUSY,
+            message,
+        )],
         message,
     )
 }

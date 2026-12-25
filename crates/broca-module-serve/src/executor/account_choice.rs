@@ -1,0 +1,187 @@
+//! How the account of a run is chosen: which runs ask routing, and what they ask it.
+
+use std::borrow::Cow;
+use std::sync::Arc;
+
+use broca_core::RunError;
+use broca_module_serve::account_routing::{AccountChoice, SPEND_LIMIT_REACHED};
+use broca_module_serve::AuthMethod;
+
+use super::{latest_listing, AdmissionList, LiveLoopExecutor, FALLBACK_METHOD};
+
+/// Whether a resumed run asks routing for its account again. A run that never moved resumes
+/// on the account it froze without asking, as every resume does. A run that moved to another
+/// account at a quota wall asks only when routing serves continuation: then routing answers a
+/// moved run's repeated admission with the run's current account. Any other router answers
+/// with the run's original decision, the account at its wall, so the run keeps the account
+/// from its own record. `routing_serves_continuation` is true only when routing declares
+/// `account_continue_resume` and `account_continue`; unknown counts as false.
+///
+/// Only a resume that can record a change of account asks (`records_account_change`: a
+/// sign-in or restart pause), since a resume that sent on another account without recording
+/// it would bill and report the old one. A run waiting on a held tool call, a plain resume
+/// after a crash, and a timed pause on its account's limit (which may only continue on its
+/// own account) keep the account they recorded.
+pub(super) fn resume_asks_routing(
+    moved: bool,
+    records_account_change: bool,
+    routing_serves_continuation: bool,
+) -> bool {
+    moved && records_account_change && routing_serves_continuation
+}
+
+/// A moved run can replace its frozen account only with a routed offer. An unusable answer
+/// clears `resume_asks`, so credential resolution and reporting keep the recorded account.
+/// A spending refusal passes through because the recorded account must not bypass the limit, and
+/// so does a withdrawn model list, which ends the run whatever its account.
+/// When the request wasn't a resume, its admission result passes through unchanged.
+pub(super) fn resumed_choice(
+    chosen: Result<AccountChoice, RunError>,
+    resume_asks: &mut bool,
+    run_id: &broca_protocol::RunId,
+) -> Result<AccountChoice, RunError> {
+    match chosen {
+        Err(RunError::AccountSelectionRefused(refusal))
+            if refusal.routing_code == SPEND_LIMIT_REACHED =>
+        {
+            Err(RunError::AccountSelectionRefused(refusal))
+        }
+        Err(withdrawn @ RunError::CatalogWithdrawn(_)) => Err(withdrawn),
+        Ok(routed @ AccountChoice::Routed { .. }) => Ok(routed),
+        unusable if *resume_asks => {
+            let answer = match &unusable {
+                Ok(AccountChoice::AuthRequired(_)) => "every candidate needs a sign-in".into(),
+                Ok(AccountChoice::Static(_)) => "a static pick, not routing's choice".into(),
+                Ok(_) => "no choice".into(),
+                Err(error) => error.to_string(),
+            };
+            tracing::warn!(
+                target: "accounts",
+                run_id = %run_id.0,
+                answer = %answer,
+                "routing gave the resumed run no account; it keeps the account it recorded"
+            );
+            *resume_asks = false;
+            Ok(AccountChoice::NotApplicable)
+        }
+        chosen => chosen,
+    }
+}
+
+pub(super) struct EpisodeAccountPreference<'a> {
+    pub(super) pin: (Option<AuthMethod>, Option<&'a str>),
+    pub(super) pool: Option<&'a str>,
+    pub(super) credential_id: Option<&'a str>,
+    pub(super) reuse: Option<(
+        &'a broca_session_store::fold::operations::Run,
+        Option<&'a broca_records::record::RunConfig>,
+        Option<&'a broca_core::Clock>,
+    )>,
+    /// On a moved session's first run here, the credential its last run used (see
+    /// `RunControl::moved_here`).
+    pub(super) warm_credential: Option<&'a str>,
+    /// The id that a run which already started had its account admitted under.
+    pub(super) admission_id: Option<&'a str>,
+}
+
+impl LiveLoopExecutor {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn choose_account_for_episode(
+        &self,
+        req: &broca_core::RunRequest,
+        fresh_episode: bool,
+        preference: EpisodeAccountPreference<'_>,
+        model_list: &AdmissionList,
+        conversation: (Option<&str>, Option<&str>),
+        hold_cap: broca_module_serve::account_routing::AccountHoldCap,
+        service_tier: Option<&str>,
+    ) -> (
+        Result<AccountChoice, RunError>,
+        Option<Box<broca_module_serve::account_routing::RefusedAdmission>>,
+    ) {
+        if !fresh_episode || self.provider_base_url.is_some() {
+            return (Ok(AccountChoice::NotApplicable), None);
+        }
+        let (Some(vault), Some(routing)) = (self.vault.as_ref(), self.routing.as_ref()) else {
+            return (Ok(AccountChoice::NotApplicable), None);
+        };
+        let (pinned_method, pinned_account) = preference.pin;
+        let Some(listing) = latest_listing(Arc::clone(vault)).await else {
+            return (Err(RunError::CredentialsUnavailable), None);
+        };
+        let (conversation_key, inherited_conversation_key) = conversation;
+        let static_credential = broca_module_serve::auth_routing::resolve_credential_id(
+            req.model.provider_module_id.as_str(),
+            pinned_method,
+            pinned_account,
+            &vault.methods,
+            FALLBACK_METHOD,
+        );
+        let initial_input_bytes = serde_json::to_vec(&req.input)
+            .map(|bytes| bytes.len() as u64)
+            .unwrap_or_default();
+        let send = model_list.send();
+        // An ask that is out already is waited for, so that the account it brings is given back.
+        if let Some(Err(error)) = send.map(|send| send.is_wanted()) {
+            return (Err(error), None);
+        }
+        let began = tokio::time::Instant::now();
+        let deadline = began
+            + send.map_or(
+                broca_module_serve::account_routing::ADMISSION_BUDGET,
+                |send| send.routing_left(),
+            );
+        // With no catalog loaded no provider is a catalog provider, so a key listing no
+        // provider ids belongs to none: it is left out rather than offered on a guess.
+        let catalog = model_list.read().ok();
+        let catalog_serves =
+            move |id: &str| catalog.is_some_and(|catalog| catalog.serves_provider(id));
+        let routing = match preference.admission_id {
+            Some(id) => routing.for_started_run(&req.run_id.0, Some(id)),
+            None => Cow::Owned(routing.for_unstarted_run()),
+        };
+        let routing = routing.for_session(&self.plane, &req.session, req.scope.as_ref());
+        let mut refused = None;
+        let chosen = broca_module_serve::account_routing::choose_account_keeping_refused(
+            &routing,
+            broca_module_serve::account_routing::ChoiceInputs {
+                catalog_serves: &catalog_serves,
+                account_route: req.account_route.as_ref(),
+                decision_id: req.route_decision_id.as_deref(),
+                service_tier,
+                pool: preference.pool,
+                credential_id: preference.credential_id,
+                conversation_key,
+                inherited_conversation_key,
+                static_credential: &static_credential,
+                caller_named_account: pinned_account.is_some(),
+                model: req.model.model_id.as_str(),
+                session: &req.session,
+                send_id: req.send_id.as_deref(),
+                run_id: &req.run_id.0,
+                initial_input_bytes,
+                hold_cap,
+                head_turn: req.head_turn,
+                warm_credential: preference.warm_credential,
+            },
+            async { Some(listing) },
+            deadline,
+            preference.reuse.map(|(previous, previous_config, clock)| {
+                broca_module_serve::account_routing::AccountReuse {
+                    previous,
+                    previous_config,
+                    caller_method: pinned_method,
+                    clock,
+                    listing: &vault.listing,
+                }
+            }),
+            &mut refused,
+        )
+        .await
+        .map_err(RunError::from);
+        if let Some(send) = send {
+            send.routing_answered(began, &chosen);
+        }
+        (chosen, refused)
+    }
+}

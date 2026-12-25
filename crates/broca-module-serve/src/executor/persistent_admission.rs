@@ -13,9 +13,13 @@ use broca_catalog::live::{
     EpisodeRenderConfig, ProviderResolution, ReasoningModeAdmission, ResolutionError,
     ResolveOptions, TierAdmission, WireFamilyId,
 };
-use broca_core::run::{ReasoningModeRefusal, ReasoningModeRefusalKind};
+use broca_core::provider::ModelsReadFailure;
+use broca_core::run::{CatalogWithdrawn, ReasoningModeRefusal, ReasoningModeRefusalKind, RunError};
+use broca_module_serve::catalog_trust::FrozenListId;
+use broca_protocol::ProviderError;
 use broca_provider::persistent_reasoning as persistent;
 use broca_provider::ProviderHttpClient;
+use cortexkit_role_llm_runner::errors::{causes, CATALOG_WITHDRAWN};
 
 use super::AuthResolution;
 
@@ -26,6 +30,10 @@ use super::AuthResolution;
 /// order (`SendRequest::check_reasoning_mode`): on a ChatGPT sign-in that is only after its
 /// models endpoint said the model takes it. A send without a reasoning mode resolves exactly as
 /// before.
+///
+/// `run_client` gives the client for requests judged by one model list, and `recorded_list` is the
+/// trust id of a resumed run's list. Each resolution gets a client of its own, so the read of
+/// ChatGPT's models is judged by the list this admission is resolving, before anything is frozen.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn resolve(
     model_id: &str,
@@ -33,13 +41,20 @@ pub(super) async fn resolve(
     max_output: Option<u32>,
     resolution: &AuthResolution,
     options: &ResolveOptions<'_>,
-    client: ProviderHttpClient,
+    run_client: impl Fn(FrozenListId) -> ProviderHttpClient,
+    recorded_list: Option<Option<&str>>,
     render: EpisodeRenderConfig<'_>,
     (pause_only, tools_disabled): (bool, bool),
     tier: Option<&TierAdmission<'_>>,
-) -> Result<ProviderResolution, ResolutionError> {
-    let resolve = |options: &ResolveOptions<'_>, client| {
-        if let Some(tier) = tier {
+) -> Result<ProviderResolution, RunError> {
+    let resolve = |options: &ResolveOptions<'_>| {
+        let list = FrozenListId::default();
+        let client = run_client(list.clone());
+        let resolved = if pause_only && tier.is_none() {
+            broca_catalog::live::resolve_chatgpt_pause_episode_with_client(
+                model_id, max_output, options, client, render,
+            )
+        } else if let Some(tier) = tier {
             broca_catalog::live::resolve_catalog_episode_for_tier(
                 model_id,
                 max_output,
@@ -64,19 +79,13 @@ pub(super) async fn resolve(
                 client,
                 render,
             )
-        }
+        }?;
+        // A resumed run's settings still come from the list its start froze them from, whatever
+        // list is installed now.
+        list.fill(recorded_list.unwrap_or(resolved.trust_id.as_deref()));
+        Ok::<_, ResolutionError>(resolved)
     };
-    let first = if pause_only && tier.is_none() {
-        broca_catalog::live::resolve_chatgpt_pause_episode_with_client(
-            model_id,
-            max_output,
-            options,
-            client.clone(),
-            render,
-        )
-    } else {
-        resolve(options, client.clone())
-    }?;
+    let first = resolve(options)?;
     let Some(requested) = options.reasoning_mode else {
         return Ok(first);
     };
@@ -84,7 +93,7 @@ pub(super) async fn resolve(
         // The catalog took the mode for this model and route; only now does a send asking for
         // no tools count against it.
         check_tools(model_id, requested.mode, tools_disabled)
-            .map_err(ResolutionError::ReasoningModeRefused)?;
+            .map_err(RunError::ReasoningModeRefused)?;
         return Ok(first);
     }
     // A sign-in that needs repairing, or one routing hasn't admitted, holds no credential to
@@ -99,15 +108,13 @@ pub(super) async fn resolve(
                 .as_deref()
                 .unwrap_or(&selection.credential_id)
         });
-    let chatgpt = chatgpt_mode(model_id, &requested, &first, credential, tools_disabled)
-        .await
-        .map_err(ResolutionError::ReasoningModeRefused)?;
+    let chatgpt = chatgpt_mode(model_id, &requested, &first, credential, tools_disabled).await?;
     let mut options = options.clone();
     options.reasoning_mode = Some(ReasoningModeAdmission {
         mode: requested.mode,
         chatgpt: Some(&chatgpt),
     });
-    resolve(&options, client)
+    Ok(resolve(&options)?)
 }
 
 /// The reasoning mode a run's admission asks the catalog for: the send's, on a fresh episode
@@ -167,6 +174,20 @@ fn check_tools(
         })
 }
 
+/// The refusal of an admission whose read of ChatGPT's models was held back with `error`, because
+/// the model list it is resolving may not be used.
+fn withheld(error: ProviderError) -> RunError {
+    let replaced = error.cause.as_deref() == Some(causes::MODEL_LIST_REPLACED);
+    // A list replaced while a run was being admitted is no reason to call it withdrawn: the
+    // same message works under the new list. A new send never sees this answer, because it is
+    // decided again under that list. The contract keeps that cause for work that can't change
+    // lists, such as a run that already started.
+    if error.provider_code.as_deref() == Some(CATALOG_WITHDRAWN) && !replaced {
+        return RunError::CatalogWithdrawn(CatalogWithdrawn { cause: error.cause });
+    }
+    RunError::Transient(error.message)
+}
+
 /// What a ChatGPT episode freezes for its persistent mode: the texts its sign-in's models
 /// endpoint serves for the model, with the budget starting now. `credential` is the sign-in's
 /// resolved credential id, `None` when the episode holds no usable sign-in yet, which can't read
@@ -178,11 +199,13 @@ async fn chatgpt_mode(
     first: &ProviderResolution,
     credential: Option<&str>,
     tools_disabled: bool,
-) -> Result<persistent::ChatgptPersistent, ReasoningModeRefusal> {
-    let transient = |reason: String, retry_after_secs| ReasoningModeRefusal {
-        model: model_id.to_owned(),
-        reason,
-        kind: ReasoningModeRefusalKind::Transient { retry_after_secs },
+) -> Result<persistent::ChatgptPersistent, RunError> {
+    let transient = |reason: String, retry_after_secs| {
+        RunError::ReasoningModeRefused(ReasoningModeRefusal {
+            model: model_id.to_owned(),
+            reason,
+            kind: ReasoningModeRefusalKind::Transient { retry_after_secs },
+        })
     };
     // A sign-in that is missing or paused refuses the send as a passing failure, queued or not:
     // the send ends, and later sends go on.
@@ -196,6 +219,12 @@ async fn chatgpt_mode(
     };
     let models = match first.provider.read_chatgpt_models(credential).await {
         Some(Ok(models)) => models,
+        // The endpoint wasn't asked, because the model list may not be used. That says nothing
+        // about the mode or the sign-in, so the refusal isn't one of the mode.
+        Some(Err(ModelsReadFailure {
+            withheld: Some(error),
+            ..
+        })) => return Err(withheld(*error)),
         Some(Err(failure)) => {
             tracing::warn!(
                 model = model_id,
@@ -214,23 +243,26 @@ async fn chatgpt_mode(
             ));
         }
         None => {
-            return Err(ReasoningModeRefusal::unsupported(
-                model_id,
-                requested.mode,
-                format!(
-                    "model '{model_id}' resolved to a provider that can't read ChatGPT's models"
+            return Err(RunError::ReasoningModeRefused(
+                ReasoningModeRefusal::unsupported(
+                    model_id,
+                    requested.mode,
+                    format!(
+                        "model '{model_id}' resolved to a provider that can't read ChatGPT's models"
+                    ),
                 ),
             ))
         }
     };
     let texts = persistent::served_persistent_texts(&models, &first.wire_model).map_err(|reason| {
-        ReasoningModeRefusal::unsupported(
+        RunError::ReasoningModeRefused(ReasoningModeRefusal::unsupported(
             model_id,
             requested.mode,
             format!("model '{model_id}' cannot run reasoning_mode \"persistent\" on this ChatGPT sign-in: {reason}"),
-        )
+        ))
     })?;
-    check_tools(model_id, requested.mode, tools_disabled)?;
+    check_tools(model_id, requested.mode, tools_disabled)
+        .map_err(RunError::ReasoningModeRefused)?;
     if texts.vendored_instructions {
         log_vendored_once(&first.wire_model);
     }
@@ -328,6 +360,10 @@ mod tests {
             tools_disabled,
         )
         .await
+        .map_err(|error| match error {
+            RunError::ReasoningModeRefused(refusal) => refusal,
+            other => panic!("expected a reasoning-mode refusal, got {other:?}"),
+        })
     }
 
     /// On a ChatGPT sign-in the models endpoint decides whether the model takes the mode, so a
@@ -365,6 +401,7 @@ mod tests {
             message: "the ChatGPT models endpoint answered 401 Unauthorized".into(),
             retry_after_secs: None,
             auth_rejected: true,
+            withheld: None,
         };
         let transient = ReasoningModeRefusalKind::Transient {
             retry_after_secs: None,
@@ -373,6 +410,51 @@ mod tests {
         assert_eq!(refused.kind, transient);
         let signed_out = mode_for(Some(Ok(json!({}))), true).await.unwrap_err();
         assert_eq!(signed_out.kind, transient);
+    }
+
+    /// A read held back because the model list may not be used refuses the send for that reason,
+    /// with its cause. A list that was only replaced refuses it with a plain `transient`: the
+    /// same send works under the new list.
+    #[tokio::test]
+    async fn a_read_held_back_for_the_model_list_refuses_with_the_lists_reason() {
+        let mode = ReasoningMode::Persistent;
+        let requested = ReasoningModeAdmission {
+            mode: &mode,
+            chatgpt: None,
+        };
+        for (cause, withdrawn) in [
+            (None, true),
+            (Some(causes::TRUST_RECORD_UNREADABLE), true),
+            (Some(causes::MODEL_LIST_REPLACED), false),
+        ] {
+            let error: ProviderError = serde_json::from_value(json!({
+                "class": "transient",
+                "message": "not sent",
+                "provider_code": CATALOG_WITHDRAWN,
+                "cause": cause,
+            }))
+            .unwrap();
+            let held_back = ModelsReadFailure {
+                message: "not sent".into(),
+                retry_after_secs: None,
+                auth_rejected: false,
+                withheld: Some(Box::new(error)),
+            };
+            let first = resolved(Some(Err(held_back)));
+            let credential = Some("chatgpt:openai/sign-in");
+            let refused = chatgpt_mode("openai/m", &requested, &first, credential, false).await;
+            match refused.unwrap_err() {
+                RunError::CatalogWithdrawn(refusal) => {
+                    assert!(withdrawn, "{cause:?}");
+                    assert_eq!(refusal.cause.as_deref(), cause);
+                }
+                RunError::Transient(message) => {
+                    assert!(!withdrawn, "{cause:?}");
+                    assert_eq!(message, "not sent");
+                }
+                other => panic!("{other:?}"),
+            }
+        }
     }
 
     /// A resumed run keeps the mode its recorded config froze, and one whose record lost it is
@@ -476,7 +558,8 @@ mod tests {
                     Some(2048),
                     auth,
                     &options,
-                    broca_provider::build_provider_http_client(),
+                    |_| broca_provider::build_provider_http_client(),
+                    None,
                     EpisodeRenderConfig::default(),
                     (false, tools_disabled),
                     None,
@@ -484,8 +567,8 @@ mod tests {
                 .await
             }
         };
-        let problem = |result: Result<ProviderResolution, ResolutionError>| match result {
-            Err(ResolutionError::ReasoningModeRefused(ReasoningModeRefusal {
+        let problem = |result: Result<ProviderResolution, RunError>| match result {
+            Err(RunError::ReasoningModeRefused(ReasoningModeRefusal {
                 kind: ReasoningModeRefusalKind::Problem(problem),
                 ..
             })) => problem,
@@ -549,6 +632,7 @@ mod tests {
             message: "the ChatGPT models endpoint answered 429 Too Many Requests".into(),
             retry_after_secs: Some(30),
             auth_rejected: false,
+            withheld: None,
         };
         let refused = mode_for(Some(Err(failure)), false).await.unwrap_err();
         assert_eq!(

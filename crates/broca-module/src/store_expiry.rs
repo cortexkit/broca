@@ -14,8 +14,9 @@ pub(crate) struct ExpiryRead {
     /// The exact position at which a retained deadline proved the session wasn't due.
     pub(crate) unexpired_position: Option<Position>,
     pub(crate) deletion_generation: u64,
-    /// Whether the session's log must be repaired before anything can be decided from it. The
-    /// operation goes on, and the opener that repairs the log decides the expiry then.
+    /// Whether the session's log must be repaired before anything can be decided from it. Whoever
+    /// asked has it repaired and asks again. Still set after that, it says that the session
+    /// can't be repaired, and the operation goes on to the refusal of its own read.
     pub(crate) needs_repair: bool,
 }
 
@@ -225,9 +226,8 @@ impl StoreRuntime {
         }
         let view = match class {
             Some(class) => match self.current_view_in(key, class, "expiry").await {
-                // Only an open repairs a damaged log, and a read opens the session for it. A
-                // refusal here would come before both, on every try, so the session would never
-                // be repaired.
+                // The caller has the log repaired. A refusal here would come before that, on
+                // every try, so the session would never be repaired.
                 Err(SessionError::NeedsRecovery) => {
                     return Ok(ExpiryRead {
                         needs_repair: true,
@@ -426,7 +426,7 @@ impl StoreRuntime {
 
 /// Whether the session's folded state alone says it has no deadline: its first run set no
 /// retention seconds, and it has no storage policy and no release.
-fn without_retention(operations: &Operations) -> bool {
+pub(super) fn without_retention(operations: &Operations) -> bool {
     operations.retention_policy.is_none()
         && operations.released_at_ms.is_none()
         && operations

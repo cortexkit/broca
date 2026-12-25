@@ -257,10 +257,7 @@ impl CatalogPoller {
     ) -> Self {
         if let Some(trust) = &trust {
             let cache = cache.clone();
-            trust.follow_saved_list(move || {
-                let list = cache.snapshot().ok()?;
-                Some(list.trust_id().map(str::to_owned))
-            });
+            trust.follow_saved_list(move || installed_id(&cache));
         }
         Self {
             route,
@@ -309,6 +306,11 @@ impl CatalogPoller {
     pub fn on_first_refresh(self, hook: impl FnOnce(&CatalogSnapshot) + Send + 'static) -> Self {
         *self.first_refresh.lock().unwrap() = Some(Box::new(hook));
         self
+    }
+
+    /// See [`crate::catalog_trust::ListSource::installed`].
+    pub(crate) fn installed_id(&self) -> Option<Option<String>> {
+        installed_id(&self.cache)
     }
 
     pub async fn poll(self: &Arc<Self>) -> Result<(), PollError> {
@@ -856,6 +858,11 @@ impl CatalogPoller {
     }
 }
 
+fn installed_id(cache: &CatalogCache) -> Option<Option<String>> {
+    let list = cache.snapshot().ok()?;
+    Some(list.trust_id().map(str::to_owned))
+}
+
 /// Gives back the memory of the list a refresh read, whether it was installed, refused or ran out
 /// of time. `bytes_left` is what the refresh started with; one that read no page has nothing to
 /// give.
@@ -1286,6 +1293,7 @@ mod tests {
 
     mod abandoned;
     mod memory;
+    mod send_list;
 
     impl CatalogPoller {
         fn with_route(

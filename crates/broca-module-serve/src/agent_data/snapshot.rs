@@ -96,7 +96,7 @@ async fn read_digest<B: SessionBackend>(
 
 /// The digests of what `export` answers, read by the same store readers and renderer that serve
 /// the session. The scratch writer lives only in memory, so checking the next send never changes
-/// a file.
+/// a file. A session that was left sends no next request, so its digests have none.
 pub async fn store_snapshot(
     export: &Export,
     deployment: &DeploymentKey,
@@ -155,6 +155,9 @@ pub async fn store_snapshot(
         _ => None,
     });
     drop(view);
+    if export.header.left.is_some() {
+        return Ok(digests);
+    }
     let request = if let Some(mut start) = start {
         let at = records
             .iter()

@@ -200,11 +200,22 @@ fn routing_error(error: RoutingCallError, pin: Option<&str>, now_ms: u64) -> Err
     }
 }
 
+fn list_block_refusal(message: String) -> Refusal {
+    let mut refusal = Refusal::new(errors::PROVIDER_ERROR, message);
+    refusal.detail.class = errors::ErrorClass::Transient;
+    refusal
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Choice {
     select: SelectAnswer,
     pub(crate) model: String,
     frozen: FrozenRow,
+    #[serde(
+        default,
+        skip_serializing_if = "super::list_admission::Earlier::is_empty"
+    )]
+    earlier: super::list_admission::Earlier<FrozenRow>,
     /// The trust id of the model list `frozen` was taken from. `None` when that list has none, or
     /// when the stored choice names none, so it is not known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -216,6 +227,13 @@ pub(crate) struct Choice {
 }
 
 impl Choice {
+    fn prices(&self) -> classify::StoredPrices {
+        classify::StoredPrices {
+            current: self.frozen,
+            earlier: self.earlier.clone(),
+        }
+    }
+
     pub(crate) fn provider(&self) -> &str {
         &self.select.runner.model.provider
     }
@@ -456,6 +474,22 @@ impl SystemOne {
         self
     }
 
+    fn routing_refusal(&self, error: RoutingCallError, pin: Option<&str>) -> Error {
+        self.routing_refusal_at(error, pin, (self.clock)().max(0) as u64)
+    }
+
+    fn routing_refusal_at(&self, error: RoutingCallError, pin: Option<&str>, now_ms: u64) -> Error {
+        let blocked = self
+            .routing
+            .as_ref()
+            .and_then(|routing| routing.client.system_one_list_block(&error));
+        if let Some(message) = blocked {
+            list_block_refusal(message).into()
+        } else {
+            routing_error(error, pin, now_ms)
+        }
+    }
+
     pub(super) async fn routing_ready(&self, pin: Option<&str>) -> Result<RoleDescribe, Error> {
         let routing = self
             .routing
@@ -465,7 +499,7 @@ impl SystemOne {
             .client
             .classifier_describe()
             .await
-            .map_err(|error| routing_error(error, pin, (self.clock)().max(0) as u64))?;
+            .map_err(|error| self.routing_refusal(error, pin))?;
         if describe.consumer(CONSUMER_ROOT).is_none() {
             return Err(unavailable(format!(
                 "routing does not serve consumer {CONSUMER_ROOT}"
@@ -562,13 +596,7 @@ async fn select(
         .client
         .classifier_select(&query)
         .await
-        .map_err(|error| {
-            routing_error(
-                error,
-                request.model.as_deref(),
-                (service.clock)().max(0) as u64,
-            )
-        })?;
+        .map_err(|error| service.routing_refusal(error, request.model.as_deref()))?;
     let model = answer.runner.model.route_key();
     let mut refusal = if service.pin(&model).is_none()
         || request.model.as_ref().is_some_and(|pin| pin != &model)
@@ -611,6 +639,7 @@ async fn select(
         select: answer,
         model,
         frozen,
+        earlier: Default::default(),
         trust_id,
         entry,
         describe,
@@ -889,6 +918,7 @@ async fn freeze(
     batch_id: &str,
     choice: &Choice,
     journal: &Journal,
+    relisted: bool,
 ) -> Result<(), Error> {
     let (store, role, owner, batch_id, model, trust_id) = (
         service.store.clone(),
@@ -898,7 +928,7 @@ async fn freeze(
         choice.model.clone(),
         choice.trust_id.clone(),
     );
-    let frozen = serde_json::to_string(&choice.frozen).expect("price encodes");
+    let frozen = serde_json::to_string(&choice.prices()).expect("prices encode");
     let record = RoutingRecord {
         choice: serde_json::to_string(choice).expect("choice encodes"),
         runs: serde_json::to_string(journal).expect("journal encodes"),
@@ -916,7 +946,11 @@ async fn freeze(
             frozen_row: &frozen,
             trust_id: trust_id.as_deref(),
         };
-        store.freeze_routing(&role, &batch_id, &owner, frozen, &record)
+        if relisted {
+            store.relist_routing(&role, &batch_id, &owner, frozen, &record)
+        } else {
+            store.freeze_routing(&role, &batch_id, &owner, frozen, &record)
+        }
     })
     .await?
     {
@@ -986,18 +1020,15 @@ fn finished_report(
             .iter()
             .map(|outcome| outcome.output_tokens)
             .collect::<Vec<_>>());
-        usage.cost_usd = (!answered.is_empty())
-            .then(|| {
-                classify::batch_cost(
-                    &run.choice.frozen,
-                    &answered
-                        .iter()
-                        .map(|outcome| (outcome.input_tokens, outcome.output_tokens))
-                        .collect::<Vec<_>>(),
-                )
-            })
-            .flatten()
-            .map(|nanos| nanos as f64 / 1_000_000_000.0);
+        usage.cost_usd =
+            (!answered.is_empty())
+                .then(|| {
+                    run.choice.prices().cost(answered.iter().map(|outcome| {
+                        (outcome.index, (outcome.input_tokens, outcome.output_tokens))
+                    }))
+                })
+                .flatten()
+                .map(|nanos| nanos as f64 / 1_000_000_000.0);
     }
     let batch_error = batch.and_then(|batch| {
         batch
@@ -1340,7 +1371,7 @@ async fn recover_claimed(
             Err(error @ RoutingCallError::Refused { .. }) => {
                 // A refusal of a replay is not proof that an earlier unknown grant never
                 // happened. Only a definitive grant or explicit cleanup clears the intent.
-                return Err(routing_error(error, None, (service.clock)().max(0) as u64));
+                return Err(service.routing_refusal(error, None));
             }
         }
     }
@@ -1669,8 +1700,10 @@ async fn run_on(
     }
     // A caller-pinned model has known question, item and image limits before routing.
     // Retries validate against their frozen entry rather than live catalog rows.
-    let entry = if snapshot.is_none() {
+    let entry = if snapshot.is_none() && service.send_list.is_none() {
         pinned_entry(service, &request)?.unwrap_or_else(|| validation_entry(service))
+    } else if snapshot.is_none() {
+        validation_entry(service)
     } else {
         let routing = routing.as_ref().expect("routed snapshot checked presence");
         let choice: Option<Choice> = serde_json::from_str(&routing.choice)
@@ -1682,7 +1715,7 @@ async fn run_on(
             .and_then(|choice| choice.entry)
             .unwrap_or_else(|| validation_entry(service))
     };
-    if tool.is_none() {
+    if tool.is_none() && (service.send_list.is_none() || snapshot.is_none()) {
         check_model_request(service, &request, &entry, prepared)?;
     }
     estimates(&request)?;
@@ -1848,9 +1881,9 @@ async fn run_on(
             {
                 let mut answered = request.clone();
                 answered.model = Some(choice.model.clone());
-                return classify::reply_decision(
+                return classify::reply_with_prices(
                     &answered,
-                    &choice.frozen,
+                    &choice.prices(),
                     stored_outcomes
                         .into_iter()
                         .map(|outcome| Some(Slot::Stored(outcome)))
@@ -1957,7 +1990,17 @@ fn validate_choice(
         .entry
         .as_ref()
         .ok_or_else(|| Refusal::model_unavailable(&choice.model))?;
-    check_model_request(service, request, entry, prepared)?;
+    if service.send_list.is_some() && !replacement && slots.iter().any(Option::is_some) {
+        let mut unanswered = request.clone();
+        for (item, slot) in unanswered.items.iter_mut().zip(slots) {
+            if slot.is_some() {
+                item.images = None;
+            }
+        }
+        check_model_request(service, &unanswered, entry, prepared)?;
+    } else {
+        check_model_request(service, request, entry, prepared)?;
+    }
     reprice(estimates, &choice.frozen);
     if let Some(ceiling) = ceiling {
         let wanted = slots
@@ -1977,7 +2020,7 @@ fn validate_choice(
     Ok(())
 }
 
-fn check_model_request(
+pub(super) fn check_model_request(
     service: &SystemOne,
     request: &ClassifyRequest,
     entry: &cortexkit_role_classifier::describe::ModelEntry,
@@ -2055,15 +2098,16 @@ async fn reject_choice(
         &request.batch_id,
         original.unwrap_or(&rejected),
         journal,
+        false,
     )
     .await?;
     flush(service, &request.batch_id, journal).await?;
     if let Some(original) = original {
         let mut answered = request.clone();
         answered.model = Some(original.model.clone());
-        return classify::reply_decision(
+        return classify::reply_with_prices(
             &answered,
-            &original.frozen,
+            &original.prices(),
             slots,
             false,
             Some(&original.select.decision_id),
@@ -2109,7 +2153,7 @@ async fn reject_replacement_admission(
         .last_mut()
         .expect("report queued")
         .routing_refusal = Some(refusal);
-    freeze(service, &request.batch_id, original, journal).await?;
+    freeze(service, &request.batch_id, original, journal, false).await?;
     flush(service, &request.batch_id, journal).await
 }
 
@@ -2138,6 +2182,19 @@ async fn dispatch(
                 slots[index] = Some(Slot::Stored(outcome));
             }
         }
+    }
+    let list = match &service.send_list {
+        Some(list) if slots.iter().any(Option::is_none) => {
+            Some(super::list_admission::current(list).await)
+        }
+        _ => None,
+    };
+    if list.as_ref().is_some_and(Result::is_err) {
+        let refusal = super::list_admission::unavailable_refusal();
+        if let Some(choice) = choice.as_ref().or(journal.selected.as_ref()) {
+            return reply_list_block(request, choice, slots, is_tool, &refusal);
+        }
+        return Err(refusal.into());
     }
     let mut choice = match choice {
         Some(choice) => choice,
@@ -2174,9 +2231,69 @@ async fn dispatch(
             }
         },
     };
-    recover_claimed(service, &request.batch_id, journal).await?;
+    match recover_claimed(service, &request.batch_id, journal).await {
+        Err(Error::Classifier(refusal)) if refusal.code == errors::PROVIDER_ERROR => {
+            return reply_list_block(request, &choice, slots, is_tool, &refusal);
+        }
+        result => result?,
+    }
     if let Some(refusal) = journal.admission_refusal.clone() {
         return refuse_admission(service, request, &choice, journal, slots, refusal).await;
+    }
+    let mut relisted = false;
+    if let Some(Ok(id)) = list {
+        if choice.trust_id != id {
+            let listed = service.catalog.listed(&choice.model);
+            cortexkit_role_classifier::request::check_catalog_row(
+                &choice.model,
+                classify::catalog_row(listed.as_ref().map(|listed| &listed.row)),
+            )?;
+            let listed = listed.expect("catalog admission checked presence");
+            if listed.trust_id != id {
+                let refusal = super::list_admission::unavailable_refusal();
+                return reply_list_block(request, &choice, slots, is_tool, &refusal);
+            }
+            let pin = service
+                .pin(&choice.model)
+                .ok_or_else(|| Refusal::model_unavailable(&choice.model))?;
+            let next = FrozenRow {
+                input_rate_nanos: listed.row.input_rate_nanos,
+                output_rate_nanos: listed.row.output_rate_nanos,
+                charge_basis: choice.frozen.charge_basis,
+            };
+            if is_tool
+                && (next.input_rate_nanos.is_none_or(|rate| rate < 0)
+                    || next.output_rate_nanos.is_some_and(|rate| rate > 0))
+            {
+                return Err(Error::Runner(Box::new(tool_unbilled(
+                    "the model no longer has a usable per-token input price",
+                ))));
+            }
+            choice.earlier.replace(
+                choice.frozen,
+                next,
+                slots.iter().filter_map(|slot| match slot {
+                    Some(Slot::Stored(item)) if matches!(item.outcome, Outcome::Answered(_)) => {
+                        Some(item.index)
+                    }
+                    _ => None,
+                }),
+            );
+            choice.frozen = next;
+            choice.entry = Some(service.model_entry(pin, &listed.row));
+            choice.trust_id = id;
+            validate_choice(
+                service,
+                request,
+                &choice,
+                prepared,
+                &mut estimates,
+                &slots,
+                ceiling.map(|ceiling| ceiling.saturating_sub(spent)),
+                false,
+            )?;
+            relisted = true;
+        }
     }
     let any_answer = slots.iter().any(|slot| {
         matches!(
@@ -2203,6 +2320,7 @@ async fn dispatch(
     if let Some(replacement) = replacement {
         previous_choice = Some(choice);
         choice = replacement;
+        relisted = false;
     } else if let Some(error) = journal
         .runs
         .last()
@@ -2224,9 +2342,9 @@ async fn dispatch(
         .await?;
         let mut answered = request.clone();
         answered.model = Some(choice.model.clone());
-        return classify::reply_decision(
+        return classify::reply_with_prices(
             &answered,
-            &choice.frozen,
+            &choice.prices(),
             slots,
             false,
             Some(&choice.select.decision_id),
@@ -2299,9 +2417,9 @@ async fn dispatch(
                 recover_claimed(service, &request.batch_id, journal).await?;
                 let mut answered = request.clone();
                 answered.model = Some(choice.model.clone());
-                return classify::reply_decision(
+                return classify::reply_with_prices(
                     &answered,
-                    &choice.frozen,
+                    &choice.prices(),
                     slots,
                     is_tool,
                     Some(&choice.select.decision_id),
@@ -2310,7 +2428,14 @@ async fn dispatch(
             }
         }
         if choice.account.is_some() {
-            service.routing_ready(request.model.as_deref()).await?;
+            match service.routing_ready(request.model.as_deref()).await {
+                Err(Error::Classifier(refusal)) if refusal.code == errors::PROVIDER_ERROR => {
+                    return reply_list_block(request, &choice, slots, is_tool, &refusal);
+                }
+                result => {
+                    result?;
+                }
+            }
         }
         let id = token()?;
         let pending = match prepare_admission(
@@ -2353,13 +2478,9 @@ async fn dispatch(
             release_pending(service, &request.batch_id, journal, &pending, None).await?;
         }
         let refused = matches!(&admission, Err(RoutingCallError::Refused { .. }));
-        let account = match admission.map_err(|error| {
-            routing_error(
-                error,
-                request.model.as_deref(),
-                (service.clock)().max(0) as u64,
-            )
-        }) {
+        let account = match admission
+            .map_err(|error| service.routing_refusal(error, request.model.as_deref()))
+        {
             Ok(account) => {
                 // A model tool sends only with a sign-in billed per token, whatever routing
                 // answered. The admitted account is released and the decision reported.
@@ -2420,6 +2541,12 @@ async fn dispatch(
                         .await?;
                     }
                 }
+                if let Error::Classifier(refusal) = &error {
+                    if refusal.code == errors::PROVIDER_ERROR {
+                        let reply_choice = previous_choice.as_ref().unwrap_or(&choice);
+                        return reply_list_block(request, reply_choice, slots, is_tool, refusal);
+                    }
+                }
                 return Err(error);
             }
         };
@@ -2446,6 +2573,7 @@ async fn dispatch(
             .provider
             .with_credential(source)
             .ok_or_else(|| internal_refusal("the adapter cannot bind a routed credential"))?;
+        pin.provider = service.checked_provider(pin.provider, choice.trust_id.as_deref())?;
         journal.pending_admission = None;
         let run_index = journal.runs.len();
         journal.runs.push(Run {
@@ -2475,10 +2603,14 @@ async fn dispatch(
             &id,
             &id,
         ));
-        if old_account {
+        if relisted {
+            journal.selected = Some(choice.clone());
+            freeze(service, &request.batch_id, &choice, journal, true).await?;
+            relisted = false;
+        } else if old_account {
             save(service, &request.batch_id, journal).await?;
         } else {
-            freeze(service, &request.batch_id, &choice, journal).await?;
+            freeze(service, &request.batch_id, &choice, journal, false).await?;
         }
         flush(service, &request.batch_id, journal).await?;
         let result = dispatch_items(
@@ -2543,15 +2675,40 @@ async fn dispatch(
         }
         let mut answered = request.clone();
         answered.model = Some(choice.model.clone());
-        return classify::reply_decision(
+        return classify::reply_with_prices(
             &answered,
-            &choice.frozen,
+            &choice.prices(),
             slots,
             is_tool,
             Some(&choice.select.decision_id),
         )
         .map_err(Into::into);
     }
+}
+
+/// A choice that couldn't dispatch still returns the answers it already owns. The refusal
+/// touches neither those outcomes nor the spend ledger.
+fn reply_list_block(
+    request: &ClassifyRequest,
+    choice: &Choice,
+    mut slots: Vec<Option<Slot>>,
+    is_tool: bool,
+    refusal: &Refusal,
+) -> Result<Box<RawValue>, Error> {
+    for slot in slots.iter_mut().filter(|slot| slot.is_none()) {
+        let error = ItemError::for_code(errors::PROVIDER_ERROR, refusal.message.clone());
+        *slot = Some(Slot::Unsent(MarkedItemError::new(error, None)));
+    }
+    let mut answered = request.clone();
+    answered.model = Some(choice.model.clone());
+    classify::reply_with_prices(
+        &answered,
+        &choice.prices(),
+        slots,
+        is_tool,
+        Some(&choice.select.decision_id),
+    )
+    .map_err(Into::into)
 }
 
 async fn cascade_account_error(
@@ -2707,9 +2864,9 @@ async fn refuse_admission(
     save(service, &request.batch_id, journal).await?;
     let mut answered = request.clone();
     answered.model = Some(choice.model.clone());
-    classify::reply_decision(
+    classify::reply_with_prices(
         &answered,
-        &choice.frozen,
+        &choice.prices(),
         slots,
         false,
         Some(&choice.select.decision_id),
@@ -2972,6 +3129,15 @@ async fn provider_call(
                 }
             }
         };
+        if let super::ProviderReply::Withheld(_) = &reply {
+            // Held back before it was sent, so there is no attempt to observe. An earlier attempt
+            // of this item was sent and stays counted.
+            if attempt == 1 {
+                let run = &mut journal.runs[run_index];
+                run.dispatched = run.dispatched.saturating_sub(1);
+            }
+            return Ok(classify::paid_answer(reply, pin).map_err(unsent));
+        }
         // The observation and its reset deadline must use the same refusal receipt time.
         let received_at_ms = (service.clock)();
         if let super::ProviderReply::Unbillable(reason) = &reply {
@@ -3306,9 +3472,12 @@ async fn renew(
                 Some(cortexkit_role_routing::select::PinOutcome::Pinned)
             )
             .then_some(run.choice.model.as_str());
-            let refusal = routing_error(error, pin, now);
+            let refusal = service.routing_refusal_at(error, pin, now);
             let item_error = match &refusal {
                 Error::Routing(refusal) => refusal.as_ref().clone().into_item_error(),
+                Error::Classifier(refusal) if refusal.code == errors::PROVIDER_ERROR => Some(
+                    ItemError::for_code(errors::PROVIDER_ERROR, refusal.message.clone()),
+                ),
                 _ => None,
             };
             run.renewal_refusal =

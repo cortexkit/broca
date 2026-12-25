@@ -111,6 +111,22 @@ def release_pages(pages):
     return pages
 
 
+def oldest_core(floor, pages):
+    """The oldest public core that a release with the minimum `floor` can meet.
+
+    Not every core version becomes a public release, so the minimum itself may never be one.
+    """
+    tag = "subc-core-v"
+    versions = [release["tag_name"][len(tag):] for page in release_pages(pages) for release in page
+                if release["tag_name"].startswith(tag)
+                and not release.get("draft") and not release.get("prerelease", False)]
+    allowed = [version for version in versions
+               if VERSION.fullmatch(version) and version_key(version) >= version_key(floor)]
+    if not allowed:
+        raise ValueError(f"no public core release is {floor} or newer; publish the core first")
+    return min(allowed, key=version_key)
+
+
 def has_public_release(pages):
     """Drafts and prereleases don't count as public releases."""
     return any(not release.get("draft") and not release.get("prerelease", False)
@@ -311,6 +327,33 @@ def unpack_core(archive, destination):
     print(binary.resolve())
 
 
+def check_build_run(commit, run):
+    """Refuse packages of any run but a successful rehearsal of the release's own commit."""
+    if not re.fullmatch("[0-9a-f]{40}", commit):
+        raise ValueError(f"not a full commit: {commit}")
+    found = {name: run.get(name) for name in ("head_sha", "event", "status", "conclusion")}
+    # The API can append the branch to the workflow's path.
+    found["path"] = (run.get("path") or "").split("@")[0]
+    expected = {"head_sha": commit, "event": "workflow_dispatch", "status": "completed",
+                "conclusion": "success", "path": ".github/workflows/release-rehearsal.yml"}
+    if found != expected:
+        raise ValueError(f"run {run.get('id')} is not a successful rehearsal of {commit}: {found}")
+
+
+def packages(directory):
+    """One digest for the ten packages of a build, to tell the tested files from any others."""
+    lines = []
+    for name in sorted(ARCHIVES):
+        check_sidecar(directory / name)
+        lines.append(f"{digest(directory / name)}  {name}\n")
+    return hashlib.sha256("".join(lines).encode()).hexdigest()
+
+
+def check_packages(directory, tested):
+    if (found := packages(directory)) != tested:
+        raise ValueError(f"these are not the packages that were tested: {found}, not {tested}")
+
+
 def assert_names(names):
     if set(names) != ASSETS or len(names) != len(ASSETS):
         raise ValueError(f"wrong release asset set: missing {sorted(ASSETS - set(names))}, "
@@ -348,6 +391,8 @@ def main():
         check_notes(args[0], pages)
     elif command == "first-version":
         print(first_version(args[0], json.load(sys.stdin)))
+    elif command == "oldest-core":
+        print(oldest_core(args[0], json.load(sys.stdin)))
     elif command == "draft-text":
         check_draft_text(args[0], args[1], args[2], json.load(sys.stdin))
     elif command == "check-docs":
@@ -364,6 +409,12 @@ def main():
         check_paths(args)
     elif command == "check-commit":
         check_commit(*args)
+    elif command == "check-build-run":
+        check_build_run(args[0], json.load(sys.stdin))
+    elif command == "packages":
+        print(packages(Path(args[0])))
+    elif command == "check-packages":
+        check_packages(Path(args[0]), args[1])
     elif command == "check-assets":
         check_assets(Path(args[0]))
     elif command == "inventory":

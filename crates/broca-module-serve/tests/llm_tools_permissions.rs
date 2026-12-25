@@ -259,6 +259,7 @@ impl Rig {
         }
         let state = root.join("state");
         std::fs::write(state.join("catalog/fusiform-lkg.json"), json!({"catalog_version":1,"resolved_at_ms":1,"source":"models.dev","models":{"typesafe/jev-1.13.0":{"existence":"present","model.kind":"decision","rate.input":{"state":"stated_zero"},"rate.output":{"state":"stated_zero"}}}}).to_string()).unwrap();
+        broca_test_support::save_verified_model_list(&root.join("data"), &state);
         let config = root.join("config/cortexkit/broca.jsonc");
         std::fs::write(&config, "{}").unwrap();
         let mut modules = json!({});

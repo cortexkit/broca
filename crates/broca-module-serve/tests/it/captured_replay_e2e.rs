@@ -284,6 +284,10 @@ impl Daemon {
             std::fs::write(&catalog_path, serde_json::to_vec_pretty(&catalog).unwrap())
                 .expect("write catalog LKG");
         }
+        broca_test_support::save_verified_model_list(
+            &runtime_dir.join("data-home"),
+            &runtime_dir.join("broca-state"),
+        );
 
         let module_serve = broca_test_support::ckdev_binary(
             env!("CARGO_BIN_EXE_ck-broca"),

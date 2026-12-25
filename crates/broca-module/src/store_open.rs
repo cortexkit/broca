@@ -55,7 +55,7 @@ mod parked_status;
 pub use crate::closed_view_load::view as load_stored_view;
 mod held_calls;
 pub(crate) mod left;
-pub use left::{MoveAccess, NotCarried, PartsNamed, PART_STORE};
+pub use left::{ref_of_part, MoveAccess, NotCarried, PartsNamed, PART_STORE};
 mod plan_reads;
 pub(crate) use expiry::ExpiryRead;
 
@@ -647,11 +647,6 @@ impl StoreRuntime {
             self.refuse_left(&SessionAddr(broca_core::session_addr(key)))?;
         }
         let write = access == MoveAccess::Write;
-        let reference = broca_wire::agent_data::session_ref(
-            &key.harness,
-            &key.project_root.to_string_lossy(),
-            &key.session,
-        );
         let sidecar = self
             .state_root
             .join("session-store-moves/fences")
@@ -713,11 +708,7 @@ impl StoreRuntime {
                     cut_id: freeze.cut_id,
                 });
             }
-            if let Some(cut_id) =
-                broca_records::move_fence::cut_fence(&self.state_root, &reference).map_err(read)?
-            {
-                return Err(OpenError::SessionMoving { cut_id });
-            }
+            self.check_arrives(key)?;
         }
         let Some(head) = head()? else {
             return Ok(());
@@ -819,7 +810,8 @@ impl StoreRuntime {
     /// `Session::view`). The view is kept, and served again while the session stays where it
     /// was read (see `store_reads::ViewCache`). A session whose creation never committed holds no
     /// record, so it reads as having none (`None`). A log that needs a recovery refuses,
-    /// transiently: the session's next send opens its actor, which repairs it.
+    /// transiently ([`OpenError::NeedsRecovery`]): a request has it repaired and reads it again
+    /// (`LineageRegistry::repaired_view`).
     pub async fn current_view(
         &self,
         key: &BindIdentity,
@@ -1355,15 +1347,25 @@ impl StoreRuntime {
         let view_timing = Phase::View.start();
         let current = match probed {
             Some(view) => Some(view),
-            None => self
-                .view_from(
-                    key,
-                    class,
-                    position.filter(|_| !reached_actor),
-                    stored_view_reason(&request, head_close_race),
-                )
-                .await
-                .map_err(|error| view_error(key, error))?,
+            None => {
+                let reason = stored_view_reason(&request, head_close_race);
+                let position = position.filter(|_| !reached_actor);
+                let read = match self.view_from(key, class, position, reason).await {
+                    // Who may ask is decided from the repaired records. The expiry check has the
+                    // log repaired for a session that can expire, so one that still needs it
+                    // after that can't be repaired.
+                    Err(error @ SessionError::NeedsRecovery)
+                        if request.is_authorization() && !expiry.needs_repair =>
+                    {
+                        Box::pin(registry.repair_damaged(key))
+                            .await
+                            .map_err(|failed| failed.or(view_error(key, error)))?;
+                        self.view_from(key, class, None, reason).await
+                    }
+                    read => read,
+                };
+                read.map_err(|error| view_error(key, error))?
+            }
         };
         drop(view_timing);
         let Some(view) = current else {
@@ -1847,19 +1849,14 @@ impl StoreRuntime {
             Box::pin(self.create_session(backend, addr, triple, history_version)).await
         } else {
             let load_addr = addr.clone();
-            crate::closed_view_load::writer_load(&load_addr.0, Box::pin(async {
-                match Box::pin(Session::load(backend, addr.clone(), &triple, self.deployment())).await {
-                    Err(SessionError::NeedsRecovery) => {
-                        // The lease excludes other openers while recovery replaces the log.
-                        // Don't expose the actor or its reads until the replacement opens.
-                        Box::pin(self.repair_log(key, class)).await?;
-                        Box::pin(Session::load(self.backend(class), addr, &triple, self.deployment())).await
-                    }
-                    result => result,
-                }
-            })).await
+            let load = Box::pin(Session::load(backend, addr, &triple, self.deployment()));
+            crate::closed_view_load::writer_load(&load_addr.0, load).await
         }
-        .map_err(|error| open_error(key, error, create.is_some()))?;
+        .map_err(|error| match error {
+            // The opener gives the lease back, has the log repaired and opens the session again.
+            SessionError::NeedsRecovery if create.is_none() => view_error(key, error),
+            error => open_error(key, error, create.is_some()),
+        })?;
         if let Some(memory) = startup_memory.as_mut() {
             memory.open_log_bytes(session.open_log().1);
         }
@@ -2112,6 +2109,8 @@ pub struct StoreSlot {
     /// store actor performs on open (a crashed run sealed, an owed run billed, a queued send
     /// drained), which the refusal put off; the module opens these once the key loads.
     refused: Mutex<HashSet<BindIdentity>>,
+    /// Whether the vault said that it is locked when it was last asked for the key.
+    vault_locked: std::sync::atomic::AtomicBool,
 }
 
 impl StoreSlot {
@@ -2124,7 +2123,20 @@ impl StoreSlot {
             new_sessions: Cipher::XChaCha20Poly1305,
             runtime: OnceLock::new(),
             refused: Mutex::default(),
+            vault_locked: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Records whether the vault is locked, as its last answer about the key said.
+    pub fn set_vault_locked(&self, locked: bool) {
+        let ordering = std::sync::atomic::Ordering::Relaxed;
+        self.vault_locked.store(locked, ordering);
+    }
+
+    /// Whether the vault said that it is locked when it was last asked for the key.
+    pub fn vault_locked(&self) -> bool {
+        let ordering = std::sync::atomic::Ordering::Relaxed;
+        self.vault_locked.load(ordering)
     }
 
     /// This slot, creating sessions in mode `cipher`. Sessions kept here keep their own mode.
@@ -2368,6 +2380,10 @@ pub fn is_key_unavailable(error: &OpenError) -> bool {
     )
 }
 
+/// What a request that can't have a session's damaged log repaired is told, a transient refusal.
+pub(crate) const NEEDS_RECOVERY: &str = "session_needs_recovery: the session's log must be \
+                                         repaired before it can be read; its next send repairs it";
+
 /// The refusal of a session whose head is in two of the session store's roots: damage, which an
 /// operator must look at, so it is permanent and never served from either root.
 fn session_in_two_classes(
@@ -2466,12 +2482,7 @@ pub(crate) fn view_error(key: &BindIdentity, error: SessionError) -> OpenError {
         SessionError::SessionMoving { cut_id } => OpenError::SessionMoving { cut_id },
         SessionError::SessionMoved { holder } => OpenError::SessionMoved { holder },
         SessionError::SessionArchived { archive } => OpenError::SessionArchived { archive },
-        SessionError::NeedsRecovery => OpenError::Classified {
-            reason: "session_needs_recovery: the session's log must be repaired before it can be \
-                     read; its next send repairs it"
-                .into(),
-            class: broca_protocol::ErrorClass::Transient,
-        },
+        SessionError::NeedsRecovery => OpenError::NeedsRecovery,
         error => {
             tracing::warn!(session = ?key, ?error, "load the session's stored view");
             OpenError::Open(
@@ -2546,6 +2557,7 @@ pub(crate) fn open_error(key: &BindIdentity, error: SessionError, create: bool) 
     ))
 }
 
+pub(crate) mod awaited_parts;
 pub(crate) mod moved_here;
 pub mod recovery;
 pub(crate) mod recovery_index;

@@ -48,6 +48,66 @@ async fn routing_retry_transient_admission_is_deferred_without_writes() {
     assert!(refusal["detail"].get("retry_after_ms").is_none());
 }
 
+#[tokio::test]
+async fn routing_list_block_is_transient_and_evicts_only_the_cached_permission() {
+    use crate::catalog_trust::{FrozenListId, TestTrust};
+    use fusiform_protocol::{CatalogTrust, CatalogTrustFormat, CatalogTrustState};
+
+    let temp = broca_test_support::scratch_root().join("classifier-routing-list-block");
+    std::fs::create_dir_all(&temp).unwrap();
+    let path = temp.join("system-one.db");
+    let store = Arc::new(SystemOneStore::open(&path).unwrap());
+    let rig = routed_rig_with_store(store.clone(), Router::new(true, true));
+    let record = CatalogTrust {
+        format: CatalogTrustFormat::V1,
+        state: CatalogTrustState::Verified,
+        id: "b5c5d3e41310b47d2bf2e7e3663c8c4f".into(),
+        since_ms: 0,
+        key_list_seq: 0,
+        reason: String::new(),
+    };
+    let trust = TestTrust::open(&temp, record.clone());
+    let check = trust
+        .reader
+        .request_check(FrozenListId::known(Some(&record.id)));
+    check.check().await.unwrap();
+    let reads = trust.reads();
+    let client = &rig.service.routing.as_ref().unwrap().client;
+    client.follow_list_trust(trust.reader.clone());
+    *rig.router.refused.lock().unwrap() = Some((
+        cortexkit_role_llm_runner::errors::CATALOG_WITHDRAWN,
+        "routing knows of a withdrawal",
+    ));
+    let bytes = rig
+        .service
+        .clone()
+        .spawn_call(routed_request(&["never"]), test_scope())
+        .await
+        .unwrap_err();
+    let error: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(error["code"], "provider_error", "{error}");
+    assert_eq!(error["detail"]["class"], "transient", "{error}");
+    assert!(error["detail"].get("retry_after_ms").is_none());
+    assert_eq!(rig.provider.calls("never"), 0);
+    assert!(rig.router.bodies("route.account_for").is_empty());
+    assert!(store.lookup(STORE_ROLE, "routed").unwrap().is_none());
+    assert!(SystemOneStore::open(&path)
+        .unwrap()
+        .lookup(STORE_ROLE, "routed")
+        .unwrap()
+        .is_none());
+    trust.answer_legacy();
+    trust
+        .reader
+        .request_check(FrozenListId::known(None))
+        .check()
+        .await
+        .unwrap();
+    assert_eq!(trust.reads(), reads + 1);
+    drop((rig, store));
+    broca_test_support::remove_rig_dir(&temp);
+}
+
 #[tokio::test(start_paused = true)]
 async fn routing_retry_timed_admission_uses_delay_and_saturates() {
     let _clock = ManualClock::new();
@@ -88,8 +148,11 @@ async fn routing_retry_permanent_admission_preserves_all_answered_codes() {
     }
 }
 
-async fn renewal(code: &'static str, detail: Value) -> (Value, Value) {
-    let rig = routed_rig(true, true);
+pub(super) async fn renewal_reply(
+    rig: &RoutedRig,
+    code: &'static str,
+    detail: Value,
+) -> (Value, Value) {
     rig.router.lease_ms.store(12_000, Ordering::SeqCst);
     *rig.router.renewal_refusal.lock().unwrap() = Some((code, "scripted routing refusal"));
     *rig.router.refusal_detail.lock().unwrap() = detail;
@@ -141,6 +204,10 @@ async fn renewal(code: &'static str, detail: Value) -> (Value, Value) {
     )
     .unwrap();
     (reply, journal)
+}
+
+async fn renewal(code: &'static str, detail: Value) -> (Value, Value) {
+    renewal_reply(&routed_rig(true, true), code, detail).await
 }
 
 #[tokio::test(start_paused = true)]

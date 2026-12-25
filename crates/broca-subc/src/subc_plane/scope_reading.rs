@@ -147,6 +147,24 @@ pub(super) fn followable_later_epoch(
     .then(|| stamp.clone())
 }
 
+/// The stamp that `answer` gives for `scope` as it is now: at the epoch that the session recorded, or
+/// at a later one that its routes follow ([`followable_later_epoch`]). The recorded epoch only
+/// changes with the owner's next send, so until then the two can differ.
+pub fn current_stamp(
+    scope: &SessionScope,
+    owner: &Principal,
+    answer: &DescribedScope,
+) -> Option<ScopeStamp> {
+    let at_recorded_epoch = answer.stamp.as_ref().filter(|stamp| {
+        stamp.scope_epoch == scope.scope_epoch
+            && stamp.scope_ref == scope.scope_ref
+            && stamp.owner == *owner
+    });
+    at_recorded_epoch
+        .cloned()
+        .or_else(|| followable_later_epoch(scope, owner, answer))
+}
+
 /// Whether a later epoch's stamp keeps the identity an agent-run or flow scope froze: the same
 /// run, flow and agent. With no stamp held at the run's epoch to compare agents with
 /// [`same_agent`], this is the only agent check a followed epoch gets. A plain (head, worker)

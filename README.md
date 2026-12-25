@@ -1,9 +1,12 @@
 # broca
 
 > [!WARNING]
-> **Alpha.** broca is in early development and is not yet released for general use.
-> Breaking changes will happen between versions, including changes to its settings,
-> stored data and interfaces. Pin an exact version if you depend on it.
+> **Alpha.** Model Runner (broca) is part of the CortexKit alpha, which is open to everybody.
+> It works, but expect rough edges and changes between versions.
+>
+> **Install:** it comes with CortexKit. On macOS and Linux:
+> `curl -fsSL https://cortexkit.io/install | bash`. On Windows, in PowerShell:
+> `irm https://cortexkit.io/install/win | iex`.
 
 broca is a durable LLM agent-loop runner that runs as a module of the
 subconscious daemon. It calls a model, dispatches requested tools and feeds their

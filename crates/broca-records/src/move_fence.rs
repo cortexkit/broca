@@ -6,10 +6,12 @@
 //! `agent-data/cuts/` also freeze writes, including to a session with no fence file yet. Older
 //! builds that only enforce these protections inspect the files without completing or undoing
 //! the move, so downgrading cannot resume a partly installed session. `.left` says that a session's
-//! chat runs in another session on this computer for good (see [`left`]).
+//! chat runs in another session on this computer for good (see [`left`]). What a move does with such a
+//! session is a hold on its files (see [`hold`]).
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 mod fence_index;
+pub mod hold;
 pub mod left;
 use crate::fs_ops as fs;
 pub use fence_index::{
@@ -470,14 +472,21 @@ fn release_to(
     Ok(Ok(()))
 }
 
+/// Whether a cut's ref of `kind` names data of a session here: the session itself, or the part of
+/// a chat that the session holds.
+fn names_a_session(kind: &str) -> bool {
+    matches!(kind, "broca-session" | "broca-sealed-part")
+}
+
 /// Find a pending release or activation naming this session's shared contract
 /// ref. Refuse on unreadable cut JSON: otherwise a writer could append to an
 /// installed session before the move's completion is durably recorded.
-/// `session_ref` is the agent-data ref (`cortexkit_role_llm_runner::session_ref`), never the
-/// session's address. `state_root`
+/// `reference` is the session's agent-data ref (`cortexkit_role_llm_runner::session_ref`), never
+/// the session's address, or the locator of the part it holds: the two never look alike. A session
+/// that arrives as a part is named by the locator alone. `state_root`
 /// is broca's state root, which keeps the cuts under `agent-data/`.
-pub fn cut_fence(state_root: &Path, session_ref: &str) -> io::Result<Option<String>> {
-    if let Some(fence) = fence_index::check(state_root, session_ref)? {
+pub fn cut_fence(state_root: &Path, reference: &str) -> io::Result<Option<String>> {
+    if let Some(fence) = fence_index::check(state_root, reference)? {
         return Ok(fence);
     }
     let cuts = state_root.join("agent-data/cuts");
@@ -508,16 +517,16 @@ pub fn cut_fence(state_root: &Path, session_ref: &str) -> io::Result<Option<Stri
             .or_else(|| intent.get("request").and_then(|r| r.get("refs")))
             .and_then(Value::as_array)
             .ok_or_else(|| invalid("cut fence has no refs"))?;
-        for reference in refs {
-            let kind = reference
+        for named in refs {
+            let kind = named
                 .get("ref_kind")
                 .and_then(Value::as_str)
                 .ok_or_else(|| invalid("cut ref has no kind"))?;
-            let value = reference
+            let value = named
                 .get("ref")
                 .and_then(Value::as_str)
                 .ok_or_else(|| invalid("cut ref has no value"))?;
-            if kind == "broca-session" && value == session_ref {
+            if names_a_session(kind) && value == reference {
                 let cut_id = path
                     .file_stem()
                     .and_then(|s| s.to_str())

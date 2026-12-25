@@ -1,4 +1,7 @@
 //! Session-change operations through the real serve loop, log writer and episode executor.
+#[cfg(feature = "test-clock")]
+#[path = "session_change/call_outcomes_samples.rs"]
+mod call_outcomes_samples;
 #[path = "session_change/changed_by_samples.rs"]
 mod changed_by_samples;
 mod delivery_rig;

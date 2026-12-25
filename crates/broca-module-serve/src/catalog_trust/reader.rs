@@ -5,12 +5,21 @@ use super::store::{DiskStore, LastTrust, SavedTrust, StoreWriter};
 use super::*;
 
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use broca_module::LineageRegistry;
 use fusiform_protocol::{CatalogTrustState, CatalogUse};
 use tokio::sync::watch;
 
-const SAVE_BUDGET: Duration = Duration::from_secs(3);
+pub(super) const SAVE_BUDGET: Duration = Duration::from_secs(3);
+
+/// A clock a test can hold still. While `held` is set, waits that would sleep towards an
+/// instant of that clock wait on `wakes` instead, because real time would pass the instant
+/// while the clock stood still and spin the loop. Never set outside tests.
+pub(super) struct ClockHold {
+    pub(super) held: AtomicBool,
+    pub(super) wakes: watch::Sender<()>,
+}
 
 #[async_trait::async_trait]
 trait Observe: Send + Sync {
@@ -24,10 +33,10 @@ impl Observe for CatalogTrustSource {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-clock"))]
 struct TestSource<F>(F);
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-clock"))]
 #[async_trait::async_trait]
 impl<F: Fn() -> TrustObservation + Send + Sync> Observe for TestSource<F> {
     async fn observe(&self, _: Instant) -> TrustObservation {
@@ -59,6 +68,9 @@ struct State {
     generation: u64,
     flight: Option<Ticket>,
     recent: Option<(Ticket, TrustObservation)>,
+    /// The newest generation when the last result was dropped. A check that began by then reads
+    /// again.
+    dropped: u64,
     saved: SavedTrust,
     save_revision: u64,
     confirm_after: u64,
@@ -213,14 +225,22 @@ fn permits_saved_list(record: &CatalogTrust, saved_list: Option<&SavedListId>) -
         .is_some_and(|id| record.permits(id.as_deref()) == CatalogUse::Current)
 }
 
+#[cfg(any(test, feature = "test-clock"))]
+type OnAnswer = dyn FnMut(&CatalogTrustReader) + Send;
+
 /// Shared by the serving process, independently of the model catalog copy and refresher.
 pub struct CatalogTrustReader {
     state: Mutex<State>,
     source: OnceLock<Arc<dyn Observe>>,
     saved_list: OnceLock<Box<SavedListId>>,
     now: Box<dyn Fn() -> Instant + Send + Sync>,
+    clock_hold: Arc<ClockHold>,
     changed: watch::Sender<()>,
     writer: StoreWriter,
+    /// Runs when a request's check has an answer that it hasn't used yet, so that a test can
+    /// make the answer out of date at that moment.
+    #[cfg(any(test, feature = "test-clock"))]
+    pub(super) on_answer: Mutex<Option<Box<OnAnswer>>>,
 }
 
 impl CatalogTrustReader {
@@ -231,13 +251,52 @@ impl CatalogTrustReader {
         state_root: &Path,
         observe: impl Fn() -> TrustObservation + Send + Sync + 'static,
     ) -> Arc<Self> {
+        Self::with_test_clock(state_root, Instant::now, observe)
+    }
+
+    /// [`Self::with_test_source`], reading the time from `now`.
+    #[cfg(test)]
+    fn with_test_clock(
+        state_root: &Path,
+        now: impl Fn() -> Instant + Send + Sync + 'static,
+        observe: impl Fn() -> TrustObservation + Send + Sync + 'static,
+    ) -> Arc<Self> {
         let disk = DiskStore::new(state_root.to_owned());
-        Self::already_marked(disk, Instant::now, TestSource(observe))
+        Self::already_marked(disk, now, TestSource(observe))
+    }
+
+    #[cfg(any(test, feature = "test-clock"))]
+    pub(super) fn with_test_disk(
+        disk: DiskStore,
+        now: impl Fn() -> Instant + Send + Sync + 'static,
+        observe: impl Fn() -> TrustObservation + Send + Sync + 'static,
+        mark_open: bool,
+    ) -> Arc<Self> {
+        if mark_open {
+            let loaded = disk.load();
+            let reader = Self::new(Arc::new(disk), loaded, now);
+            reader.install_source(TestSource(observe));
+            reader
+        } else {
+            Self::already_marked(disk, now, TestSource(observe))
+        }
+    }
+
+    #[cfg(any(test, feature = "test-clock"))]
+    pub(super) fn clock_hold(&self) -> Arc<ClockHold> {
+        self.clock_hold.clone()
+    }
+
+    #[cfg(any(test, feature = "test-clock"))]
+    pub(super) async fn save_observed_for_test(&self) {
+        let revision = self.state.lock().unwrap().save_revision;
+        let mut saved = self.writer.completions();
+        let _ = saved.wait_for(|saved| *saved >= revision).await.unwrap();
     }
 
     /// A reader whose process-open marker is on disk before it starts, for tests that are not
     /// about writing the marker.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-clock"))]
     fn already_marked(
         disk: DiskStore,
         now: impl Fn() -> Instant + Send + Sync + 'static,
@@ -287,8 +346,14 @@ impl CatalogTrustReader {
             source: OnceLock::new(),
             saved_list: OnceLock::new(),
             now: Box::new(now),
+            clock_hold: Arc::new(ClockHold {
+                held: AtomicBool::new(false),
+                wakes: watch::channel(()).0,
+            }),
             changed: watch::channel(()).0,
             writer: StoreWriter::start(disk),
+            #[cfg(any(test, feature = "test-clock"))]
+            on_answer: Mutex::new(None),
         })
     }
 
@@ -346,11 +411,12 @@ impl CatalogTrustReader {
         self.begin();
     }
 
-    /// The ticket of the read that answers a check now, starting one if needed. `None` once the
-    /// shutdown has begun.
+    /// The ticket of the read that answers a check now, starting one if needed. Reads only run
+    /// between the durable process-open marker and the start of shutdown.
     fn begin(self: &Arc<Self>) -> Option<Ticket> {
         let mut state = self.state.lock().unwrap();
-        if state.closing {
+        let durable = self.writer.durable_revision();
+        if state.closing || state.open_revision.is_none_or(|open| open > durable) {
             return None;
         }
         let now = (self.now)();
@@ -407,12 +473,31 @@ impl CatalogTrustReader {
         self.changed.send_replace(());
     }
 
+    /// The next check reads the trust record again, because someone else says that the model list is
+    /// withdrawn. That isn't an observation of the record, so what is remembered and saved stays as
+    /// it is. A read that is still going on is new enough.
+    pub(crate) fn forget_result(&self) {
+        let mut state = self.state.lock().unwrap();
+        if state.recent.take().is_some() {
+            state.dropped = state.generation;
+        }
+        drop(state);
+        self.changed.send_replace(());
+    }
+
+    fn clock_is_held(&self) -> bool {
+        self.clock_hold.held.load(Ordering::SeqCst)
+    }
+
     /// Wait until this process is durably marked open. Without that, a crash could lose a
     /// withdrawal that only this process saw, so there is no decision at all.
     async fn wait_until_open(&self, deadline: Instant) -> bool {
         let mut changes = self.changed.subscribe();
         let mut saves = self.writer.completions();
+        let mut clock_wakes = self.clock_hold.wakes.subscribe();
         loop {
+            let _ = clock_wakes.borrow_and_update();
+            let held = self.clock_is_held();
             {
                 let state = self.state.lock().unwrap();
                 if state.closing {
@@ -429,7 +514,8 @@ impl CatalogTrustReader {
             tokio::select! {
                 _ = changes.changed() => {},
                 _ = saves.changed() => {},
-                () = sleep_until(deadline) => {},
+                () = sleep_until(deadline), if !held => {},
+                _ = clock_wakes.changed(), if held => {},
             }
         }
     }
@@ -437,10 +523,24 @@ impl CatalogTrustReader {
     /// Share a source read, then wait for a withdrawal or its replacement to become durable.
     /// Timing out can refuse but can never confer a permission from an expired observation.
     pub(crate) async fn check(self: &Arc<Self>) -> TrustCheck {
+        self.check_by(self.now() + SAVE_BUDGET, true).await
+    }
+
+    pub(super) fn now(&self) -> Instant {
+        (self.now)()
+    }
+
+    /// [`Self::check`], waiting no longer than `deadline`. Keep-warm requests are optional, so
+    /// they pass `false` for `wait_for_save` to skip instead of waiting for a withdrawal write.
+    pub(super) async fn check_by(
+        self: &Arc<Self>,
+        deadline: Instant,
+        wait_for_save: bool,
+    ) -> TrustCheck {
         let mut changes = self.changed.subscribe();
         let mut saves = self.writer.completions();
-        let started_at = (self.now)();
-        let deadline = started_at + SAVE_BUDGET;
+        let mut clock_wakes = self.clock_hold.wakes.subscribe();
+        let started_at = self.now();
         // No observation has generation 0, so this result never counts as current.
         let refused = TrustCheck {
             decision: TrustDecision::Unreadable,
@@ -453,10 +553,13 @@ impl CatalogTrustReader {
         if !self.wait_until_open(deadline).await {
             return refused;
         }
-        let Some(ticket) = self.begin() else {
+        let Some(mut ticket) = self.begin() else {
             return refused;
         };
+        let mut seen_withdrawal = None;
         loop {
+            let _ = clock_wakes.borrow_and_update();
+            let held = self.clock_is_held();
             let until = {
                 let state = self.state.lock().unwrap();
                 if state.closing {
@@ -465,41 +568,100 @@ impl CatalogTrustReader {
                 let now = (self.now)();
                 let durable = self.writer.durable_revision();
                 if let Some((latest, observation)) = &state.recent {
-                    let mut decision = state.decide(observation, durable);
-                    if decision != TrustDecision::Withdrawn
-                        && now >= latest.started_at + CHECK_WINDOW
-                    {
-                        decision = TrustDecision::Unreadable;
+                    let decision = state.decide(observation, durable);
+                    let expires = latest.started_at + CHECK_WINDOW;
+                    if decision == TrustDecision::Withdrawn {
+                        seen_withdrawal = Some(*latest);
                     }
-                    if decision != TrustDecision::Withdrawn
-                        || state.save_revision <= durable
-                        || now >= deadline
-                    {
-                        return TrustCheck {
+                    let replaces_withdrawal = now < expires
+                        && matches!(
                             decision,
+                            TrustDecision::Pending | TrustDecision::Verified(_)
+                        );
+                    let Some(withdrawal) = seen_withdrawal.filter(|_| !replaces_withdrawal) else {
+                        return TrustCheck {
+                            decision: if now < expires {
+                                decision
+                            } else {
+                                TrustDecision::Unreadable
+                            },
                             answered: *observation != TrustObservation::NoAnswer,
                             ticket: *latest,
                         };
+                    };
+                    // A follow-up with no usable record cannot take back an observed withdrawal.
+                    // Keep the refusal for this caller only; a fresh caller still judges its
+                    // own observation. A fresh pending or durable verified record can replace it.
+                    if !wait_for_save || state.save_revision <= durable || now >= deadline {
+                        return withdrawal_check(withdrawal);
                     }
-                    deadline
+                    if now >= expires {
+                        drop(state);
+                        match self.begin() {
+                            Some(next) => ticket = next,
+                            None => return refused,
+                        }
+                        continue;
+                    }
+                    expires.min(deadline)
                 } else if let Some(flight) = state
                     .flight
                     .filter(|flight| now < deadline && now < flight.started_at + CHECK_WINDOW)
                 {
                     deadline.min(flight.started_at + CHECK_WINDOW)
+                } else if now < deadline
+                    && (ticket.generation <= state.dropped
+                        || seen_withdrawal.is_some() && state.save_revision > durable)
+                {
+                    drop(state);
+                    match self.begin() {
+                        Some(next) => ticket = next,
+                        None => return refused,
+                    }
+                    continue;
                 } else {
-                    return TrustCheck {
+                    return seen_withdrawal.map(withdrawal_check).unwrap_or(TrustCheck {
                         decision: TrustDecision::Unreadable,
                         answered: false,
                         ticket,
-                    };
+                    });
                 }
             };
             tokio::select! {
                 _ = changes.changed() => {},
                 _ = saves.changed() => {},
-                () = sleep_until(until) => {},
+                () = sleep_until(until), if !held => {},
+                _ = clock_wakes.changed(), if held => {},
             }
+        }
+    }
+
+    /// What the newest unexpired observation decides, and how much longer that may be used.
+    pub(super) fn decision_now(&self) -> Option<(TrustDecision, Duration)> {
+        let state = self.state.lock().unwrap();
+        let (ticket, observation) = state.recent.as_ref().filter(|_| !state.closing)?;
+        let expires = ticket.started_at + CHECK_WINDOW;
+        let usable_for = expires.checked_duration_since((self.now)())?;
+        let decision = state.decide(observation, self.writer.durable_revision());
+        (!usable_for.is_zero()).then_some((decision, usable_for))
+    }
+
+    /// Tells of each newer observation.
+    pub(super) fn changes(&self) -> watch::Receiver<()> {
+        self.changed.subscribe()
+    }
+
+    /// Waits until `changes` tells of a newer observation, or the newest one expires.
+    pub(super) async fn outdated(&self, changes: &mut watch::Receiver<()>) {
+        let expires = {
+            let state = self.state.lock().unwrap();
+            state.recent.as_ref().map_or(CHECK_WINDOW, |(ticket, _)| {
+                (ticket.started_at + CHECK_WINDOW).saturating_duration_since((self.now)())
+            })
+        };
+        tokio::select! {
+            _ = changes.changed() => {}
+            () = tokio::time::sleep(expires) => {}
         }
     }
 
@@ -591,6 +753,14 @@ impl CatalogTrustReader {
         timeout_at(deadline, saves.wait_for(|durable| *durable >= cleared))
             .await
             .is_ok_and(|saved| saved.is_ok())
+    }
+}
+
+fn withdrawal_check(ticket: Ticket) -> TrustCheck {
+    TrustCheck {
+        decision: TrustDecision::Withdrawn,
+        answered: true,
+        ticket,
     }
 }
 

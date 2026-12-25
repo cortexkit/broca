@@ -53,7 +53,7 @@ async fn reply(
 /// after the vault connected, and loses it when the vault goes away or no key is needed.
 #[tokio::test(start_paused = true)]
 async fn the_health_reply_says_that_new_chats_have_no_key() {
-    use crate::store_key::{KeyMissing, NO_KEY, TEST_SLOT};
+    use crate::store_key::{KeyMissing, NO_KEY, TEST_SLOT, VAULT_LOCKED};
     use broca_module::store_open::StoreSlot;
     let slot = || StoreSlot::awaiting_key(std::path::Path::new("/unused"), None);
     let connected = VaultGauge::with_state(VaultGauge::CONNECTED);
@@ -74,6 +74,16 @@ async fn the_health_reply_says_that_new_chats_have_no_key() {
 
     let (_, _, summary) = reply(None, &VaultGauge::disconnected()).await;
     assert_eq!(summary, None, "the vault itself is away");
+
+    let locked = slot();
+    locked.set_vault_locked(true);
+    TEST_SLOT.set(Some((locked, KeyMissing::default())));
+    let (status, _, summary) = reply(None, &connected).await;
+    assert_eq!(status, HealthStatus::Degraded);
+    assert_eq!(summary.as_deref(), Some(VAULT_LOCKED), "at once");
+    let (_, _, summary) = reply(None, &VaultGauge::disconnected()).await;
+    assert_eq!(summary, None, "the vault itself is away");
+
     let plain = slot().creating(broca_session_store::keys::Cipher::None);
     TEST_SLOT.set(Some((plain, KeyMissing::default())));
     reply(None, &connected).await;

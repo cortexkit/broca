@@ -6,6 +6,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use broca_core::provider::BeforeAttempt;
+use broca_provider::{build_provider_http_client, ProviderHttpClient};
 use cortexkit_role_classifier::errors::{self, ErrorClass, ItemError};
 use serde::Deserialize;
 use serde_json::{json, value::RawValue, Value};
@@ -22,8 +24,9 @@ pub const MAX_QUESTIONS: u64 = 400;
 // advertise a tighter bound; the shared classifier image validation still applies.
 pub const MAX_IMAGES: u64 = 4;
 
+#[derive(Clone)]
 pub struct OpenAiDecisions {
-    http: reqwest::Client,
+    http: ProviderHttpClient,
     endpoint: url::Url,
     credential: Arc<dyn CredentialSource>,
     attempt_timeout: Duration,
@@ -44,9 +47,7 @@ impl OpenAiDecisions {
             ));
         }
         Ok(Self {
-            http: broca_provider::transport::build_provider_http_client()
-                .without_response_decoding()
-                .clone(),
+            http: build_provider_http_client(),
             endpoint,
             credential,
             attempt_timeout,
@@ -381,10 +382,17 @@ impl ClassifierProvider for OpenAiDecisions {
         credential: Arc<dyn CredentialSource>,
     ) -> Option<Arc<dyn ClassifierProvider>> {
         Some(Arc::new(Self {
-            http: self.http.clone(),
-            endpoint: self.endpoint.clone(),
             credential,
-            attempt_timeout: self.attempt_timeout,
+            ..self.clone()
+        }))
+    }
+    fn with_send_check(
+        &self,
+        check: Arc<dyn BeforeAttempt>,
+    ) -> Option<Arc<dyn ClassifierProvider>> {
+        Some(Arc::new(Self {
+            http: self.http.clone().with_send_check(check),
+            ..self.clone()
         }))
     }
     fn egress_host(&self) -> String {
@@ -413,8 +421,8 @@ impl ClassifierProvider for OpenAiDecisions {
             Ok(secret) => secret,
             Err(error) => return error.into(),
         };
-        let mut call = self
-            .http
+        let http = self.http.without_response_decoding();
+        let mut call = http
             .post(self.endpoint.clone())
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(body.to_string());
@@ -430,8 +438,13 @@ impl ClassifierProvider for OpenAiDecisions {
                 return mapping_error("the HTTP request could not be built".into(), false, None)
             }
         };
+        // The credential read above may have waited, so nothing is awaited between a yes here and
+        // the send.
+        if let Err(error) = self.http.ask_send_check().await {
+            return ProviderReply::Withheld(error.message);
+        }
         let attempt = async {
-            let response = self.http.execute(request_to_send).await?;
+            let response = http.execute(request_to_send).await?;
             let status = response.status().as_u16();
             let retry_after = retry_after_ms(response.headers(), super::now_ms());
             let body = response.bytes().await?;
