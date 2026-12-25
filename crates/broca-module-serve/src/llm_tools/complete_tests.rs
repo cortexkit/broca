@@ -3,6 +3,9 @@ use cortexkit_role_routing::price::RatesPerMtok;
 use cortexkit_role_routing::select::{RouteRef, RunnerAuth, RunnerRef};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[path = "complete_withdrawal_tests.rs"]
+mod withdrawal;
+
 fn number(text: &str) -> serde_json::Number {
     serde_json::from_str(text).unwrap()
 }
@@ -99,6 +102,8 @@ pub(crate) struct FakeSessions {
     retracted: Mutex<Vec<SubmissionId>>,
     /// The next sends are refused with these, in order.
     refusals: Mutex<std::collections::VecDeque<ServeError>>,
+    /// What the next status read learns about an ended send, instead of seeing a run.
+    status_refusal: Mutex<Option<ServeError>>,
 }
 
 impl FakeSessions {
@@ -208,6 +213,9 @@ impl Sessions for FakeSessions {
         _send_id: &str,
         _principal: Option<&BindPrincipal>,
     ) -> Result<broca_wire::SendResult, ServeError> {
+        if let Some(refusal) = self.status_refusal.lock().unwrap().take() {
+            return Err(refusal);
+        }
         let sent = self.sent.lock().unwrap();
         if !sent.iter().any(|send| &send.session == session) {
             return Err(ServeError::UnknownSend);
