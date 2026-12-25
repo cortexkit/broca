@@ -177,6 +177,20 @@ pub(crate) fn session_deadline(
     records: &[(u64, Record)],
     operations: &Operations,
 ) -> Result<Option<u64>, String> {
+    let activity = records
+        .iter()
+        .filter_map(|(_, record)| record.activity_ms())
+        .max();
+    session_deadline_at(records, operations, activity)
+}
+
+/// [`session_deadline`] of a session whose records carry `activity` as their newest time, from
+/// only those of its `records` that [`deadline_record`] keeps.
+pub(crate) fn session_deadline_at(
+    records: &[(u64, Record)],
+    operations: &Operations,
+    activity: Option<u64>,
+) -> Result<Option<u64>, String> {
     if harness_freeze_blocks_deletion(operations).is_some() {
         return Ok(None);
     }
@@ -192,10 +206,6 @@ pub(crate) fn session_deadline(
         .transpose()
         .map_err(|field| format!("the session's frozen retention policy is damaged at {field}"))?;
     let busy = has_work(operations);
-    let activity = records
-        .iter()
-        .filter_map(|(_, record)| record.activity_ms())
-        .max();
     Ok(super::policy::deadline(
         starter.as_ref(),
         operations.released_at_ms,
@@ -203,6 +213,18 @@ pub(crate) fn session_deadline(
         busy,
         activity,
     ))
+}
+
+/// The records [`store_policy`] reads, without the messages a send carries. `None` for any
+/// other record.
+pub(crate) fn deadline_record(mut record: Record) -> Option<Record> {
+    match &mut record {
+        Record::QueuedSend(send) => send.input = Vec::new(),
+        Record::Steer(steer) => steer.input = Vec::new(),
+        Record::RunStart(_) | Record::RunEnd(_) | Record::Pause(_) | Record::Fork(_) => {}
+        _ => return None,
+    }
+    Some(record)
 }
 
 /// What an operator's deletion of a session in the session store came to
