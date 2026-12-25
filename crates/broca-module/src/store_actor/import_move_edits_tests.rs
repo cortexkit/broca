@@ -20,7 +20,10 @@ struct MoveExecutor;
 
 #[async_trait::async_trait]
 impl RunExecutor for MoveExecutor {
-    async fn move_setup(&self, request: &SealMoveList) -> Result<MoveSetup, String> {
+    async fn move_setup(
+        &self,
+        request: &SealMoveList,
+    ) -> Result<MoveSetup, crate::executor::ModelFactsError> {
         use broca_core::compaction_v2::{conditions, protocol::setup::ModelRef};
         let facts = conditions::conditions(
             ModelRef::new(&request.model.provider, &request.model.model),

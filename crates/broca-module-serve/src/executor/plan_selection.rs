@@ -138,7 +138,7 @@ impl LiveLoopExecutor {
         }
     }
 
-    fn cached_selection_listing(&self) -> Option<Arc<ScopedList>> {
+    pub(super) fn cached_selection_listing(&self) -> Option<Arc<ScopedList>> {
         self.vault
             .as_ref()?
             .listing

@@ -26,7 +26,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::StoreActor;
 use crate::chat_border::Served;
-use crate::executor::RunExecutor;
+use crate::executor::{ModelFactsError, RunExecutor};
 use crate::move_in::parts::OpenPart;
 use crate::move_in::{
     MoveInCommand, PackageSource, Page, PageError, PageRead, PartStores, Project,
@@ -71,12 +71,32 @@ struct Knows(Option<SignatureForm>);
 
 #[async_trait]
 impl RunExecutor for Knows {
-    async fn move_setup(&self, request: &SealMoveList) -> Result<MoveSetup, String> {
+    async fn move_setup(&self, request: &SealMoveList) -> Result<MoveSetup, ModelFactsError> {
         Ok(setup_for(request))
     }
 
-    async fn signature_form(&self, _model: &ModelHandle) -> Result<Option<SignatureForm>, String> {
+    async fn signature_form(
+        &self,
+        _model: &ModelHandle,
+    ) -> Result<Option<SignatureForm>, ModelFactsError> {
         Ok(self.0)
+    }
+}
+
+/// Knows no model, or can't tell yet whether it does.
+struct Unanswered(ModelFactsError);
+
+#[async_trait]
+impl RunExecutor for Unanswered {
+    async fn move_setup(&self, _: &SealMoveList) -> Result<MoveSetup, ModelFactsError> {
+        Err(self.0.clone())
+    }
+
+    async fn signature_form(
+        &self,
+        _: &ModelHandle,
+    ) -> Result<Option<SignatureForm>, ModelFactsError> {
+        Err(self.0.clone())
     }
 }
 

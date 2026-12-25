@@ -57,7 +57,8 @@ impl RunExecutor for HeadRunner {
     async fn move_setup(
         &self,
         request: &broca_wire::head_import::SealMoveList,
-    ) -> Result<broca_module::store_import::MoveSetup, String> {
+    ) -> Result<broca_module::store_import::MoveSetup, broca_module::executor::ModelFactsError>
+    {
         use broca_core::compaction_v2::{conditions, protocol::setup::ModelRef};
         let facts = conditions::conditions(
             ModelRef::new(&request.model.provider, &request.model.model),

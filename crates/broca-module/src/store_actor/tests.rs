@@ -585,7 +585,7 @@ impl RunExecutor for LoopExecutor {
     async fn move_setup(
         &self,
         request: &broca_wire::head_import::SealMoveList,
-    ) -> Result<crate::store_import::MoveSetup, String> {
+    ) -> Result<crate::store_import::MoveSetup, crate::executor::ModelFactsError> {
         Ok(super::move_in_tests::setup_for(request))
     }
 
