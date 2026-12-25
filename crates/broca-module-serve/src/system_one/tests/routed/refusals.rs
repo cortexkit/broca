@@ -148,7 +148,11 @@ async fn routing_retry_permanent_admission_preserves_all_answered_codes() {
     }
 }
 
-async fn renewal_reply(rig: &RoutedRig, code: &'static str, detail: Value) -> (Value, Value) {
+pub(super) async fn renewal_reply(
+    rig: &RoutedRig,
+    code: &'static str,
+    detail: Value,
+) -> (Value, Value) {
     rig.router.lease_ms.store(12_000, Ordering::SeqCst);
     *rig.router.renewal_refusal.lock().unwrap() = Some((code, "scripted routing refusal"));
     *rig.router.refusal_detail.lock().unwrap() = detail;
@@ -204,73 +208,6 @@ async fn renewal_reply(rig: &RoutedRig, code: &'static str, detail: Value) -> (V
 
 async fn renewal(code: &'static str, detail: Value) -> (Value, Value) {
     renewal_reply(&routed_rig(true, true), code, detail).await
-}
-
-#[tokio::test(start_paused = true)]
-async fn routing_list_block_on_renewal_preserves_the_answer_and_spend() {
-    use crate::catalog_trust::{FrozenListId, TestTrust};
-    use fusiform_protocol::{CatalogTrust, CatalogTrustFormat, CatalogTrustState};
-
-    let _clock = ManualClock::new();
-    let temp = broca_test_support::scratch_root().join("classifier-renewal-list-block");
-    std::fs::create_dir_all(&temp).unwrap();
-    let path = temp.join("system-one.db");
-    let store = Arc::new(SystemOneStore::open(&path).unwrap());
-    let rig = routed_rig_with_store(store.clone(), Router::new(true, true));
-    let record = CatalogTrust {
-        format: CatalogTrustFormat::V1,
-        state: CatalogTrustState::Verified,
-        id: "b5c5d3e41310b47d2bf2e7e3663c8c4f".into(),
-        since_ms: 0,
-        key_list_seq: 0,
-        reason: String::new(),
-    };
-    let trust = TestTrust::open(&temp, record);
-    rig.service
-        .routing
-        .as_ref()
-        .unwrap()
-        .client
-        .follow_list_trust(trust.reader.clone());
-    trust
-        .reader
-        .request_check(FrozenListId::known(None))
-        .check()
-        .await
-        .unwrap();
-    let reads = trust.reads();
-    let (reply, _) = renewal_reply(
-        &rig,
-        cortexkit_role_llm_runner::errors::CATALOG_WITHDRAWN,
-        json!({"retry_after_ms": 60000}),
-    )
-    .await;
-    let error = &reply["items"][1]["error"];
-    assert_eq!(error["code"], "provider_error", "{reply}");
-    assert_eq!(error["class"], "transient", "{reply}");
-    assert!(error.get("retry_after_ms").is_none());
-    assert_eq!(rig.provider.calls("paid"), 1);
-    assert_eq!(rig.provider.calls("never"), 0);
-    let spent = |store: &SystemOneStore| {
-        store
-            .lookup(STORE_ROLE, "routed")
-            .unwrap()
-            .unwrap()
-            .spent_nanos
-    };
-    // The fixture charges $0.042 per million input tokens.
-    assert_eq!(spent(&store), 420);
-    assert_eq!(spent(&SystemOneStore::open(&path).unwrap()), 420);
-    trust.answer_legacy();
-    trust
-        .reader
-        .request_check(FrozenListId::known(None))
-        .check()
-        .await
-        .unwrap();
-    assert_eq!(trust.reads(), reads + 1);
-    drop((rig, store));
-    std::fs::remove_dir_all(&temp).unwrap();
 }
 
 #[tokio::test(start_paused = true)]
