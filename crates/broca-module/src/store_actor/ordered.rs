@@ -761,7 +761,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     pub(super) async fn admit_ordered(
         &mut self,
         start: Start,
-        order: DeliveryOrder,
+        mut order: DeliveryOrder,
         origin: OrderedOrigin,
         reply: &mut oneshot::Sender<SendOutcome>,
         mut mailbox: Option<&mut super::Commands>,
@@ -863,7 +863,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         )?;
         let prepared = self
             .transform_input(
-                SentWords::of(&mut request.input, &mut title),
+                SentWords::of(&mut request.input, &mut title).made_from(order.template.as_mut()),
                 broca_protocol::Delivery::Queue,
                 // Only the session's first send brings the plan in force.
                 (manifest.as_deref()).filter(|_| self.session.operations().owner.needs_admission()),

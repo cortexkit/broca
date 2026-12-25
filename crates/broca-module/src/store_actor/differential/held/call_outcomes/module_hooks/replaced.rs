@@ -156,8 +156,12 @@ impl Chat {
     }
 
     async fn keeps_no_secret(&self, when: &str, log: &LogCapture) -> String {
+        self.keeps_no(SECRET, when, log).await
+    }
+
+    async fn keeps_no(&self, word: &str, when: &str, log: &LogCapture) -> String {
         let all = self.inner.everything().await + &format!("{:?}", log.events());
-        if let Some(at) = all.find(SECRET) {
+        if let Some(at) = all.find(word) {
             let around = |at: usize| (at..).find(|at| all.is_char_boundary(*at)).unwrap();
             let from = around(at.saturating_sub(300));
             let to = around((at + 300).min(all.len()));
@@ -415,39 +419,41 @@ async fn a_chat_that_waits_for_a_sign_in_keeps_no_word_that_was_taken_out() {
     }
 }
 
-/// Broca makes the text of a template send itself, and a module changes it like any other. When the
-/// send comes again, its text can only be read back from the record, where it is changed already.
-/// It is still the same send, and another value in the template makes another one.
-#[tokio::test]
-async fn a_repeated_template_send_is_known_after_its_text_was_changed() {
-    let template: cortexkit_role_llm_runner::delivery_order::Template =
-        serde_json::from_value(json!({"id": "reminder", "text": "{n} files changed",
-            "slots": {"n": {"type": "integer", "min": 0, "max": 99}}}))
-        .unwrap();
+/// A number that a module takes out of a text made from a template, and another one.
+const NUMBER: u64 = 4_915_550_177_342;
+const OTHER_NUMBER: u64 = 4_915_550_177_343;
+
+fn template() -> cortexkit_role_llm_runner::delivery_order::Template {
+    let number = json!({"type": "integer", "min": 0, "max": 9_999_999_999_999_u64});
+    let template = json!({"id": "call", "text": "Call {number}.", "slots": {"number": number}});
+    serde_json::from_value(template).unwrap()
+}
+
+/// `key-guard` takes `NUMBER` out of the texts made from the template.
+async fn chat_with_template(open: &[&'static str], steps: Vec<Vec<NormalizedEvent>>) -> Chat {
+    let hides =
+        |_: &str, call: &HookCall| replaced(call, |text| text.replace(&NUMBER.to_string(), MASK));
     let modules = [on_messages("key-guard", json!(["replace"]))];
     let mut plan = hooked("first", &modules, granted(&["key-guard"]));
     let mut text: Value = serde_json::from_str(plan.plan.as_json_text()).unwrap();
-    text["senders"][0]["templates"] = json!([template]);
+    text["senders"][0]["templates"] = json!([template()]);
     plan.plan = OpaqueJson::from_json_text(text.to_string()).unwrap();
-    let hides = |_: &str, call: &HookCall| replaced(call, |text| text.replace("files", "things"));
-    let steps = vec![
-        calls_step(&[("one", "read")]),
-        text_step("m2", "two"),
-        text_step("m3", "three"),
-    ];
     let answer = [("one", Answer::Text("1"))];
-    let chat = Chat::gated(&answer, &["one"], &[], steps, Modules::new(hides)).await;
+    let chat = Chat::gated(&answer, open, &[], steps, Modules::new(hides)).await;
     chat.starts("r1", "hello", Some(&plan)).await;
-    chat.side().script().all_sent(&["one"]).await;
+    chat
+}
 
-    let send = async |n: u64| {
+impl Chat {
+    /// Sends the text that the template makes from `number`, always under the same `send_id`.
+    async fn sends_number(&self, number: u64, modes: &[DeliveryMode]) -> SendOutcome {
         let mut request = planned_request(json!([{"type": "step_count", "n": 9}]));
         request.input = Vec::new();
         request.principal = Some(owner());
-        let used = json!({"id": template.id, "slots": {"n": n},
-            "digest": cortexkit_role_llm_runner::delivery_order::template_digest(&template)});
-        let sent = chat.side().registry.route_submission_with_order(
-            &chat.side().key,
+        let used = json!({"id": template().id, "slots": {"number": number},
+            "digest": cortexkit_role_llm_runner::delivery_order::template_digest(&template())});
+        let sent = self.side().registry.route_submission_with_order(
+            &self.side().key,
             RunId("t1".into()),
             request,
             RunKind::FreshOrResume,
@@ -461,32 +467,125 @@ async fn a_repeated_template_send_is_known_after_its_text_was_changed() {
             None,
             false,
             Some(DeliveryOrder {
-                modes: vec![DeliveryMode::IdleStart],
+                modes: modes.to_vec(),
                 dedupe_key: None,
                 expires_at_ms: None,
                 template: Some(serde_json::from_value(used).unwrap()),
             }),
         );
         sent.await.unwrap()
-    };
-    let another = |sent: SendOutcome| {
-        let reuse =
-            matches!(&sent, SendOutcome::SendIdReuse { differing } if *differing == "delivery");
-        assert!(reuse, "{sent:?}");
-    };
-    let sent = send(3).await;
+    }
+
+    /// No copy of the number is left, the same send is known again, and one with another number is
+    /// another send. Asking changes nothing about that.
+    async fn has_hidden_the_number(&self, modes: &[DeliveryMode], when: &str, log: &LogCapture) {
+        let number = NUMBER.to_string();
+        self.keeps_no(&number, when, log).await;
+        let again = self.sends_number(NUMBER, modes).await;
+        assert!(
+            !matches!(
+                again,
+                SendOutcome::SendIdReuse { .. } | SendOutcome::Error(_)
+            ),
+            "{when}: {again:?}"
+        );
+        let other = self.sends_number(OTHER_NUMBER, modes).await;
+        assert!(
+            matches!(
+                other,
+                SendOutcome::SendIdReuse {
+                    differing: "delivery"
+                }
+            ),
+            "{when}: {other:?}"
+        );
+        self.keeps_no(&number, when, log).await;
+    }
+}
+
+/// Broca makes the text of a template send itself, from the values that came with it. When a module
+/// takes a number out of the text, the send's stored values must not keep the number: neither while
+/// the send waits, nor after a run took the send.
+#[tokio::test]
+async fn a_template_send_into_a_running_turn_keeps_no_number_that_was_taken_out() {
+    use DeliveryMode::{IdleStart, Steer, ToolResult};
+    for modes in [&[IdleStart][..], &[Steer], &[ToolResult]] {
+        let log = everything();
+        let steps = vec![
+            calls_step(&[("one", "read")]),
+            text_step("m2", "two"),
+            text_step("m3", "three"),
+        ];
+        let chat = chat_with_template(&["one"], steps).await;
+        chat.side().script().all_sent(&["one"]).await;
+        let sent = chat.sends_number(NUMBER, modes).await;
+        assert!(matches!(sent, SendOutcome::Pending { .. }), "{sent:?}");
+        let when = format!("{modes:?}");
+        chat.has_hidden_the_number(modes, &format!("{when} waiting"), &log)
+            .await;
+        chat.side().script().let_answer("one");
+        chat.ended(if modes == [IdleStart] { "t1" } else { "r1" })
+            .await;
+        chat.has_hidden_the_number(modes, &format!("{when} delivered"), &log)
+            .await;
+        let messages = chat.messages().await;
+        if modes != [ToolResult] {
+            let last = messages.last().unwrap();
+            assert_eq!(*last, (format!("Call {MASK}."), json!(["key-guard"])));
+        }
+        assert!(chat.side().registry.stop_and_seal().await);
+    }
+}
+
+/// The chat is idle, and the send may only join a run that something else started. So it waits, also
+/// over a restart, until the next run takes it.
+#[tokio::test]
+async fn a_waiting_template_send_keeps_no_number_that_was_taken_out() {
+    let log = everything();
+    let modes = &[DeliveryMode::Steer];
+    let chat = chat_with_template(&[], vec![text_step("m1", "one")]).await;
+    chat.ended("r1").await;
+    let sent = chat.sends_number(NUMBER, modes).await;
     assert!(matches!(sent, SendOutcome::Pending { .. }), "{sent:?}");
-    let sent = send(3).await;
-    assert!(matches!(sent, SendOutcome::Pending { .. }), "{sent:?}");
-    another(send(4).await);
-    chat.side().script().let_answer("one");
-    chat.ended("t1").await;
-    let sent = send(3).await;
-    assert!(matches!(sent, SendOutcome::Finished { .. }), "{sent:?}");
-    another(send(4).await);
-    let messages = chat.messages().await;
+    chat.has_hidden_the_number(modes, "in the queue", &log)
+        .await;
+    assert!(chat.side().registry.stop_and_seal().await);
+
+    let steps = vec![text_step("m2", "two"), text_step("m3", "three")];
+    let again = chat.restarted(steps).await;
+    again
+        .has_hidden_the_number(modes, "after the restart", &log)
+        .await;
+    again.starts("r2", "go on", None).await;
+    again.ended("r2").await;
+    again
+        .has_hidden_the_number(modes, "after a run took it", &log)
+        .await;
+    let messages = again.messages().await;
     let last = messages.last().unwrap();
-    assert_eq!(*last, ("3 things changed".to_owned(), json!(["key-guard"])));
+    assert_eq!(*last, (format!("Call {MASK}."), json!(["key-guard"])));
+    assert!(again.side().registry.stop_and_seal().await);
+}
+
+/// A template send that no module changed keeps its values as they came, so a chat without such a
+/// module is stored as before.
+#[tokio::test]
+async fn a_template_send_that_nobody_changed_keeps_its_values() {
+    let modes = &[DeliveryMode::IdleStart];
+    let steps = vec![text_step("m1", "one"), text_step("m2", "two")];
+    let chat = chat_with_template(&[], steps).await;
+    chat.ended("r1").await;
+    chat.sends_number(OTHER_NUMBER, modes).await;
+    chat.ended("t1").await;
+    let again = chat.sends_number(OTHER_NUMBER, modes).await;
+    assert!(matches!(again, SendOutcome::Finished { .. }), "{again:?}");
+    let records = chat.side().records().await;
+    let order = records.iter().find_map(|record| match record {
+        Record::DeliveryOrdered(ordered) => Some(&ordered.order),
+        _ => None,
+    });
+    let slots = &order.unwrap()["template"]["slots"];
+    assert_eq!(*slots, json!({"number": OTHER_NUMBER}));
     assert!(chat.side().registry.stop_and_seal().await);
 }
 
