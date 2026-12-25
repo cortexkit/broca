@@ -1,8 +1,9 @@
 //! Requests that meet a closed chat whose log a power cut damaged: the first one has it repaired,
 //! once, and each is then answered as for a chat that was never damaged.
 
-use super::ledger_deadline::{kept, message, DAY_MS};
+use super::ledger_deadline::{kept, message, remove_messages_in, DAY_MS};
 use super::*;
+use crate::closed_view_load;
 use crate::reader_admission::ReadAccess;
 use crate::serve::{SendRequest, SendResponse, ServeError, ServeHandler, StatusResponse};
 use broca_protocol::{
@@ -86,6 +87,20 @@ fn said(ordinal: u64) -> [Record; 2] {
     records
 }
 
+/// Damages the record that begins at `at` in the log `log` of the chat `key`, kept under `store`.
+fn damage(
+    store: &std::path::Path,
+    key: &BindIdentity,
+    log: &broca_session_store::codec::Id128,
+    at: u64,
+) {
+    let name = broca_session_store::codec::hex(&log.0);
+    let path = store.join("logs").join(addr(key).0).join(name);
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[at as usize + 60] ^= 0x40;
+    std::fs::write(&path, bytes).unwrap();
+}
+
 /// Creates the chat `name` in the root of `class` with `synced`, then `unsynced`, of which a
 /// power cut damaged the first record when `damaged`.
 async fn seed(
@@ -109,13 +124,7 @@ async fn seed(
     session.append(unsynced, false).await.unwrap();
     drop(session);
     if damaged {
-        let path = store
-            .join("logs")
-            .join(addr(&key).0)
-            .join(broca_session_store::codec::hex(&log.0));
-        let mut bytes = std::fs::read(&path).unwrap();
-        bytes[confirmed as usize + 60] ^= 0x40;
-        std::fs::write(&path, bytes).unwrap();
+        damage(&store, &key, &log, confirmed);
     }
     let view = Session::view(&backend, addr(&key), &triple(&key), &deployment()).await;
     let needs = matches!(
@@ -712,4 +721,197 @@ async fn a_chat_that_had_work_isnt_deleted_by_its_repair() {
             }
         }
     }
+}
+
+/// Leaves the chat `key` as a power cut during its repair does: its head says that a repair began,
+/// and its log is as damaged as before.
+async fn cut_repair(rig: &Rig, class: StorageClass, key: &BindIdentity) {
+    use broca_session_store::backend::SessionBackend;
+    use broca_session_store::head::{self, Residence};
+    let backend = LocalBackend::for_state_root(class.store_root(&rig.root), &rig.root);
+    let (stored, version) = backend.read_head(&addr(key)).await.unwrap().unwrap();
+    let (mut head, data_key) = head::open(&stored, &deployment()).unwrap();
+    head.residence = Residence::Recovering(broca_session_store::keys::random_id());
+    backend
+        .write_head(
+            &addr(key),
+            &head::seal(&head, &data_key),
+            Some(version),
+            version + 1,
+        )
+        .await
+        .unwrap();
+}
+
+/// Lets nothing load a stored view until it is dropped. A repair started meanwhile stops with the
+/// chat's lease held, where it reads the deadline the chat had.
+struct NoViews {
+    _slots: [closed_view_load::Slot; closed_view_load::MAX_BUILDS],
+    _test: tokio::sync::MutexGuard<'static, ()>,
+}
+
+impl NoViews {
+    async fn start() -> Self {
+        let test = closed_view_load::CAPACITY_TEST.lock().await;
+        Self {
+            _slots: [
+                closed_view_load::acquire("held", "test").await,
+                closed_view_load::acquire("held", "test").await,
+            ],
+            _test: test,
+        }
+    }
+}
+
+/// While the module starts, the open of a damaged chat with an unfinished run waits for the repair
+/// however long it takes. Given up on, the chat would keep that run until somebody opened it.
+#[tokio::test(start_paused = true)]
+async fn a_start_waits_for_a_long_repair() {
+    for asked in [true, false] {
+        let name = format!("damaged-start-{asked}");
+        let rig = Rig::new(&name, Duration::from_secs(600)).await;
+        let running = [started(&owner(), None, now_ms())];
+        let key = chat(&rig, CLASS, &name, &running, true).await;
+        // A run registers its chat for the next start.
+        let root = CLASS.store_root(&rig.root);
+        crate::store_open::recovery_index::insert(&root, &addr(&key)).unwrap();
+        // Whoever repairs needs the lease, which a pass of retention holds here.
+        let repairing = super::super::Deleting::start(&rig.service.store.repairing, &key);
+        let lease = rig.service.lease(&key).unwrap();
+        let request = async {
+            if asked {
+                let answer = rig.registry.status(&key).await;
+                assert!(answer.is_err(), "a caller is told to try again: {answer:?}");
+            }
+        };
+        let pass = async {
+            tokio::time::sleep(6 * crate::registry::repair::WAIT).await;
+            drop(lease);
+            drop(repairing);
+        };
+        let start = rig.registry.recover_store_crash_orphans();
+        let ((), swept, ()) = Box::pin(async { tokio::join!(request, start, pass) }).await;
+        let swept = swept.unwrap();
+        assert!(swept.failed.is_empty(), "{name}: {:?}", swept.failed);
+        assert_eq!((swept.recovered, swept.lease_held), (1, 0), "{name}");
+        assert_eq!(rig.registry.slot_state(&key), Some("open"), "{name}");
+        assert_eq!(repairs(&rig, &key).await, 1, "{name}");
+    }
+}
+
+/// A person's message that arrives while a request's repair holds the chat waits for it and is
+/// then taken: it isn't refused as if another program had the chat, and nobody repairs twice.
+#[tokio::test(start_paused = true)]
+async fn a_message_waits_for_the_repair_a_request_started() {
+    let rig = answering("damaged-message", Duration::from_secs(600)).await;
+    let records = finished(&owner(), None, now_ms());
+    let key = chat(&rig, CLASS, "message", &records, true).await;
+    cut_repair(&rig, CLASS, &key).await;
+    let views = NoViews::start().await;
+    let message = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(rig.registry.repair_in_flight(&key));
+        assert!(rig.service.lease(&key).is_err(), "the repair has the lease");
+        send(&rig, &key, &owner(), SendScope::Unstamped).await
+    };
+    let repaired = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        drop(views);
+    };
+    let (status, sent, ()) =
+        Box::pin(async { tokio::join!(rig.registry.status(&key), message, repaired) }).await;
+    assert!(status.is_ok(), "{status:?}");
+    assert!(sent.is_ok(), "{sent:?}");
+    assert_eq!(rig.registry.repairs_started(), 1);
+    assert_eq!(repairs(&rig, &key).await, 1);
+    assert!(rig.registry.stop_and_seal().await);
+}
+
+/// A person's message that arrives while a pass of retention repairs the chat waits for the pass,
+/// which holds the chat's lease, and is then taken.
+#[tokio::test(start_paused = true)]
+async fn a_message_waits_for_the_pass_that_repairs_its_chat() {
+    let rig = answering("damaged-pass", Duration::from_secs(600)).await;
+    let class = StorageClass::Ephemeral;
+    let mut records = finished(&owner(), None, now_ms());
+    records.push(kept(Keep::days(1)));
+    let key = chat(&rig, class, "pass", &records, true).await;
+    cut_repair(&rig, class, &key).await;
+    let views = NoViews::start().await;
+    let message = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(rig.service.lease(&key).is_err(), "the pass has the lease");
+        assert!(!rig.registry.repair_in_flight(&key));
+        send(&rig, &key, &owner(), SendScope::Unstamped).await
+    };
+    let repaired = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        drop(views);
+    };
+    let (swept, sent, ()) =
+        Box::pin(async { tokio::join!(rig.registry.sweep_once(now_ms()), message, repaired) })
+            .await;
+    assert_eq!(swept.unwrap(), 0);
+    assert!(sent.is_ok(), "{sent:?}");
+    assert_eq!(rig.registry.repairs_started(), 0, "the pass repaired it");
+    assert_eq!(repairs(&rig, &key).await, 1);
+    assert!(rig.registry.stop_and_seal().await);
+}
+
+/// A pass of retention that repairs a chat for long keeps a person's message waiting no longer
+/// than a request's own repair does.
+#[tokio::test(start_paused = true)]
+async fn a_long_repair_by_a_pass_answers_try_again_as_soon() {
+    let rig = Rig::new("damaged-long-pass", Duration::from_secs(600)).await;
+    let records = finished(&owner(), None, now_ms());
+    let key = chat(&rig, CLASS, "long-pass", &records, true).await;
+    let _repairing = super::super::Deleting::start(&rig.service.store.repairing, &key);
+    let _lease = rig.service.lease(&key).unwrap();
+    let began = tokio::time::Instant::now();
+    let sent = send(&rig, &key, &owner(), SendScope::Unstamped).await;
+    let waited = began.elapsed();
+    assert!(
+        matches!(&sent, Err(ServeError::Open(said, _)) if said.contains("is being repaired")),
+        "{sent:?}"
+    );
+    let wait = crate::registry::repair::WAIT;
+    assert!(
+        (wait..wait + Duration::from_secs(1)).contains(&waited),
+        "{waited:?}"
+    );
+}
+
+/// The repair of a chat that nothing ever makes due doesn't read its old messages to look for a
+/// deadline. So one of them that can't be read any more doesn't keep the chat from being repaired,
+/// and a long chat's repair stays as short as its open log.
+#[tokio::test]
+async fn the_repair_of_a_chat_without_a_time_limit_reads_no_old_message() {
+    let rig = Rig::new("damaged-long-chat", Duration::from_secs(600)).await;
+    let key = rig.key("long");
+    let mut records = vec![started(&owner(), None, now_ms())];
+    records.extend((1..=4).flat_map(|ordinal| message(ordinal, now_ms(), 10)));
+    records.extend([store_end("r1", now_ms()), store_billed("r1")]);
+    let store = CLASS.store_root(&rig.root);
+    let backend = LocalBackend::for_state_root(store.clone(), &rig.root);
+    let mut session = Session::create(&backend, addr(&key), triple(&key), &deployment(), false)
+        .await
+        .unwrap();
+    session.append(&records, true).await.unwrap();
+    let carry = broca_session_store::session::Carry::default();
+    let sealed = session.seal_at_entry(4, &carry, now_ms()).await.unwrap();
+    assert!(sealed.is_some(), "three messages are sealed");
+    let (log, confirmed) = session.open_log();
+    let last = message(5, now_ms(), 10);
+    session.append(&last, false).await.unwrap();
+    drop(session);
+    damage(&store, &key, &log, confirmed);
+    assert!(remove_messages_in(&rig, CLASS, &key) > 0);
+
+    let status = rig.registry.status(&key).await;
+    assert!(matches!(status, Ok(StatusResponse::Idle)), "{status:?}");
+    let view = rig.runtime.current_view(&key).await.unwrap().unwrap();
+    assert!(
+        view.records_from(0).await.is_err(),
+        "the old messages can't be read"
+    );
 }

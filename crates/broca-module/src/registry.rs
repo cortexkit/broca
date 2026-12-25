@@ -110,6 +110,10 @@ pub enum OpenError {
     LeaseHeld(String),
     /// The lease store / log / replay failed while opening.
     Open(String),
+    /// The session's damaged log must be repaired before anything can be read from it. A kind of
+    /// its own, since a request has the log repaired on meeting it, and a request that has waited
+    /// for a running repair is refused in similar words.
+    NeedsRecovery,
     /// broca is stopping, so it opens no session. Nothing was written for the request.
     ModuleStopping,
     /// A read failure whose typed cause is still available.
@@ -152,6 +156,9 @@ impl std::fmt::Display for OpenError {
             OpenError::LeaseHeld(s) => write!(f, "session '{s}' held by a live writer"),
             OpenError::Open(s) | OpenError::Classified { reason: s, .. } => {
                 write!(f, "open failed: {s}")
+            }
+            OpenError::NeedsRecovery => {
+                write!(f, "open failed: {}", crate::store_open::NEEDS_RECOVERY)
             }
             OpenError::ModuleStopping => f.write_str("open failed: module is stopping"),
             OpenError::NotServedOnNewStorage { feature } => {

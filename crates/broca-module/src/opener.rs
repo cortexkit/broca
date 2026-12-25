@@ -222,7 +222,7 @@ impl<L: LeaseStore + 'static> DefaultOpener<L> {
         let class = session_class.clone();
         let open = self.open_undamaged(key, gen, registry.clone(), retention, class, status);
         match Box::pin(open).await {
-            Err(error) if crate::store_open::is_needs_recovery(&error) => {}
+            Err(OpenError::NeedsRecovery) => {}
             opened => return opened,
         }
         registry
@@ -230,17 +230,16 @@ impl<L: LeaseStore + 'static> DefaultOpener<L> {
             .await
             .map_err(NotRepaired::opening)?;
         let open = self.open_undamaged(key, gen, registry, retention, session_class, status);
-        Box::pin(open).await.map_err(|error| {
-            if crate::store_open::is_needs_recovery(&error) {
+        Box::pin(open).await.map_err(|error| match error {
+            OpenError::NeedsRecovery => {
                 crate::store_open::open_error(key, SessionError::NeedsRecovery, false)
-            } else {
-                error
             }
+            error => error,
         })
     }
 
     /// Opens the session, or refuses one whose log must be repaired first
-    /// ([`crate::store_open::is_needs_recovery`]).
+    /// ([`OpenError::NeedsRecovery`]).
     async fn open_undamaged(
         &self,
         key: &LineageKey,

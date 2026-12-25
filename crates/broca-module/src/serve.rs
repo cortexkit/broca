@@ -1437,6 +1437,10 @@ impl From<OpenError> for ServeError {
             OpenError::Open(s) => ServeError::Open(s, None),
             OpenError::ModuleStopping => ServeError::ModuleStopping(StoppingAt::Open),
             OpenError::Classified { reason, class } => ServeError::Open(reason, Some(class)),
+            OpenError::NeedsRecovery => ServeError::Open(
+                crate::store_open::NEEDS_RECOVERY.into(),
+                Some(broca_protocol::ErrorClass::Transient),
+            ),
             OpenError::NotServedOnNewStorage { feature } => {
                 ServeError::NotServedOnNewStorage { feature }
             }
