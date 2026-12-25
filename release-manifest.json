@@ -1,5 +1,5 @@
 {
-  "requires_core": "0.25.36",
+  "requires_core": "0.25.37",
   "windows": {
     "status": "complete",
     "native_suite_passed": true

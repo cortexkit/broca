@@ -3382,7 +3382,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let result = self.while_serving_run(transform, mailbox, phases).await;
         if let Ok(prepared) = &result {
             if sent.keep_only(prepared.kept.as_deref()) {
-                // A comparison prepared for this send still holds the words that are gone now.
+                // The prepared history comparison still holds the words that a module took out.
                 phases.ordered_history = send_preview::OrderedHistory::Off;
             }
         }
