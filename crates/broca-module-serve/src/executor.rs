@@ -2175,6 +2175,13 @@ async fn report_rejection_after_run(
 /// long tail (deepseek/cerebras/...) is api-key, so api-key is the safe fallback.
 const FALLBACK_METHOD: broca_module_serve::AuthMethod = broca_module_serve::AuthMethod::ApiKey;
 
+#[cfg(test)]
+struct StoreAdmissionHold {
+    run_id: broca_protocol::RunId,
+    reached: Arc<tokio::sync::Notify>,
+    resume: Arc<tokio::sync::Notify>,
+}
+
 /// Drives the real agentic loop for each run: resolves the provider from the catalog
 /// (or a base_url override), dispatches tools through the shared `SubcToolPlane`, and
 /// threads the admission ack so the coordinator admits a run only once it's durable.
@@ -2201,6 +2208,8 @@ pub struct LiveLoopExecutor {
     catalog_trust: Option<Arc<CatalogTrustReader>>,
     /// Asked before a new send reads the model list. `None` admits sends without asking.
     send_list: Option<Arc<SendList>>,
+    #[cfg(test)]
+    store_admission_hold: Option<StoreAdmissionHold>,
     /// The same clock the retention sweep uses for time-dependent decisions.
     clock: broca_core::clock::Clock,
     /// An optional provider base_url override (the aimock / openai-compatible path).
@@ -2277,6 +2286,8 @@ impl LiveLoopExecutor {
             provider_client: build_provider_http_client(),
             catalog_trust: None,
             send_list: None,
+            #[cfg(test)]
+            store_admission_hold: None,
             clock: broca_core::clock::Clock::default(),
             provider_base_url,
             provider_overrides: Default::default(),
@@ -4818,6 +4829,13 @@ impl RunExecutor for LiveLoopExecutor {
             list_wait,
             keep_warm,
         } = job;
+        #[cfg(test)]
+        if let Some(hold) = &self.store_admission_hold {
+            if req.run_id == hold.run_id {
+                hold.reached.notify_one();
+                hold.resume.notified().await;
+            }
+        }
         let send = list_wait.zip(self.send_list.clone());
         let send = send.map(|(wait, lists)| SendStart::new(&req.run_id.0, wait, lists));
         let model_list = AdmissionList::for_send(send);
