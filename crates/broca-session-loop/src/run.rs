@@ -4923,9 +4923,6 @@ fn checked_result(ctx: &BatchCtx, result: &mut UncutResult) {
     result.enforce_provenance(&captured);
 }
 
-/// A model answer's text through the post-assistant hooks: each accepted edit is applied to the
-/// answer's text parts in place. Returns what the hooks did, for the step's end record, or
-/// `None` when they did nothing. The trace records the answer as the provider gave it.
 /// What a boundary batch decided: the run's end, a pause or the step's start. The writer adds facts
 /// after it: those of the messages the batch placed, and those of a turn whose calls the end closed.
 fn decision(records: &[Record]) -> Option<&Record> {
