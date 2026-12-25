@@ -245,7 +245,7 @@ fn closure_uses_the_variant_and_counts_a_synthetic_result_only_if_stored() {
         (
             CallOutcome::Unknown,
             true,
-            "interrupted",
+            "cancelled",
             Unanswered::Interrupted,
         ),
         (

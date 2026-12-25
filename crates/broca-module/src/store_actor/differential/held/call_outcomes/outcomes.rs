@@ -368,10 +368,10 @@ async fn a_policy_block_is_denied() {
     assert!(next.registry.stop_and_seal().await);
 }
 
-/// A cancel asked for while calls run makes `cancelled` of the call it cuts off, which no answer
-/// can still come for. A call that answers after it was asked for is `ok`, and one whose answer
-/// was lost is still `interrupted`. When the run then ends, cancelled, the calls it abandoned say
-/// so as why they have no answer, and nothing else about them changes.
+/// A cancel asked for while calls run makes `cancelled` of every call that gets no answer after it:
+/// the one a provider still held, and the one whose answer never came. A call that answers after
+/// it was asked for is `ok`. When the run then ends, cancelled, the calls it abandoned say so as
+/// why they have no answer, and nothing else about them changes.
 #[tokio::test]
 async fn a_cancel_names_only_the_calls_it_cut_off() {
     let side = Side::scripted(
@@ -427,7 +427,7 @@ async fn a_cancel_names_only_the_calls_it_cut_off() {
     script.at(30);
     script.let_answer("lost");
     live.run_end().await;
-    let mut lost = ended("lost", 30, "interrupted", 135, Some("interrupted"));
+    let mut lost = ended("lost", 30, "cancelled", 135, Some("interrupted"));
     held.unanswered = Some("cancelled".into());
     lost.unanswered = Some("cancelled".into());
     let calls = [held, answers, lost];

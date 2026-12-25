@@ -2536,7 +2536,9 @@ Rows cached before display-fact timestamps were recorded omit those facts; the n
 Calls remain in message order. `started_at` is the recorded dispatch time;
 `finished_at` is that call's recorded answer time, not the batch's closing time.
 `unanswered` names a recorded closure without an answer (`interrupted`, `cancelled`,
-`denied` or `not_executed`). Missing facts stay absent. Display-history tool parts
+`denied` or `not_executed`). A call that got no answer after somebody asked for the run's
+cancel has the `outcome` `cancelled`, also when it had been sent and its effect is unknown;
+without such a request it is `interrupted`. Missing facts stay absent. Display-history tool parts
 expose the same times and closure reasons. Default transcript reads and raw history do
 not request these timing facts. Reads containing tools nevertheless load the sidecar's
 exact native outputs to keep envelope notices out of application message content.
