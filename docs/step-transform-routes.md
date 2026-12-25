@@ -130,6 +130,12 @@ return, for every answer of a provider:
 A result that broca wrote itself, such as `outcome_unknown` or "the tool never ran", isn't given to
 a hook. Neither is a result without a text form (JSON).
 
+A failed result's own `errorCode` is kept in the stored result's `provider_error_code` beside its
+text, cut or not and through a hook's `replace`, when it is at most 128 bytes of printable ASCII
+without spaces (a code outside that is dropped, never cut). It never enters model text. A result
+withheld under `on_unavailable: refuse` keeps none of it: broca stores its own `post_tool_unavailable`
+result with reason `post_tool_unavailable` and no `provider_error_code`.
+
 What a hook gets, and what broca does with its answer:
 
 - `blocks` are the result's text parts, in order. Pictures and files aren't listed and stay where

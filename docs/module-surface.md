@@ -2901,8 +2901,47 @@ refusal is counted in `health.check` as `reverse_requests_refused`.
 **Tool result formats and provider-held calls.** The daemon's dispatch routes declare
 `consumer_capabilities: ["tool-result/v1", "held-reply/v1", "call-yield/v1"]` in every build. Typed result
 decoding still requires the result-format opt-in in the provider's frozen catalog. Negotiating
-`tool-result/v1` does not change the stored text or error payload bytes. Dispatch captures images
-and PDFs through the session's
+`tool-result/v1` does not change the stored text or error payload bytes. A failed result from a tool's
+module that answers with an `errorCode` stores that code in `provider_error_code` beside the result
+(`tool-result/v1` or a legacy `isError` envelope), cut or not, whether it arrives on dispatch, as a
+held call's late result, or after the run starts stopping, with or without `post_tool` hooks, and over
+a route to another computer. A `post_tool` replace keeps `provider_error_code`; a result withheld by
+an unavailable required hook is the runner's own `post_tool_unavailable` result and keeps no
+`provider_error_code`. The runner's own errors (`outcome_unknown`, `not_started` and so on) keep their
+code only in `ToolOutput::Error.code` and never set `provider_error_code`.
+
+`provider_error_code` is never model text and never enters a model request. `tool-result/v1` already
+requires a snake_case `errorCode` through `tool-provider` validation; on top of that every code stored
+in `provider_error_code` is at most 128 bytes of printable ASCII without spaces (bytes `0x21..=0x7E`).
+A code outside that bound is dropped (the result stores without `provider_error_code`), never cut, and
+does not cut the result's text. Only codes written after this change have it: results stored without
+it keep their stored bytes, served bytes and digests unchanged, and broca never rewrites stored chats
+to add a code.
+
+Readers of a stored tool result see `provider_error_code` according to the surface they use:
+
+- `session.read`, raw `session.history` and the live `session.subscribe` `ToolResult` control unit
+  serialize the stored `ToolResult`, so `provider_error_code` is present when `Some` and omitted when
+  `None`.
+- `session.history` in display form and `session.entries` project to fields that have no
+  `provider_error_code` and never show it. `run.tool_calls` serves no result JSON: its `result_bytes` is
+  the byte length of the serialized stored `ToolResult`, so it includes this member's bytes only on a
+  result that stores a code, and `ToolOutcome.reason` is not set from it.
+- Compaction and compaction-client digests (`session.entries` entry and part digests, `session.head`'s
+  cut digest and move border digests) hash the compaction projection, which has no `provider_error_code`;
+  tool-repetition digests also omit it. They never change when a code is stored or omitted.
+- `session.read` in `descriptors` mode (`digest`, `part_digests`) or `media: "blocks"` mode on a message
+  with media or structured tool output hashes the serialized message (`content_digest`), which
+  includes `provider_error_code` when present. A
+  result's code is fixed when its `ToolReply` record is written, so for any message already in a chat
+  that digest is the same live and after a resume, and is `None`-omitted for every result without a code.
+  Live events carry no `content_digest`.
+- Move packages (`broca-neutral` over `harness_move`) have no member for `provider_error_code`. A move
+  carries `cut`, output text and files, imports `provider_error_code` as absent into the new session's
+  rows, and never changes `session.entries` or move border digests; the source chat's stored rows are
+  not rewritten.
+
+Dispatch captures images and PDFs through the session's
 media-capture handle. The frozen model's media profile decides which captures reach a model
 request; unsupported kinds remain text markers. Role discovery and management routes do not
 negotiate tool results.
