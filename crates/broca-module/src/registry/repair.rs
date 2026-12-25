@@ -42,7 +42,12 @@ const LEASE_POLL: Duration = Duration::from_millis(50);
 
 /// The repairs that run now, by session.
 #[derive(Default)]
-pub(super) struct Repairs(Mutex<HashMap<LineageKey, Repair>>);
+pub(super) struct Repairs {
+    running: Mutex<HashMap<LineageKey, Repair>>,
+    /// How many were started.
+    #[cfg(test)]
+    started: std::sync::atomic::AtomicUsize,
+}
 
 #[derive(Clone)]
 struct Repair {
@@ -128,9 +133,15 @@ impl LineageRegistry {
     fn repairs(&self) -> std::sync::MutexGuard<'_, HashMap<LineageKey, Repair>> {
         self.inner
             .repairs
-            .0
+            .running
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn repairs_started(&self) -> usize {
+        let started = &self.inner.repairs.started;
+        started.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Whether the damaged log of the session `key` is being repaired for a request now.
@@ -180,6 +191,11 @@ impl LineageRegistry {
             registry: self.clone(),
             key: key.clone(),
         };
+        #[cfg(test)]
+        self.inner
+            .repairs
+            .started
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let work = async move {
             let result = listed.registry.repair_under_lease(&listed.key).await;
             // Off the list first, so that nobody who asks from now on waits for this one.
