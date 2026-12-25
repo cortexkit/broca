@@ -29,6 +29,7 @@ cipher_tests!(
     a_reference_ends_with_the_message_it_names,
     an_undone_message_is_not_found,
     facts_after_an_undo_into_a_segment_are_the_new_messages_own,
+    facts_over_a_shortened_segment_and_a_new_one_are_the_branchs_own,
     a_reader_goes_on_after_the_owner_replaced_a_page,
 );
 
@@ -484,6 +485,88 @@ fn facts_after_an_undo_into_a_segment_are_the_new_messages_own(cipher: Cipher) {
         assert_eq!(read, served);
         let resent = &read[ROUND as usize];
         assert_ne!(resent.mid, undone.state.facts.unwrap().mid);
+    });
+}
+
+/// Seals ordinals 1..=12, undoes ordinals 5..=12 (into the middle of the sealed segment), writes
+/// new messages at ordinals 5..=13 and seals before 13 (leaving 13 in the open log). Reading the
+/// facts over the whole part, which spans the shortened first segment and the second one, gives
+/// each ordinal once and the new messages' facts.
+fn facts_over_a_shortened_segment_and_a_new_one_are_the_branchs_own(cipher: Cipher) {
+    let backend = MemoryBackend::default();
+    block_on(async {
+        let mut session = chat(&backend, cipher, 3, 1).await;
+        // Round 1's question is ordinal 5 (mid `m4`), inside the first sealed segment.
+        let resend = vec![
+            start("again", false),
+            input(
+                "again",
+                crate::record::Placement::RunInput,
+                broca_protocol::content::Message::new(
+                    broca_protocol::content::Role::User,
+                    vec![text("the new question")],
+                ),
+            ),
+            facts(0, String::new(), 4, true),
+        ];
+        session.revert("m4", resend, None, 2).await.unwrap();
+        let mut appended = Vec::new();
+        for ordinal in 6..=13 {
+            appended.push(assistant(
+                "again",
+                1,
+                vec![text(&format!("new words {ordinal}"))],
+            ));
+            appended.push(facts(
+                ordinal,
+                format!("new-mid-{ordinal}"),
+                ordinal - 1,
+                true,
+            ));
+        }
+        appended.push(end("again"));
+        session.append(&appended, true).await.unwrap();
+        seal_before(&mut session, 3).await;
+
+        let reference = session.sealed_part().await.unwrap().unwrap();
+        let last = reference.through.ordinal;
+        assert_eq!(last, 12);
+        let part = open(&backend, cipher, &reference).await.unwrap();
+        let served: Vec<_> = part
+            .entries(1, PageDirection::Forward, ALL)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.state.facts.unwrap())
+            .collect();
+        let read = part.facts_back(last, ALL).await.unwrap();
+        let ordinals: Vec<u64> = read.iter().map(|facts| facts.ordinal).collect();
+        assert_eq!(
+            ordinals,
+            (1..=last).collect::<Vec<_>>(),
+            "each ordinal once over both segments"
+        );
+        assert_eq!(
+            read, served,
+            "the facts of the branch, not of undone records"
+        );
+        for facts in &read[..4] {
+            assert_eq!(facts.mid, format!("m{}", facts.ordinal - 1), "kept ordinal");
+        }
+        for (at, facts) in read[4..].iter().enumerate() {
+            let ordinal = at as u64 + 5;
+            if ordinal == 5 {
+                // The resend's ordinal and id are filled in by the revert; it is not the old `m4`.
+                assert_eq!(facts.ordinal, 5);
+                assert_ne!(facts.mid, "m4", "not the undone message's facts");
+            } else {
+                assert_eq!(
+                    facts.mid,
+                    format!("new-mid-{ordinal}"),
+                    "new message's facts"
+                );
+            }
+        }
     });
 }
 

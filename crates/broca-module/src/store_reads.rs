@@ -1000,6 +1000,9 @@ pub(crate) fn stored_reads() -> Option<std::collections::BTreeMap<String, u64>> 
 /// so an entry for an older position is never served: it is unreachable, and the next load for
 /// its session replaces it.
 ///
+/// **Let go on open.** Once an actor has opened a session, its view is dropped rather than left
+/// until others need the room (see [`ViewCache::let_go`]).
+///
 /// **Shared loads.** Readers of the same session at the same position share one load.
 ///
 /// **Bounded** by [`ViewCache::MAX_ENTRIES`] views and [`ViewCache::MAX_BYTES`] of their walked
@@ -1070,7 +1073,9 @@ impl<V> Default for CacheInner<V> {
 struct CacheEntry<V> {
     token_counts: Arc<Mutex<broca_core::compaction_v2::tokens::Counts>>,
     position: Position,
-    cell: Arc<tokio::sync::OnceCell<Arc<V>>>,
+    /// The view, once it has loaded. `None` for a session whose view was let go because an actor
+    /// opened it (see [`ViewCache::let_go`]): only its token counts are still kept.
+    cell: Option<Arc<tokio::sync::OnceCell<Arc<V>>>>,
     /// The view's walked size when it loaded, once counted; 0 until then.
     loaded: u64,
     /// What `token_counts` held the last time the entry was counted.
@@ -1139,10 +1144,11 @@ impl ViewCache {
 }
 
 impl<V: CachedBytes> ViewCache<V> {
-    /// How many views are kept, and their estimated bytes.
+    /// How many views are kept, and what the cache holds, estimated: the views and the token
+    /// counts kept beside them or left by one that was let go.
     pub fn usage(&self) -> (usize, u64) {
         let inner = self.inner.lock().unwrap();
-        (inner.entries.len(), inner.bytes)
+        (inner.views(), inner.bytes)
     }
 
     pub fn new(max_entries: usize, max_bytes: u64) -> Self {
@@ -1168,10 +1174,16 @@ impl<V: CachedBytes> ViewCache<V> {
             let mut inner = self.inner.lock().unwrap();
             inner.clock += 1;
             let clock = inner.clock;
-            match inner.entries.get_mut(addr) {
-                Some(entry) if entry.position == position => {
+            let kept = inner
+                .entries
+                .get_mut(addr)
+                .filter(|entry| entry.position == position)
+                .and_then(|entry| {
                     entry.used = clock;
-                    let cell = Arc::clone(&entry.cell);
+                    entry.cell.clone()
+                });
+            match kept {
+                Some(cell) => {
                     inner.count_hit(reason);
                     // A kept view's reads may have kept sealed entries and token counts since it
                     // was last served. A view whose load filled the cell but whose loader hasn't
@@ -1181,8 +1193,11 @@ impl<V: CachedBytes> ViewCache<V> {
                     }
                     cell
                 }
-                _ => {
-                    let replaced_older = inner.entries.contains_key(addr);
+                None => {
+                    let replaced_older = inner
+                        .entries
+                        .get(addr)
+                        .is_some_and(|entry| entry.cell.is_some());
                     let cell = Arc::new(tokio::sync::OnceCell::new());
                     let token_counts = inner
                         .entries
@@ -1194,7 +1209,7 @@ impl<V: CachedBytes> ViewCache<V> {
                         CacheEntry {
                             token_counts,
                             position,
-                            cell: Arc::clone(&cell),
+                            cell: Some(Arc::clone(&cell)),
                             loaded: 0,
                             token_bytes: 0,
                             bytes: 0,
@@ -1210,12 +1225,13 @@ impl<V: CachedBytes> ViewCache<V> {
                 }
             }
         };
+        let loaded_here = std::sync::atomic::AtomicBool::new(false);
         let view = match cell
             .get_or_try_init(|| async {
                 // Only the initializer takes a slot. Joining a cell never waits with a slot held.
-                crate::closed_view_load::load(addr, reason, load)
-                    .await
-                    .map(Arc::new)
+                let view = crate::closed_view_load::load(addr, reason, load).await?;
+                loaded_here.store(true, std::sync::atomic::Ordering::Relaxed);
+                Ok(Arc::new(view))
             })
             .await
         {
@@ -1225,9 +1241,10 @@ impl<V: CachedBytes> ViewCache<V> {
                 // past the entry cap: reading many sessions that each fail to load would grow
                 // the map without bound.
                 let mut inner = self.inner.lock().unwrap();
-                let unfilled = inner.entries.get(addr).is_some_and(|entry| {
-                    Arc::ptr_eq(&entry.cell, &cell) && entry.cell.get().is_none()
-                });
+                let unfilled = inner
+                    .entries
+                    .get(addr)
+                    .is_some_and(|entry| entry.keeps(&cell) && cell.get().is_none());
                 if unfilled {
                     if let Some(entry) = inner.entries.remove(addr) {
                         inner.bytes -= entry.bytes;
@@ -1240,9 +1257,12 @@ impl<V: CachedBytes> ViewCache<V> {
         if inner
             .entries
             .get(addr)
-            .is_some_and(|entry| Arc::ptr_eq(&entry.cell, &cell))
+            .is_some_and(|entry| entry.keeps(&cell))
         {
             inner.count(addr, view.as_ref());
+        } else if loaded_here.into_inner() {
+            // Let go or replaced while it loaded: nothing keeps it, but it was read.
+            inner.count_unkept(addr, reason, view.as_ref());
         }
         for (addr, bytes) in inner.evict(self.max_entries, self.max_bytes) {
             inner.over_cap += 1;
@@ -1266,11 +1286,17 @@ impl<V: CachedBytes> ViewCache<V> {
         let estimated = inner
             .entries
             .values()
-            .filter_map(|entry| Some(estimate(entry.cell.get()?) as u64 + entry.token_bytes))
+            .filter_map(|entry| {
+                let view = match &entry.cell {
+                    Some(cell) => estimate(cell.get()?),
+                    None => 0,
+                };
+                Some(view as u64 + entry.token_bytes)
+            })
             .sum::<u64>();
         let admission = crate::closed_view_load::counts();
         broca_wire::MemoryCache {
-            entries: inner.entries.len() as u64,
+            entries: inner.views() as u64,
             max_entries: self.max_entries as u64,
             counted_bytes: Some(inner.bytes),
             max_bytes: Some(self.max_bytes),
@@ -1308,7 +1334,7 @@ impl<V: CachedBytes> ViewCache<V> {
             .entries
             .get_mut(addr)
             .filter(|entry| entry.position == position)?;
-        let view = Arc::clone(entry.cell.get()?);
+        let view = Arc::clone(entry.cell.as_ref()?.get()?);
         entry.used = clock;
         inner.count_hit(reason);
         Some(view)
@@ -1318,14 +1344,34 @@ impl<V: CachedBytes> ViewCache<V> {
     /// [`kept`](Self::kept)), among the loads the memory report counts, so a load that kept
     /// nothing still shows there.
     pub fn count_unkept(&self, addr: &str, reason: &'static str, view: &V) {
-        let loaded = view.loaded_bytes().max(1);
+        self.inner.lock().unwrap().count_unkept(addr, reason, view);
+    }
+
+    /// Lets go of the view kept for the session at `addr`, or loading for it: an actor opened
+    /// the session and answers its reads from now on, and moves it past the view's position. A
+    /// read that holds or loads the view finishes with its own reference. The token counts
+    /// beside it stay, as they do when a view replaces an older one: they are of parts, not of a
+    /// position, and reads of the open session that need its stored history go on using them.
+    pub(crate) fn let_go(&self, addr: &str) {
         let mut inner = self.inner.lock().unwrap();
-        inner.loads += 1;
-        inner.loaded_bytes += loaded;
-        let by_reason = inner.by_reason.entry(reason).or_default();
-        by_reason.loads += 1;
-        by_reason.loaded_bytes += loaded;
-        inner.count_session(addr, loaded, false, reason);
+        let Some(entry) = inner.entries.get_mut(addr) else {
+            return;
+        };
+        // Locked while a read counts with them.
+        if let Ok(counts) = entry.token_counts.try_lock() {
+            entry.token_bytes = counts.held_bytes() as u64;
+        }
+        let before = entry.bytes;
+        let view = entry.cell.take();
+        (entry.loaded, entry.bytes) = (0, entry.token_bytes);
+        let counted = entry.token_bytes > 0 || Arc::strong_count(&entry.token_counts) > 1;
+        inner.bytes = inner.bytes - before + inner.entries[addr].bytes;
+        if !counted {
+            inner.entries.remove(addr);
+        }
+        drop(inner);
+        // A large view takes a while to free, so not under the lock.
+        drop(view);
     }
 
     pub(crate) fn token_counts(
@@ -1383,9 +1429,34 @@ impl<V: CachedBytes> CacheInner<V> {
             self.count_session(addr, loaded, reload, reason);
         }
     }
+
+    fn count_unkept(&mut self, addr: &str, reason: &'static str, view: &V) {
+        let loaded = view.loaded_bytes().max(1);
+        self.loads += 1;
+        self.loaded_bytes += loaded;
+        let by_reason = self.by_reason.entry(reason).or_default();
+        by_reason.loads += 1;
+        by_reason.loaded_bytes += loaded;
+        self.count_session(addr, loaded, false, reason);
+    }
+}
+
+impl<V> CacheEntry<V> {
+    /// Whether the entry's view is the one `cell` holds or is loading.
+    fn keeps(&self, cell: &Arc<tokio::sync::OnceCell<Arc<V>>>) -> bool {
+        self.cell
+            .as_ref()
+            .is_some_and(|kept| Arc::ptr_eq(kept, cell))
+    }
 }
 
 impl<V> CacheInner<V> {
+    /// How many sessions' views are kept or loading.
+    fn views(&self) -> usize {
+        let views = |entry: &&CacheEntry<V>| entry.cell.is_some();
+        self.entries.values().filter(views).count()
+    }
+
     /// Counts one read for `reason` that a kept view or a started load served.
     fn count_hit(&mut self, reason: &'static str) {
         self.hits += 1;
@@ -1710,6 +1781,73 @@ mod tests {
             .count_parts_for_test(1_000);
         small.view("s", at(1, 1), "test", load(9)).await.unwrap();
         assert_eq!(small.usage(), (0, 0));
+    }
+
+    /// A view let go while it loads still answers the reads that wait for it, is counted as one
+    /// load and isn't kept; another session's view stays.
+    #[tokio::test]
+    async fn a_view_let_go_while_it_loads_answers_its_reads_and_is_not_kept() {
+        let cache: ViewCache<u64> = ViewCache::new(4, u64::MAX);
+        let load = |value: u64| async move { Ok::<_, ()>(value) };
+        cache
+            .view("other", at(1, 1), "test", load(5))
+            .await
+            .unwrap();
+        let (release, gate) = tokio::sync::oneshot::channel::<()>();
+        let mut first = std::pin::pin!(cache.view("s", at(1, 1), "run.result", async {
+            gate.await.unwrap();
+            Ok::<_, ()>(7)
+        }));
+        let mut second = std::pin::pin!(cache.view("s", at(1, 1), "test", load(9)));
+        broca_test_support::wait_until("the view is loading", || {
+            let loading = futures::FutureExt::now_or_never(&mut first).is_none();
+            assert!(loading && futures::FutureExt::now_or_never(&mut second).is_none());
+            let views = cache.usage().0;
+            async move { (views == 2).then_some(()).ok_or("no load yet".into()) }
+        })
+        .await;
+        cache.let_go("s");
+        assert_eq!(cache.usage(), (1, 5));
+        release.send(()).unwrap();
+        assert_eq!((*first.await.unwrap(), *second.await.unwrap()), (7, 7));
+        assert_eq!(cache.usage(), (1, 5));
+        let memory = cache.memory(|view| *view as usize);
+        assert_eq!((memory.entries, memory.estimated_bytes), (1, 5));
+        assert_eq!((memory.loads, memory.loaded_bytes), (Some(2), Some(5 + 7)));
+        let reasons = memory.loads_by_reason.unwrap();
+        assert_eq!((reasons["run.result"].loads, reasons["test"].loads), (1, 1));
+        cache.let_go("never read");
+        assert_eq!(cache.usage(), (1, 5));
+    }
+
+    /// The token counts beside a view outlive it, and still count against the byte cap: reads of
+    /// the session go on using them, and so does its next view, which replaces none.
+    #[cfg(feature = "test-clock")]
+    #[tokio::test]
+    async fn the_token_counts_of_a_view_let_go_are_kept() {
+        let cache: ViewCache<u64> = ViewCache::new(4, u64::MAX);
+        let load = |value: u64| async move { Ok::<_, ()>(value) };
+        cache.view("s", at(1, 1), "test", load(10)).await.unwrap();
+        let counts = cache.token_counts("s");
+        counts.lock().unwrap().count_parts_for_test(1_000);
+        let held = counts.lock().unwrap().held_bytes() as u64;
+        cache.let_go("s");
+        assert_eq!(cache.usage(), (0, held));
+        assert!(cache.kept("s", at(1, 1), "test").is_none());
+        assert!(Arc::ptr_eq(&counts, &cache.token_counts("s")));
+        let memory = cache.memory(|view| *view as usize);
+        assert_eq!((memory.entries, memory.estimated_bytes), (0, held));
+
+        cache.view("s", at(2, 1), "test", load(20)).await.unwrap();
+        assert!(Arc::ptr_eq(&counts, &cache.token_counts("s")));
+        assert_eq!(cache.usage(), (1, 20 + held));
+        assert_eq!(cache.memory(|_| 0).reloads, Some(0));
+        // Nothing but its counts is left of a view let go, so the cache can still drop them.
+        cache.let_go("s");
+        for name in ["a", "b", "c", "d"] {
+            cache.view(name, at(1, 1), "test", load(1)).await.unwrap();
+        }
+        assert_eq!(cache.usage(), (4, 4));
     }
 
     /// Readers of one session at one position share one load; the next read is served from the

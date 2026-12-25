@@ -216,8 +216,15 @@ fn copy(from: &Path, to: &Path) {
         let to = to.join(entry.file_name());
         if entry.file_type().unwrap().is_dir() {
             copy(&entry.path(), &to);
-        } else {
-            std::fs::copy(entry.path(), to).unwrap();
+        } else if let Err(error) = std::fs::copy(entry.path(), to) {
+            // On Windows nobody can read a file that this process holds a lock in. Those are the
+            // lock files and SQLite's shared memory, which each start makes anew.
+            const ERROR_LOCK_VIOLATION: i32 = 33;
+            assert!(
+                cfg!(windows) && error.raw_os_error() == Some(ERROR_LOCK_VIOLATION),
+                "copying {}: {error}",
+                entry.path().display()
+            );
         }
     }
 }
@@ -245,7 +252,7 @@ async fn append(rig: &Rig, records: &[Record]) {
 #[tokio::test]
 async fn scope_ended_reader_samples() {
     let mut rig = Rig::start_with_scopes("scope-ended-samples").await;
-    let _diagnostics = rig.failure_diagnostics();
+    let diagnostics = rig.failure_diagnostics();
     let dir = rig.dir.clone();
     set_clock(&dir);
     rig.registry().set_plan_admitter(Arc::new(OneTool));
@@ -283,7 +290,12 @@ async fn scope_ended_reader_samples() {
         assert_eq!(body["error"]["provider_code"], "scope_ended", "{body}");
     }
     let mut ending = rig.records().await.split_off(waiting);
+    // The chat's idle actor and the diagnostics hold its files open, and Windows removes no open
+    // file.
+    assert!(rig.registry().stop_and_seal().await);
+    drop(diagnostics);
     rig.finish().await;
+    broca_test_support::remove_rig_dir(&dir);
 
     // An earlier release wrote the same records, except the end.
     let end = ending.iter_mut().find_map(|record| match record {
@@ -297,6 +309,7 @@ async fn scope_ended_reader_samples() {
     std::fs::rename(&kept, &dir).unwrap();
     let idle = broca_module::actor::IDLE_TTL;
     let mut rig = Rig::open_existing_as(dir.clone(), idle, true, "runner").await;
+    let _diagnostics = rig.failure_diagnostics();
     set_clock(&dir);
     append(&rig, &ending).await;
     bind(&mut rig, 7).await;

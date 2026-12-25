@@ -71,7 +71,7 @@ fn finished(retention: Option<u64>) -> Vec<Record> {
     ]
 }
 
-fn user_message(ordinal: u64, tag_base: u64) -> [Record; 2] {
+pub(super) fn user_message(ordinal: u64, tag_base: u64) -> [Record; 2] {
     [
         Record::Input(Input {
             media: Vec::new(),
@@ -706,7 +706,7 @@ async fn a_left_session_never_comes_due() {
 }
 
 /// Writes the mark of the session `key` without asking whether it may be left.
-fn mark_as_left(rig: &Rig, key: &BindIdentity, own_part: bool) {
+pub(super) fn mark_as_left(rig: &Rig, key: &BindIdentity, own_part: bool) {
     let incarnation = rig.runtime.stored_incarnation(&addr(key)).unwrap().unwrap();
     write_mark(rig, key, &incarnation, own_part);
 }

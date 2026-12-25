@@ -225,12 +225,14 @@ impl<L: LeaseStore + 'static> DefaultOpener<L> {
                 Ok(authority) => break authority,
                 Err(LeaseError::Held { .. }) => {
                     // Retention deleting this session's expired copy holds the lease; an open
-                    // waits for the deletion. Another live writer is refused.
-                    let deleting = !status
-                        && registry
-                            .retention_service()
-                            .is_some_and(|service| service.store_deletion_in_flight(key));
-                    if !deleting {
+                    // waits for the deletion, except a status read's. Every open waits while
+                    // retention repairs the session's damaged log, since the session is mostly
+                    // still there afterwards. Another live writer is refused.
+                    let wait = registry.retention_service().is_some_and(|service| {
+                        (!status && service.store_deletion_in_flight(key))
+                            || service.store_repair_in_flight(key)
+                    });
+                    if !wait {
                         return Err(OpenError::LeaseHeld(key.session.clone()));
                     }
                     let stop = registry.stopping_signal();
@@ -257,10 +259,22 @@ impl<L: LeaseStore + 'static> DefaultOpener<L> {
         let mut held = slot.holding(key)?;
         if let (Some(store), Some(service)) = (&held, registry.retention_service()) {
             let now_ms = service.clock.now_ms();
-            let (expired, view) = store
-                .expiry_with_view(key, None, now_ms, false, Some(service.as_ref()), None)
-                .await?;
-            if let Some(expired_at_ms) = expired {
+            let check = || {
+                store.expiry_with_position(key, None, now_ms, false, Some(service.as_ref()), None)
+            };
+            let mut read = check().await?;
+            if read.needs_repair {
+                // Repaired before the session's actor exists: once open, a session that was due
+                // could start its queued send before its actor looks at the deadline.
+                if let Some(class) = store.class_of(key)? {
+                    Box::pin(store.repair_and_decide(key, class, now_ms, service.as_ref()))
+                        .await
+                        .map_err(|error| crate::store_open::open_error(key, error, false))?;
+                    read = check().await?;
+                }
+            }
+            let crate::store_open::ExpiryRead { deadline, view, .. } = read;
+            if let Some(expired_at_ms) = deadline {
                 if status {
                     return Err(crate::store_open::StoreRuntime::expired_refusal(
                         expired_at_ms,

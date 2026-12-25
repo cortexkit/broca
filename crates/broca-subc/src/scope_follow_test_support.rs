@@ -180,7 +180,7 @@ pub(crate) fn serve(
     (asked, task)
 }
 
-fn server_describe() -> Vec<u8> {
+pub(crate) fn server_describe() -> Vec<u8> {
     serde_json::to_vec(&serde_json::json!({
         "op": "server.describe", "protocol_ver": 1, "subc_ops": [],
         "capabilities": [CAP_SCOPES_V1], "connected_clients": 1,
@@ -188,7 +188,7 @@ fn server_describe() -> Vec<u8> {
     .unwrap()
 }
 
-fn inventory(providers: &[&str]) -> Vec<u8> {
+pub(crate) fn inventory(providers: &[&str]) -> Vec<u8> {
     let modules: Vec<_> = providers
         .iter()
         .map(|provider| {

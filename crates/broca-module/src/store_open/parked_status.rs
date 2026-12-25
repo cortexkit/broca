@@ -330,6 +330,40 @@ impl StoreRuntime {
         Some((reply, proved))
     }
 
+    /// Answers a poll of a send's status that the session's open actor sent to storage, from the
+    /// ledger exactly at `at`, the position the actor named, without loading a view. `None` when
+    /// the ledger there can't answer it, or the head has changed since: a view then decides.
+    /// A writer cannot open a moving head, and freezing the head changes its version, so a
+    /// position named by the actor cannot pin a moving head.
+    pub(crate) async fn read_open_send_status(
+        &self,
+        key: &BindIdentity,
+        class: StorageClass,
+        at: Position,
+        request: &StoreReadRequest,
+        deletion_generation: u64,
+    ) -> Option<StoreReadReply> {
+        if !matches!(request, StoreReadRequest::SendStatus { .. }) {
+            return None;
+        }
+        let addr = SessionAddr(broca_core::session_addr(key));
+        let _slot = crate::closed_view_load::acquire(&addr.0, request.name()).await;
+        let ledger = Box::pin(StoredLedger::project_at(
+            self.backend(class),
+            addr.clone(),
+            &super::triple(key),
+            self.deployment(),
+            Some(at),
+            crate::store_status::project_record,
+            &[IdKind::RunId, IdKind::SendId, IdKind::SubmissionId],
+        ))
+        .await
+        .ok()??;
+        let ledger = ClosedProjection::new(ledger);
+        let source = StatusSource::ledger(&ledger).with_deletion_generation(deletion_generation);
+        Box::pin(self.read_status_source(class, &addr.0, &source, request)).await
+    }
+
     /// Learn the latest run and its admitted send from an already validated fold. Do not
     /// reread an unbounded run on idle close just to save a possible later status poll.
     pub(crate) async fn learn_parked_status<B: SessionBackend>(

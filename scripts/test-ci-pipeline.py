@@ -967,7 +967,7 @@ class ArchiveShards(unittest.TestCase):
         self.assertEqual(shard.count('-E'), 1)
         self.assertNotIn('--filterset', shard)
 
-    def test_only_the_conformance_kit_has_a_per_test_timeout_override(self):
+    def test_only_runs_of_the_conformance_kit_have_a_per_test_timeout_override(self):
         profiles = tomllib.loads((ROOT / '.config/nextest.toml').read_text())['profile']
         self.assertEqual(profiles['ci']['slow-timeout'], {'period': '60s', 'terminate-after': 5})
         overrides = [(profile, override) for profile, config in profiles.items()
@@ -976,6 +976,10 @@ class ArchiveShards(unittest.TestCase):
             'filter': 'package(=broca-module-serve) and binary(=llm_runner_conformance) and '
                       'test(=ck_broca_passes_the_llm_runner_conformance_suite)',
             'slow-timeout': {'period': '60s', 'terminate-after': 15},
+        }), ('ci', {
+            'filter': 'package(=broca-module-serve) and binary(=llm_runner_conformance) and '
+                      'test(/::the_kits_/)',
+            'slow-timeout': {'period': '60s', 'terminate-after': 10},
         })])
 
     def test_missing_clock_pass_refuses_shard(self):

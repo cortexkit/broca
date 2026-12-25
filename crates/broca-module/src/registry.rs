@@ -2166,6 +2166,11 @@ impl LineageRegistry {
                         let _ = SERVED_REQUEST_ACTOR_OPENED.try_with(|opened| {
                             opened.store(true, Ordering::Relaxed);
                         });
+                        // Only now that every new read finds the actor: one that found none
+                        // before may still be loading a view (see `StoreRuntime::read`).
+                        if let Some(runtime) = self.store_runtime() {
+                            runtime.views().let_go(&broca_core::session_addr(key));
+                        }
                         self.attach_waiting(key, handle);
                     }
                     let _ = ready.send(result.clone());

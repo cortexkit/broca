@@ -143,6 +143,12 @@ impl<'a, B: SessionBackend> StatusSource<'a, B> {
         }
     }
 
+    /// Whether every record read here is durable: a writer can hold some that aren't yet, and
+    /// what a reader finds in the stored session is.
+    pub(super) fn durable(&self) -> bool {
+        self.full().is_none_or(|session| !session.unsynced())
+    }
+
     pub(super) fn position(&self) -> Position {
         match self.data {
             Data::Session(session) => session.position(),

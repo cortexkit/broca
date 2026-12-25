@@ -406,3 +406,87 @@ async fn an_open_that_is_no_runs_is_refused_at_once() {
     assert_eq!(refusal(refused.map(|_| ())), SCOPE_ENDED);
     assert_ended_after(timeline.began, 0);
 }
+
+/// A reading that joins one already under way must ask about the scope after it began: an
+/// answer given to the earlier reading may describe a state the scope has already left.
+#[tokio::test(start_paused = true)]
+async fn a_reading_joining_another_does_not_decide_on_an_answer_from_before_it_began() {
+    use crate::subc_plane::scope_wait::{ScopeNow, ScopeQuestion, ScopeWait};
+    use futures::FutureExt as _;
+
+    let (_, plane, describer) = rig(Vec::new());
+    // scope.describe asks for this scope under its frozen owner's id and, when that answer is
+    // not live, under the other module id that names the same owner. Both calls say epoch 1
+    // ended (together they are question 1); question 2 answers live at epoch 2.
+    describer.script("head", vec![ended(1), ended(1), live("head", 2, "none")]);
+    let head = scope("head", 1);
+    let cancel = CancellationToken::new();
+    let guard = ToolOpenGuard::default();
+
+    // The first reading hears that the scope ended and stays parked in its wait, holding the
+    // shared answers it heard.
+    let first = plane.read_scope(ScopeQuestion {
+        scope: &head,
+        cancel: &cancel,
+        until: None,
+        wait: ScopeWait::UntilGone { guard: &guard },
+        held: None,
+    });
+    tokio::pin!(first);
+    assert!(
+        (&mut first).now_or_never().is_none(),
+        "the first reading keeps waiting for its ended scope"
+    );
+    let describes_after_first = describer.calls.load(Ordering::SeqCst);
+    assert_eq!(
+        describes_after_first, 2,
+        "two describe calls for question 1"
+    );
+
+    // By now the scope is live again at a later epoch. A reading that starts now must hear
+    // that, not the ended answer the earlier reading was given before this one began.
+    let second = plane
+        .read_scope(ScopeQuestion {
+            scope: &head,
+            cancel: &cancel,
+            until: None,
+            wait: ScopeWait::No,
+            held: None,
+        })
+        .await;
+    match second {
+        ScopeNow::Later(stamp) => assert_eq!(stamp.scope_epoch, 2),
+        _ => panic!(
+            "a reading starting after the scope came back gave it up on an answer from before it began"
+        ),
+    }
+    assert_eq!(
+        describer.calls.load(Ordering::SeqCst),
+        describes_after_first + 1,
+        "the second reading asked its own question about the scope"
+    );
+}
+
+/// A call sent under one epoch whose route closes once a later epoch is already live is still
+/// named for the epoch that ended under it (`scope_ended`, `sent: true`), and the closed route
+/// is forgotten. It is not reported as an unnamed unknown outcome.
+#[tokio::test(start_paused = true)]
+async fn a_sent_call_on_a_closed_route_is_named_scope_ended_when_a_later_epoch_is_live() {
+    let (conn, plane, describer) = rig(Vec::new());
+    let (scoped, read) = super::started(&plane).await;
+    describer.script("head", vec![live("head", 2, "none")]);
+    *conn.close_during_call.lock().unwrap() = true;
+
+    assert_drained(plane.dispatch(&scoped, &read).await, SCOPE_ENDED, true);
+    assert_eq!(
+        conn.tool_calls.load(Ordering::SeqCst),
+        1,
+        "the call that left is never sent again"
+    );
+    assert!(
+        plane
+            .cached_route_channel_for_scope(&scoped.bind, scoped.scope.as_ref(), "aft")
+            .is_none(),
+        "the closed route is forgotten"
+    );
+}

@@ -100,16 +100,14 @@ pub async fn withdraw_held_call(
     let result = withdraw_on_route(conn, &route, &call.call_key, federated).await;
     let _ = conn.route_close(&route).await;
     if let Some(epoch) = later_epoch {
-        let message = if result.1["code"] == "withdraw_not_permitted" {
-            Some("The provider refused to withdraw the held call at the later scope epoch.")
-        } else if result.1["answer"] == "unknown_call" {
-            Some("The provider did not recognize the held call at the later scope epoch.")
-        } else {
-            None
-        };
-        if let Some(message) = message {
+        if result.1["code"] == "withdraw_not_permitted" {
             tracing::warn!(target: "late_results", module = %call.module, call_key = %call.call_key,
-                scope_epoch = epoch, "{message}");
+                scope_epoch = epoch,
+                "The provider refused to withdraw the held call at the later scope epoch.");
+        } else if result.1["answer"] == "unknown_call" {
+            tracing::warn!(target: "late_results", module = %call.module, call_key = %call.call_key,
+                scope_epoch = epoch,
+                "The provider did not recognize the held call at the later scope epoch.");
         }
     }
     result
