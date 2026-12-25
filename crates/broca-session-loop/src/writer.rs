@@ -192,6 +192,13 @@ pub trait Writer {
         false
     }
 
+    /// Whether the assistant messages placed through this writer are recorded as cleaned of part
+    /// numbers on reads (`EntryFacts::clean_reply`), so their live words are cleaned too. A
+    /// writer that adds no entry facts says no.
+    fn cleans_replies(&self) -> bool {
+        false
+    }
+
     fn set_step_plan_display(&mut self, _plan: Option<&broca_records::record::PlanManifest>) {}
 
     async fn riding_refresh(

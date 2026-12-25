@@ -134,7 +134,7 @@ impl<P: broca_core::provider::Provider + 'static> RunExecutor for Loops<P> {
             let tools = StubToolPlane::new().with_canned_text("read", "file contents");
             let now = || 1;
             let seams = Seams {
-                ordered: None,
+                ordered: control.ordered_display.as_deref(),
                 steer_yields: None,
                 provider: &self.store,
                 tools: &tools,
@@ -3337,6 +3337,7 @@ mod tag_map_tests;
 mod tag_read_tests;
 
 mod chat_starts;
+mod live_replies;
 #[cfg(feature = "test-clock")]
 mod earlier_parts;
 #[cfg(feature = "test-clock")]

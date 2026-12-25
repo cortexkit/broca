@@ -21,6 +21,8 @@ use broca_protocol::{DisplayEvent, ToolCallId};
 use tokio::sync::mpsc;
 use tokio::time::{Duration, Instant};
 
+use super::live_reply::{goes_out, served};
+
 /// The longest a joined tool-input delta waits for the next fragment of its call.
 const HOLD: Duration = Duration::from_millis(100);
 
@@ -313,13 +315,15 @@ pub(super) async fn until(deadline: Option<Instant>) {
 }
 
 /// Resets both display lanes and streams `message` on them again, each text, reasoning and
-/// tool-input block at its index in `message`, so a live view shows the answer as it will be
-/// stored. With `announce` (an ordered message), the ordered lane announces every block of the
-/// message first, in stored order (see [`super::block_order::restream_events`]); otherwise it
-/// carries the plain lane's events.
+/// tool-input block at its index in `message`, so a live view shows the answer as reads will
+/// serve it once it is stored: with `clean`, its text cleaned of copied part numbers. With
+/// `announce` (an ordered message), the ordered lane announces every block of the message first,
+/// in stored order (see [`super::block_order::restream_events`]); otherwise it carries the plain
+/// lane's events.
 pub(super) async fn restream(
     lanes: Lanes<'_>,
     message: &AssistantMessage,
+    clean: bool,
     mid: Option<&str>,
     live: &mut LiveDisplay,
     announce: bool,
@@ -328,29 +332,36 @@ pub(super) async fn restream(
         return;
     }
     live.plain = false;
-    for event in super::block_order::restream_events(message, false) {
+    for event in super::block_order::restream_events(&served(message, clean), false) {
+        if !goes_out(&event, clean) {
+            continue;
+        }
         note_live(&event, &mut live.plain);
         lanes
             .plain_mirrored(stamp(event, mid), !announce, live)
             .await;
     }
     if announce {
-        restream_ordered(lanes, message, mid, live);
+        restream_ordered(lanes, message, clean, mid, live);
     }
 }
 
-/// Resets the ordered lane and streams `message` on it again as it will be stored, every block
+/// Resets the ordered lane and streams `message` on it again as reads will serve it, every block
 /// announced first.
 fn restream_ordered(
     lanes: Lanes<'_>,
     message: &AssistantMessage,
+    clean: bool,
     mid: Option<&str>,
     live: &mut LiveDisplay,
 ) {
     if lanes.ordered.is_none() {
         return;
     }
-    for event in super::block_order::restream_events(message, true) {
+    for event in super::block_order::restream_events(&served(message, clean), true) {
+        if !goes_out(&event, clean) {
+            continue;
+        }
         live.note_ordered(&event);
         lanes.ordered(stamp(event, mid));
     }
@@ -360,10 +371,11 @@ fn restream_ordered(
 /// is stored: when what the lane announced since its last reset isn't `message`'s blocks, kind,
 /// call id and tool name each, in order (an edit after the provider's answer, an answer an
 /// earlier attempt showed and a retry withdrew, a refusal that stands), the lane is reset and
-/// given `message` whole. Only an ordered message's lane announces anything.
+/// given `message` whole, its text cleaned when `clean`. Only an ordered message's lane announces anything.
 pub(super) fn settle_ordered(
     lanes: Lanes<'_>,
     message: &AssistantMessage,
+    clean: bool,
     mid: Option<&str>,
     live: &mut LiveDisplay,
     ordered: bool,
@@ -377,7 +389,7 @@ pub(super) fn settle_ordered(
         .map(super::block_order::Announced::of)
         .collect();
     if live.announced != stored {
-        restream_ordered(lanes, message, mid, live);
+        restream_ordered(lanes, message, clean, mid, live);
     }
 }
 
