@@ -397,6 +397,7 @@ fn cortexkit_doctor_conformance() {
         [
             "check.full",
             "check.read_only",
+            "check.unasked_members",
             "cli.help",
             "fix.full_recheck",
             "fix.module_running",
