@@ -535,13 +535,16 @@ async fn a_fork_reports_what_its_cut_attempts_cost() {
     let manager = ForkManager::new(broca.runtime.clone(), broca_core::Clock::default());
     let usage = json!({"prompt_tokens": 9, "completion_tokens": 0});
 
-    // Half an answer, which the provider hasn't counted yet, then a refusal. Only Broca could
-    // estimate the lost text, and an estimate isn't reported as measured.
-    let half = json!({"id": "cut", "choices": [{"index": 0, "delta": {"content": "half an answer"}}], "usage": usage});
+    // The provider counts, then sends half an answer and closes the stream, and then refuses the
+    // retry. Only Broca could estimate the lost text, and an estimate isn't reported as measured.
+    let counted = json!({"id": "cut", "choices": [], "usage": usage});
+    let half =
+        json!({"id": "cut", "choices": [{"index": 0, "delta": {"content": "half an answer"}}]});
     let (reply, ()) = tokio::join!(
         ask_through(&manager, &fork, "half", "question", ASKER),
         async {
-            drop(model.next().await.open(format!("data: {half}\n\n")).await);
+            let stream = format!("data: {counted}\n\ndata: {half}\n\n");
+            model.next().await.open(stream).await.finish().await;
             let refusal = json!({"error": {"message": "no", "type": "invalid_request_error"}});
             model.next().await.answer_json(400, refusal).await;
         }
@@ -554,7 +557,6 @@ async fn a_fork_reports_what_its_cut_attempts_cost() {
 
     // The second try is answered.
     let second = prepare(&broca).await;
-    let nothing_yet = json!({"id": "cut", "choices": [], "usage": usage});
     let (reply, ()) = tokio::join!(
         ask_through(&manager, &second, "retried", "question", ASKER),
         async {
@@ -562,7 +564,7 @@ async fn a_fork_reports_what_its_cut_attempts_cost() {
                 model
                     .next()
                     .await
-                    .open(format!("data: {nothing_yet}\n\n"))
+                    .open(format!("data: {counted}\n\n"))
                     .await,
             );
             model.next().await.answering().await.finish().await;

@@ -320,10 +320,25 @@ async fn spend_limit_a_lost_hold_id_is_found_for_release_by_the_second_admission
     });
     let run = Arc::new(RunBudget::new(owner.clone(), session()));
     run.hold_request_id.set(SECOND.to_owned()).unwrap();
-    assert!(run
-        .check(None, RUN, &selection(), 1, cost(21), None)
-        .await
-        .is_none());
+    // The second step's question names the hold, which the lookup must not do.
+    for step in 1..=2 {
+        let pause = run
+            .check(None, RUN, &selection(), step, cost(21), None)
+            .await;
+        assert!(pause.is_none(), "step {step}");
+    }
+    assert_eq!(
+        owner
+            .asked
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .0
+            .hold_id
+            .as_deref(),
+        Some("hold-1")
+    );
     // The hold under SECOND exists at the spending service, but its id is no longer in memory.
     assert_eq!(run.state.lock().unwrap().hold_id.as_deref(), Some("hold-1"));
     run.state.lock().unwrap().hold_id = None;
