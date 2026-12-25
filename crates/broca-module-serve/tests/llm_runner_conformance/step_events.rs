@@ -111,6 +111,24 @@ fn handoffs(logs: &Path) -> Result<Vec<BTreeMap<String, String>>, String> {
     Ok(handoffs)
 }
 
+/// The last warnings in the runner's log, which say why it couldn't publish.
+#[cfg(feature = "test-clock")]
+fn last_warnings(logs: &Path) -> Vec<String> {
+    let files = std::fs::read_dir(logs).into_iter().flatten().flatten();
+    let text: String = files
+        .filter_map(|file| std::fs::read_to_string(file.path()).ok())
+        .collect();
+    let mut warnings: Vec<_> = text
+        .lines()
+        .rev()
+        .filter(|line| line.contains(" WARN ") || line.contains(" ERROR "))
+        .take(12)
+        .map(str::to_owned)
+        .collect();
+    warnings.reverse();
+    warnings
+}
+
 fn durability(body: &Value, evidence: &[BTreeMap<String, String>]) -> Option<bool> {
     let matching = evidence.iter().find(|fields| {
         ["session_ref", "log_incarnation", "attempt_id"]
@@ -180,9 +198,10 @@ pub(super) async fn observe(
                 }
                 if published.len() < recorded.len() {
                     return Err(format!(
-                        "{} publications for {} durable attempts",
+                        "{} publications for {} durable attempts; the runner's last warnings: {:#?}",
                         published.len(),
-                        recorded.len()
+                        recorded.len(),
+                        last_warnings(&live.logs_dir)
                     ));
                 }
                 Ok(StepEventObservation::new(recorded.clone(), published))
