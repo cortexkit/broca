@@ -929,7 +929,10 @@ Both hints are ignored for unlisted methods before request storage and identity 
 A strict `auth.account` pin cannot be combined with either hint for a listed method:
 `invalid_params` names `auth.account` before storage or any routing request. Queued requests
 retain their original hints across restart; a resumed run keeps its frozen credential/decision
-and accepts no fresh auth pin.
+and accepts no fresh auth pin. The repeat of a send whose run is paused for a sign-in carries
+that send's `auth` again, because the same `send_id` with another `auth`, or with none, is refused
+`send_id_reuse` naming `auth` and leaves the run paused. The repeated `auth` chooses nothing: the
+run goes on with the credential it froze.
 
 The static exception is an API-key send that explicitly pins `auth.account` and supplies no
 pool, credential hint, account route or routing decision. That pin must name an exact eligible
