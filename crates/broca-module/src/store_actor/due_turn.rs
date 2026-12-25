@@ -5,6 +5,12 @@
 //! Reading a new list can take seconds, and the actor serves commands meanwhile. The send is still
 //! in the queue then: it can be taken back, an interrupt goes ahead of it, and a send that comes
 //! later is queued behind it.
+//!
+//! Then routing and the vault are asked for its run, which can take seconds too. The send can
+//! still be taken back: its retraction is written at once, its start is refused after that, and
+//! the account it was given is given back. The session is also read as ever. Every other command
+//! waits until the start is decided, with those that came after it. A stop that names the run is
+//! one of them: whoever stops it must not see it run, so it ends the run right after its start.
 
 use super::*;
 use crate::send_list::{SendListWait, Turn};
@@ -96,11 +102,72 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// Whether the run of the due send may not start under the list it was prepared from. The send
     /// is then still queued and is asked about again, with what is left of its time.
     pub(super) fn is_due_again(&self, active: &ActiveRun) -> bool {
-        active.submission.is_some()
+        active
+            .submission
+            .as_ref()
+            .is_some_and(|submission| self.is_queued(&submission.0))
             && active
                 .list_wait
                 .as_ref()
                 .is_some_and(SendListWait::is_undecided)
+    }
+
+    fn is_queued(&self, submission: &str) -> bool {
+        let mut queue = self.session.operations().queue.iter();
+        queue.any(|pending| pending.submission_id == submission)
+    }
+
+    /// Whether the due send's run is being admitted under its list, and its start isn't decided.
+    pub(super) fn admits_due_turn(&self) -> bool {
+        self.run.as_ref().is_some_and(|active| {
+            !active.started && active.submission.is_some() && active.list_wait.is_some()
+        })
+    }
+
+    /// Whether a command may be taken now. None is while a run is being admitted, except beside
+    /// the due send's, until one comes that waits for its start.
+    pub(super) fn serves_commands(&self, commands: &Commands) -> bool {
+        match &self.run {
+            Some(active) if !active.started => {
+                let first = commands.deferred.as_ref();
+                self.admits_due_turn()
+                    && !first.is_some_and(|first| self.waits_for_due_start(first))
+            }
+            _ => true,
+        }
+    }
+
+    /// Whether `command` waits until the start of the due send's run is decided.
+    pub(super) fn waits_for_due_start(&self, command: &LineageCmd) -> bool {
+        self.admits_due_turn()
+            && match command {
+                LineageCmd::Status { .. }
+                | LineageCmd::StoreRead { .. }
+                | LineageCmd::MemoryReport { .. }
+                | LineageCmd::Retract { .. } => false,
+                LineageCmd::Cancel { .. } | LineageCmd::CancelFrom { .. } => {
+                    self.stops_active_run(command)
+                }
+                _ => true,
+            }
+    }
+
+    fn stops_active_run(&self, command: &LineageCmd) -> bool {
+        match command {
+            LineageCmd::Cancel { run_id, .. } | LineageCmd::CancelFrom { run_id, .. } => self
+                .run
+                .as_ref()
+                .is_some_and(|active| active.run_id == *run_id),
+            _ => false,
+        }
+    }
+
+    /// The stop of the due send's run that waited for its start. It goes before anything the run
+    /// asks for next, so the run sends no request.
+    pub(super) fn stop_that_waited(&self, commands: &mut Commands) -> Option<LineageCmd> {
+        commands
+            .deferred
+            .take_if(|command| self.stops_active_run(command))
     }
 
     /// Forgets the question about a send that has started or no longer starts first, and starts
@@ -116,6 +183,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 .is_some_and(|submission| submission.0 == due.submission);
             if active.started || !own {
                 self.due_turn = None;
+            } else if !self.is_queued(&due.submission) {
+                due.wait.end();
             }
             return;
         }

@@ -118,6 +118,10 @@ impl LiveLoopExecutor {
             .map(|bytes| bytes.len() as u64)
             .unwrap_or_default();
         let send = model_list.send();
+        // An ask that is out already is waited for, so that the account it brings is given back.
+        if let Some(Err(error)) = send.map(|send| send.is_wanted()) {
+            return (Err(error), None);
+        }
         let began = tokio::time::Instant::now();
         let deadline = began
             + send.map_or(

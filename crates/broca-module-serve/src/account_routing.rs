@@ -112,9 +112,10 @@ pub const SPEND_LIMIT_REACHED: &str = "spend_limit_reached";
 /// that reply 10 s, and the vault read the admission makes next may itself take up to its 5 s
 /// readiness budget. 1.5 s keeps the worst case under the caller's deadline with 3.5 s to
 /// spare, while being long enough that a briefly busy routing module still answers. A longer
-/// budget would also hold the session's actor longer: it serves no other command of the session
-/// until the admission answers. A route to routing that is still opening when the budget runs
-/// out keeps opening in the background, so the next admission finds it ready.
+/// budget would also hold the session's actor longer: until the admission answers, it serves no
+/// other command of the session, or for a queued send only a few. A route to routing that is still
+/// opening when the budget runs out keeps opening in the background, so the next admission finds
+/// it ready.
 pub const ADMISSION_BUDGET: Duration = Duration::from_millis(1500);
 /// The most a run stopped at an account's usage wall waits for routing to answer its
 /// continuation request. Unlike an admission, no caller waits on this reply and the session's

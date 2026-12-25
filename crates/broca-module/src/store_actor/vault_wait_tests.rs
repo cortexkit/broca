@@ -154,7 +154,7 @@ async fn until_ended(fixture: &Fixture, count: usize) {
 }
 
 /// Waits until `count` runs were asked for, without waiting for their answers.
-async fn until_out(serving: &Serving, count: usize) {
+pub(super) async fn until_out(serving: &Serving, count: usize) {
     broca_test_support::wait_until("the run is asked for", || async {
         let asked = serving.asked();
         (asked.len() == count)
