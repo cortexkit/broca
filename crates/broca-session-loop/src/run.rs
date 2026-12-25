@@ -4935,13 +4935,16 @@ fn checked_result(ctx: &BatchCtx, result: &mut UncutResult) {
 /// A model answer's text through the post-assistant hooks: each accepted edit is applied to the
 /// answer's text parts in place. Returns what the hooks did, for the step's end record, or
 /// `None` when they did nothing. The trace records the answer as the provider gave it.
-/// A batch's last record apart from the entry facts after it: what a boundary batch decided,
-/// whether the run's end, a pause or the step's start.
+/// What a boundary batch decided: the run's end, a pause or the step's start. The writer adds facts
+/// after it: those of the messages the batch placed, and those of a turn whose calls the end closed.
 fn decision(records: &[Record]) -> Option<&Record> {
-    records
-        .iter()
-        .rev()
-        .find(|record| !matches!(record, Record::EntryFacts(_)))
+    let decides = |record: &&Record| {
+        matches!(
+            record,
+            Record::RunEnd(_) | Record::Pause(_) | Record::StepStart(_)
+        )
+    };
+    records.iter().rev().find(decides)
 }
 
 pub(crate) fn run_state<W: Writer>(writer: &W) -> &broca_session_store::fold::operations::Run {
