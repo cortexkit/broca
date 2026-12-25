@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Exercise archive/shard guards and the workflow dependency graph without compiling."""
+import copy
 import json
 import hashlib
 import io
@@ -1002,6 +1003,143 @@ class ArchiveShards(unittest.TestCase):
         self.assertFalse(tomllib.loads(config)['profile']['ci']['fail-fast'])
 
 
+PRECHECK_CALLER_JOB = 'already_tested'
+PRECHECK_REUSABLE = './.github/workflows/already-tested.yml'
+SKIP_IF_FRAGMENT = "needs.already_tested.outputs.already_tested != 'true'"
+
+
+def _needs_list(job):
+    needs = job.get('needs')
+    if needs is None:
+        return []
+    return list(needs) if isinstance(needs, list) else [needs]
+
+
+def precheck_run_block(precheck_doc):
+    steps = precheck_doc['jobs']['check']['steps']
+    assert len(steps) == 1
+    return steps[0]['run']
+
+
+def precheck_python_source(precheck_doc):
+    lines = precheck_run_block(precheck_doc).splitlines()
+    assert lines[0].strip() == "python3 - <<'PY'" and lines[-1].strip() == 'PY', lines[:2]
+    return '\n'.join(lines[1:-1]) + '\n'
+
+
+def load_precheck_module(precheck_doc):
+    namespace = {'__name__': 'precheck_inline'}
+    exec(compile(precheck_python_source(precheck_doc), 'already-tested.yml', 'exec'), namespace)
+    return namespace
+
+
+def already_tested_problems(workflows, precheck):
+    """Rule violations for master-push test reuse; empty list means every rule holds."""
+    problems = []
+
+    def need(condition, message):
+        if not condition:
+            problems.append(message)
+
+    triggers = precheck.get('on') if isinstance(precheck, dict) else None
+    need(isinstance(triggers, dict) and set(triggers) == {'workflow_call'},
+         'precheck workflow must trigger only on workflow_call')
+    need(isinstance(precheck, dict) and precheck.get('permissions') == {'actions': 'read'},
+         'precheck workflow permissions must be only actions: read')
+    call_spec = triggers.get('workflow_call') if isinstance(triggers, dict) else None
+    outputs_spec = (call_spec or {}).get('outputs') if isinstance(call_spec, dict) else None
+    need((outputs_spec or {}).get('already_tested', {}).get('value') == '${{ jobs.check.outputs.already_tested }}',
+         'workflow_call output already_tested must expose jobs.check output')
+
+    pre_jobs = precheck.get('jobs') if isinstance(precheck, dict) else None
+    pre_job = (pre_jobs or {}).get('check') if isinstance(pre_jobs, dict) else None
+    need(isinstance(pre_job, dict), 'precheck workflow has no jobs.check')
+    if isinstance(pre_job, dict):
+        need(pre_job.get('permissions') == {'actions': 'read'},
+             'precheck job permissions must be only actions: read')
+        need(pre_job.get('runs-on') == 'ubuntu-latest', 'precheck job must run on ubuntu-latest')
+        timeout = pre_job.get('timeout-minutes')
+        need(isinstance(timeout, str) and timeout.isdigit() and int(timeout) <= 3,
+             'precheck job must have a small timeout-minutes (<= 3)')
+        need('if' not in pre_job, 'precheck job must not have an if gate')
+        job_outputs = pre_job.get('outputs') or {}
+        need(job_outputs.get('already_tested') == '${{ steps.check.outputs.already_tested }}',
+             'precheck job output must map steps.check.outputs.already_tested')
+        steps = pre_job.get('steps')
+        need(isinstance(steps, list) and len(steps) == 1,
+             'precheck job must have exactly one inline step (no checkout)')
+        if isinstance(steps, list):
+            for step in steps:
+                if not isinstance(step, dict):
+                    problems.append('precheck step is not a mapping')
+                    continue
+                need('uses' not in step, f"precheck step must not run an action: {step.get('uses')}")
+            if len(steps) == 1 and isinstance(steps[0], dict):
+                step = steps[0]
+                env = step.get('env') or {}
+                need(step.get('id') == 'check', 'precheck step id must be check')
+                expected_env = {
+                    'GH_TOKEN': '${{ github.token }}',
+                    'EVENT_NAME': '${{ github.event_name }}',
+                    'REF': '${{ github.ref }}',
+                    'COMMIT_SHA': '${{ github.sha }}',
+                    'RUN_ID': '${{ github.run_id }}',
+                    'REPOSITORY': '${{ github.repository }}',
+                    'WORKFLOW_FILE': '${{ inputs.workflow_file }}',
+                }
+                for key, value in expected_env.items():
+                    need(env.get(key) == value, f'precheck env {key} must be {value}')
+                try:
+                    module = load_precheck_module(precheck)
+                except Exception as error:
+                    problems.append(f'precheck inline script does not load: {error}')
+                else:
+                    need(module.get('PRECHECK_JOB') == 'already_tested / check',
+                         "precheck PRECHECK_JOB must match 'already_tested / check'")
+                    need(module.get('API_TIMEOUT_SECONDS', 999) <= 10,
+                         'precheck API_TIMEOUT_SECONDS must stay <= 10')
+                    need(module.get('BUDGET_SECONDS', 999) <= 30,
+                         'precheck BUDGET_SECONDS must stay <= 30')
+
+    for workflow_name in ('ci.yml', 'native-release-windows.yml', 'oldest-macos.yml'):
+        doc = workflows.get(workflow_name) or {}
+        jobs = doc.get('jobs') or {}
+        start = jobs.get(PRECHECK_CALLER_JOB)
+        need(isinstance(start, dict), f'{workflow_name}: missing {PRECHECK_CALLER_JOB} job')
+        if isinstance(start, dict):
+            need(start.get('uses') == PRECHECK_REUSABLE,
+                 f'{workflow_name}: {PRECHECK_CALLER_JOB} must call {PRECHECK_REUSABLE}')
+            need(start.get('permissions') == {'actions': 'read'},
+                 f'{workflow_name}: {PRECHECK_CALLER_JOB} permissions must be only actions: read')
+            need(start.get('with') == {'workflow_file': workflow_name},
+                 f'{workflow_name}: {PRECHECK_CALLER_JOB} must pass its own workflow_file')
+            need('secrets' not in start, f'{workflow_name}: {PRECHECK_CALLER_JOB} must not pass secrets')
+            need('if' not in start, f'{workflow_name}: {PRECHECK_CALLER_JOB} must run without an if gate')
+        for job_id, job in jobs.items():
+            if job_id == PRECHECK_CALLER_JOB or not isinstance(job, dict):
+                continue
+            label = f'{workflow_name}:{job_id}'
+            need(PRECHECK_CALLER_JOB in _needs_list(job),
+                 f'{label}: must wait for {PRECHECK_CALLER_JOB}')
+            cond = ' '.join(str(job.get('if') or '').split())
+            if workflow_name == 'ci.yml' and job_id == 'test':
+                need(cond == 'always()', f'{label}: summary job must run with if: always()')
+                continue
+            need(SKIP_IF_FRAGMENT in cond, f'{label}: if must require {SKIP_IF_FRAGMENT}')
+            for token in ('github.ref', 'github.event_name', 'github.head_ref', 'github.base_ref'):
+                need(token not in cond, f'{label}: job if must not gate on {token}')
+            for dep in _needs_list(job):
+                if dep == PRECHECK_CALLER_JOB or job_id == 'test':
+                    continue
+                need(f"needs.{dep}.result == 'success'" in cond,
+                     f"{label}: if must still require needs.{dep}.result == 'success'")
+
+    ci_jobs = (workflows.get('ci.yml') or {}).get('jobs') or {}
+    summary = ci_jobs.get('test') or {}
+    need(summary.get('if') == 'always()', 'ci.yml:test summary must run with if: always()')
+    return problems
+
+
 class WorkflowGraph(unittest.TestCase):
     @staticmethod
     def workflow(name):
@@ -1010,13 +1148,14 @@ class WorkflowGraph(unittest.TestCase):
     def test_portable_lanes_start_without_waiting_for_tests(self):
         jobs = self.workflow('ci.yml')['jobs']
         for name in ('lint', 'scripts', 'integration-build', 'fixtures'):
-            self.assertNotIn('needs', jobs[name], name)
+            # They wait only for the few-second precheck, never for other lanes or fixtures.
+            self.assertEqual(jobs[name].get('needs'), ['already_tested'], name)
         self.assertEqual(jobs['integration']['strategy']['matrix']['shard'], ['1', '2', '3', '4'])
         self.assertEqual(jobs['integration']['strategy']['matrix']['os'], ['ubuntu', 'windows'])
 
     def test_shards_prepare_immediately_and_wait_only_for_platform_artifacts(self):
         jobs = self.workflow('ci.yml')['jobs']
-        self.assertNotIn('needs', jobs['integration'])
+        self.assertEqual(jobs['integration'].get('needs'), ['already_tested'])
         steps = jobs['integration']['steps']
         wait = next(i for i, step in enumerate(steps) if 'wait-ci-artifacts.py' in step.get('run', ''))
         self.assertTrue(any(step.get('run') == 'npm ci' for step in steps[:wait]))
@@ -1030,8 +1169,9 @@ class WorkflowGraph(unittest.TestCase):
         ])
         self.assertTrue(all(i > wait for i, _ in downloads))
         self.assertEqual(set(jobs['test']['needs']),
-                         {'lint', 'scripts', 'unit', 'production-features', 'store-contention-macos',
-                          'integration-build', 'fixtures', 'integration', 'linux-deploy'})
+                         {'already_tested', 'lint', 'scripts', 'unit', 'production-features',
+                          'store-contention-macos', 'integration-build', 'fixtures', 'integration',
+                          'linux-deploy'})
 
     def test_artifact_downloads_use_the_public_api_with_read_permissions(self):
         consumers = set()
@@ -1259,6 +1399,257 @@ class WorkflowGraph(unittest.TestCase):
                              if 'broca/target/rig-survivors/*.txt' in step.get('with', {}).get('path', '').splitlines()), None)
                 self.assertIsNotNone(dump, f'{job} must upload survivor dumps')
                 self.assertEqual(dump['if'], 'always()')
+
+class AlreadyTestedWiring(unittest.TestCase):
+    NAMES = ('ci.yml', 'native-release-windows.yml', 'oldest-macos.yml')
+    CI_LANES = ['lint', 'scripts', 'unit', 'production-features', 'store-contention-macos',
+                'integration-build', 'fixtures', 'integration', 'linux-deploy']
+
+    def setUp(self):
+        self.workflows = {name: yaml.load((ROOT / '.github/workflows' / name).read_text(),
+                                         Loader=yaml.BaseLoader) for name in self.NAMES}
+        self.precheck = yaml.load((ROOT / '.github/workflows/already-tested.yml').read_text(),
+                                  Loader=yaml.BaseLoader)
+
+    def problems(self, workflows=None, precheck=None):
+        return already_tested_problems(self.workflows if workflows is None else workflows,
+                                       self.precheck if precheck is None else precheck)
+
+    def test_real_workflows_satisfy_every_rule(self):
+        self.assertEqual(self.problems(), [])
+
+    def test_only_ci_has_a_summary_job(self):
+        self.assertIn('test', self.workflows['ci.yml']['jobs'])
+        self.assertEqual(set(self.workflows['native-release-windows.yml']['jobs']),
+                         {'already_tested', 'native'})
+        self.assertEqual(set(self.workflows['oldest-macos.yml']['jobs']),
+                         {'already_tested', 'tests'})
+
+    def test_a_starting_job_that_does_not_wait_for_the_question_is_caught(self):
+        for workflow_name in self.NAMES:
+            for job_id in self.workflows[workflow_name]['jobs']:
+                if job_id == PRECHECK_CALLER_JOB or (workflow_name == 'ci.yml' and job_id == 'test'):
+                    continue
+                for break_kind in ('drop-needs', 'drop-if', 'drop-skip-term'):
+                    with self.subTest(workflow=workflow_name, job=job_id, break_kind=break_kind):
+                        mutated = copy.deepcopy(self.workflows)
+                        job = mutated[workflow_name]['jobs'][job_id]
+                        if break_kind == 'drop-needs':
+                            job.pop('needs', None)
+                        elif break_kind == 'drop-if':
+                            job.pop('if', None)
+                        else:
+                            job['if'] = 'always()'
+                        self.assertNotEqual(
+                            already_tested_problems(mutated, self.precheck), [],
+                            f'{break_kind} on {workflow_name}:{job_id} was not caught',
+                        )
+        for break_kind, field, value in (
+            ('summary-drops-precheck-need', 'needs', ['lint']),
+            ('summary-drops-if', 'if', None),
+            ('summary-skips-on-success-only', 'if', 'success'),
+        ):
+            with self.subTest(break_kind=break_kind):
+                mutated = copy.deepcopy(self.workflows)
+                job = mutated['ci.yml']['jobs']['test']
+                if value is None:
+                    job.pop(field, None)
+                else:
+                    job[field] = value
+                self.assertTrue(self.problems(workflows=mutated))
+
+    def test_non_master_push_or_ungated_dependency_conditions_are_caught(self):
+        for bad_if in (
+            "${{ github.ref == 'refs/heads/master' && needs.already_tested.outputs.already_tested != 'true' }}",
+            "${{ github.event_name == 'push' && needs.already_tested.outputs.already_tested != 'true' }}",
+            "${{ !cancelled() && needs.already_tested.outputs.already_tested != 'true' || github.ref == 'refs/heads/master' }}",
+        ):
+            with self.subTest(bad_if=bad_if):
+                mutated = copy.deepcopy(self.workflows)
+                mutated['ci.yml']['jobs']['lint']['if'] = bad_if
+                self.assertTrue(self.problems(mutated))
+        # Removing fixtures' result check would let unit run when fixtures fail.
+        mutated = copy.deepcopy(self.workflows)
+        mutated['ci.yml']['jobs']['unit']['if'] = (
+            "${{ !cancelled() && needs.already_tested.outputs.already_tested != 'true' }}"
+        )
+        self.assertTrue(self.problems(mutated))
+
+    def test_precheck_permissions_checkout_and_triggers_are_checked(self):
+        pre = copy.deepcopy(self.precheck)
+        pre['permissions']['contents'] = 'read'
+        self.assertTrue(self.problems(precheck=pre))
+
+        pre = copy.deepcopy(self.precheck)
+        pre['jobs']['check']['permissions']['contents'] = 'read'
+        self.assertTrue(self.problems(precheck=pre))
+
+        pre = copy.deepcopy(self.precheck)
+        pre['jobs']['check']['steps'].insert(0, {
+            'uses': 'actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09'})
+        self.assertTrue(self.problems(precheck=pre))
+
+        pre = copy.deepcopy(self.precheck)
+        pre['jobs']['check']['steps'][0]['uses'] = 'actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09'
+        self.assertTrue(self.problems(precheck=pre))
+
+        pre = copy.deepcopy(self.precheck)
+        pre['on']['push'] = None
+        self.assertTrue(self.problems(precheck=pre))
+
+        mutated = copy.deepcopy(self.workflows)
+        mutated['oldest-macos.yml']['jobs']['already_tested']['with']['workflow_file'] = 'ci.yml'
+        self.assertTrue(self.problems(workflows=mutated))
+
+        mutated = copy.deepcopy(self.workflows)
+        mutated['ci.yml']['jobs']['already_tested']['permissions'] = {'actions': 'write'}
+        self.assertTrue(self.problems(workflows=mutated))
+
+    def test_question_is_not_asked_outside_master_pushes(self):
+        module = load_precheck_module(self.precheck)
+        base = {
+            'GH_TOKEN': 'token', 'EVENT_NAME': 'push', 'REF': 'refs/heads/master',
+            'COMMIT_SHA': 'a' * 40, 'RUN_ID': '999', 'REPOSITORY': 'cortexkit/broca',
+            'WORKFLOW_FILE': 'ci.yml',
+        }
+        outside = [
+            {'EVENT_NAME': 'pull_request', 'REF': 'refs/pull/1/merge'},
+            {'EVENT_NAME': 'pull_request', 'REF': 'refs/heads/master'},
+            {'REF': 'refs/heads/train/release-1'},
+            {'REF': 'refs/heads/main'},
+            {'REF': 'refs/heads/master-2'},
+            {'REF': 'refs/tags/v1.2.3'},
+            {'EVENT_NAME': 'schedule'},
+            {'EVENT_NAME': 'workflow_dispatch'},
+            {'EVENT_NAME': 'workflow_call'},
+        ]
+        for override in outside:
+            with self.subTest(override=override):
+                env = dict(base, **override)
+                calls = []
+                skip, reason = module['decide'](env, api=lambda path: calls.append(path))
+                self.assertFalse(skip, reason)
+                self.assertEqual(calls, [], f'API was queried outside a master push: {calls}')
+
+    def test_doubtful_api_answers_make_main_output_false_and_exit_cleanly(self):
+        from unittest.mock import patch
+        module = load_precheck_module(self.precheck)
+        env = {
+            'GH_TOKEN': 'token', 'EVENT_NAME': 'push', 'REF': 'refs/heads/master',
+            'COMMIT_SHA': 'a' * 40, 'RUN_ID': '999', 'REPOSITORY': 'cortexkit/broca',
+            'WORKFLOW_FILE': 'ci.yml',
+        }
+        doubtful_results = [
+            subprocess.CompletedProcess(['gh'], 1, '', 'gh: HTTP 403 rate limit'),
+            subprocess.CompletedProcess(['gh'], 1, '', 'gh: HTTP 500 Server Error'),
+            subprocess.CompletedProcess(['gh'], 0, 'not json', ''),
+            subprocess.CompletedProcess(['gh'], 0, '[]', ''),
+            subprocess.CompletedProcess(['gh'], 0, '{"workflow_runs": null}', ''),
+            subprocess.CompletedProcess(
+                ['gh'], 0, json.dumps({'total_count': 5, 'workflow_runs': []}), ''),
+        ]
+        for completed in doubtful_results:
+            with self.subTest(stdout=completed.stdout, rc=completed.returncode):
+                with tempfile.TemporaryDirectory() as tmp:
+                    out_file = Path(tmp) / 'github-output'
+                    out_file.write_text('')
+                    with patch.dict(os.environ, dict(env, GITHUB_OUTPUT=str(out_file)), clear=True), \
+                            patch.object(subprocess, 'run', return_value=completed):
+                        module['main']()
+                    self.assertEqual(out_file.read_text(), 'already_tested=false\n')
+        for raised in (subprocess.TimeoutExpired(['gh'], 8), OSError('gh missing')):
+            with self.subTest(raised=type(raised).__name__):
+                with tempfile.TemporaryDirectory() as tmp:
+                    out_file = Path(tmp) / 'github-output'
+                    with patch.dict(os.environ, dict(env, GITHUB_OUTPUT=str(out_file)), clear=True), \
+                            patch.object(subprocess, 'run', side_effect=raised):
+                        module['main']()
+                    self.assertEqual(out_file.read_text(), 'already_tested=false\n')
+
+    def run_summary(self, lanes):
+        job = self.workflows['ci.yml']['jobs']['test']
+        script = job['steps'][0]['run']
+        return subprocess.run(
+            ['bash', '-c', script], env={**os.environ, 'NEEDS_JSON': json.dumps(lanes)},
+            text=True, capture_output=True, timeout=5,
+        )
+
+    def summary_lanes(self, lane_result='success', skip_one=False):
+        lanes = {name: {'result': lane_result} for name in self.CI_LANES}
+        if skip_one:
+            lanes['integration'] = {'result': 'skipped'}
+        return lanes
+
+    def test_summary_green_only_for_proven_skip_or_full_success(self):
+        proven = {'result': 'success', 'outputs': {'already_tested': 'true'}}
+        unproven = {'result': 'success', 'outputs': {'already_tested': 'false'}}
+        failed_precheck = {'result': 'failure', 'outputs': {}}
+
+        # Skipped lanes pass only when already_tested proved a prior real pass.
+        proven_skip = self.summary_lanes('skipped')
+        proven_skip['already_tested'] = proven
+        run = self.run_summary(proven_skip)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+        # Tests that really ran and passed pass whether or not the precheck itself succeeded.
+        for pre in (unproven, failed_precheck, None):
+            lanes = self.summary_lanes('success')
+            if pre is not None:
+                lanes['already_tested'] = pre
+            self.assertEqual(self.run_summary(lanes).returncode, 0, lanes)
+
+    def test_summary_red_when_one_lane_fails_cancels_or_skips_for_any_other_reason(self):
+        proven = {'result': 'success', 'outputs': {'already_tested': 'true'}}
+        unproven = {'result': 'success', 'outputs': {'already_tested': 'false'}}
+
+        # One lane failing or cancelled fails the summary even when skip was requested.
+        for bad_result in ('failure', 'cancelled', 'success'):
+            lanes = self.summary_lanes('skipped')
+            lanes['integration'] = {'result': bad_result}
+            lanes['already_tested'] = proven
+            run = self.run_summary(lanes)
+            self.assertNotEqual(run.returncode, 0, f'{bad_result} must fail summary: {run.stdout}')
+
+        # Any skip not covered by already_tested=true turns the summary red.
+        for pre in (unproven, {'result': 'failure'}, None):
+            lanes = self.summary_lanes('success', skip_one=True)
+            if pre is not None:
+                lanes['already_tested'] = pre
+            self.assertNotEqual(self.run_summary(lanes).returncode, 0, lanes)
+
+        all_skipped_unproven = self.summary_lanes('skipped')
+        all_skipped_unproven['already_tested'] = unproven
+        self.assertNotEqual(self.run_summary(all_skipped_unproven).returncode, 0)
+
+        # A failure on one lane with precheck false still fails.
+        lanes = self.summary_lanes('success')
+        lanes['unit'] = {'result': 'failure'}
+        lanes['already_tested'] = unproven
+        self.assertNotEqual(self.run_summary(lanes).returncode, 0)
+
+        # Only already_tested reporting a proven skip, with every lane absent, is not green.
+        self.assertNotEqual(self.run_summary({'already_tested': proven}).returncode, 0)
+
+    def test_train_push_and_precondition_gates_see_no_new_findings(self):
+        sys_python = sys.executable
+        result = subprocess.run(
+            [sys_python, str(ROOT / 'scripts/check-train-preconditions.py'),
+             *[f'.github/workflows/{name}' for name in self.NAMES]],
+            cwd=ROOT, text=True, capture_output=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        gates = subprocess.run(
+            [sys_python, str(ROOT / 'scripts/lib/workflow-gates.py'),
+             '--train-ref', 'train/reuse-check',
+             '--tests-workflow', '.github/workflows/ci.yml',
+             *[f'.github/workflows/{name}' for name in self.NAMES],
+             '.github/workflows/already-tested.yml'],
+            cwd=ROOT, text=True, capture_output=True, timeout=30,
+        )
+        self.assertEqual(gates.returncode, 0, gates.stdout + gates.stderr)
+        self.assertEqual(gates.stdout.strip(), 'trigger|ok', gates.stdout)
+
 
 class ArtifactWait(unittest.TestCase):
     def setUp(self):

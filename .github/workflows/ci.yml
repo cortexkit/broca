@@ -46,10 +46,23 @@ env:
   RUST_MIN_STACK: "8388608"
 
 jobs:
+  # Asks whether this workflow already passed for this commit (master pushes only).
+  # Answers with `already_tested=false` on any doubt, so jobs below run as usual.
+  already_tested:
+    permissions:
+      actions: read
+    uses: ./.github/workflows/already-tested.yml
+    with:
+      workflow_file: ci.yml
+
   fixtures:
+    needs: [already_tested]
+    if: ${{ !cancelled() && needs.already_tested.outputs.already_tested != 'true' }}
     uses: ./.github/workflows/fixtures.yml
 
   lint:
+    needs: [already_tested]
+    if: ${{ !cancelled() && needs.already_tested.outputs.already_tested != 'true' }}
     name: Lint (${{ matrix.os }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
@@ -92,6 +105,8 @@ jobs:
   # Linux and Windows run broca-store-contention-tests in the workspace unit lane.
   # Its VFS clock shim also needs native macOS coverage, not just developer test runs.
   store-contention-macos:
+    needs: [already_tested]
+    if: ${{ !cancelled() && needs.already_tested.outputs.already_tested != 'true' }}
     name: Store contention (macos)
     runs-on: macos-latest
     timeout-minutes: 15
@@ -112,6 +127,8 @@ jobs:
         run: test -z "$(git status --porcelain)" || { git status --short; git diff; exit 1; }
 
   scripts:
+    needs: [already_tested]
+    if: ${{ !cancelled() && needs.already_tested.outputs.already_tested != 'true' }}
     name: Operator scripts
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -141,6 +158,8 @@ jobs:
 
 
   integration-build:
+    needs: [already_tested]
+    if: ${{ !cancelled() && needs.already_tested.outputs.already_tested != 'true' }}
     name: Archive (${{ matrix.os }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
@@ -192,9 +211,12 @@ jobs:
         run: test -z "$(git status --porcelain)" || { git status --short; git diff; exit 1; }
 
   integration:
+    needs: [already_tested]
+    if: ${{ !cancelled() && needs.already_tested.outputs.already_tested != 'true' }}
     name: Integration (${{ matrix.os }} ${{ matrix.shard }}/4)
-    # Prepare consumers alongside producers; each shard waits only for its own
-    # platform's artifacts, not the other platform's matrix jobs or cache saves.
+    # Prepare consumers alongside producers once the precheck answers; each shard
+    # waits only for its own platform's artifacts, not the other platform's matrix
+    # jobs or cache saves.
     runs-on: ${{ matrix.runner }}
     # Allow 45 minutes for publication, 30 for downloads and 15 for setup and
     # replay. scripts/test-ci-pipeline.py checks the total against the wait below.
@@ -277,7 +299,8 @@ jobs:
 
   linux-deploy:
     name: Real Linux ELF deployment
-    needs: fixtures
+    needs: [already_tested, fixtures]
+    if: ${{ !cancelled() && needs.fixtures.result == 'success' && needs.already_tested.outputs.already_tested != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     defaults:
@@ -323,7 +346,8 @@ jobs:
   # lanes use the newest stable.
   production-features:
     name: Production features and MSRV
-    needs: fixtures
+    needs: [already_tested, fixtures]
+    if: ${{ !cancelled() && needs.fixtures.result == 'success' && needs.already_tested.outputs.already_tested != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     defaults:
@@ -379,11 +403,12 @@ jobs:
       - name: Verify clean worktree
         run: test -z "$(git status --porcelain)" || { git status --short; git diff; exit 1; }
 
-  # Preserve the required status names, and refuse a skipped/red dependency.
+  # Preserve the required status names, and refuse a skipped/red dependency unless
+  # already_tested proved this commit already passed every lane of this workflow.
   test:
     name: Test (${{ matrix.os }})
     if: always()
-    needs: [lint, scripts, unit, production-features, store-contention-macos, integration-build, fixtures, integration, linux-deploy]
+    needs: [already_tested, lint, scripts, unit, production-features, store-contention-macos, integration-build, fixtures, integration, linux-deploy]
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -396,9 +421,15 @@ jobs:
           python3 - <<'PY'
           import json, os, sys
           lanes = json.loads(os.environ['NEEDS_JSON'])
-          print(f"Inspected {len(lanes)} required lanes: {lanes}")
-          if not lanes or any(lane['result'] != 'success' for lane in lanes.values()):
-              sys.exit('A required lane failed, was cancelled, or was skipped')
+          precheck = lanes.pop('already_tested', None) or {}
+          outputs = precheck.get('outputs') or {}
+          already_tested = precheck.get('result') == 'success' and outputs.get('already_tested') == 'true'
+          print(f"Inspected {len(lanes)} required lanes (already_tested={already_tested}): {lanes}")
+          if not lanes:
+              sys.exit('No required lanes were reported')
+          expected = 'skipped' if already_tested else 'success'
+          if any(lane.get('result') != expected for lane in lanes.values()):
+              sys.exit(f"A required lane failed, was cancelled, or was skipped (expected {expected}): {lanes}")
           PY
 
   # Linux + Windows matrix. Windows is the load-bearing leg: the cfg(windows) paths
@@ -408,7 +439,8 @@ jobs:
   #
   # Every job runs on GitHub-hosted runners.
   unit:
-    needs: fixtures
+    needs: [already_tested, fixtures]
+    if: ${{ !cancelled() && needs.fixtures.result == 'success' && needs.already_tested.outputs.already_tested != 'true' }}
     name: Lib/bin/doc (${{ matrix.os }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
