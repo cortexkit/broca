@@ -82,6 +82,9 @@ jobs:
           cargo build --locked --manifest-path broca/crates/broca-module-serve/tests/support/fake-surface/Cargo.toml --target-dir fake-surface-target
           cp fake-surface-target/debug/fake-surface bin/
           rm -rf subconscious/target claustrum/target/debug/{deps,build} fake-surface-target
+      - name: Install the pinned bus server for the tests
+        if: matrix.part == 'real service'
+        run: python3 scripts/install-ci-nats.py
       - name: Library and program tests
         if: matrix.part == 'libraries'
         env:
