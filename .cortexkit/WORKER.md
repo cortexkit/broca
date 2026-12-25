@@ -48,6 +48,8 @@ testing proves your change, in minutes, not hours:
   request try again for ever.
 - Keep the normal build directory. Never set a separate `CARGO_TARGET_DIR` for a run.
 - Update any pin, golden, manifest count or lockfile check your change covers.
+- A log line's message is one fixed sentence, written as a literal in the `tracing` macro: no
+  `{…}` in it and no variable for it. What changes goes into fields. GitHub refuses anything else.
 
 Commit with a plain `git commit` on your own branch, after formatting the files you changed,
 `bash scripts/check-file-sizes.sh` and the filtered tests above. Don't run
