@@ -410,7 +410,7 @@ async fn reply_validation_vectors_freeze_valid_declarations() {
 /// A plan with a hook that this runner can't serve is refused, naming the subscription. A hook that
 /// checks a call answers without operations, so it may have none.
 #[test]
-fn a_plan_is_taken_with_hooks_that_read_data_and_refused_with_one_that_only_reads() {
+fn a_plan_is_taken_with_hooks_that_read_results_and_refused_with_one_that_only_reads_messages() {
     let refusal = |subscription: Value| {
         let mut subscription = subscription;
         subscription["on_unavailable"] = json!("pass");
@@ -428,12 +428,13 @@ fn a_plan_is_taken_with_hooks_that_read_data_and_refused_with_one_that_only_read
         json!({"hook":"post_tool", "tools":["edit"], "ops":["append"], "reads_structured":true}),
         json!({"hook":"post_tool", "tools":["edit"], "ops":["replace","replace_structured"],
             "reads_structured":true}),
+        json!({"hook":"post_tool", "tools":["edit"], "ops":[]}),
         json!({"hook":"pre_tool", "phase":"validate", "ops":[]}),
         json!({"hook":"pre_tool", "phase":"mutate", "ops":[]}),
     ] {
         assert_eq!(refusal(served.clone()), None, "{served}");
     }
-    for hook in ["pre_user", "post_assistant", "post_tool"] {
+    for hook in ["pre_user", "post_assistant"] {
         let refused = refusal(json!({"hook":hook, "ops":[]})).expect(hook);
         assert!(
             refused.contains("plan.step_transform_items[0].subscriptions[0]"),

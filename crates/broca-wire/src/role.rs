@@ -407,13 +407,6 @@ pub const RETENTION_MAX_DAYS: u32 = 3650;
 /// would otherwise leave its session forever.
 pub const MAX_UNRELEASED_HOLD_MS: u64 = 86_400_000;
 
-/// Whether `role.describe` names the group `hook_structured`. Model Runner serves it: a `post_tool`
-/// hook that reads a tool's structured data gets the data and may replace it, and a plan with such a
-/// hook is taken. Naming the group waits for the runner contract's test kit, which refuses a declared
-/// group whose cases a runner doesn't run, and whose cases expect the runner to store the data. Model
-/// Runner stores none of it.
-const HOOK_STRUCTURED_DECLARED: bool = false;
-
 /// Discovery follows all installed writers through one capability calculation. Decoding
 /// compaction, retention or hook records alone does not promise to execute those writers.
 pub fn broca_role_describe_with_writers(
@@ -625,9 +618,8 @@ pub fn broca_role_describe_with_writers(
     }
     if hook_writer {
         capabilities.push(cortexkit_role_llm_runner::capabilities::ORDERED_HOOK_PHASES.into());
-        if HOOK_STRUCTURED_DECLARED {
-            capabilities.push(cortexkit_role_llm_runner::capabilities::HOOK_STRUCTURED.into());
-        }
+        // A `post_tool` hook that reads a result's structured data gets it and may replace it.
+        capabilities.push(cortexkit_role_llm_runner::capabilities::HOOK_STRUCTURED.into());
         // Every hook call names the plan in force at its step.
         capabilities.push(cortexkit_role_llm_runner::capabilities::HOOK_PLAN_ID.into());
         // A refreshed plan says which hooks there are from its acceptance on, and a run that is
@@ -1988,7 +1980,7 @@ mod pinned_reply_bytes {
     const SEND_REPLY_PENDING_SHA256: &str =
         "64757351eb175035f70b80cb349f0ecc17f83549bd912d17a739a5351f628772";
     const ROLE_DESCRIBE_SHA256: &str =
-        "d71b8da6ef6491232709317b125a1188c00b1eb8c8f3c448ffc7ab377cec629c";
+        "93cde93a98e3e32be3e8a211462c24248e008312ac9440d3e4a09079f730fc71";
     const RUN_TOOL_CALLS_PAGE_SHA256: &str =
         "6978763bd48c30edffbf61a4b4a0966d7efdfc146b94023f4a36cca4bda0881d";
     const DELIVERED_STEP_SHA256: &str =

@@ -199,6 +199,35 @@ async fn no_file_holds_text_that_was_not_cut_or_that_a_hook_did_not_see() {
     assert!(std::fs::read_to_string(data.file()).unwrap() == over_the_bound);
 }
 
+/// An answer that an older version cut before it was saved has no whole text any more. When a hook
+/// makes it so long that it is cut again, no file may promise one.
+#[tokio::test]
+async fn an_answer_whose_end_is_gone_names_no_file_when_it_is_cut_again() {
+    const LONGER: Script =
+        |_| Ok(json!([{"op": "replace", "block": 0, "value": "word\n".repeat(2_100)}]));
+    let saved = without_hooks(text("line\n".repeat(2_500))).await;
+    let gone = saved.cut.unwrap();
+    let data = Data::new();
+    let settled = data.settle(saved, &[LONGER]).await;
+    let all = ResultCut::new(gone.lines_omitted + 100, gone.bytes_omitted + 500);
+    assert_eq!(settled.result.cut, Some(all));
+    let plain = "word\n".repeat(2_000) + &tool_result_limit::cut_note(&all);
+    assert_eq!(settled.result.output.model_text(), plain);
+    assert!(data.is_empty());
+}
+
+/// Under `pass` an absent hook counts as none: the chat gets the text, and so does the file.
+#[tokio::test]
+async fn a_hook_that_does_not_answer_under_pass_keeps_no_text_from_the_file() {
+    let data = Data::new();
+    let whole = "line\n".repeat(2_500);
+    let settled = data.settle(text(whole.clone()), &[unavailable]).await;
+    assert_eq!(settled.hooks.unwrap().unavailable.unwrap(), ["p0"]);
+    assert_eq!(std::fs::read_to_string(data.file()).unwrap(), whole);
+    let note = note(&settled.result.cut.unwrap(), &data.file(), false);
+    assert!(settled.result.output.model_text().ends_with(&note));
+}
+
 #[tokio::test]
 async fn a_withheld_result_leaves_no_file() {
     let data = Data::new();
