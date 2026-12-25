@@ -23,6 +23,10 @@ impl SendListCheck for List {
         (!left.is_zero()).then_some(left)
     }
 
+    fn list_id(&self) -> Option<String> {
+        None
+    }
+
     async fn may_admit(&self, left: Duration) -> Result<(), RunError> {
         let limit = Instant::now() + left;
         let usable_at = self.usable_at.lock().unwrap().unwrap_or(limit);

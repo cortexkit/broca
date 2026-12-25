@@ -183,6 +183,9 @@ where
     // A run routing refused at a spending limit is started in one batch with its pause, or with
     // its end when its caller already cancelled it: a start is never durable without either.
     let (starting, starts_at) = spend_limit::starting_record(seams, &admission).unzip();
+    if let Some(ready) = &seams.model_call_ready {
+        ready.may_start_run().await.map_err(LoopError::Refused)?;
+    }
     let start_seq = admit(
         &mut placed,
         &admission,

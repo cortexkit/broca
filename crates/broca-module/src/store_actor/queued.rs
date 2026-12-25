@@ -69,8 +69,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 .map(|_| (self.now_ms)())
                 .or_else(broca_core::clock::epoch_millis);
             let prepared = self
-                .transform_input(
-                    start.request.input.clone(),
+                .transform_send(
+                    start.prepared.list_wait.as_ref(),
+                    &start.request.input,
                     delivery,
                     start.manifest.as_deref(),
                     start.scope.as_ref(),
@@ -88,10 +89,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         _ => SendOutcome::Error("broca could not accept your message. Retrying won't help.".into()),
                     }
                 })?;
-            Ok((staged, at_ms, prepared))
+            Ok((staged, prepared))
         }
         .await;
-        let (staged, at_ms, prepared) = match outcome {
+        let (staged, prepared) = match outcome {
             Ok(value) => value,
             Err(outcome) => {
                 self.held.clear();
@@ -121,7 +122,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         // A fresh run still starts if a transform refused its input, then ends with that
         // refusal before any model call.
         start.request.service_tier_level = selected_tier;
-        start.prepared.at_ms = at_ms;
+        start.prepared.at_ms = prepared.at_ms;
         start.prepared.pre_model_error = prepared
             .refused
             .as_ref()
@@ -237,8 +238,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let first_deferred =
             self.is_accepting_drain() && self.session.operations().owner.needs_admission();
         let prepared = match self
-            .transform_input(
-                start.request.input.clone(),
+            .transform_send(
+                start.prepared.list_wait.as_ref(),
+                &start.request.input,
                 delivery,
                 start.manifest.as_deref().filter(|_| first_deferred),
                 if first_deferred {
@@ -499,6 +501,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     at: CancelPoint::Now,
                 }));
             }
+        }
+        if let Err(outcome) = self.recheck_send_list(start_prepared.list_wait.as_ref()) {
+            return outcome;
         }
         if let Err(error) = send_phase!(
             phases,

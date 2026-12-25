@@ -5,7 +5,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use broca_catalog::CatalogSnapshot;
 use broca_core::provider::BeforeAttempt;
-use broca_core::run::RunControl;
+use broca_core::run::{RunControl, RunError};
 use broca_module_serve::catalog_trust::{CatalogTrustReader, FrozenListId, SendList};
 use broca_protocol::error::ProviderError;
 use broca_protocol::PauseReason;
@@ -15,7 +15,7 @@ use broca_session_loop::run::ModelCallReady;
 use broca_session_loop::shared::ActorWriter;
 use broca_session_loop::writer::Writer as _;
 
-use super::LiveLoopExecutor;
+use super::{send_start::SendStart, LiveLoopExecutor};
 
 /// A run's readiness to call the model: its media, and whether its model list may still be used.
 /// Each request asks about the list again right before it is sent. Asking at the step boundary
@@ -24,6 +24,8 @@ struct ListedRun {
     media: Option<Arc<dyn ModelCallReady>>,
     list: Arc<dyn BeforeAttempt>,
     sender_retry: bool,
+    /// The new send whose run is about to start, with the trust id of the run's list.
+    send: Option<(Arc<SendStart>, Option<String>)>,
 }
 
 #[async_trait]
@@ -31,6 +33,13 @@ impl ModelCallReady for ListedRun {
     async fn ready(&self) -> Result<(), ProviderError> {
         match &self.media {
             Some(media) => media.ready().await,
+            None => Ok(()),
+        }
+    }
+
+    async fn may_start_run(&self) -> Result<(), RunError> {
+        match &self.send {
+            Some((send, list)) => send.may_start(list.as_deref()).await,
             None => Ok(()),
         }
     }
@@ -113,12 +122,13 @@ impl LiveLoopExecutor {
     }
 
     /// `media`, and the check of the model list the run's settings were frozen from, whose trust
-    /// id is `list`.
+    /// id is `list`. `send` is the new send that the run starts for, if any.
     pub(super) fn listed_run(
         &self,
         media: Option<Arc<dyn ModelCallReady>>,
         list: Option<&str>,
         control: &RunControl,
+        send: Option<Arc<SendStart>>,
     ) -> Option<Arc<dyn ModelCallReady>> {
         let Some(reader) = &self.catalog_trust else {
             return media;
@@ -127,6 +137,7 @@ impl LiveLoopExecutor {
             media,
             list: reader.request_check(FrozenListId::known(list)),
             sender_retry: control.sender_retry,
+            send: send.map(|send| (send, list.map(str::to_owned))),
         }))
     }
 

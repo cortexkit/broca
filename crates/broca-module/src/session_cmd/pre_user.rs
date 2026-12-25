@@ -8,6 +8,7 @@ use broca_protocol::content::{ContentBlock, Role};
 
 use crate::session_cmd::SendOutcome;
 
+#[derive(Clone)]
 pub(crate) struct PreparedInput {
     pub at_ms: Option<u64>,
     pub input: Vec<broca_protocol::Message>,

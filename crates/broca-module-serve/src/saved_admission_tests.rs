@@ -394,6 +394,7 @@ impl Rig {
             mode,
             media: Some(media),
             queued_service_tier,
+            list_wait: None,
             keep_warm: None,
         };
         let (out, mut events) = mpsc::channel(256);

@@ -6,16 +6,22 @@
 //! earlier one (`store_actor::send_list`). When the send has to wait first, the actor gives it back
 //! ([`crate::actor::SendOutcome::WaitsForList`]) and gets it again after the wait. A send that would
 //! create its session is asked about before that, since opening an actor creates the session.
+//!
+//! What a send does after that can outlast the check: its input hooks, routing and the vault. So
+//! the list is checked again right before the send is written down. When it may no longer be used,
+//! or is another one, the send goes back to the front of the line and is decided again from the
+//! start.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use broca_core::RunError;
-use broca_protocol::{BindPrincipal, SendScope};
+use broca_protocol::{BindPrincipal, Delivery, Message, SendScope};
 use tokio::sync::watch;
 use tokio::time::Instant;
 
+use crate::actor::pre_user::PreparedInput;
 use crate::executor::SendListCheck;
 use crate::registry::{LineageKey, LineageRegistry};
 use crate::serve::{ServeError, ServeHandler as _, StoppingAt, RUN_ADMISSION_RETRY};
@@ -41,20 +47,38 @@ struct LineState {
     /// vault for it: the time a send spends behind that doesn't count.
     waited: Duration,
     waiting_since: Option<Instant>,
+    /// How many sends wait for the list now. More than one when a send that was decided already
+    /// checks the list once more while the next one began to wait.
+    waiting: usize,
 }
 
 impl LineState {
     fn waited(&self) -> Duration {
         self.waited + self.waiting_since.map_or(Duration::ZERO, |at| at.elapsed())
     }
+
+    fn set_waiting(&mut self, waiting: usize) {
+        self.waited = self.waited();
+        self.waiting = waiting;
+        self.waiting_since = (waiting > 0).then(Instant::now);
+    }
+}
+
+/// Which end of the line a send joins.
+enum End {
+    Back,
+    Front,
 }
 
 impl SendLine {
-    fn join(self: &Arc<Self>) -> Place {
+    fn join(self: &Arc<Self>, end: End) -> Place {
         let mut state = self.state.lock().unwrap();
         state.last += 1;
         let number = state.last;
-        state.places.push_back(number);
+        match end {
+            End::Back => state.places.push_back(number),
+            End::Front => state.places.push_front(number),
+        }
         Place {
             line: self.clone(),
             number,
@@ -74,7 +98,10 @@ impl SendLine {
 
     /// Counts the time until the returned guard is dropped as waiting for the list.
     fn count_wait(&self) -> CountedWait<'_> {
-        self.state.lock().unwrap().waiting_since = Some(Instant::now());
+        let mut state = self.state.lock().unwrap();
+        let waiting = state.waiting + 1;
+        state.set_waiting(waiting);
+        drop(state);
         self.changed.send_replace(());
         CountedWait(self)
     }
@@ -85,8 +112,8 @@ struct CountedWait<'a>(&'a SendLine);
 impl Drop for CountedWait<'_> {
     fn drop(&mut self) {
         let mut state = self.0.state.lock().unwrap();
-        state.waited = state.waited();
-        state.waiting_since = None;
+        let waiting = state.waiting - 1;
+        state.set_waiting(waiting);
         drop(state);
         self.0.changed.send_replace(());
     }
@@ -139,6 +166,28 @@ struct WaitState {
     needs_list: bool,
     /// Why the send may not be admitted, from the wait that just ended.
     refusal: Option<RunError>,
+    /// The list the send was decided under.
+    list: Option<String>,
+    /// The list may no longer be used for the send, so it has to be decided again.
+    undecided: bool,
+    account_time: AccountTime,
+    input: Option<KeptInput>,
+}
+
+/// How long a send has waited for routing and for the vault. A send that is decided again gets
+/// only what is left of the time for each.
+#[derive(Clone, Copy, Default)]
+pub struct AccountTime {
+    pub routing: Duration,
+    pub vault: Duration,
+}
+
+/// What the input hooks made of a send. A send that is decided again keeps it: its hooks have
+/// already seen the message, and running slow ones again would outlast the next check too.
+struct KeptInput {
+    given: Vec<Message>,
+    delivery: Delivery,
+    prepared: PreparedInput,
 }
 
 /// What becomes of a send that no earlier record answers.
@@ -164,17 +213,113 @@ impl SendListWait {
     /// sends before it.
     pub(crate) fn turn(&self, check: &dyn SendListCheck, needs_list: bool) -> Turn {
         let mut state = self.0.state.lock().unwrap();
+        state.undecided = false;
         let refusal = state.refusal.take();
         if let Some(refusal) = refusal.filter(|_| needs_list) {
             return Turn::Refused(refusal);
         }
         let place = state.place.as_ref().map(|place| place.number);
         if self.line().is_next(place) && (!needs_list || check.permitted_for().is_some()) {
+            state.list = check.list_id();
             return Turn::Now;
         }
-        state.place.get_or_insert_with(|| self.line().join());
+        state
+            .place
+            .get_or_insert_with(|| self.line().join(End::Back));
         state.needs_list = needs_list;
         Turn::AfterWait
+    }
+
+    /// Whether the send was decided under the list `id`.
+    pub fn was_decided_under(&self, id: Option<&str>) -> bool {
+        self.0.state.lock().unwrap().list.as_deref() == id
+    }
+
+    /// Whether a send that was decided may be written down now, asked right before that. If not,
+    /// it has to be decided again.
+    pub(crate) fn is_still_permitted(&self, check: &dyn SendListCheck) -> bool {
+        // The id is read last: a list installed in between is then not taken for the one that
+        // was permitted.
+        let permitted =
+            check.permitted_for().is_some() && self.was_decided_under(check.list_id().as_deref());
+        if !permitted {
+            self.decide_again();
+        }
+        permitted
+    }
+
+    /// Checks the list once more for a run that is about to start. `permitted` gets the time the
+    /// send has left. If the list may not be used, the send has to be decided again.
+    pub async fn check_before_start<F>(&self, permitted: impl FnOnce(Duration) -> F) -> bool
+    where
+        F: std::future::Future<Output = bool>,
+    {
+        self.take_front_place();
+        let (left, _) = self.left();
+        let counted = self.line().count_wait();
+        let permitted = permitted(left).await;
+        drop(counted);
+        if !permitted {
+            self.decide_again();
+        }
+        permitted
+    }
+
+    /// The send goes back to waiting, before every send that came after it.
+    pub fn decide_again(&self) {
+        self.take_front_place();
+        let mut state = self.0.state.lock().unwrap();
+        state.needs_list = true;
+        state.undecided = true;
+    }
+
+    /// A send that didn't have to wait has no place, and nobody was before it.
+    fn take_front_place(&self) {
+        let mut state = self.0.state.lock().unwrap();
+        state
+            .place
+            .get_or_insert_with(|| self.line().join(End::Front));
+    }
+
+    /// Whether [`Self::decide_again`] was called since the send was last decided.
+    pub(crate) fn is_undecided(&self) -> bool {
+        self.0.state.lock().unwrap().undecided
+    }
+
+    pub fn account_time(&self) -> AccountTime {
+        self.0.state.lock().unwrap().account_time
+    }
+
+    pub fn add_account_time(&self, spent: AccountTime) {
+        let time = &mut self.0.state.lock().unwrap().account_time;
+        time.routing += spent.routing;
+        time.vault += spent.vault;
+    }
+
+    /// Keeps what the input hooks made of `given`, if any ran.
+    pub(crate) fn keep_input(
+        &self,
+        given: &[Message],
+        delivery: Delivery,
+        prepared: &PreparedInput,
+    ) {
+        if prepared.hooks.is_some() || prepared.refused.is_some() {
+            self.0.state.lock().unwrap().input = Some(KeptInput {
+                given: given.to_vec(),
+                delivery,
+                prepared: prepared.clone(),
+            });
+        }
+    }
+
+    pub(crate) fn kept_input(
+        &self,
+        given: &[Message],
+        delivery: Delivery,
+    ) -> Option<PreparedInput> {
+        let state = self.0.state.lock().unwrap();
+        let kept = state.input.as_ref()?;
+        (kept.given == given && kept.delivery == delivery).then(|| kept.prepared.clone())
     }
 
     /// Waits until [`Self::turn`] has something new to say: the send is the next one in line and its

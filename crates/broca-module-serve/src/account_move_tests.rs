@@ -861,6 +861,7 @@ async fn admit_chatgpt_resume_capturing_requests(
     let admitted = executor
         .admit_episode(
             EpisodeJob {
+                model_list: &Default::default(),
                 req: &req,
                 kind: RunKind::FreshOrResume,
                 auth: &None,
@@ -1656,6 +1657,7 @@ async fn a_fresh_run_after_chatgpt_a(label: &str, moved_here: bool) -> serde_jso
     executor
         .admit_episode(
             EpisodeJob {
+                model_list: &Default::default(),
                 req: &req,
                 kind: RunKind::FreshOrResume,
                 auth: &None,

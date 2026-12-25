@@ -405,6 +405,7 @@ struct ActiveRun {
     /// the sender hears `active` only for a run that exists. A run drained from the queue has no
     /// sender waiting.
     admitting: Option<oneshot::Sender<SendOutcome>>,
+    list_wait: Option<crate::SendListWait>,
     /// Whether the run's start is in the session yet. Until it is, commands wait.
     started: bool,
     history_reconcile: Option<u64>,
@@ -462,6 +463,8 @@ struct Start {
 /// What happened to a run's input before the run, which the run's control hands the loop.
 #[derive(Default)]
 struct Prepared {
+    /// For a new send that was admitted under the model list (see `check_send_list`).
+    list_wait: Option<crate::SendListWait>,
     retention: Option<u64>,
     /// The storage policy the send freezes, when it is the session's first carrying one: the
     /// record that takes the send writes it in its batch (`retention::admit_policy`).
@@ -1335,20 +1338,6 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         }
     }
 
-    /// Whether the actor closes now rather than at its idle timeout: only when
-    /// [`StoreActor::close_when_idle`] was set and nothing holds the actor open (an active run,
-    /// a live subscriber, a warm or a queued send that starts a run). Billing and cancel
-    /// finalization are awaited before this check. The flag is consumed, so an actor a holder
-    /// kept open waits for the ordinary idle close.
-    async fn closes_now(&mut self) -> bool {
-        std::mem::take(&mut self.close_when_idle)
-            && self.idle_holds().is_empty()
-            && matches!(
-                self.queued_run_starts(None).await,
-                Ok(ordered::QueueRunStarts::None)
-            )
-    }
-
     /// Serves the active run, and nothing else, until no run is active.
     async fn run_to_end(&mut self) {
         while self.run.is_some() {
@@ -2186,16 +2175,19 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         }
                     }
                 }
-                if let Err(outcome) =
-                    self.check_send_list(&run_id, steering, order.as_ref(), &list_wait)
+                let order_ref = order.as_ref();
+                let list_wait = match self.check_send_list(&run_id, steering, order_ref, list_wait)
                 {
-                    phases.details.branch = Some(match outcome {
-                        SendOutcome::WaitsForList => "model_list_wait",
-                        _ => "model_list_refusal",
-                    });
-                    let _ = reply.send(outcome);
-                    return false;
-                }
+                    Ok(list_wait) => list_wait,
+                    Err(outcome) => {
+                        phases.details.branch = Some(match outcome {
+                            SendOutcome::WaitsForList => "model_list_wait",
+                            _ => "model_list_refusal",
+                        });
+                        let _ = reply.send(outcome);
+                        return false;
+                    }
+                };
                 let start = Start {
                     conversation_key,
                     run_id,
@@ -2213,6 +2205,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     prepared: Prepared {
                         retention,
                         retention_policy,
+                        list_wait,
                         ..Prepared::default()
                     },
                     message_marks,
@@ -3818,7 +3811,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 }));
             }
         } else if let Some(reply) = active.admitting {
+            let waits = active.list_wait.as_ref();
             let _ = reply.send(match result {
+                // The run wasn't started because its list changed or could not be checked.
+                Err(_) if waits.is_some_and(|wait| wait.is_undecided()) => {
+                    SendOutcome::WaitsForList
+                }
                 Ok(_) => {
                     warn_refusal(
                         &self.key,

@@ -73,6 +73,9 @@ use serde_json::{json, Map, Value};
 #[path = "account_routing_scope.rs"]
 mod account_routing_scope;
 use account_routing_scope::ScopedRouting;
+#[path = "account_routing_admission_ids.rs"]
+mod admission_ids;
+use admission_ids::{is_of_run, AsksFor, NewAdmissionIds};
 #[path = "account_routing_saved.rs"]
 mod account_routing_saved;
 pub use account_routing_saved::replay_saved_admission;
@@ -1601,6 +1604,8 @@ pub struct RoutingClient {
     route_facts: std::sync::OnceLock<Arc<dyn crate::route_facts::RouteFactPublisher>>,
     /// Where a run's end stored its `run_finished` route fact, settled once routing has it.
     route_fact_outbox: std::sync::OnceLock<Arc<dyn crate::route_facts::RouteFactOutbox>>,
+    new_ids: Arc<NewAdmissionIds>,
+    asks_for: AsksFor,
 }
 
 /// One `route.account_for` exchange, with what the caller needs beyond its outcome.
@@ -1793,6 +1798,8 @@ impl RoutingClient {
             config,
             route_facts: std::sync::OnceLock::new(),
             route_fact_outbox: std::sync::OnceLock::new(),
+            new_ids: Arc::default(),
+            asks_for: AsksFor::default(),
         }
     }
 
@@ -2880,7 +2887,7 @@ where
     };
     let method = inputs.static_credential.method;
     let provider = inputs.static_credential.provider.as_str();
-    let admission = admission_id(inputs.run_id);
+    let mut admission = client.admission_id_of(inputs.run_id);
     let hinted =
         inputs.pool.is_some() || inputs.credential_id.is_some() || inputs.account_route.is_some();
     if inputs.caller_named_account && (inputs.pool.is_some() || inputs.credential_id.is_some()) {
@@ -2934,30 +2941,41 @@ where
     } else {
         Candidates::from_listing(&listing, method, requested)
     };
-    let params = account_for_params(&AccountForRequest {
-        account_route: inputs.account_route,
-        decision_id: inputs.decision_id,
-        service_tier: inputs.service_tier,
-        pool: inputs.pool,
-        credential_id: inputs.credential_id,
-        provider,
-        model: inputs.model,
-        conversation_key: conversation,
-        admission_id: &admission,
-        initial_input_bytes: inputs.initial_input_bytes,
-        candidates: &candidates,
-        hold_cap: inputs.hold_cap,
-        head_turn: inputs.head_turn,
-        warm_credential: warm_credential(&inputs, hinted, &candidates),
-    });
+    let request = |admission_id: &str| {
+        account_for_params(&AccountForRequest {
+            account_route: inputs.account_route,
+            decision_id: inputs.decision_id,
+            service_tier: inputs.service_tier,
+            pool: inputs.pool,
+            credential_id: inputs.credential_id,
+            provider,
+            model: inputs.model,
+            conversation_key: conversation,
+            admission_id,
+            initial_input_bytes: inputs.initial_input_bytes,
+            candidates: &candidates,
+            hold_cap: inputs.hold_cap,
+            head_turn: inputs.head_turn,
+            warm_credential: warm_credential(&inputs, hinted, &candidates),
+        })
+    };
     if inputs.hold_cap.evidence_unknown {
         HOLD_CAP_UNKNOWN.fetch_add(1, Ordering::Relaxed);
+    }
+    let mut answer = client
+        .account_for_inner(request(&admission), deadline, false)
+        .await;
+    if let Some(new) = client.id_after_conflict(inputs.run_id, &admission, &answer.outcome) {
+        answer = client
+            .account_for_inner(request(&new), deadline, false)
+            .await;
+        admission = new;
     }
     let Admission {
         outcome,
         refused_params,
         tier_unnegotiated,
-    } = client.account_for_inner(params, deadline, false).await;
+    } = answer;
     let reuse = |reason: &str| -> Result<AccountChoice, ReuseDecline> {
         let (mut selection, method) = reuse
             .as_ref()
@@ -2974,7 +2992,9 @@ where
         selection.account_decision = Some(decision(ACCOUNT_DECISION_UNREACHABLE, None, None));
         Ok(AccountChoice::Reused(Box::new(selection), method))
     };
-    if let Some(params) = refused_params {
+    // A spending pause can only keep a request made under the run id. Without one, the send is
+    // refused instead of paused, and asks again under the same new id when it is repeated.
+    if let Some(params) = refused_params.filter(|_| admission == inputs.run_id) {
         *refused = Some(Box::new(RefusedAdmission::new(
             *params,
             method,
@@ -3544,7 +3564,7 @@ impl RunReporter {
                     ReportEvent::AdmittedTarget(target) => {
                         // Only this run's own admission was asked for its model: a run that
                         // reuses an earlier run's admission names that run's id instead.
-                        if admission_id == self::admission_id(&run_id) {
+                        if is_of_run(&admission_id, &run_id) {
                             admitted_target = Some(target);
                         }
                     }

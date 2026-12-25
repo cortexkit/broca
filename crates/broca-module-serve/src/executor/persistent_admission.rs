@@ -178,9 +178,10 @@ fn check_tools(
 /// the model list it is resolving may not be used.
 fn withheld(error: ProviderError) -> RunError {
     let replaced = error.cause.as_deref() == Some(causes::MODEL_LIST_REPLACED);
-    // A list replaced while a send was being admitted is no reason to call it withdrawn: the
-    // same send works again under the new list. The contract keeps that cause for work that
-    // can't change lists, such as a run that already started.
+    // A list replaced while a run was being admitted is no reason to call it withdrawn: the
+    // same message works under the new list. A new send never sees this answer, because it is
+    // decided again under that list. The contract keeps that cause for work that can't change
+    // lists, such as a run that already started.
     if error.provider_code.as_deref() == Some(CATALOG_WITHDRAWN) && !replaced {
         return RunError::CatalogWithdrawn(CatalogWithdrawn { cause: error.cause });
     }

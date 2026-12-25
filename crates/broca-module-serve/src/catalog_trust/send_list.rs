@@ -64,6 +64,23 @@ impl SendList {
         self.proven.load(Ordering::Acquire) || self.may_admit(SEND_LIST_LIMIT).await.is_ok()
     }
 
+    /// Whether settings read from the list `id` may be used now. `None` when that has to be checked
+    /// again.
+    pub fn permits_now(&self, id: Option<&str>) -> Option<bool> {
+        let (decision, _) = self.trust.decision_now()?;
+        Some(decision.data_use(CatalogData::SavedCopy(id)) == DataUse::Current)
+    }
+
+    /// [`Self::permits_now`], checked again if needed within `left`. Never waits for a new list.
+    /// Longer than one check there is nothing to wait for but a withdrawal being saved.
+    pub async fn permits(&self, id: Option<&str>, left: Duration) -> bool {
+        let deadline = self.trust.now() + left.min(CHECK_WINDOW);
+        let judged = self.trust.judge_by(deadline, |decision| {
+            decision.data_use(CatalogData::SavedCopy(id))
+        });
+        judged.await.1 == DataUse::Current
+    }
+
     /// What `decision` makes of the installed list, and whether there is one.
     fn list_use(&self, decision: &TrustDecision) -> (DataUse, bool) {
         let installed = self.lists.installed();
@@ -84,6 +101,10 @@ impl SendListCheck for SendList {
         }
         self.proven.store(true, Ordering::Release);
         Some(usable_for)
+    }
+
+    fn list_id(&self) -> Option<String> {
+        self.lists.installed().flatten()
     }
 
     async fn may_admit(&self, left: Duration) -> Result<(), RunError> {
