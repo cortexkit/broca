@@ -3,7 +3,8 @@
 // nowhere, so only the proxy can lead to the mock.
 
 use super::super::tests::proxy::{
-    run_child_that_trusts_the_provider, set_proxy, tls_config, Answer, TestProxy, FORBIDDEN,
+    assert_mistyped, client_that_could_go_direct, run_child_that_trusts_the_provider,
+    set_mistyped_proxy, set_proxy, tls_config, Answer, TestProxy, FORBIDDEN,
 };
 use super::*;
 use crate::proxy::tests::OWN_VARIABLES;
@@ -82,6 +83,38 @@ async fn a_refused_socket_goes_on_over_https_once() {
     assert_eq!((seen.handshakes, seen.http_bodies.len()), (0, 1));
 }
 
+/// The proxy's address has a typing error, so no socket opens and no HTTPS request goes out after it.
+async fn a_mistyped_address_opens_no_socket() {
+    use cortexkit_tls::proxy::{ProxyError, ProxyErrorCode};
+    let mock = Mock::start(vec![text_events()], false, false).await;
+    let port = encrypted(&mock).await;
+    set_mistyped_proxy();
+    let request: PreparedHttpRequest = crate::wire::HttpRequest {
+        method: crate::wire::HttpMethod::Post,
+        url: format!("{CHATGPT}:{port}"),
+        headers: Vec::new(),
+        body: Vec::new(),
+    }
+    .into();
+    let connected = responses_websocket::connect_for_tls_test(&request).await;
+    let Err(tungstenite::Error::Io(error)) = connected else {
+        panic!("the socket opened, or failed in another way");
+    };
+    // A direct connection that failed would say `ConnectionFailed`.
+    let refused = error.get_ref().unwrap().downcast_ref::<ProxyError>();
+    assert_eq!(refused.unwrap().code(), ProxyErrorCode::Unsupported);
+
+    let mut provider = behind_the_proxy(&mock);
+    Arc::make_mut(&mut provider.frozen).base_url = Some(request.url.clone());
+    provider.client = client_that_could_go_direct(port);
+    provider.retry_clock.virtual_waits = Some(Default::default());
+    provider.retry_clock.virtual_wait_overhead = Some(Duration::ZERO);
+    let events = step(&provider, 1, &opts()).await;
+    assert_mistyped(terminal_error(&events));
+    let seen = mock.observed.lock().unwrap();
+    assert_eq!((seen.handshakes, seen.http_bodies.len()), (0, 0));
+}
+
 async fn a_warm_takes_the_proxy() {
     let mock = Mock::start(vec![text_events()], false, false).await;
     let proxy = TestProxy::start(encrypted(&mock).await, |_| Answer::Forward).await;
@@ -114,6 +147,7 @@ async fn proxy_child() {
     match case.to_str().unwrap() {
         "socket" => the_socket_takes_the_proxy().await,
         "refused_socket" => a_refused_socket_goes_on_over_https_once().await,
+        "mistyped_socket" => a_mistyped_address_opens_no_socket().await,
         "warm" => a_warm_takes_the_proxy().await,
         other => panic!("unknown case {other}"),
     }
@@ -134,6 +168,11 @@ fn the_socket_goes_through_the_proxy_and_a_local_one_directly() {
 #[test]
 fn a_socket_the_proxy_refuses_goes_on_over_https_in_the_same_step() {
     run("refused_socket");
+}
+
+#[test]
+fn a_mistyped_proxy_address_opens_no_socket_and_sends_nothing() {
+    run("mistyped_socket");
 }
 
 #[test]

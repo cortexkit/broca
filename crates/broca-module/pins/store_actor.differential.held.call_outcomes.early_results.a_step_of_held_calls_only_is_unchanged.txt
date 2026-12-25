@@ -1,0 +1,137 @@
+== records
+WriterOpened
+SetupStub
+RunStart
+Input
+Input
+EntryFacts
+EntryFacts
+StepStart
+Assistant
+StepEnd
+EntryFacts
+BatchStart
+ToolIntent
+ToolIntent
+ToolHeld
+ToolHeld
+Pause
+Resumed
+ToolReply
+ToolOutcome
+Pause
+== records
+WriterOpened
+SetupStub
+RunStart
+Input
+Input
+EntryFacts
+EntryFacts
+StepStart
+Assistant
+StepEnd
+EntryFacts
+BatchStart
+ToolIntent
+ToolIntent
+ToolHeld
+ToolHeld
+Pause
+Resumed
+ToolReply
+ToolOutcome
+Pause
+Resumed
+ToolReply
+ToolOutcome
+EntryFacts
+TurnFacts
+BatchEnd
+StepStart
+Assistant
+StepEnd
+EntryFacts
+RunEnd
+== request
+[
+  [
+    "system",
+    [
+      {
+        "type": "text",
+        "text": "do work"
+      }
+    ]
+  ],
+  [
+    "user",
+    [
+      {
+        "type": "text",
+        "text": "hello"
+      }
+    ]
+  ]
+]
+== request
+[
+  [
+    "system",
+    [
+      {
+        "type": "text",
+        "text": "do work"
+      }
+    ]
+  ],
+  [
+    "user",
+    [
+      {
+        "type": "text",
+        "text": "hello"
+      }
+    ]
+  ],
+  [
+    "assistant",
+    [
+      {
+        "type": "tool_call",
+        "tool_call_id": "held",
+        "tool_name": "read",
+        "input": {}
+      },
+      {
+        "type": "tool_call",
+        "tool_call_id": "held_too",
+        "tool_name": "read",
+        "input": {}
+      }
+    ]
+  ],
+  [
+    "tool",
+    [
+      {
+        "type": "tool_result",
+        "tool_call_id": "held",
+        "output": {
+          "kind": "text",
+          "text": "late answer from event-1"
+        },
+        "is_error": false
+      },
+      {
+        "type": "tool_result",
+        "tool_call_id": "held_too",
+        "output": {
+          "kind": "text",
+          "text": "late answer from event-1\n\nTool repetition guidance: read returned exactly the same result 2 times. The information is already available above; use it or change the query rather than asking again."
+        },
+        "is_error": false
+      }
+    ]
+  ]
+]

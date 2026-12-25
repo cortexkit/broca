@@ -59,6 +59,7 @@ fn step_start() -> Record {
         mid: None,
         started_at_ms: None,
         account_ref: None,
+        steers: Vec::new(),
     })
 }
 
@@ -1152,6 +1153,7 @@ fn only_a_client_step_counts_its_source_warms() {
         mid: None,
         started_at_ms: Some(5),
         account_ref: None,
+        steers: Vec::new(),
     });
     for (step, counted) in [(stamped, 1), (step_start(), 0)] {
         let mut ops = Operations::default();

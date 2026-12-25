@@ -16,6 +16,9 @@ use super::*;
 use crate::held_slots::{HeldIntake, HeldIntakeDecision, LateNotice, LateSettlement, SlotDelivery};
 use crate::late_results_puller::{HeldDelivery, HeldDeliveryOutcome, NoticeOutcome, YieldedCall};
 
+mod data;
+mod saved;
+
 const KEY: &str = "sk-live-0123456789-tail-of-the-key";
 /// The pieces a cut could leave of [`KEY`].
 const PIECES: [&str; 2] = ["sk-live", "tail-of-the-key"];
@@ -39,10 +42,30 @@ pub(crate) struct PostTool {
     /// While set, it is asked and never answers.
     stuck: AtomicBool,
     asked: Notify,
+    /// The data that the provider sends beside the text of each result, which the plan's hook then
+    /// reads.
+    data: Mutex<Option<Value>>,
+    /// The data it was told of, for each result it was asked about.
+    told: Mutex<Vec<Option<Value>>>,
+    /// The data folder in which the whole text of cut results is saved.
+    outputs: Mutex<Option<broca_core::saved_output::OutputFolder>>,
 }
 
 impl PostTool {
-    pub(super) async fn answer(&self, blocks: Vec<String>) -> HookAnswer {
+    pub(super) fn data(&self) -> Option<Value> {
+        self.data.lock().unwrap().clone()
+    }
+
+    pub(super) fn output_folder(&self) -> Option<broca_core::saved_output::OutputFolder> {
+        self.outputs.lock().unwrap().clone()
+    }
+
+    pub(super) async fn answer(
+        &self,
+        blocks: Vec<String>,
+        data: Option<serde_json::Map<String, Value>>,
+    ) -> HookAnswer {
+        self.told.lock().unwrap().push(data.map(Value::Object));
         self.seen.lock().unwrap().push(blocks.clone());
         self.asked.notify_one();
         if self.stuck.load(Ordering::SeqCst) {
@@ -64,11 +87,17 @@ impl PostTool {
     }
 }
 
-/// A plan whose hook provider is asked about every result of `read` and may replace it.
-fn masked_plan() -> SendPlan {
-    let subscriptions = json!([{"hook": "post_tool", "tools": ["read"],
+/// A plan whose hook provider is asked about every result of `read` and may replace it, with its
+/// data when `reads_data` is set. `read` can also open the files with the whole text of cut results.
+fn masked_plan(reads_data: bool) -> SendPlan {
+    let mut subscriptions = json!([{"hook": "post_tool", "tools": ["read"],
         "ops": ["append", "replace"], "on_unavailable": "refuse", "budget_ms": 30_000}]);
+    if reads_data {
+        subscriptions[0]["ops"] = json!(["append", "replace", "replace_structured"]);
+        subscriptions[0]["reads_structured"] = true.into();
+    }
     let mut plan = super::super::super::refresh::plan("do work", &["read"], None, None);
+    plan["composition"]["providers"][0]["tools"][0]["capabilities"] = json!(["output.read/v1"]);
     plan["senders"] = json!([{"module": "tools", "idle_start": true}]);
     plan["step_transform_items"] = json!([
         {"provider": "hooks", "preset": "default", "params": {}, "subscriptions": subscriptions}
@@ -171,6 +200,7 @@ impl Masked {
             text: long_text().into(),
         }));
         let answer = late.clone();
+        let script = side.executor.tools.4.get().unwrap().clone();
         let mapped = move |id: &ToolCallId, _: &LateEntry| {
             Some(UncutResult::from(ToolResult {
                 tool_call_id: id.clone(),
@@ -180,6 +210,7 @@ impl Masked {
                 refused: false,
                 is_error: false,
             }))
+            .map(|result| result.with_data(script.post_tool.data()))
         };
         let delivery = SlotDelivery::new(
             side.executor.slots.clone(),
@@ -201,7 +232,12 @@ impl Masked {
     }
 
     async fn send(&self) {
+        self.send_with(|_| {}).await;
+    }
+
+    async fn send_with(&self, change: impl FnOnce(&mut SubmissionRequest)) {
         let mut request = planned_request(json!([{"type": "step_count", "n": 9}]));
+        change(&mut request);
         request.principal = Some(owner());
         let sent = self
             .side
@@ -214,7 +250,7 @@ impl Masked {
                 SendKey::Minted,
                 false,
                 broca_protocol::Delivery::Queue,
-                Some(masked_plan()),
+                Some(masked_plan(self.hook().data().is_some())),
                 None,
                 None,
                 None,
@@ -499,6 +535,64 @@ async fn a_late_result_whose_hook_never_answered_is_asked_about_again_after_a_re
     let all = resumed.keeps_no_piece("the run is over").await;
     assert!(all.contains(MASK));
     assert!(resumed.side.registry.stop_and_seal().await);
+}
+
+/// A late result that arrives while another call of its step runs is kept at once, but not before
+/// its hook has answered: until then nothing of it is on disk, and the provider keeps its entry.
+#[tokio::test]
+async fn a_late_result_kept_while_a_sibling_runs_goes_through_its_hook_first() {
+    for answers in [true, false] {
+        let script = Script::new(
+            &[("held", Answer::Held), ("slow", Answer::Text("quick"))],
+            &["slow"],
+        );
+        let steps = vec![
+            calls_step(&[("held", "read"), ("slow", "read")]),
+            text_step("last", "done"),
+        ];
+        let side = Side::scripted(Cipher::None, script, steps).await;
+        *side.executor.tools.5.lock().unwrap() = Some(LiveHeld {
+            slots: side.executor.slots.clone(),
+            sibling: RunCut::default(),
+        });
+        let masked = Masked::over(side);
+        masked.hook().stuck.store(!answers, Ordering::SeqCst);
+        masked.send().await;
+        masked.side.script().all_sent(&["held", "slow"]).await;
+        broca_test_support::wait_until("the provider holds its call", || async {
+            let status = masked.side.status().await;
+            match status["held_calls"].is_array() {
+                true => Ok(()),
+                false => Err(status.to_string()),
+            }
+        })
+        .await;
+        let chat = if answers {
+            assert!(matches!(
+                masked.answers_late("held").await,
+                Ok(HeldDeliveryOutcome::Delivered)
+            ));
+            let all = masked.keeps_no_piece("the sibling still runs").await;
+            assert!(all.contains(MASK));
+            masked.side.script().let_answer("slow");
+            masked.completed().await;
+            None
+        } else {
+            let delivery = masked.answers_late("held");
+            tokio::pin!(delivery);
+            tokio::select! {
+                outcome = &mut delivery => panic!("the hook has not answered: {:?}", outcome.is_ok()),
+                () = masked.asked() => {}
+            }
+            masked.keeps_no_piece("the hook is asked").await;
+            assert!(masked.side.outcomes().await.is_empty());
+            Some(masked.restarted().await)
+        };
+        let chat = chat.as_ref().unwrap_or(&masked);
+        chat.side.idle().await;
+        chat.keeps_no_piece("the run is over").await;
+        assert!(chat.side.registry.stop_and_seal().await);
+    }
 }
 
 /// The process ends between an ordinary answer and the hook's. The provider has no copy to deliver,

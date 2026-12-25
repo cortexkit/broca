@@ -150,7 +150,7 @@ The catalog is served by `fusiform` and cached on disk at
 `$BROCA_STATE_ROOT/catalog/fusiform-lkg.json`. The LKG survives restarts and the
 poller refreshes it every 30 minutes. A new state root needs a catalog before it
 can serve models. After such a start the poller reads again every 2 minutes for the
-first 10, because a newly installed `fusiform` serves its current models before the
+first 10 minutes, because a newly installed `fusiform` serves its current models before the
 rows it derives from the price history.
 
 Either of these satisfies it:
@@ -929,7 +929,10 @@ Both hints are ignored for unlisted methods before request storage and identity 
 A strict `auth.account` pin cannot be combined with either hint for a listed method:
 `invalid_params` names `auth.account` before storage or any routing request. Queued requests
 retain their original hints across restart; a resumed run keeps its frozen credential/decision
-and accepts no fresh auth pin.
+and accepts no fresh auth pin. The repeat of a send whose run is paused for a sign-in carries
+that send's `auth` again, because the same `send_id` with another `auth`, or with none, is refused
+`send_id_reuse` naming `auth` and leaves the run paused. The repeated `auth` chooses nothing: the
+run goes on with the credential it froze.
 
 The static exception is an API-key send that explicitly pins `auth.account` and supplies no
 pool, credential hint, account route or routing decision. That pin must name an exact eligible
@@ -1038,9 +1041,9 @@ metered, as does a plan answer whose `charge_basis_until_ms` has passed. Prices 
 from the catalog.
 Resuming a run keeps the recorded speed. If its required prices are no longer available,
 broca stops before sending with `service_tier_unavailable`, also between two attempts of one
-request. A run already paused on the Spending Tracker's verdict ends that way too once its level
-is gone, and stays paused while broca cannot rebuild its estimate for any other reason.
-Flex reserves at the Standard price, though it needs its own.
+request. A run already paused on the Spending Tracker's verdict ends that way too once the prices of
+its speed are gone, and stays paused while broca cannot rebuild its estimate for any other reason.
+Flex reserves at the Standard price, but only while the catalog also has a Flex price.
 
 If the catalog has no Standard price for the model, broca can't estimate the step. To a Spending
 Tracker that declares `budget-unpriced/v1` and `budget-unpriced-extend/v1` it says so: the step's
@@ -2168,7 +2171,7 @@ keep their existing behavior and omit this diagnostic.
   provider's limit, routing can have one of the person's saved resets used, and meanwhile
   answers with `detail.waiting_for: saved_reset` and a time to ask again. Broca waits for it in
   two places. A send in the queue whose run is refused with `no_route`,
-  `detail.reason: concurrency_full` and that member stays queued: its sender hears `pending`,
+  `detail.reason: concurrency_full` and this `waiting_for` stays queued: its sender hears `pending`,
   `session.send_status` keeps saying `pending`, and its run is asked for again under the same
   run id. The session stays open and takes every command. Later sends queue behind it, an
   interrupting send goes ahead at once, `session.retract` takes it back, and `run.cancel`
@@ -2339,6 +2342,27 @@ keep their existing behavior and omit this diagnostic.
   from the queue, `session.send` and the status methods answer Y's state with `run_id: Y` and
   `delivered: {as: "turn", ref: Y}`. These receipts come from durable delivery or start records,
   so a restart never takes them back to `pending` or absent.
+- **A step's receipt that names the message:** the receipts above give the id of the run X in a
+  step's `ref`, while the runner contract (§9) has `ref` name the stored message. The repair is
+  built, but off in this build: `DELIVERED_MESSAGE_RECORDED` in `broca_protocol::delivered_message`
+  turns it on, once every caller that takes the run from a step's `ref` takes it from `run_id`
+  instead. Then:
+  - `delivered: {as: "step", ref}` has in `ref` the `mid` that `session.read` serves for the
+    message. If one send placed several messages, it is the first one's. This holds for a steer, a
+    promoted message, and a queued send delivered in `steer` or `turn_system` mode, in the answers
+    of `session.send`, `session.send_status`, `send.status` and of `run.status` on the send's run id.
+  - A send that rode on a tool result (`tool_result` mode) has in `ref` the `mid` of the message that
+    holds the result, beside `call_key`. If that message isn't stored yet, `ref` is absent and is
+    added once it is. `run.status` on the send's run id gives `call_key` too, which it doesn't for
+    a receipt that names the run.
+  - That `run.status` answer has no `run_id`, so once its `ref` names the message, it no longer says
+    which run the send joined. `session.send` and `session.send_status` do.
+  - `as: "turn"` doesn't change: `ref` is the id of the run the send started.
+  - The message is stored with the delivery (see [Session storage](session-store.md)), so the
+    receipt stays the same after a restart, a seal and an undo that takes the message away. What
+    was delivered without it keeps answering with the run's id for good, and what was delivered with
+    it keeps naming the message, however the switch stands.
+  - `crates/broca-module-serve/tests/samples/broca-delivered-message-v1` has the recorded answers.
 
 ### Run waits on the new storage
 
@@ -2881,6 +2905,12 @@ media-capture handle. The frozen model's media profile decides which captures re
 request; unsupported kinds remain text markers. Role discovery and management routes do not
 negotiate tool results.
 
+The group `saved_output`: when a result is over the model's limits and the chat's plan offers a
+tool that opens such files (`output.read/v1`), the whole text goes into a file, and the note at the
+end of the stored result names it. A result's `structuredContent` goes only to the `post_tool`
+hooks that read it. Broca neither stores nor serves it. Both are described in
+[Step-transform routes](step-transform-routes.md#tool-results).
+
 ### Model-based media input
 
 Media input follows the frozen model's catalog input modalities for every session class,
@@ -2915,7 +2945,7 @@ Upload appends are strictly contiguous; replaying a chunk refuses
 codes (`unknown_upload`, `upload_gone`, `upload_not_committed`) instead of reporting a failed
 session open. A send carrying a kind the model cannot accept is refused before admission.
 
-Uploads are limited to 128 and 512 MiB for one session and 4 GiB for all of them. An upload counts
+One session can have 128 uploads with 512 MiB together, and all sessions together 4 GiB. An upload counts
 from its `session.upload_begin` until it expires, one hour after its commit, or until a send that
 names it is accepted. It stays readable for the whole hour, so another send can name it again.
 
@@ -2971,9 +3001,11 @@ call's ToolIntent>`) go only on a consumer-identity connection with held replies
 A provider that declares `call_key` without `late_results` also gets the plain key, without
 registering with the intake. Approved calls keep their deferred key and exact argument bytes.
 Dispatch uses the run's frozen plan manifest and recorded transport overrides, never a live
-catalog. An accepted held reply first syncs a `ToolHeld` record, then waits in its slot; when
-every remaining call is held the run pauses `tool_held` (an internal `Pause` record) and sends
-nothing to the model. This provider-owned wait remains `active` on `run.status`; it does not
+catalog. An accepted held reply first syncs a `ToolHeld` record, then waits in its slot beside the
+step's other calls. Its result is taken as soon as it arrives, also while those still run (see
+below). Once only held calls without a result are left, the run pauses `tool_held` (an internal
+`Pause` record) and sends nothing to the model; if every held call has its result by then, the step
+ends without a pause. This provider-owned wait remains `active` on `run.status`; it does not
 emit `run_paused` on `session.subscribe`.
 
 With `held_release`, a person's steer or an admitted urgent steer still joins the active run
@@ -3002,15 +3034,27 @@ of the original arguments. Withdrawal is a separate idempotent operation, not ex
 delivery of withdrawal packets.
 The puller pulls `late_results` under broca's own principal on one unscoped route per module
 (the custodian is the carrier, tool-provider contract §7), every 3 s while the module needs
-its feed, backing off to 30 s after errors. Each entry is classed from the intake registrations
+its feed, backing off to 30 s after errors. A provider can list the answer of every registered call
+in its feed, also of one it answered on the call itself, and keeps it until it is acked. So that such
+answers don't pile up while no call is held, the feed is also read once after calls to its provider
+ended: at most every minute, page by page, and not while broca drains or stops. With no calls ending,
+no feed is read. Each entry is classed from the intake registrations
 and the registered session's own records, never from a projection: an entry for an open held
 call
 is mapped with the same `content/v1` mapper a synchronous reply uses (`not_started` and
-`expired` become error results whose text is pinned by golden), deposited in the call's slot,
-and the session's actor resumes a paused run into its original batch, which asks the tool's
+`expired` become error results whose text is pinned by golden) and deposited in the call's slot.
+The run's batch takes it from there: at once if the batch is live, or after the session's actor has
+resumed a paused run into its original batch. The batch asks the tool's
 `post_tool` hooks, cuts what they return to the model's limits, writes the result
-as the call's result at the call's position and syncs it. Only then is the entry acked,
-through exactly the cursor the provider returned. An entry whose call already has its terminal
+as the call's result and syncs it. Only then is the entry acked,
+through exactly the cursor the provider returned. A result that arrives while other calls of the
+step still run is written and acked in the same way and doesn't wait for them: a provider keeps a
+limited number of unacked results, and a step can run for hours. From then on it is an ordinary
+result. `held_calls` no longer lists the call, the model's next request has the results in the
+order of the calls, and a cancel or a crash before the step's end leaves the result in the chat, as
+it leaves that of a call answered on its dispatch. The one exception is a chat frozen for a move
+whose run needs a person: while other calls of the step run, the entry stays with the provider, and
+once only held calls are left the result is saved for the thaw. An entry whose call already has its terminal
 (including an inline answer), whose dispatching run has ended, whose kind is unknown, or which
 no registration names is acked as a no-op. A durable intent with no terminal or held record is
 pending only while its dispatching run is open; unreadable session storage remains blocked. An answer
@@ -3550,7 +3594,8 @@ principal and the scope that the daemon stamped on the route.
   runner has to know to go on with the chat, for broca's own store and for each store of the chat's
   earlier parts, including those that the move itself adds. It is absent while the head of one
   earlier part can't be read. A freeze with `sealed` answers the same as `sealed.formats`, and is
-  refused `transient` while they can't be told. A run that still goes on can add a name in between.
+  refused `transient` while they can't be told. While a run still goes on, it can add a name between
+  two such answers.
 - While a chat is frozen, `session.send` is refused `session_moving` and reads are answered. What
   the chat had accepted before runs to its end.
 - An export stores only a receipt. Each page is cut from a package made again from the frozen
@@ -3869,9 +3914,9 @@ stable `reason=request_cap` note. It chooses anew for each request from the whol
 that keeps the choice the same from step to step, so the cached prompt survives:
 
 1. Some providers take large images only up to a number of images in a request, for example none
-   over 3,000 pixels once there are more than 20. When that is the only broken limit, the images over
-   the side length go, all at once, if they are at most a quarter of the number and the model has
-   answered since each of them arrived.
+   over 3,000 pixels once there are more than 20. When that is the only broken limit, the images
+   over the side length are left out, all at once, if they are at most a quarter of the number and
+   the model has answered since each of them arrived.
 2. Otherwise the oldest go, as many as the request is over the limit, rounded up to a multiple of a
    quarter of the limit. At a limit of 100 images, the 101st makes the oldest 25 go, and the next
    change comes with the 126th. Bytes go in the same steps.

@@ -406,3 +406,38 @@ async fn reply_validation_vectors_freeze_valid_declarations() {
         assert_eq!(decoded, manifest);
     }
 }
+
+/// A plan with a hook that this runner can't serve is refused, naming the subscription. A hook that
+/// checks a call answers without operations, so it may have none.
+#[test]
+fn a_plan_is_taken_with_hooks_that_read_data_and_refused_with_one_that_only_reads() {
+    let refusal = |subscription: Value| {
+        let mut subscription = subscription;
+        subscription["on_unavailable"] = json!("pass");
+        subscription["budget_ms"] = json!(1000);
+        let mut raw = plan(
+            json!([{"provider":"aft", "params":{}, "subscriptions":[subscription]}]),
+            true,
+        );
+        raw["user_grants"] = json!([{"module":"aft", "hook":"post_tool", "tools":["edit"]}]);
+        parse_plan(&raw, broca_fetch_plan::CompactionSupport::Unsupported)
+            .err()
+            .map(|refused| format!("{refused:?}"))
+    };
+    for served in [
+        json!({"hook":"post_tool", "tools":["edit"], "ops":["append"], "reads_structured":true}),
+        json!({"hook":"post_tool", "tools":["edit"], "ops":["replace","replace_structured"],
+            "reads_structured":true}),
+        json!({"hook":"pre_tool", "phase":"validate", "ops":[]}),
+        json!({"hook":"pre_tool", "phase":"mutate", "ops":[]}),
+    ] {
+        assert_eq!(refusal(served.clone()), None, "{served}");
+    }
+    for hook in ["pre_user", "post_assistant", "post_tool"] {
+        let refused = refusal(json!({"hook":hook, "ops":[]})).expect(hook);
+        assert!(
+            refused.contains("plan.step_transform_items[0].subscriptions[0]"),
+            "{refused}"
+        );
+    }
+}

@@ -90,6 +90,7 @@ async fn closed_run_status_provisional_ids_match_fresh_bytes() {
                     written_at_ms: None,
                     tags_v1: None,
                     input_listed: None,
+                    message: None,
                 }),
                 Record::Retraction(Retraction {
                     submission_id: "sub-provisional-retracted".into(),

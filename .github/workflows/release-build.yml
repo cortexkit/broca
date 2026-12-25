@@ -249,3 +249,25 @@ jobs:
             dist/*.zip
             dist/*.zip.sha256
           if-no-files-found: error
+
+  # The packages are built on a newer macOS than the oldest one that Model Runner promises.
+  starts-on-macos-15:
+    name: The macOS package starts on macOS 15
+    needs: build
+    runs-on: macos-15
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Download the package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/download-ci-artifact.py release-darwin-arm64 "$RUNNER_TEMP/package"
+      - name: Start both programs
+        env:
+          VERSION: ${{ inputs.version }}
+        run: bash scripts/release/start-macos-package.sh "$RUNNER_TEMP/package" "$VERSION"

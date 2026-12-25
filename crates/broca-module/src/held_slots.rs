@@ -7,8 +7,8 @@
 //!
 //! 1. The puller maps the entry and sends it with its identity to the session actor.
 //! 2. The actor can save it durably without waking a frozen batch, or deposit it here for an
-//!    unfrozen batch. A live batch takes the deposit where it waits; a parked batch resumes into
-//!    its original wait.
+//!    unfrozen batch. A live batch takes the deposit where it waits, also while other calls of
+//!    its step still run; a parked batch resumes into its original wait.
 //! 3. The batch writes the result as the call's `ToolResult`, at the position a synchronous
 //!    reply would have taken, and syncs it. Only then is the deposit answered as delivered, so
 //!    only then may the provider's entry be acknowledged.
@@ -319,6 +319,13 @@ impl ProviderHeldLifecycle for HeldSlots {
             &(ctx.bind.clone(), reply.tool_call_id.clone()),
             &reply.call_key,
         )
+    }
+
+    fn result_waits(&self, bind: &BindIdentity, call_key: &str) -> bool {
+        let slots = self.slots.lock().expect("held slots");
+        slots.iter().any(|((session, _), slot)| {
+            session == bind && slot.result.is_some() && slot.call_key.as_deref() == Some(call_key)
+        })
     }
 
     async fn withdraw_held(&self, call: &ProviderHeldReply) -> Result<(), String> {
@@ -721,7 +728,7 @@ mod tests {
             tool: "ask",
             call_key: "lin:4",
         };
-        futures::executor::block_on(result.settle(None, call)).result
+        futures::executor::block_on(result.settle(None, None, call)).result
     }
 
     fn ctx() -> BatchCtx {

@@ -2899,6 +2899,11 @@ impl LineageRegistry {
         }
     }
 
+    /// Whether the module drains for a restart or stops, so that background reads begin nothing.
+    pub(crate) fn begins_no_reads(&self) -> bool {
+        self.inner.accepting_drain.is_cancelled() || self.inner.stopping.is_cancelled()
+    }
+
     /// A child token for boot work to stop when the module begins draining.
     /// Cancelling the child cannot stop the registry itself.
     pub fn stopping_signal(&self) -> tokio_util::sync::CancellationToken {
@@ -3678,6 +3683,9 @@ impl LineageRegistry {
         } else {
             now_ms
         };
+        if full {
+            service.clean_outputs(now_ms).await;
+        }
         let mut deleted = 0;
         if let Some(runtime) = self.store_runtime() {
             let found = if full {

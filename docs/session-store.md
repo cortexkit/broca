@@ -172,6 +172,17 @@ does: one `Retraction` holds its run's error and why it ended undelivered (`ende
 `transient`, because the stored classes are a closed list, and is served with the class
 `credential_vault_unavailable`, as the runner contract names it.
 
+A message that joins a running turn can have the message it became stored with its delivery, and its
+receipt then names that message instead of the run. For a queued send that is `Delivery.message`:
+the message's id and, for text that rode on a tool result, the call's key. For a steer it is
+`StepStart.steers`: for each steer that waited when the step started, the seq of its `Steer` record
+and the id of the message it became, which is absent when the step didn't place it. The ids are kept
+here although each is also in the message's `EntryFacts`, because an undo removes the message and
+must not change the receipt. A build that doesn't know the fields skips them, so they take no name in
+the state root or the session head. A delivery without them is answered with the run's id, as it was
+when it was recorded, and an older build answers every delivery so. Whether a build writes them is
+one switch (`DELIVERED_MESSAGE_RECORDED` in `broca_protocol::delivered_message`), and it is off in this build.
+
 A message that came from another runner can carry display facts that no other stored field holds
 (`EntryFacts::imported_display`). An import with such rows names `sealed-import/v1` in the state root
 and the session head before its first byte. Three of the facts are newer, and an import with one of

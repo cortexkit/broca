@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use cortexkit_role_llm_runner::capabilities::{HOOK_STRUCTURED, PRE_USER_REPLACE};
+use cortexkit_role_llm_runner::capabilities;
 use cortexkit_role_step_transform_provider::{
     grant::{check_runner_takes_grants, plan_user_grants, UserGrant},
     subscription::{
@@ -26,10 +26,13 @@ use crate::refusal::Refusal;
 /// preset.
 pub const PERSONA_PROVIDER: &str = "prefrontal-core";
 
-/// The hook groups of the runner contract that this runner declares and that change which plans it
-/// takes. A plan that uses another one is refused, because its hooks would run by rules this runner
+/// The hook groups of the runner contract that this runner serves and that change which plans it
+/// takes. A plan that needs another one is refused, because its hooks would run by rules this runner
 /// doesn't keep.
-const HOOK_GROUPS: &[&str] = &[PRE_USER_REPLACE];
+const HOOK_GROUPS: &[&str] = &[
+    capabilities::HOOK_STRUCTURED,
+    capabilities::PRE_USER_REPLACE,
+];
 
 /// `session.send` members a send carrying a plan must not carry: the plan replaces them.
 pub const MEMBERS_REPLACED_BY_PLAN: &[&str] = &["tools", "system", "context_management"];
@@ -613,9 +616,14 @@ pub(crate) fn parse_plan_supporting_routes(
                     .expect("a subscription detail is JSON"),
                 });
             }
-            let unserved =
+            let reads_data =
                 subscription.reads_structured || subscription.ops.contains(&Op::ReplaceStructured);
-            if unserved && !HOOK_GROUPS.contains(&HOOK_STRUCTURED) {
+            // A hook that only reads. `pre_tool` answers by phase and never has operations.
+            let only_reads = subscription.hook.takes_ops() && subscription.ops.is_empty();
+            let unserved = |group| !HOOK_GROUPS.contains(&group);
+            if (reads_data && unserved(capabilities::HOOK_STRUCTURED))
+                || (only_reads && unserved(capabilities::PRE_USER_REPLACE))
+            {
                 return Err(Refusal::invalid(format!("{at}.subscriptions[{position}]")));
             }
         }

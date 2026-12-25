@@ -390,7 +390,8 @@ impl ToolProviderRoutePolicy {
                 .is_some_and(|state| state.accepts_broca())
     }
 
-    fn bind(&self, module_id: &str, identity: &BindIdentity) -> SubcBindIdentity {
+    /// The identity that a tool route to `module_id` carries for the session `identity`.
+    pub(crate) fn bind(&self, module_id: &str, identity: &BindIdentity) -> SubcBindIdentity {
         // AFT sends background-command completion notices back to the session, so it needs
         // the real harness. The last known scope-background-tasks/v1 declaration permits
         // broca unless that bind was refused and a fallback to runner succeeded.

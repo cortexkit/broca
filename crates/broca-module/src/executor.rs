@@ -199,6 +199,16 @@ pub trait RunExecutor: Send + Sync + 'static {
         None
     }
 
+    /// Where the whole text of `bind`'s cut results goes, as the run loop's tool plane says
+    /// (`ToolPlane::output_saver`), for a result that no running batch takes.
+    async fn output_saver(
+        &self,
+        _bind: &broca_protocol::BindIdentity,
+        _manifest: &broca_core::capability::ToolManifest,
+    ) -> Option<broca_core::saved_output::OutputSaver> {
+        None
+    }
+
     /// Answers whether this computer has a network at all. `None` is taken as "it has one".
     fn network_check(&self) -> Option<Arc<dyn broca_core::network::NetworkCheck>> {
         None

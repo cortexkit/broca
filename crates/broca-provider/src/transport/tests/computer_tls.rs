@@ -122,56 +122,51 @@ fn serve_connection(
         .map(|group| group.name());
     let server_name = tls.server_name().map(str::to_owned);
 
-    let head = {
-        let mut stream = rustls::Stream::new(&mut tls, &mut tcp);
-        match mode {
-            ServeMode::Http => match read_head(&mut stream) {
-                Some(head) => {
-                    let _ = stream.write_all(
-                        b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok",
-                    );
-                    let _ = stream.flush();
-                    Some(head)
-                }
-                None => None,
-            },
-            ServeMode::WebSocket => answer_websocket_upgrade(&mut stream),
-        }
+    let mut stream = rustls::Stream::new(&mut tls, &mut tcp);
+    let Some(request_head) = read_head(&mut stream) else {
+        return;
     };
+    let answer = match mode {
+        ServeMode::Http => {
+            b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok".to_vec()
+        }
+        ServeMode::WebSocket => match websocket_answer(&request_head) {
+            Some(answer) => answer,
+            None => return,
+        },
+    };
+    // Noted before the answer: the client may close as soon as it has what it needs, and then
+    // every later write here can fail.
+    observed.lock().unwrap().push(Observed {
+        handshake_kind,
+        alpn,
+        group,
+        server_name,
+        request_head,
+    });
+    let _ = stream.write_all(&answer);
+    let _ = stream.flush();
     tls.send_close_notify();
-    while tls.wants_write() {
-        let _ = tls.write_tls(&mut tcp);
-    }
+    // What a closed connection doesn't take stays wanted, so an error has to end this.
+    while tls.wants_write() && tls.write_tls(&mut tcp).is_ok() {}
     let _ = tcp.shutdown(Shutdown::Both);
-    if let Some(request_head) = head {
-        observed.lock().unwrap().push(Observed {
-            handshake_kind,
-            alpn,
-            group,
-            server_name,
-            request_head,
-        });
-    }
 }
 
-fn answer_websocket_upgrade<S: Read + Write>(stream: &mut S) -> Option<String> {
-    let head = read_head(stream)?;
+/// The accepted upgrade for a request with this head, and one text frame after it.
+fn websocket_answer(head: &str) -> Option<Vec<u8>> {
     let key = head.lines().find_map(|line| {
         let (name, value) = line.split_once(':')?;
         name.eq_ignore_ascii_case("sec-websocket-key")
             .then(|| value.trim().to_owned())
     })?;
     let accept = tungstenite::handshake::derive_accept_key(key.as_bytes());
-    let response = format!(
+    let mut answer = format!(
         "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: {accept}\r\n\r\n"
-    );
-    stream.write_all(response.as_bytes()).ok()?;
+    )
+    .into_bytes();
     // One unmasked server text frame ("tls-ok") goes over the upgraded socket too.
-    stream
-        .write_all(&[0x81, 6, b't', b'l', b's', b'-', b'o', b'k'])
-        .ok()?;
-    stream.flush().ok()?;
-    Some(head)
+    answer.extend([0x81, 6, b't', b'l', b's', b'-', b'o', b'k']);
+    Some(answer)
 }
 
 fn start_tls_server(

@@ -1,0 +1,1 @@
+{"method":"session.send","params":{"delivery":["steer"],"model":{"model":"fake","provider":"fake"},"prompt":"Look at the last page first.","send_id":"joins"}}

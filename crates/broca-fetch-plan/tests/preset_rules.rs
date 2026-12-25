@@ -299,9 +299,9 @@ fn a_module_that_the_person_allowed_may_replace_the_text_of_messages() {
         broca_fetch_plan::parse_plan(plan, broca_fetch_plan::CompactionSupport::Unsupported)
     };
     let mut plan = plan_with_user_grants();
-    with_subscriptions(&mut plan, |subscriptions| subscriptions.truncate(1));
     let parsed = parse(&plan).unwrap();
     assert_eq!(parsed.user_grants.len(), 2);
+    assert_eq!(parsed.step_items[0].subscriptions.len(), 2);
 
     // The same subscription without the person's yes.
     plan["user_grants"] = json!([]);

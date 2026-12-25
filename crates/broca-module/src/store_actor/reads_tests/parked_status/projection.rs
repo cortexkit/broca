@@ -7,6 +7,7 @@ use broca_session_store::record::{
 };
 use serde_json::json;
 
+mod delivered_message;
 mod memory_relief;
 mod undelivered;
 
@@ -173,7 +174,7 @@ async fn a_closed_chats_send_says_that_it_waits_for_the_vault() {
         "since_ms": 5_000, "deadline_ms": 305_000,
     });
     for told in [true, false] {
-        broca_protocol::vault_wait::record_vault_wait_for_test(told);
+        let _switches = broca_protocol::vault_wait::record_vault_wait_for_test(told);
         let m = closed_run().await;
         let mut records = vec![
             ordered("wait", None),
@@ -354,6 +355,7 @@ async fn closed_status_projection_checks_legacy_steer_and_the_ordered_delivery_c
                     written_at_ms: None,
                     tags_v1: None,
                     input_listed: None,
+                    message: None,
                 }),
             ],
             true,
@@ -440,6 +442,7 @@ async fn closed_status_projection_uses_the_carrier_key_only_for_legacy_tool_resu
                     written_at_ms: None,
                     tags_v1: None,
                     input_listed: None,
+                    message: None,
                 }),
             ]
         });

@@ -1,0 +1,16 @@
+PASS pre_user_replace_everywhere
+PASS pre_user_replace_queued
+PASS pre_user_replace_steer
+PASS pre_user_replace_restart
+N/A pre_user_replace_reduction_owner: the adapter supplies no scripted step-transform providers (install_step_hooks)
+PASS pre_user_replace_ungranted_plan
+PASS pre_user_replace_ungranted_answer
+N/A pre_user_replace_picture: the adapter can't bring in a message with a picture between two texts (submit_picture_message)
+PASS hooks_at_acceptance_removed
+PASS hooks_at_acceptance_added
+PASS hooks_at_acceptance_run_removed
+PASS hooks_at_acceptance_run_removed_restart
+PASS hooks_at_acceptance_run_added
+PASS hooks_at_acceptance_run_grant_removed
+PASS hooks_at_acceptance_run_ops_narrowed
+PASS hooks_at_acceptance_run_tools_narrowed

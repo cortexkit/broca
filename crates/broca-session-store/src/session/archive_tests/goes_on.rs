@@ -211,6 +211,7 @@ fn an_own_message_is_found_beside_an_id_with_its_number(cipher: Cipher) {
                         mid: Some(answered.clone()),
                         started_at_ms: None,
                         account_ref: None,
+                        steers: Vec::new(),
                     }),
                     of_run(assistant(vec![text("done")]), "r1"),
                     answer,

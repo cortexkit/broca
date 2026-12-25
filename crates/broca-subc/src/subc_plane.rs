@@ -795,6 +795,8 @@ pub struct SubcToolPlane {
     batch_routes: Mutex<BatchRouteMap>,
     approved_args: Mutex<HashMap<BatchRouteKey, HashMap<ToolCallId, ApprovedArgs>>>,
     provider_held: Option<ProviderHeldSupport>,
+    /// Where the whole text of cut results is saved.
+    output_folder: Option<broca_core::saved_output::OutputFolder>,
     /// The frozen tool manifest of each batch in progress. It is the only source of a
     /// provider's declarations: what its result format and `late_results` capability were when
     /// the session was admitted, and of its preset, reply deadlines and schema pins.
@@ -1230,6 +1232,12 @@ impl SubcToolPlane {
         self
     }
 
+    /// Save the whole text of cut results in `folder`. Without it none is saved.
+    pub fn with_output_folder(mut self, folder: broca_core::saved_output::OutputFolder) -> Self {
+        self.output_folder = Some(folder);
+        self
+    }
+
     /// Whether this plane's tool routes declare `held-reply/v1` (with `tool-result/v1`). Only then
     /// does a plain call carry its key to a `late_results` provider, and only then is any call
     /// registered with the intake: without the declaration no provider may hold a call.
@@ -1467,6 +1475,7 @@ impl SubcToolPlane {
             batch_routes: Mutex::new(HashMap::new()),
             approved_args: Mutex::new(HashMap::new()),
             provider_held: None,
+            output_folder: None,
             batch_manifests: Mutex::new(HashMap::new()),
             registered_keys: Mutex::new(HashMap::new()),
             inline_keys: Mutex::new(HashMap::new()),
@@ -2101,10 +2110,11 @@ impl SubcToolPlane {
         let default = routed_default.as_deref().unwrap_or(module_id);
         match outcome.result {
             Ok(mut raw) => {
-                // Only programs consume structuredContent. Remove it before sizing the model reply.
-                if let Some(fields) = raw.as_object_mut() {
-                    fields.remove("structuredContent");
-                }
+                // The model gets none of the data in structuredContent, so it goes before the
+                // model's reply is measured. Only hooks that ask for the data are given it.
+                let data = raw
+                    .as_object_mut()
+                    .and_then(|fields| fields.remove("structuredContent"));
                 let content_v1 = self.frozen_tool_is_content_v1(ctx, default, &call.tool_name);
                 let late_results = self.frozen_contract(ctx, default).late_results;
                 let negotiated = sent_on.reads_tool_result && content_v1;
@@ -2166,7 +2176,8 @@ impl SubcToolPlane {
                                         &format!("malformed handed-back tool reply: {error:?}"),
                                     )
                                     .into()
-                                });
+                                })
+                                .with_data(data);
                         self.fence
                             .lock()
                             .unwrap()
@@ -2306,7 +2317,7 @@ impl SubcToolPlane {
                             };
                             (crate::content_v1::Versions::by_runner(error), Vec::new())
                         });
-                    let cut = versions.over.is_some();
+                    let cut = versions.cut.is_some();
                     let captures = versions
                         .each()
                         .zip(&capture_inputs)
@@ -2330,7 +2341,7 @@ impl SubcToolPlane {
                     key.map(|key| key.call_key),
                     versions.stored(),
                 );
-                let result = UncutResult::from(versions);
+                let result = UncutResult::from(versions).with_data(data);
                 self.fence
                     .lock()
                     .unwrap()
@@ -4258,6 +4269,24 @@ impl SubcToolPlane {
 
 #[async_trait]
 impl ToolPlane for SubcToolPlane {
+    async fn output_saver(
+        &self,
+        bind: &BindIdentity,
+        manifest: &broca_core::ToolManifest,
+    ) -> Option<broca_core::saved_output::OutputSaver> {
+        let folder = self.output_folder.as_ref()?;
+        let reader = manifest.output_reader()?;
+        let catalog = self.catalog_snapshot().await.ok()?;
+        let session_identity = manifest.uses_session_identity(reader);
+        let route = crate::connection::ToolProviderRoutePolicy::for_provider(
+            &catalog,
+            reader,
+            session_identity,
+        )
+        .bind(reader, bind);
+        Some(folder.for_route(&route.harness, &route.session))
+    }
+
     async fn run_transport(
         &self,
         bind: &BindIdentity,

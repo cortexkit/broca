@@ -11,6 +11,8 @@
 //!   view the step rendered with.
 //! - **Time:** the message's own time, else the nearest earlier entry's.
 
+#[path = "entries/delivered.rs"]
+mod delivered;
 #[cfg(test)]
 #[path = "entries/message_ids_tests.rs"]
 mod message_ids_tests;
@@ -1123,6 +1125,7 @@ pub fn with_facts_and_messages(
     // How many user messages of each send this batch placed so far, by the seq that names the send.
     // A run's own input has none.
     let mut user_messages: std::collections::HashMap<Option<u64>, usize> = Default::default();
+    let mut delivering = delivered::Delivering::new();
     while let Some(mut record) = records.next() {
         // The seq the record takes.
         let seq = at.first_seq + out.len() as u64;
@@ -1276,6 +1279,9 @@ pub fn with_facts_and_messages(
                 if let Record::Assistant(assistant) = &record {
                     assistants.push((ordinal, assistant.run_id.clone(), assistant.step_id));
                 }
+                if let Some(delivering) = &mut delivering {
+                    delivering.message(&record, ordinal);
+                }
                 let (message, facts) = describe(&record, at, run_sender.as_ref(), &run_send)?;
                 // The message a step or batch announced takes the id it announced: a step's
                 // assistant message, and the tool-results message a batch's last reply places.
@@ -1403,6 +1409,9 @@ pub fn with_facts_and_messages(
         if inserted && matches!(record, Record::ToolIntent(_)) {
             return Err("entry facts: a tool intent follows a placed message in one batch".into());
         }
+        if let Some(delivering) = &mut delivering {
+            delivering.ride(&record, out.len(), &counts);
+        }
         out.push(record);
         if let Some(turn) = restated.take() {
             out.push(Record::TurnFacts(turn.into()));
@@ -1430,6 +1439,9 @@ pub fn with_facts_and_messages(
         out.push(Record::TurnFacts(
             turn_facts_with_open(ordinal, &assistant, &events, open_batch, at.first_seq).into(),
         ));
+    }
+    if let Some(delivering) = delivering {
+        delivering.fill(&mut out, at.conversation, at.operations);
     }
     let messages = assistants
         .into_iter()
