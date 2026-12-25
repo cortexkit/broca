@@ -834,3 +834,66 @@ async fn an_older_read_that_ends_in_time_cannot_replace_a_refusal() {
     assert_eq!(r.check().await.decision, TrustDecision::Withdrawn);
     assert!(held_on_disk(&disk_root));
 }
+
+/// Somebody else says that the list is withdrawn. The next check reads the record again, though the
+/// last answer isn't a second old, and finds what it says. Nothing of this is saved.
+#[tokio::test]
+async fn a_dropped_result_is_read_again_and_nothing_is_remembered_of_it() {
+    let disk_root = root("trust-dropped");
+    let clock = Clock::new();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let (counted, a) = (reads.clone(), record(CatalogTrustState::Verified, ID_A));
+    let next = Arc::new(Mutex::new(TrustObservation::Record(a.clone())));
+    let source = next.clone();
+    let r = reader(DiskStore::new(disk_root.clone()), &clock, move |_| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        ready(source.lock().unwrap().clone())
+    });
+    let check = r.check().await;
+    assert_eq!(check.decision, TrustDecision::Verified(a.clone()));
+    assert!(r.is_current(&check));
+    saved(&r).await;
+    let before = on_disk(&disk_root);
+
+    r.forget_result();
+    assert!(!r.is_current(&check));
+    assert!(r.decision_now().is_none());
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    assert_eq!(r.check().await.decision, TrustDecision::Verified(a));
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+    assert_eq!(on_disk(&disk_root), before);
+    assert!(!before.remembered_withdrawal);
+
+    // A withdrawal that this reader saw itself stays remembered.
+    r.note_withdrawal();
+    r.forget_result();
+    *next.lock().unwrap() = TrustObservation::Legacy;
+    assert_eq!(r.check().await.decision, TrustDecision::Withdrawn);
+    assert!(held_on_disk(&disk_root));
+    stop(r).await;
+}
+
+/// The result is dropped while a check waits for a withdrawal to be saved. That check reads again
+/// and still answers for the withdrawal, not that the record can't be read.
+#[tokio::test]
+async fn a_check_that_waits_while_the_result_is_dropped_reads_again() {
+    let disk_root = root("trust-dropped-waiting");
+    let clock = Clock::new();
+    let mut disk = DiskStore::new(disk_root.clone());
+    let (stall, staged, release) = stall();
+    disk.before_publish = Box::new(move |save| match save.remembered_withdrawal {
+        true => stall(),
+        false => Ok(()),
+    });
+    let withdrawn = TrustObservation::Record(record(CatalogTrustState::Withdrawn, ID_A));
+    let (r, _next) = scripted(disk, &clock, withdrawn);
+    let mut check = Box::pin(r.check());
+    assert!(poll!(&mut check).is_pending());
+    wait_for("the withdrawal's write", staged.notified(), String::new).await;
+    assert!(poll!(&mut check).is_pending());
+    r.forget_result();
+    assert!(poll!(&mut check).is_pending());
+    release.send(()).unwrap();
+    assert_eq!(check.await.decision, TrustDecision::Withdrawn);
+    assert!(held_on_disk(&disk_root));
+}

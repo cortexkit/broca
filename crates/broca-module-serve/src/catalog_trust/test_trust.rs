@@ -9,6 +9,7 @@ pub struct TestTrust {
     pub reader: Arc<CatalogTrustReader>,
     answer: Arc<Mutex<TrustObservation>>,
     ahead_ms: Arc<AtomicU64>,
+    reads: Arc<AtomicUsize>,
 }
 
 impl TestTrust {
@@ -17,17 +18,27 @@ impl TestTrust {
     pub fn open(state_root: &Path, record: CatalogTrust) -> Self {
         let answer = Arc::new(Mutex::new(TrustObservation::Record(record)));
         let ahead_ms = Arc::new(AtomicU64::new(0));
-        let (read, ahead) = (answer.clone(), ahead_ms.clone());
+        let reads = Arc::new(AtomicUsize::new(0));
+        let (read, ahead, counted) = (answer.clone(), ahead_ms.clone(), reads.clone());
         let reader = CatalogTrustReader::with_test_clock(
             state_root,
             move || Instant::now() + Duration::from_millis(ahead.load(Ordering::SeqCst)),
-            move || read.lock().unwrap().clone(),
+            move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+                read.lock().unwrap().clone()
+            },
         );
         Self {
             reader,
             answer,
             ahead_ms,
+            reads,
         }
+    }
+
+    /// How often the record was read so far. Checks within a second of a read share its answer.
+    pub fn reads(&self) -> usize {
+        self.reads.load(Ordering::SeqCst)
     }
 
     /// What reads find from now on: a record, or no answer from the file or the service. A

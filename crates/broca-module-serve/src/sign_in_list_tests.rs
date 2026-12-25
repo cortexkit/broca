@@ -25,9 +25,10 @@ fn credential_reads(rig: &SignedOutRig) -> usize {
 }
 
 /// The runner looks for the sign-in by itself when it opens the session, and leaves the run
-/// paused whatever became of its list. Its sender's retry then ends it, before routing or the
-/// vault is asked, and before the resume writes anything. It does so whether the sign-in is back
-/// or not. The send still belongs to that run, so the next retry gets its end.
+/// paused whatever became of its list. It doesn't ask routing for another account then, which the
+/// run couldn't use. Its sender's retry then ends it, before routing or the vault is asked, and
+/// before the resume writes anything. It does so whether the sign-in is back or not. The send still
+/// belongs to that run, so the next retry gets its end.
 #[tokio::test]
 async fn a_retry_after_a_sign_in_pause_ends_a_run_whose_list_may_not_be_used() {
     for (list, cause) in [
@@ -45,7 +46,7 @@ async fn a_retry_after_a_sign_in_pause_ends_a_run_whose_list_may_not_be_used() {
             let trust = TestTrust::open(&state, list.clone());
             Arc::get_mut(&mut rig.executor).unwrap().catalog_trust = Some(trust.reader.clone());
 
-            let session = recover_sign_in(&rig, backend, missing_sign_in_refusal()).await;
+            let session = look_for_sign_in(&rig, backend).await;
             assert_keeps_sign_in_pause(&session);
             let paused = records(&session).await.len();
             drop(session);
@@ -54,11 +55,8 @@ async fn a_retry_after_a_sign_in_pause_ends_a_run_whose_list_may_not_be_used() {
                 rig.script_a(vec![token(A, false)]);
             }
             // A second look on opening finds the sign-in and still leaves the run to its sender.
-            let replies = &rig.routing.replies;
-            replies.lock().unwrap().push_back(missing_sign_in_refusal());
             let (commands, task) = rig.actor(rig.reopen(backend).await);
             actor_idle(&commands).await;
-            let asked = rig.routing.questions().len();
             let reads = credential_reads(&rig);
             let sent = rig.sent.lock().unwrap().len();
             let retry = send_signed_out(&commands).await;
@@ -67,7 +65,7 @@ async fn a_retry_after_a_sign_in_pause_ends_a_run_whose_list_may_not_be_used() {
                 "{retry:?}"
             );
             actor_idle(&commands).await;
-            assert_eq!(rig.routing.questions().len(), asked, "{label}");
+            assert_signed_out_question(&rig.routing, 0);
             assert_eq!(credential_reads(&rig), reads, "{label}");
             let replay = send_signed_out(&commands).await;
             assert!(

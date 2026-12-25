@@ -84,6 +84,7 @@ impl LiveLoopExecutor {
                 AccountForOutcome::TierRefused(refusal) => {
                     Some(ForkCallRefusal::AccountBlocked { routing_code: refusal.code().into() })
                 }
+                AccountForOutcome::CatalogWithdrawn => Some(ForkCallRefusal::CatalogWithdrawn),
                 AccountForOutcome::ScopeEnded { .. } => {
                     // The routing route never opened, so routing admitted nothing to release.
                     Some(ForkCallRefusal::AccountHeld {

@@ -119,6 +119,9 @@ pub enum Answer<P> {
     },
     /// No authoritative continuation answer: no exchange, or an offer refused locally.
     Ignored,
+    /// The run may not go on. It ends with this error at once, whatever it would wait for
+    /// otherwise.
+    End(Box<ProviderError>),
 }
 
 /// Scheduling information for the actor owning a sign-in pause. Never persisted or inferred
@@ -238,6 +241,8 @@ pub(crate) enum AtWall<P> {
     Stayed(Option<AccountContinueAnswer>),
     Held(AccountContinueAnswer),
     Ignored,
+    /// The run ends with this error, in place of the one it met at the wall.
+    Ended(Box<ProviderError>),
     /// The run was cancelled, or the runner asked to stop, while routing was being asked:
     /// nothing was recorded and the question was dropped. The run ends or pauses as it would
     /// at a step's boundary.
@@ -451,6 +456,7 @@ async fn prepare<P, T>(
             Answer::Stay(answer) => return AtWall::Stayed(answer),
             Answer::Hold(answer) => return AtWall::Held(answer),
             Answer::Ignored => return AtWall::Ignored,
+            Answer::End(error) => return AtWall::Ended(error),
             Answer::AskAgain {
                 at_ms,
                 answer,
@@ -572,6 +578,23 @@ pub(crate) async fn signed_out<W: Writer, P: broca_core::Provider, T>(
         )
         .await,
     ))
+}
+
+/// What `at`, which moved nothing and ended nothing, leaves on a sign-in pause: routing's words go
+/// on the pause's `error`, and the answer says when the pause may ask again.
+pub(crate) fn sign_in_outcome<P>(
+    at: Option<AtWall<P>>,
+    error: &mut ProviderError,
+    now_ms: u64,
+) -> Option<SignInOutcome> {
+    let (outcome, answer) = match at? {
+        AtWall::Held(answer) => (SignInOutcome::hold(answer.until_ms, now_ms), Some(answer)),
+        AtWall::Stayed(Some(answer)) => (SignInOutcome::Refuse, Some(answer)),
+        AtWall::Stayed(None) => (SignInOutcome::Unreachable, None),
+        AtWall::Moved(_) | AtWall::Ended(_) | AtWall::Ignored | AtWall::Stopped => return None,
+    };
+    error.account_continue = answer.map(Box::new);
+    Some(outcome)
 }
 
 pub(crate) fn signed_out_selection<'a, P: broca_core::Provider, T>(

@@ -199,6 +199,30 @@ fork_refusal_test!(
     true
 );
 
+fork_refusal_test!(fork_withdrawn_list, "catalog_withdrawn", true);
+
+/// An executor that checks its own model list says that the list is withdrawn.
+#[cfg(feature = "test-clock")]
+#[tokio::test]
+async fn a_fork_that_routing_refuses_for_its_list_is_refused_as_withdrawn() {
+    use broca_module_serve::catalog_trust::TestTrust;
+    let trusted = serde_json::from_value(serde_json::json!({"format": "cortexkit-catalog-trust/v1",
+        "state": "verified", "id": "a".repeat(32), "since_ms": 0, "key_list_seq": 0, "reason": ""}));
+    let router = fork_routing(Ok(Err(serde_json::to_vec(
+        &serde_json::json!({"code": "catalog_withdrawn", "detail": {"state": "withdrawn"}}),
+    )
+    .unwrap())));
+    let (root, _vault, executor, server) = fork_fixture("list-withdrawn", router.clone()).await;
+    let trust = TestTrust::open(&root, trusted.unwrap());
+    let executor = executor.with_catalog_trust(trust.reader.clone());
+    assert_eq!(
+        executor.fork_call(fork_job(&root, &server.url)).await,
+        ForkCallOutcome::Refused(ForkCallRefusal::CatalogWithdrawn)
+    );
+    assert_eq!(router.requests.lock().unwrap().len(), 1);
+    assert!(server.requests.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn fork_no_route_is_held_only_when_routing_reports_concurrency_full() {
     for (reason, expected) in [

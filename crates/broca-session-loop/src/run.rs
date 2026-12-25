@@ -669,6 +669,12 @@ where
             return Ok(done);
         }
     }
+    let run_id = &admission.run_id;
+    if matches!(resolution, Resolution::Paused(_)) && !cancelling_held {
+        if let Some(finished) = call_ready::refused_resume_end(writer, seams, run_id).await? {
+            return Ok(finished);
+        }
+    }
     let (spend_move, spend_admitted) = if resolution == Resolution::Paused(PauseReason::SpendLimit)
     {
         let wake = Box::pin(spend_limit::wake(writer, parts, seams, &admission)).await.unwrap_or_else(|error| {
@@ -677,7 +683,7 @@ where
         });
         match wake {
             _ if seams.cancel.is_cancelled() => {
-                return finish(writer, seams, &admission.run_id, RunFinishReason::Cancelled).await
+                return finish(writer, seams, run_id, RunFinishReason::Cancelled).await
             }
             spend_limit::Wake::Waiting => {
                 return Ok(Finished {
@@ -687,6 +693,9 @@ where
             }
             spend_limit::Wake::Ready(moved) => (moved, false),
             spend_limit::Wake::RoutingAdmitted => (None, true),
+            spend_limit::Wake::Ended(end) => {
+                return end_with_error(writer, seams, run_id, RunFinishReason::Error, &end).await;
+            }
         }
     } else {
         if let Some(pause) = seams
@@ -699,7 +708,6 @@ where
         (None, false)
     };
     if resolution == Resolution::Paused(PauseReason::AuthRequired) && !cancelling_held {
-        let run_id = &admission.run_id;
         if let Some(finished) = call_ready::refused_sign_in_end(writer, seams, run_id).await? {
             return Ok(finished);
         }
@@ -734,7 +742,7 @@ where
         if let Some(error) = &mut sign_in_error {
             let step_id = run_state(writer).completed_steps.saturating_add(1);
             let mut refused = sign_in_refused(writer, seams, &admission, error, step_id).await?;
-            match crate::account_move::signed_out(
+            let at_wall = crate::account_move::signed_out(
                 writer,
                 parts,
                 seams,
@@ -743,31 +751,21 @@ where
                 error,
                 &mut refused,
             )
-            .await?
-            {
+            .await?;
+            match at_wall {
                 Some(crate::account_move::AtWall::Moved(moved)) => Some(moved),
-                Some(crate::account_move::AtWall::Held(answer)) => {
-                    sign_in = Some(crate::account_move::SignInOutcome::hold(
-                        answer.until_ms,
-                        (seams.now_ms)(),
-                    ));
-                    error.account_continue = Some(Box::new(answer));
-                    None
-                }
-                Some(crate::account_move::AtWall::Stayed(answer)) => {
-                    sign_in = Some(if answer.is_some() {
-                        crate::account_move::SignInOutcome::Refuse
-                    } else {
-                        crate::account_move::SignInOutcome::Unreachable
-                    });
-                    error.account_continue = answer.map(Box::new);
-                    None
+                Some(crate::account_move::AtWall::Ended(end)) => {
+                    return end_with_error(writer, seams, run_id, RunFinishReason::Error, &end)
+                        .await;
                 }
                 Some(crate::account_move::AtWall::Stopped) if seams.cancel.is_cancelled() => {
-                    return finish(writer, seams, &admission.run_id, RunFinishReason::Cancelled)
-                        .await
+                    return finish(writer, seams, run_id, RunFinishReason::Cancelled).await
                 }
-                _ => None,
+                at_wall => {
+                    let now = (seams.now_ms)();
+                    sign_in = crate::account_move::sign_in_outcome(at_wall, error, now);
+                    None
+                }
             }
         } else {
             None
@@ -3040,22 +3038,17 @@ where
                             });
                             return Ok(finished(writer, RunFinishReason::Interrupted));
                         }
-                        Some(crate::account_move::AtWall::Held(answer)) => {
-                            let outcome = Some(crate::account_move::SignInOutcome::hold(
-                                answer.until_ms,
+                        Some(crate::account_move::AtWall::Ended(end)) => {
+                            return close_out::finish_step_error(
+                                writer,
+                                &admission.run_id,
                                 (seams.now_ms)(),
-                            ));
-                            error.account_continue = Some(Box::new(answer));
-                            outcome
-                        }
-                        Some(crate::account_move::AtWall::Stayed(answer)) => {
-                            let outcome = Some(if answer.is_some() {
-                                crate::account_move::SignInOutcome::Refuse
-                            } else {
-                                crate::account_move::SignInOutcome::Unreachable
-                            });
-                            error.account_continue = answer.map(Box::new);
-                            outcome
+                                &end,
+                                None,
+                                &terminal_provider,
+                                retries,
+                            )
+                            .await;
                         }
                         Some(crate::account_move::AtWall::Stopped)
                             if seams.cancel.is_cancelled() =>
@@ -3068,7 +3061,10 @@ where
                             )
                             .await;
                         }
-                        _ => None,
+                        at_wall => {
+                            let now = (seams.now_ms)();
+                            crate::account_move::sign_in_outcome(at_wall, &mut error, now)
+                        }
                     };
                     let mut finished = pause(
                         writer,
@@ -3264,6 +3260,8 @@ where
                             )
                             .await;
                         }
+                        // The step's costs so far stay recorded; only the reason changes.
+                        Some(crate::account_move::AtWall::Ended(end)) => error = end,
                         Some(
                             crate::account_move::AtWall::Stayed(None)
                             | crate::account_move::AtWall::Ignored,

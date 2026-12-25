@@ -91,7 +91,7 @@ impl BeforeAttempt for RequestCheck {
         };
         match data_use {
             DataUse::Current => Ok(()),
-            DataUse::Blocked(cause) => Err(withdrawn(cause)),
+            DataUse::Blocked(cause) => Err(next_request_withdrawn(cause)),
             // Frozen settings are never refreshed, so `Refresh` doesn't occur for them.
             DataUse::NoCatalog | DataUse::Refresh => Err(no_catalog_error()),
         }
@@ -99,7 +99,7 @@ impl BeforeAttempt for RequestCheck {
 }
 
 /// The error of a request that was not sent because its model list may not be used.
-fn withdrawn(cause: Option<&'static str>) -> ProviderError {
+pub fn next_request_withdrawn(cause: Option<&str>) -> ProviderError {
     let message = match cause {
         None => "The model list was withdrawn. The next request was not sent.",
         Some(causes::MODEL_LIST_REPLACED) => "The model list changed while this run was active.",
