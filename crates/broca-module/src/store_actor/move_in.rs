@@ -11,6 +11,7 @@ use cortexkit_role_llm_runner::errors;
 use cortexkit_role_llm_runner::sealed::{ImportList, ImportReply};
 
 use super::StoreActor;
+use crate::executor::ModelFactsError;
 use crate::move_in::compare::compare;
 use crate::move_in::list;
 use crate::move_in::package::{self, Package};
@@ -125,12 +126,16 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     ) -> Result<Prepared, MoveInError> {
         let request = &command.request;
         let model = ModelHandle::new(&request.model.provider, &request.model.model);
-        let not_a_model = |message: String| {
-            ImportRefusal::new(errors::INVALID_PARAMS, message)
-                .with_detail(serde_json::json!({"field": "model"}))
+        let no_facts = |error: ModelFactsError| match error {
+            ModelFactsError::NotYet(message) => MoveInError::Transient(message),
+            ModelFactsError::NoSuchModel(message) => {
+                ImportRefusal::new(errors::INVALID_PARAMS, message)
+                    .with_detail(serde_json::json!({"field": "model"}))
+                    .into()
+            }
         };
         let form = self.executor.signature_form(&model);
-        let form = form.await.map_err(not_a_model)?;
+        let form = form.await.map_err(no_facts)?;
         let package = Arc::new(package::read(command.packages.as_ref(), request).await?);
         let sealed = package.header.sealed.as_ref();
         let parts = sealed.map_or(&[][..], |sealed| &sealed.parts);
@@ -148,7 +153,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     source_map: None,
                 };
                 let setup = self.executor.move_setup(&list);
-                Some(setup.await.map_err(not_a_model)?)
+                Some(setup.await.map_err(no_facts)?)
             }
             None => None,
         };

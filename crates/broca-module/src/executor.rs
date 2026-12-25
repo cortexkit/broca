@@ -32,6 +32,23 @@ pub enum CreatingPlanSelectionError {
 
 pub type CreatingPlanSelection = Result<Option<PlanModel>, CreatingPlanSelectionError>;
 
+/// Why a question about the model that a chat goes on with has no answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelFactsError {
+    /// This runner has no such model, or no facts of it that a chat could go on with.
+    NoSuchModel(String),
+    /// What the answer is read from isn't there yet, such as the vault's credential listing just
+    /// after a start. The same question may be answered a moment later.
+    NotYet(String),
+}
+
+impl std::fmt::Display for ModelFactsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::NoSuchModel(message) | Self::NotYet(message)) = self;
+        f.write_str(message)
+    }
+}
+
 /// Which start mode a run uses (the coordinator decides; the executor obeys).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunKind {
@@ -74,6 +91,8 @@ pub trait RunExecutor: Send + Sync + 'static {
     /// Normalize an explicit joining temperature only for compatibility comparison. The outer
     /// `None` means model facts are unavailable and the actor must compare the value literally;
     /// `Some(None)` means this model omits temperature. This never changes the running request.
+    /// `model` names the provider whose rows the catalog lists it in, also where the run
+    /// borrowed them.
     fn joining_temperature(
         &self,
         _model: &broca_protocol::request::ModelHandle,
@@ -145,16 +164,18 @@ pub trait RunExecutor: Send + Sync + 'static {
     async fn move_setup(
         &self,
         _request: &broca_wire::head_import::SealMoveList,
-    ) -> Result<crate::store_import::MoveSetup, String> {
-        Err("this runner can't resolve compaction Setup for a harness move".into())
+    ) -> Result<crate::store_import::MoveSetup, ModelFactsError> {
+        Err(ModelFactsError::NoSuchModel(
+            "this runner can't resolve compaction Setup for a harness move".into(),
+        ))
     }
 
     /// How a request for `model` sends its provider's signatures back, or `None` when none can
-    /// be. An error says that this runner has no such model.
+    /// be.
     async fn signature_form(
         &self,
         _model: &broca_protocol::ModelHandle,
-    ) -> Result<Option<broca_neutral::SignatureForm>, String> {
+    ) -> Result<Option<broca_neutral::SignatureForm>, ModelFactsError> {
         Ok(None)
     }
 

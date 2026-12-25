@@ -2950,6 +2950,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         // A latest run start that can't be read only loses this check: the run is then no
         // rebuild point for its effort.
         let latest = self.latest_admission().ok().flatten();
+        let listed = || crate::plan_change::listed_model(latest.as_ref(), model);
         let effort_rebuild = crate::plan_change::effort_change_rebuilds(
             latest
                 .as_ref()
@@ -2959,7 +2960,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             || {
                 self.registry
                     .as_ref()
-                    .is_some_and(|registry| registry.effort_change_keeps_cache(model))
+                    .is_some_and(|registry| registry.effort_change_keeps_cache(&listed()))
             },
         );
         let adds_compaction = crate::plan_change::adds_compaction(
@@ -3064,7 +3065,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 || {
                     self.registry
                         .as_ref()
-                        .is_some_and(|registry| registry.effort_change_keeps_cache(model))
+                        .is_some_and(|registry| registry.effort_change_keeps_cache(&listed()))
                 },
             );
             notes_route = Some((last_model.map(model_key), sent_effort_rebuild));
@@ -3110,7 +3111,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 .unwrap_or_else(|| {
                     self.registry
                         .as_ref()
-                        .is_some_and(|registry| registry.turn_system_form(model))
+                        .is_some_and(|registry| registry.turn_system_form(&listed()))
                 });
             let inherited_note = if plan.pending_note.is_none()
                 && turn_system

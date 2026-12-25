@@ -587,6 +587,33 @@ async fn a_message_whose_owner_was_lost_is_read_by_nobody() {
     assert!(rig.registry.stop_and_seal().await);
 }
 
+/// A session that may have lost who started it isn't one that nobody has started, whether its
+/// first message is still there or not, so no caller with a name may release it.
+#[tokio::test]
+async fn a_session_whose_owner_was_lost_is_released_by_nobody() {
+    use crate::serve::SessionChangeError;
+    let rig = answering("damaged-release", Duration::from_secs(600)).await;
+    for (name, holds_a_message) in [("message", true), ("nothing", false)] {
+        let mut first = vec![started(&owner(), None, now_ms())];
+        if holds_a_message {
+            first.extend(said(1));
+        }
+        let key = seed(&rig, CLASS, name, &[], &first, true).await;
+        for from in [owner(), flows()] {
+            let answer = rig
+                .registry
+                .session_release(&key, Some(&from), &SendScope::Unstamped, None)
+                .await;
+            assert!(
+                matches!(answer, Err(SessionChangeError::Unsupported(_))),
+                "{name}: {answer:?}"
+            );
+        }
+        assert_eq!(rig.runtime.class_of(&key).unwrap(), Some(CLASS), "{name}");
+    }
+    assert!(rig.registry.stop_and_seal().await);
+}
+
 /// A chat that was opened with a plan or imported has an owner without any message of a run, and
 /// a repair that lost records of it changes nothing about who reads it.
 #[tokio::test]

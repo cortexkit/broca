@@ -561,8 +561,8 @@ async fn a_saved_list_serves_sends_after_a_restart_only_while_it_is_the_one_in_f
     }
 }
 
-/// Not only sends read the list: the images a model takes and the model a plan names are looked up
-/// in it too. They find no list until a check has permitted the one that was read from disk.
+/// Not only sends read the list: the images a model takes, the model a plan names and the one a
+/// chat moves to are looked up in it too. They find no list until a check has permitted the one that was read from disk.
 #[tokio::test]
 async fn a_saved_list_answers_nothing_until_a_check_has_permitted_it() {
     if !run_catalog_drift_child(
@@ -584,6 +584,11 @@ async fn a_saved_list_answers_nothing_until_a_check_has_permitted_it() {
     }))
     .unwrap();
     let plan = selection_plan(Some(json!({"provider": "deepseek", "model": "listed"})));
+    let moved = serde_json::from_value(json!({
+        "reader": "synthetic-compactor", "preset": "head",
+        "model": {"provider": "deepseek", "model": "listed"},
+    }))
+    .unwrap();
     for (seen, served, readable) in [
         (Some(withdrawn()), Served::Nothing, false),
         (Some(verified(B)), Served::Nothing, false),
@@ -597,6 +602,15 @@ async fn a_saved_list_answers_nothing_until_a_check_has_permitted_it() {
         assert_eq!(profile.is_ok(), readable);
         if let Err(error) = profile {
             assert!(matches!(error, RunError::Transient(_)), "{error:?}");
+        }
+        let setup = executor.move_setup(&moved).await;
+        let form = executor.signature_form(&request.model).await;
+        assert_eq!((setup.is_ok(), form.is_ok()), (readable, readable));
+        for error in [setup.err(), form.err()].into_iter().flatten() {
+            assert!(
+                matches!(error, broca_module::executor::ModelFactsError::NotYet(_)),
+                "{error:?}"
+            );
         }
         let selected = executor.check_creating_plan_selection(&plan).await;
         assert_eq!(selected.is_ok_and(|model| model.is_some()), readable);

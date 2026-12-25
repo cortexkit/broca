@@ -4462,12 +4462,14 @@ impl RunExecutor for LiveLoopExecutor {
         &self,
         model: &cortexkit_role_llm_runner::head_selection::PlanModel,
     ) -> Result<Option<u64>, String> {
-        self.list_is_proven().await?;
-        let method = self.default_compaction_auth_method(&model.provider, &model.model)?;
+        let first = self
+            .first_send_model(&model.provider, &model.model)
+            .await
+            .map_err(|error| error.to_string())?;
         broca_catalog::live::episode_context_limit(
-            &format!("{}/{}", model.provider, model.model),
+            &format!("{}/{}", first.provider, model.model),
             self.provider_base_url.as_deref(),
-            method.and_then(family_for_method),
+            first.method.and_then(family_for_method),
             model.variant.as_deref(),
         )
         .map_err(|error| error.to_string())
@@ -4480,16 +4482,17 @@ impl RunExecutor for LiveLoopExecutor {
     async fn move_setup(
         &self,
         request: &broca_wire::head_import::SealMoveList,
-    ) -> Result<broca_module::store_import::MoveSetup, String> {
+    ) -> Result<broca_module::store_import::MoveSetup, broca_module::executor::ModelFactsError>
+    {
         self.resolve_move_setup(request).await
     }
 
     async fn signature_form(
         &self,
         model: &broca_protocol::request::ModelHandle,
-    ) -> Result<Option<broca_module::move_in::SignatureForm>, String> {
-        self.list_is_proven().await?;
-        self.resolve_signature_form(model)
+    ) -> Result<Option<broca_module::move_in::SignatureForm>, broca_module::executor::ModelFactsError>
+    {
+        self.resolve_signature_form(model).await
     }
 
     async fn check_creating_plan_selection(

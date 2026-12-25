@@ -142,9 +142,20 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         encoded().map(Some)
     }
 
+    /// Whether the session is nobody's: no send started or opened it, and it holds nothing. An
+    /// import that was refused leaves such a session. One that lost records to a repair isn't,
+    /// because the start of its first run, which names its owner, may be among them.
+    fn unstarted(&self) -> bool {
+        let operations = self.session.operations();
+        self.empty()
+            && operations.owner.first_start.is_none()
+            && !crate::store_authorization::may_have_lost_owner(operations)
+    }
+
     /// Records `session.release` from `principal`, synced, and stops the session's idle cache
     /// warming. Only the principal that made the session's first send releases it, never a
-    /// parent scope's owner; a repeat records nothing again. The session is deleted once no run
+    /// parent scope's owner, and anybody a session that nobody has started
+    /// ([`Self::unstarted`]); a repeat records nothing again. The session is deleted once no run
     /// is active or paused and no send is queued: by this actor when its retention deadline,
     /// the release itself, comes ([`Self::release_reply`] answers then), and by retention's pass
     /// after a restart.
@@ -163,7 +174,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .map(serde_json::from_value)
             .transpose()
             .map_err(|error| ReleaseOutcome::Error(error.to_string()))?;
-        if principal != first {
+        if principal != first && !self.unstarted() {
             return Err(match first {
                 Some(first) => {
                     ReleaseOutcome::NotOwner(Box::new(broca_core::OwnerMismatch::FirstPrincipal {

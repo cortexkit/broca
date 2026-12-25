@@ -9,7 +9,7 @@ use broca_core::FileLeaseStore;
 use broca_protocol::{BindIdentity, Role, SendScope, SubmissionRequest};
 use broca_session_store::record::Record;
 
-use super::super::tests::{executor, read_step, request, text_step, LoopExecutor};
+use super::super::tests::{executor, read_step, request, text_step, LoopExecutor, BORROWS, LENDS};
 use super::head::{core, send_titled};
 use super::refresh::{manifest, plan};
 use super::{Module, IDLE};
@@ -23,7 +23,7 @@ const NOTE: &str = "Answer as a reviewer from now on.";
 mod program_removal;
 mod writer;
 
-/// Answers, for every model, whether its route has a system-role turn mid-conversation (the
+/// Answers, for every model of a provider that it knows, whether its route has a system-role turn mid-conversation (the
 /// catalog fact that decides whether plan notes can be delivered at all).
 struct Form(bool, std::sync::atomic::AtomicBool);
 
@@ -52,8 +52,12 @@ impl crate::cache::CacheDeclarer for Form {
         None
     }
 
-    fn turn_system_form(&self, _: &broca_protocol::ModelHandle) -> bool {
-        self.0
+    fn turn_system_form(&self, model: &broca_protocol::ModelHandle) -> bool {
+        self.0 && model.provider_module_id != BORROWS
+    }
+
+    fn effort_change_keeps_cache(&self, model: &broca_protocol::ModelHandle) -> bool {
+        model.provider_module_id == LENDS
     }
 
     fn writes_tool_addition_notes(&self) -> bool {
@@ -373,6 +377,54 @@ async fn a_waiting_change_is_told_in_notes_until_a_flush_applies_it() {
         })
         .collect();
     assert_eq!(applied, vec![("fold".to_owned(), None)]);
+}
+
+/// A run on a provider that borrows another's rows has that provider's facts: its route takes a
+/// note, and another effort keeps its cache, so neither policy applies the change at that run.
+#[tokio::test]
+async fn a_change_waits_on_borrowed_rows_as_on_the_lenders_own() {
+    for (provider, policy, noted) in [
+        (LENDS, "notes_until_rebuild", true),
+        (BORROWS, "notes_until_rebuild", true),
+        (BORROWS, "on_prefix_rebuild", false),
+    ] {
+        let first = manifest(&plan("you are a worker", &["read"], None, None), "plan-1");
+        let next = manifest(&plan("you are a reviewer", &["read"], None, None), "plan-2");
+        let steps = vec![text_step("a1", "hi"), text_step("a2", "hi")];
+        let (module, executor) = module(steps, true).await;
+        let sent = async |run_id: &str, effort: &str, plan| {
+            let mut request = request(run_id);
+            request.model.provider_module_id = provider.into();
+            request.variant = Some(effort.into());
+            send_request(&module, run_id, plan, &mut request).await;
+        };
+        sent("r1", "high", Some(&first)).await;
+        module
+            .registry
+            .route_session_refresh(
+                &module.key,
+                1,
+                policy.into(),
+                Box::new(next),
+                Vec::new(),
+                noted.then(|| NOTE.into()),
+            )
+            .await
+            .unwrap();
+        sent("r2", "low", None).await;
+        let calls = executor.provider.inner.calls();
+        let visible = shown(&calls[1]);
+        assert_eq!(
+            visible.iter().any(|(_, _, text)| text == NOTE),
+            noted,
+            "{provider} {policy}: {visible:?}"
+        );
+        let applied = records(&module).await;
+        let applied = applied
+            .iter()
+            .any(|record| matches!(record, Record::RefreshApplied(_)));
+        assert!(!applied, "{provider} {policy}");
+    }
 }
 
 #[tokio::test]
