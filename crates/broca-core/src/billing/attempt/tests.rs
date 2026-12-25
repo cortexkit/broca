@@ -7,6 +7,7 @@ use serde_json::json;
 use super::{compute_attempt_facts, AttemptEvidence, AttemptFact, StepAttemptBilling};
 use crate::billing::tests::{frame, started, step, synthetic_iteration_records, terminal, usage};
 
+mod admission;
 mod logical_tiers;
 
 fn attempt(
