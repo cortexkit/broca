@@ -1498,11 +1498,23 @@ identity: the same `send_id` with another mode is refused `send_id_reuse` naming
   reason}`), nothing written.
 - `interrupt`: the message is durably queued FIRST (a `queued` record with `delivery:
   "interrupt"`), then the running run is cancelled through the `run.cancel` path (it ends
-  `cancelled`; a running tool call is waited on up to its deadline, never killed), then the
-  message starts as the next turn, ahead of any plain queued sends. The reply is `pending`. A
-  paused run is ended the same way. With no run active it is a plain send. A crash at any
-  point neither loses the message nor runs it twice; an unfinished interrupted run is sealed
-  `interrupted` on restart.
+  `cancelled`), then the message starts as the next turn, ahead of any plain queued sends. The
+  reply is `pending`. A paused run is ended the same way. With no run active it is a plain send. A
+  crash at any point neither loses the message nor runs it twice; an unfinished interrupted run is
+  sealed `interrupted` on restart.
+
+What happens to a tool call that is running when the message arrives:
+
+- `queue` doesn't touch it.
+- `steer` never ends it. The message waits for the call's result. It doesn't have to wait when it
+  comes from the person or is sent with `yield: true`, and the tool can hand a running call back:
+  broca then asks the tool with `tool.yield`, the work goes on in the background, and the message
+  reaches the model right away.
+- `interrupt` ends the call as `run.cancel` does. Broca sends the tool a CANCEL and doesn't wait for
+  its answer. The tool decides what that means: AFT's `bash` kills a command in the foreground and
+  leaves one that already runs in the background alone. The model reads that the call was sent and
+  may have run (`outcome_unknown`), and broca never sends it again. An app that offers an interrupt
+  should tell the person so.
 
 A session whose last run is PAUSED (awaiting re-authentication) takes no new message: any
 `session.send` that is not the paused run's own retry is refused `run_paused` (`detail: {kind:
@@ -2215,7 +2227,10 @@ keep their existing behavior and omit this diagnostic.
 - **Waiting without a network:** a model request that couldn't connect is tried again for 30
   minutes, and then the step ends with the transient `connection_failed` (or `proxy_unreachable`,
   see "A proxy between the runner and the provider"). Before each new try the
-  runner asks whether this computer has a network at all. It has one when a provider answered any
+  runner asks whether this computer has a network at all. It asks the same before it retries a
+  request that was sent and then lost its connection: no answer came, or the answer was cut in the
+  middle or fell silent, over HTTPS or over the ChatGPT WebSocket. An answer with an error status
+  is no lost connection. The computer has a network when a provider answered any
   run of this process after the failure, when a TCP connection to the request's own host and port
   opens, or when one to `models.cortexkit.io:443` does. For a request that goes through a proxy,
   the proxy is asked in place of the request's host; the other connection stays direct, so a
@@ -2228,14 +2243,18 @@ keep their existing behavior and omit this diagnostic.
   since_ms, message: {text: "Waiting for the network.", from: "runner"}}` on `run.status`,
   `session.head` and the subscribe stream. It has no `next_ms` and no `deadline_ms`: nobody knows
   when, and broca doesn't give up. While there is a network and only the provider can't be
-  reached, `awaits` is an ordinary `provider_retry` with `next_ms`. The plain 30 minutes apply,
+  reached, `awaits` is an ordinary `provider_retry` with `next_ms`. A lost connection is then
+  retried after the ordinary delay and within the ordinary limits. With or without a wait, the lost
+  attempt keeps its record and counts as a retry; the wait spends none of those limits. The plain
+  30 minutes or the ordinary retries apply,
   and nothing is asked, for a host on this computer or in the local network (loopback, private and
   link-local addresses), for a refused certificate, for a proxy that refuses or wants a sign-in, and
   for the run of a send with `one_shot` (`llm_complete` among them), whose caller waits in a call
   of its own. A cancel ends the wait at once. So does a restart: a step that waits without a
   network has no request out, so the run pauses for the restart right away, in an accepting drain
   too, and sends the step again afterwards. Such a pause isn't one of the cuts that end a run with
-  `restart_loop`.
+  `restart_loop`, except when the step's newest attempt was sent and lost its connection: then it
+  counts as one cut, and later restarts in the same outage, whose attempts can't connect, don't.
 - **A proxy between the runner and the provider:** every connection to a provider takes the proxy
   that is set on the computer: the one from `HTTPS_PROXY` (`HTTP_PROXY` for an `http://` address),
   else from `ALL_PROXY`, else from the network settings of macOS or Windows. This computer and
@@ -2353,9 +2372,11 @@ keep their existing behavior and omit this diagnostic.
     (`run_status.provisional_pending.json`);
   - delivered into a run X that was already going (as a steer, with a tool result, or as a
     turn-scoped system message): X's whole status, exactly as `run.status {run_id: X}` answers
-    it, plus `delivered: {as: "step", ref: X}` (`run_status.provisional_delivered_steer.json`,
-    taken after a restart). `run.cancel` on the send's run id answers `not_active` and never
-    cancels X;
+    it, plus `delivered: {as: "step", ref}` naming the stored message
+    (`run_status.provisional_delivered_steer.json`, taken after a restart). The answer has no
+    `run_id`, so once `ref` names the message it doesn't say which run the message joined. Take
+    the run from `session.send_status`. `run.cancel` on the send's run id answers `not_active` and
+    never cancels X;
   - started its own run (`idle_start`, or the plain queue): that run's status, with no
     `delivered` (`run_status.provisional_started.json`);
   - ended undelivered: `{state: "superseded"}`, `{state: "expired"}` or
@@ -2367,30 +2388,28 @@ keep their existing behavior and omit this diagnostic.
     other undelivered reasons in such a record, such as `catalog_withdrawn`, it only reads.
   An identical re-send, `send.status`, and `session.send_status` report the queued send's fate
   (§9 of the llm-runner role contract). Once delivered into X, they answer X's state with `run_id: X` and
-  `delivered: {as: "step", ref: X}`. Once a send starts its own run Y, whether immediately or
+  `delivered: {as: "step", ref}` (below). Once a send starts its own run Y, whether immediately or
   from the queue, `session.send` and the status methods answer Y's state with `run_id: Y` and
   `delivered: {as: "turn", ref: Y}`. These receipts come from durable delivery or start records,
   so a restart never takes them back to `pending` or absent.
-- **A step's receipt that names the message:** the receipts above give the id of the run X in a
-  step's `ref`, while the runner contract (§9) has `ref` name the stored message. The repair is
-  built, but off in this build: `DELIVERED_MESSAGE_RECORDED` in `broca_protocol::delivered_message`
-  turns it on, once every caller that takes the run from a step's `ref` takes it from `run_id`
-  instead. Then:
-  - `delivered: {as: "step", ref}` has in `ref` the `mid` that `session.read` serves for the
-    message. If one send placed several messages, it is the first one's. This holds for a steer, a
-    promoted message, and a queued send delivered in `steer` or `turn_system` mode, in the answers
-    of `session.send`, `session.send_status`, `send.status` and of `run.status` on the send's run id.
+- **A step's receipt (`delivered: {as: "step", ref}`):**
+  - `ref` is the `mid` that `session.read` serves for the message. If one send placed several
+    messages, it is the first one's. This holds for a steer, a promoted message, and a queued send
+    delivered in `steer` or `turn_system` mode, in the answers of `session.send`,
+    `session.send_status`, `send.status` and of `run.status` on the send's run id.
   - A send that rode on a tool result (`tool_result` mode) has in `ref` the `mid` of the message that
     holds the result, beside `call_key`. If that message isn't stored yet, `ref` is absent and is
     added once it is. `run.status` on the send's run id gives `call_key` too, which it doesn't for
     a receipt that names the run.
-  - That `run.status` answer has no `run_id`, so once its `ref` names the message, it no longer says
-    which run the send joined. `session.send` and `session.send_status` do.
-  - `as: "turn"` doesn't change: `ref` is the id of the run the send started.
+  - `run.status` on the run id that a queued message was given has no `run_id`, so when its `ref`
+    names the message that answer doesn't name the run the message joined. `session.send` and
+    `session.send_status` do.
+  - `as: "turn"`: `ref` is the id of the run the send started.
   - The message is stored with the delivery (see [Session storage](session-store.md)), so the
-    receipt stays the same after a restart, a seal and an undo that takes the message away. What
-    was delivered without it keeps answering with the run's id for good, and what was delivered with
-    it keeps naming the message, however the switch stands.
+    receipt stays the same after a restart, a seal and an undo that takes the message away. A
+    delivery recorded without its message keeps answering with the run's id, and one recorded with
+    it keeps naming the message. Take the run from `run_id`, never from the `ref` of a step, since
+    both forms exist in stored sessions.
   - `crates/broca-module-serve/tests/samples/broca-delivered-message-v1` has the recorded answers.
 
 ### Run waits on the new storage

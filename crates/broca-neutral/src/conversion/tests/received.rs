@@ -300,7 +300,7 @@ fn a_package_of_each_harness_comes_back() {
             let media = samples.join("media");
             let media: Fetch = Arc::new(move |name| std::fs::read(media.join(name)));
             let left_out = taken_in(&package, SignatureForm::Anthropic, media);
-            // Every one of their thoughts shows a word or keeps its signature.
+            // A reasoning block without text or signature would be left out. They have none.
             assert_eq!(left_out, []);
         }
     }

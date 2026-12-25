@@ -1356,8 +1356,8 @@ mod pinned_reply_bytes {
         }
     }
 
-    /// A steer retry's reply with its delivery receipt: `step` names the run the steer joined,
-    /// `turn` the later run whose episode carried it after the joined run ended first.
+    /// A steer retry's reply with its delivery receipt: `step` and `turn` each carry a `ref`
+    /// string (`run-1` and `run-2` here).
     #[test]
     fn send_reply_bytes_with_a_delivery_receipt_are_pinned() {
         let step = SendReplyWire {
@@ -1430,7 +1430,7 @@ mod pinned_reply_bytes {
                 None => None,
                 Some(d) if d.r#ref.is_some() && d.is_delivered() => Some(d.clone()),
                 // `pending` and `unknown` are never answered by a guaranteed runner, and broca
-                // always names the run a delivered steer reached.
+                // always gives a `ref` on a delivered receipt.
                 Some(_) => continue,
             };
             if delivered.is_some() && role.run_id.is_none() {

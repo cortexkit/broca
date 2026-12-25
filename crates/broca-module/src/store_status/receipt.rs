@@ -1,10 +1,11 @@
 //! The receipt of a send that joined a running turn: `as: "step"`, with the stored message in
-//! `ref`.
+//! `ref` when its delivery recorded one.
 //!
-//! What it names is decided once, by the record that delivered the send. A delivery that recorded
-//! its message is answered with that message, and one that didn't with the id of the run it joined,
-//! which is what broca answered at the time. Neither is ever worked out anew, so the answer stays
-//! the same after a restart, a seal, an undo that takes the message away, or an upgrade.
+//! A step's `ref` has two forms, decided once by the record that delivered the send: the stored
+//! message's `mid` when the delivery recorded its message (`Delivery.message`, or the steer's
+//! `SteerPlace.mid` in `StepStart.steers`), and the id of the run it joined when the delivery
+//! recorded no message. Neither is ever worked out anew, so the answer stays the same after a
+//! restart, a seal, an undo that takes the message away, or an upgrade.
 
 use broca_session_store::record::Delivery;
 use cortexkit_role_llm_runner::send::{delivered_as, Delivered};

@@ -1,8 +1,6 @@
-//! What a message that joined a running turn is answered with when its delivery records the message
-//! it became (`broca_protocol::delivered_message`), and that a receipt never changes, whichever
-//! way it was recorded.
+//! What a message that joined a running turn is answered with: the message its delivery recorded,
+//! and that a receipt never changes, also when an old delivery recorded no message.
 
-use broca_protocol::delivered_message::record_delivered_message_for_test;
 use cortexkit_role_llm_runner::delivery_order::{template_digest, Template};
 
 use super::*;
@@ -279,9 +277,8 @@ impl Joined {
 }
 
 /// The receipt names the message as `session.read` does: at once, repeated, after the turn, a
-/// restart, a seal and an undo that takes the message away, and with the switch off again.
+/// restart, a seal and an undo that takes the message away.
 async fn names_the_message(case: &'static str, delivery: &Value) -> Vec<(String, String)> {
-    record_delivered_message_for_test(true);
     let mut joined = Joined::new(case, delivery).await;
     let receipt = joined.receipt("2-delivered").await;
     let (mid, call_key) = joined.row(case).await.unwrap();
@@ -300,7 +297,6 @@ async fn names_the_message(case: &'static str, delivery: &Value) -> Vec<(String,
     joined.chat.read().await;
     let recorded = joined.chat.samples.len();
 
-    record_delivered_message_for_test(false);
     let mut joined = joined.restart().await;
     assert_eq!(joined.receipt("restarted").await, expected, "{case}");
     let mut session = stored(&joined.chat.rig).await;
@@ -320,11 +316,77 @@ async fn names_the_message(case: &'static str, delivery: &Value) -> Vec<(String,
     joined.chat.finish().await
 }
 
-/// What was delivered without its message being recorded keeps naming the run, also once new
-/// deliveries record it.
+/// Replaces the stored session's log with the old record form of the same delivery: no message
+/// on `Delivery.message`, and no steer listed on `StepStart.steers`. Goes through the stored
+/// bytes: the records are encoded and written to disk as a fresh session at the same address.
+async fn store_old_record_form(rig: &Rig) {
+    let runtime = rig.registry().store_runtime().unwrap();
+    let class = runtime.class_of(&rig.session).unwrap().unwrap();
+    let root = class.store_root(&rig.dir);
+    let addr = SessionAddr(broca_core::session_addr(&rig.session));
+    let triple = SessionTriple {
+        project_root: rig.session.project_root.display().to_string(),
+        harness: rig.session.harness.clone(),
+        session: rig.session.session.clone(),
+    };
+    let session = Session::load(
+        LocalBackend::for_state_root(&root, &rig.dir),
+        addr.clone(),
+        &triple,
+        runtime.deployment(),
+    )
+    .await
+    .unwrap();
+    // A fresh session writes its own `WriterOpened` at seq 1; the rest keep their seqs.
+    let last = session.next_seq() - 1;
+    let rows = session.records_between(2, last).await.unwrap();
+    assert_eq!(
+        rows.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
+        (2..=last).collect::<Vec<u64>>()
+    );
+    let mut records: Vec<Record> = rows.into_iter().map(|(_, record)| record).collect();
+    let mut stripped = 0;
+    for record in &mut records {
+        match record {
+            Record::Delivery(delivery) => {
+                stripped += usize::from(delivery.message.take().is_some());
+            }
+            Record::StepStart(start) => {
+                stripped += usize::from(!start.steers.is_empty());
+                start.steers.clear();
+            }
+            _ => {}
+        }
+    }
+    assert!(stripped > 0, "the delivery had recorded its message");
+    let appends_in_conversation = session.head().appends_in_conversation.unwrap_or(false);
+    session.discard().await.unwrap();
+
+    let mut fresh = Session::create(
+        LocalBackend::for_state_root(&root, &rig.dir),
+        addr,
+        triple,
+        runtime.deployment(),
+        appends_in_conversation,
+    )
+    .await
+    .unwrap();
+    fresh.append(&records, true).await.unwrap();
+    fresh.close().await.unwrap();
+}
+
+/// What was delivered without its message being recorded keeps naming the run, also beside new
+/// deliveries that record it.
 async fn keeps_naming_the_run(case: &'static str, delivery: &Value) {
-    record_delivered_message_for_test(false);
     let mut joined = Joined::new(case, delivery).await;
+    joined.end_turn().await;
+    assert!(joined.chat.rig.registry().stop_and_seal().await);
+    store_old_record_form(&joined.chat.rig).await;
+
+    joined.chat.rig = joined.chat.rig.restart().await;
+    joined.chat.rig.bind_as(7, module(OWNER)).await;
+    joined.chat.rig.bind_as(9, module("other-app")).await;
+
     let receipt = joined.receipt("2-delivered").await;
     let (_, call_key) = joined.row(case).await.unwrap();
     let mut expected = json!({"as": "step", "ref": joined.chat.runs[0].0});
@@ -332,15 +394,14 @@ async fn keeps_naming_the_run(case: &'static str, delivery: &Value) {
         expected["call_key"] = key;
     }
     assert_eq!(receipt, expected, "{case}");
-    record_delivered_message_for_test(true);
-    assert_eq!(joined.receipt("switched").await, expected, "{case}");
-    joined.end_turn().await;
+    assert_eq!(joined.receipt("still-served").await, expected, "{case}");
     let mut joined = joined.restart().await;
     assert_eq!(joined.receipt("restarted").await, expected, "{case}");
     let mut session = stored(&joined.chat.rig).await;
     session.seal(None, START).await.unwrap();
     session.close().await.unwrap();
     assert_eq!(joined.receipt("sealed").await, expected, "{case}");
+    assert!(joined.row(case).await.is_some(), "{case}");
     joined.chat.rig.finish().await;
 }
 
@@ -351,26 +412,23 @@ async fn a_receipt_recorded_without_its_message_keeps_naming_the_run() {
     }
 }
 
-/// Records the answers that differ from `broca-send-promote-v1` once deliveries record their
-/// message, under the same names, and the answers for the other ways to join a turn.
+/// Records the answers for a delivery that names its message and the promote answers that name
+/// it, under the file names `broca-delivered-message-v1` keeps.
 #[tokio::test]
 async fn delivered_message_samples() {
-    record_delivered_message_for_test(true);
-    let mut samples = next_step().await;
-    samples.extend(repeat().await);
-    samples.extend(refused().await);
-    samples
-        .retain(|(name, text)| text != &std::fs::read_to_string(folder(SET).join(name)).unwrap());
-    let changed: Vec<_> = samples.iter().map(|(name, _)| name.as_str()).collect();
-    assert_eq!(
-        changed,
-        [
-            "next-step.3-delivered.session.send_status.reply.json",
-            "repeat.6-new-request.session.send_status.reply.json",
-            "refused.8-moving.session.send_status.reply.json",
-        ],
-        "only the receipt changes"
-    );
+    let mut from_promote = next_step().await;
+    from_promote.extend(repeat().await);
+    from_promote.extend(refused().await);
+    from_promote.retain(|(name, _)| {
+        matches!(
+            name.as_str(),
+            "next-step.3-delivered.session.send_status.reply.json"
+                | "repeat.6-new-request.session.send_status.reply.json"
+                | "refused.8-moving.session.send_status.reply.json"
+        )
+    });
+    assert_eq!(from_promote.len(), 3);
+    let mut samples = from_promote;
     for (case, delivery) in modes() {
         samples.extend(names_the_message(case, &delivery).await);
     }
