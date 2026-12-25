@@ -17,11 +17,12 @@ use cortexkit_role_llm_runner::sealed::{LeaveRequest, ReleasePartRequest};
 use cortexkit_role_llm_runner::session_retention::{ReleaseExpect, ReleaseState};
 
 use super::exporting::PackageError;
-use super::{CutLockMode, LineageKey, LineageRegistry, OpenError};
+use super::{moved_away, CutLockMode, LineageKey, LineageRegistry, OpenError};
 use crate::actor::ReleaseOutcome;
 use crate::harness_move::MoveRefusal;
 use crate::serve::ServeError;
 use crate::store_open::StoreRuntime;
+use crate::store_read::StoredLocalView;
 
 /// The longest ids a request may carry, in characters.
 pub(super) const MAX_MOVE_ID: usize = 128;
@@ -155,6 +156,26 @@ fn owns(ownership: &SessionOwnershipV1, principal: Option<&BindPrincipal>) -> bo
             .scope
             .as_ref()
             .is_some_and(|scope| principal == Some(&scope.owner))
+}
+
+/// The refusal of a release by `principal`, unless it made the session's first send, as `first`:
+/// as for any session, nobody else releases it.
+pub(super) fn not_first_sender(
+    first: Option<BindPrincipal>,
+    principal: Option<&BindPrincipal>,
+) -> Option<ReleaseOutcome> {
+    if principal == first.as_ref() {
+        return None;
+    }
+    Some(match first {
+        Some(first) => {
+            ReleaseOutcome::NotOwner(Box::new(broca_core::OwnerMismatch::FirstPrincipal {
+                first,
+                presented_principal: principal.cloned(),
+            }))
+        }
+        None => ReleaseOutcome::Unowned,
+    })
 }
 
 impl LineageRegistry {
@@ -377,25 +398,20 @@ impl LineageRegistry {
         };
         // Refuses while the key the session is locked with hasn't loaded.
         self.store_holding(key)?;
-        let ownership = self.owner_ownership(key).await?;
-        // As for any session, only the module that made its first send releases it.
-        if principal != ownership.first_principal.as_ref() {
-            return Ok(Some(match ownership.first_principal {
-                Some(first) => {
-                    ReleaseOutcome::NotOwner(Box::new(broca_core::OwnerMismatch::FirstPrincipal {
-                        first,
-                        presented_principal: principal.cloned(),
-                    }))
-                }
-                None => ReleaseOutcome::Unowned,
-            }));
+        let away = self.moved_view(&runtime, key).await?;
+        let first = match &away {
+            Some(view) => moved_away::first_principal(view)?,
+            None => self.owner_ownership(key).await?.first_principal,
+        };
+        if let Some(refusal) = not_first_sender(first, principal) {
+            return Ok(Some(refusal));
         }
         if mark.own_part {
             return Ok(Some(ReleaseOutcome::PartInUse));
         }
         if let Some(expect) = expect {
             if let Some(head) = self
-                .changed_revision(&runtime, key, principal, scope, expect)
+                .changed_revision(&runtime, key, away, (principal, scope), expect)
                 .await?
             {
                 return Ok(Some(ReleaseOutcome::RevisionChanged(head)));
@@ -407,16 +423,21 @@ impl LineageRegistry {
         Ok(Some(ReleaseOutcome::Released(ReleaseState::deleted())))
     }
 
-    /// The session's head, when `expect` names another state of it.
-    async fn changed_revision(
+    /// The session's head, when `expect` names another state of it. `away` is the copy of a
+    /// session that moved away, which no other read gives.
+    pub(super) async fn changed_revision(
         &self,
         runtime: &StoreRuntime,
         key: &LineageKey,
-        principal: Option<&BindPrincipal>,
-        scope: &SendScope,
+        away: Option<StoredLocalView>,
+        (principal, scope): (Option<&BindPrincipal>, &SendScope),
         expect: &ReleaseExpect,
     ) -> Result<Option<Box<broca_wire::HeadResponse>>, OpenError> {
-        let Some(view) = runtime.current_view_for(key, "session.release").await? else {
+        let view = match away {
+            Some(view) => Some(view),
+            None => runtime.current_view_for(key, "session.release").await?,
+        };
+        let Some(view) = view else {
             return Ok(None);
         };
         if *expect == crate::store_head::revision(&view) {

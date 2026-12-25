@@ -58,6 +58,23 @@ sends again; an `abort` drops only that restore's staging and leaves the archive
 its tombstone as the release left them. `sourceCutId` is part of the request a repeat is
 compared with, so adding or dropping it on a repeat is refused `id_reused`.
 
+The copy that a session leaves here, in an archive or on another computer, stays hidden until its
+owner sends `session.release`, which the coordinator does when the Fonso is retired. broca then
+deletes the copy, and the tombstone stays: every operation goes on refusing
+`session_held_elsewhere` with the same detail, also after a restart, and no session can start at
+the name. A move or an archive alone never deletes the copy, and neither does time. While a move
+is under way, or was cut short and isn't finished, the release refuses `session_moving`.
+
+A tombstone of a move to another computer names that computer by its backup author id, which no
+caller is told. The box id for `detail.holder` is in the session's head. So just before the head
+is deleted, broca adds the box id to the tombstone as `holderBox`. No other tombstone has that
+member, and an older broca ignores it: its refusal then names no computer.
+
+Afterwards the session can still come back. `diverged` answers `at_cut`, as for a session this
+computer never held, `import` stages it, and `activate` installs it and removes the tombstone. If
+broca stopped in the middle of the deletion, `activate` first removes what was left of the old
+copy.
+
 `agent_data.describe` advertises archive support with `archive: true`, and
 `agent_data.release` accepts releases to an archive. Releases to another Mac are unchanged.
 `describe` also declares `formats`: for each ref kind it holds, `writes` names the newest

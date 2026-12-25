@@ -3492,6 +3492,19 @@ values before checking for work: a mismatch refuses `revision_changed` with the 
 head again and decide again before retrying. Without `expect`, release still records while a
 run or queued send holds the session.
 
+A session that is held elsewhere, because it moved to another computer or into an archive, can be
+released too. broca deletes the copy that it kept here and answers `deleted`; a repeat answers
+`absent`. The same rules hold for the owner and for `expect`. What an archived session's runs
+spent and didn't export yet is written to the usage export first. The name stays held: sends and
+every other operation go on refusing `session_held_elsewhere`, and only a move back or a restore
+clears that. While a move is under way the release refuses `session_moving`. A session that was
+left in a harness switch answers `sealed_part_in_use` first, while a part of a chat holds its
+messages.
+
+Deleting a session, for whatever reason, leaves its setup parts (its system prompt, tools and
+other settings, stored once under the name of their content), because other sessions may use the
+same ones. Nothing deletes setup parts today. Usage facts that wait in the export stay as well.
+
 `session.head` carries `retention_policy` (the frozen or assigned policy, exactly as accepted)
 and `retention_state: {source, request_dumps_unsupported?}`. broca saves no request dumps
 (`session.request_dump` rebuilds requests from records), so `request_dumps: true` sets

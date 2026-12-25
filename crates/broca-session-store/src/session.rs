@@ -1002,6 +1002,17 @@ impl<B: SessionBackend> Session<B> {
                 log,
             });
         }
+        Self::read_under(backend, addr, (head, key, version), at, per_run).await
+    }
+
+    /// [`Session::read`] once the session's head is read and may be served.
+    async fn read_under(
+        backend: B,
+        addr: SessionAddr,
+        (head, key, version): (Head, DataKey, Version),
+        at: Option<&Position>,
+        per_run: bool,
+    ) -> Result<Loaded<B>, SessionError> {
         let open = head
             .open_log
             .clone()

@@ -447,7 +447,7 @@ async fn repeated_session_release_survives_a_windows_head_lookup_error() {
 }
 
 #[tokio::test]
-async fn session_release_still_refuses_a_moved_session() {
+async fn session_release_refuses_a_session_that_its_fence_alone_says_moved() {
     use broca_records::move_fence::{atomic_json, Moved};
 
     let mut rig = Rig::start_with_retention("release-moved").await;
@@ -467,6 +467,7 @@ async fn session_release_still_refuses_a_moved_session() {
             cut_id: "cut".into(),
             holder: "destination".into(),
             lineage_id: "lineage".into(),
+            holder_box: None,
         },
     )
     .unwrap();

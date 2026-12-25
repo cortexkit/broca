@@ -2761,14 +2761,7 @@ impl ServeHandler for crate::LineageRegistry {
         crate::LineageRegistry::harness_switch(self)
     }
     async fn check_release_migration(&self, session: &LineageKey) -> Result<(), ServeError> {
-        match self.check_move(session, true) {
-            // A directory pending deletion can fail a head lookup instead of appearing absent.
-            // Let release answer only if retention can establish that no live head remains.
-            Err(OpenError::Open(_)) if self.policy_deleted_without_head(session) => Ok(()),
-            // The release itself decides whether a session that was left may go.
-            Err(OpenError::SessionLeft) => Ok(()),
-            result => result.map_err(ServeError::from),
-        }
+        self.check_release(session).map_err(ServeError::from)
     }
     fn compaction_supported(&self) -> bool {
         crate::LineageRegistry::compaction_supported(self)
@@ -3277,6 +3270,7 @@ impl ServeHandler for crate::LineageRegistry {
                 .map_err(|error| self.read_error_after_retention(session, error))?;
             return crate::registry::leaving::send_status_when_left(reply, left);
         }
+        self.check_move_for_fate(session)?;
         Err(ServeError::UnknownSend)
     }
 

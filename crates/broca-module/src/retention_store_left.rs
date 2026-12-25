@@ -1,9 +1,38 @@
-//! Deleting a session that was left, on the request that released it or its part. No policy or
-//! pass ever makes such a session due.
+//! Deleting a session that nothing here runs any more, on the request that released it: one that
+//! was left, or its part, and the copy of one that moved to another computer or into an archive. No
+//! policy or pass ever makes such a session due.
 
 use super::*;
-use broca_records::move_fence::left;
-use broca_session_store::head::SessionTriple;
+use broca_records::move_fence::{self, left, Archived, Moved, Tombstone};
+use broca_session_store::codec::hex;
+use broca_session_store::head::{Head, Residence, SessionTriple};
+
+/// Why nothing runs the session any more.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Unserved {
+    Left,
+    MovedAway,
+}
+
+/// What the head of a session that moved away says about the move, as its fence says it. `None`
+/// for a session that is here.
+fn finished_move(head: &Head) -> Option<Tombstone> {
+    let lineage_id = hex(&head.session_id.0);
+    match &head.residence {
+        Residence::Moved(moved) => Some(Tombstone::Moved(Moved {
+            cut_id: moved.cut_id.clone(),
+            holder: moved.holder.clone(),
+            lineage_id,
+            holder_box: moved.holder_box.clone(),
+        })),
+        Residence::Archived(archived) => Some(Tombstone::Archived(Archived {
+            cut_id: archived.cut_id.clone(),
+            archive: archived.archive.clone(),
+            lineage_id,
+        })),
+        _ => None,
+    }
+}
 
 impl RetentionService {
     /// Deletes the session `key`, the incarnation `incarnation` of it that was left, as an
@@ -16,6 +45,34 @@ impl RetentionService {
         runtime: &StoreRuntime,
         key: &BindIdentity,
         incarnation: &str,
+        now_ms: u64,
+    ) -> Result<(), String> {
+        self.delete_unserved(runtime, key, incarnation, Unserved::Left, now_ms)
+            .await
+    }
+
+    /// Deletes the copy of the session `key` that stayed here when it moved away, if it is still
+    /// that of the incarnation `incarnation`, as an expired session is deleted. The fence that
+    /// says where the session went stays, so the name is held at every step and afterwards. What
+    /// a crash leaves is the whole copy, or files that no head names, which
+    /// [`Self::finish_moved_deletion`] removes.
+    pub(crate) async fn delete_moved_session(
+        &self,
+        runtime: &StoreRuntime,
+        key: &BindIdentity,
+        incarnation: &str,
+        now_ms: u64,
+    ) -> Result<(), String> {
+        self.delete_unserved(runtime, key, incarnation, Unserved::MovedAway, now_ms)
+            .await
+    }
+
+    async fn delete_unserved(
+        &self,
+        runtime: &StoreRuntime,
+        key: &BindIdentity,
+        incarnation: &str,
+        why: Unserved,
         now_ms: u64,
     ) -> Result<(), String> {
         let state_root = runtime.state_root();
@@ -34,32 +91,46 @@ impl RetentionService {
         {
             return Err("a move is copying the part; try again once it has ended".into());
         }
-        // Read again under the lease: what isn't marked as left may be running.
-        if runtime
+        // Read again under the lease: what is neither left nor moved away may be running.
+        let head = runtime
+            .stored_head_at(&addr)?
+            .ok_or("the session is gone")?;
+        let mark = runtime
             .left_mark(&addr)
-            .map_err(|error| error.to_string())?
-            .is_none_or(|mark| mark.incarnation != incarnation)
-        {
-            return Err("the session isn't the one that was left".into());
+            .map_err(|error| error.to_string())?;
+        let moved = finished_move(&head);
+        let still = match why {
+            Unserved::Left => mark.as_ref().is_some_and(|m| m.incarnation == incarnation),
+            Unserved::MovedAway => mark.is_none() && moved.is_some(),
+        };
+        if !still || hex(&head.incarnation.0) != incarnation {
+            return Err("the session isn't the one that was left or moved away".into());
         }
         let backend = LocalBackend::for_state_root(class.store_root(state_root), state_root);
         let triple = crate::store_open::triple(key);
-        let deployment = runtime.deployment();
-        let position = Session::stored_position(&backend, &addr, deployment)
-            .await
-            .map_err(described)?
-            .ok_or("the session is gone")?;
         let view = slot
-            .load(Session::view_at(
+            .load(Session::view_also_moved(
                 &backend,
                 addr.clone(),
                 &triple,
-                deployment,
-                &position,
+                runtime.deployment(),
             ))
             .await
             .map_err(described)?;
         let records = view.records_from(0).await.map_err(described)?;
+        if let Some(moved) = &moved {
+            runtime
+                .refuse_unfinished_move(key)
+                .map_err(|error| error.to_string())?;
+            // Another computer goes on with what a moved session still owes, and nobody does with
+            // what an archived one owes.
+            if matches!(moved, Tombstone::Archived(_)) {
+                self.export_owed_spend(runtime, class, key, &view).await?;
+            }
+            // From here on the fence alone holds the name, so it goes first.
+            move_fence::keep_moved(state_root, &runtime.moved_file(key), moved)
+                .map_err(|error| error.to_string())?;
+        }
         self.remove_read_session(
             runtime,
             &backend,
@@ -69,15 +140,65 @@ impl RetentionService {
             &triple,
             &view,
             &records,
-            position.version,
+            view.position().version,
             now_ms,
             true,
         )
         .await?;
-        left::remove_left(state_root, &addr.0).map_err(|error| error.to_string())?;
-        tracing::info!(target: "retention", session = %addr.0,
-            "deleted a session that was left; nobody needs its messages any more");
+        match why {
+            Unserved::Left => {
+                left::remove_left(state_root, &addr.0).map_err(|error| error.to_string())?;
+                tracing::info!(target: "retention", session = %addr.0,
+                    "deleted a session that was left; nobody needs its messages any more");
+            }
+            Unserved::MovedAway => tracing::info!(target: "retention", session = %addr.0,
+                "deleted the copy of a session that is held elsewhere; its name stays held"),
+        }
         Ok(())
+    }
+
+    /// Writes what the session's runs spent to the usage export, as far as it still owes that. A
+    /// run whose own records can't build its spend facts owes them forever, so it holds nothing up.
+    async fn export_owed_spend(
+        &self,
+        runtime: &StoreRuntime,
+        class: StorageClass,
+        key: &BindIdentity,
+        view: &broca_session_store::session::SessionView<&LocalBackend>,
+    ) -> Result<(), String> {
+        use crate::store_billing::BillingFailure;
+        let Some(billing) = runtime.billing() else {
+            return Ok(());
+        };
+        let parts = runtime.parts_for(class, view.head().cipher());
+        for run_id in &view.operations.billing_owed {
+            match billing.insert(view, key, parts, run_id).await {
+                Ok(()) => {}
+                Err(BillingFailure::Unbillable(_)) if runtime.deployment().has_pending_keys() => {
+                    return Err("a run's spend waits for a key to load".into());
+                }
+                Err(BillingFailure::Unbillable(error)) => {
+                    tracing::warn!(target: "retention", session = %key.session, %run_id, %error,
+                        "a run's spend can't be read from its records; the session is deleted without exporting it");
+                }
+                Err(BillingFailure::Failed(error)) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    /// Finishes what [`Self::delete_moved_session`] began at `key` when it stopped after the head
+    /// was gone. A session that is still there, or that a move brings here, is left alone.
+    pub(crate) fn finish_moved_deletion(
+        &self,
+        runtime: &StoreRuntime,
+        key: &BindIdentity,
+    ) -> Result<(), String> {
+        runtime
+            .refuse_unfinished_move(key)
+            .map_err(|error| error.to_string())?;
+        let addr = SessionAddr(broca_core::session_addr(key));
+        self.finish_files(runtime, &addr, key).map(|_| ())
     }
 
     /// Finishes what [`Self::delete_left_session`] began at `addr` when it stopped after the
@@ -112,9 +233,31 @@ impl RetentionService {
         {
             return Ok(false);
         }
-        for class in StorageClass::ALL {
-            let root = class.store_root(state_root);
-            let backend = LocalBackend::for_state_root(&root, state_root);
+        // Under the lease of whoever could create a session here and leave it again.
+        let key = BindIdentity::new(
+            mark.triple.project_root,
+            mark.triple.harness,
+            mark.triple.session,
+        );
+        let Some(_lease) = self.finish_files(runtime, addr, &key)? else {
+            return Ok(false);
+        };
+        left::remove_left(state_root, &addr.0).map_err(|error| error.to_string())?;
+        Ok(true)
+    }
+
+    /// Removes what a deletion that a crash cut short left of the session `key` at `addr` after its
+    /// head was gone: its files, and what says that it could come due or be recovered. The lease
+    /// it was done under, or `None` when a session is there.
+    fn finish_files(
+        &self,
+        runtime: &StoreRuntime,
+        addr: &SessionAddr,
+        key: &BindIdentity,
+    ) -> Result<Option<Box<dyn broca_core::LeaseHandle>>, String> {
+        let roots = StorageClass::ALL.map(|class| class.store_root(runtime.state_root()));
+        for root in &roots {
+            let backend = LocalBackend::for_state_root(root, runtime.state_root());
             if backend.deleted_head(addr).map_err(described)?.is_some() {
                 self.finish_store_deletion(runtime, &backend, addr)?;
                 if backend.deleted_head(addr).map_err(described)?.is_some() {
@@ -122,24 +265,16 @@ impl RetentionService {
                 }
             }
         }
-        // Under the lease of whoever could create a session here and leave it again.
-        let key = BindIdentity::new(
-            mark.triple.project_root,
-            mark.triple.harness,
-            mark.triple.session,
-        );
-        let _lease = self.lease(&key)?;
+        let lease = self.lease(key)?;
         if runtime.stored_incarnation(addr)?.is_some() {
-            return Ok(false);
+            return Ok(None);
         }
-        for class in StorageClass::ALL {
-            let root = class.store_root(state_root);
-            marks::remove(&root, addr).map_err(|error| error.to_string())?;
-            crate::store_open::recovery_index::remove(&root, addr)
+        for root in &roots {
+            marks::remove(root, addr).map_err(|error| error.to_string())?;
+            crate::store_open::recovery_index::remove(root, addr)
                 .map_err(|error| error.to_string())?;
         }
-        left::remove_left(state_root, &addr.0).map_err(|error| error.to_string())?;
-        Ok(true)
+        Ok(Some(lease))
     }
 
     /// Finishes every deletion of a left session that a crash cut short, whether or not the

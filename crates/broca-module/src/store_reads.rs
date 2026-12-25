@@ -432,13 +432,17 @@ pub(crate) fn mismatched() -> ServeError {
     )
 }
 
-/// A read's refusal as the registry's authorization paths report it, keeping its class.
+/// A read's refusal as the registry's authorization paths report it, keeping its class, and what
+/// it says of where the session is.
 pub(crate) fn open_error(error: ServeError) -> crate::registry::OpenError {
     use crate::registry::OpenError;
     match error {
         ServeError::Open(reason, Some(class)) => OpenError::Classified { reason, class },
         ServeError::Open(reason, None) => OpenError::Open(reason),
         ServeError::SessionLeft => OpenError::SessionLeft,
+        ServeError::SessionMoving { cut_id } => OpenError::SessionMoving { cut_id },
+        ServeError::SessionMoved { holder } => OpenError::SessionMoved { holder },
+        ServeError::SessionArchived { archive } => OpenError::SessionArchived { archive },
         other => OpenError::Open(format!("{other:?}")),
     }
 }

@@ -391,8 +391,8 @@ pub trait LineageOpener: Send + Sync {
     fn check_move(&self, key: &LineageKey, write: bool) -> Result<(), OpenError> {
         match self.store_holding(key)? {
             Some(store) => store.check_move(key, write),
-            None => match self.store_slot().runtime().filter(|_| write) {
-                Some(store) => store.check_arrives(key),
+            None => match self.store_slot().runtime() {
+                Some(store) => store.check_absent(key, write),
                 None => Ok(()),
             },
         }
@@ -402,7 +402,10 @@ pub trait LineageOpener: Send + Sync {
     fn check_move_for_fate(&self, key: &LineageKey) -> Result<(), OpenError> {
         match self.store_holding(key)? {
             Some(store) => store.check_move_for(key, crate::store_open::MoveAccess::Fate),
-            None => Ok(()),
+            None => match self.store_slot().runtime() {
+                Some(store) => store.check_absent(key, false),
+                None => Ok(()),
+            },
         }
     }
     /// Whether the session store keeps `key`. A head that can't be checked is an error, never
@@ -492,6 +495,7 @@ mod idle_warm;
 pub(crate) use idle_warm::{HARNESS_FROZEN, RELEASED_OR_MOVING, WARM_WITHHELD};
 pub mod leaving;
 pub(crate) mod media_head;
+mod moved_away;
 mod moving_in;
 mod parked;
 mod reopen;
@@ -2822,6 +2826,12 @@ impl LineageRegistry {
         use cortexkit_role_llm_runner::session_retention::ReleaseState;
         if let Some(outcome) = self
             .release_left(key, principal.as_ref(), scope, expect.as_ref())
+            .await?
+        {
+            return Ok(outcome);
+        }
+        if let Some(outcome) = self
+            .release_moved(key, principal.as_ref(), scope, expect.as_ref())
             .await?
         {
             return Ok(outcome);

@@ -30,6 +30,9 @@ mod source;
 mod stream;
 #[path = "parts/whole.rs"]
 mod whole;
+// Uses the chats that the helpers here write.
+#[path = "release_moved.rs"]
+mod release_moved;
 
 /// The module that sent the chat's messages, and so owns its sessions.
 const OWNER: &str = "prefrontal-core";

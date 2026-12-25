@@ -588,6 +588,25 @@ impl FileCutArtifacts {
                     )
                     .map_err(unavailable)?;
                 }
+                // A deletion of an earlier copy that a crash cut short is finished first: later it
+                // would take the files that arrive here.
+                for class in StorageClass::ALL {
+                    LocalBackend::for_state_root(
+                        class.store_root(&self.state_root),
+                        &self.state_root,
+                    )
+                    .finish_deletion(&addr)
+                    .map_err(|error| unavailable(format!("{error:?}")))?;
+                }
+                // A deletion since the import took the cached stream along, which a later move of
+                // the session goes on after.
+                let stream = self
+                    .state_root
+                    .join("session-store-moves/streams")
+                    .join(&addr.0);
+                if goes_on && !stream.exists() {
+                    self.driver.cache_store_stream(cut, plan, op).await?;
+                }
                 let activated = export.activate(
                     &self.store_staged(cut, plan),
                     &StorageClass::ALL

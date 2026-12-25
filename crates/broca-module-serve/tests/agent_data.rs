@@ -358,22 +358,36 @@ async fn rig(
     door: Arc<FakeDoor>,
     key: broca_session_store::keys::DeploymentKey,
 ) -> Rig {
+    rig_exporting(path, door, key, false).await
+}
+
+/// As [`rig`]. With `usage`, what runs spend goes to the usage export in the run index.
+async fn rig_exporting(
+    path: PathBuf,
+    door: Arc<FakeDoor>,
+    key: broca_session_store::keys::DeploymentKey,
+    usage: bool,
+) -> Rig {
     std::fs::create_dir_all(&path).unwrap();
-    let runtime = Arc::new(
-        broca_module::store_open::StoreRuntime::open(
-            &path,
-            key,
-            Arc::new(NoRuns),
-            std::time::Duration::from_secs(60),
-        )
-        .await
-        .unwrap()
-        .with_part_folders(vec![broca_module::chat_parts::PartFolder {
-            store: THEIR_STORE,
-            root: path.join(THEIR_STORE),
-        }]),
-    );
+    let mut runtime = broca_module::store_open::StoreRuntime::open(
+        &path,
+        key,
+        Arc::new(NoRuns),
+        std::time::Duration::from_secs(60),
+    )
+    .await
+    .unwrap()
+    .with_part_folders(vec![broca_module::chat_parts::PartFolder {
+        store: THEIR_STORE,
+        root: path.join(THEIR_STORE),
+    }]);
     let index = Arc::new(broca_store::SqliteStore::open(path.join("run-index.db")).unwrap());
+    if usage {
+        runtime = runtime.with_billing(broca_module::store_billing::StoreBilling {
+            index: index.clone(),
+        });
+    }
+    let runtime = Arc::new(runtime);
     // Boot's census: every session already stored here is in the session-ref index.
     broca_store::session_refs::migrate(
         &path.join("run-index.db"),
