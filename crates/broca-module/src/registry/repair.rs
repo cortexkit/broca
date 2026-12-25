@@ -26,7 +26,7 @@ use crate::closed_view_load::{startup_scope, startup_writer};
 use crate::fork_answer::{ForkError, ForkManager};
 use crate::retention::store::OperatorDeletion;
 use crate::retention::RetentionService;
-use crate::store_open::{is_needs_recovery, open_error, StoreRuntime};
+use crate::store_open::{open_error, StoreRuntime};
 use crate::store_read::StoredLocalView;
 
 /// How long after its start requests wait for a repair. A caller gives up on a request after ten
@@ -281,7 +281,7 @@ impl LineageRegistry {
         reason: &'static str,
     ) -> Result<Option<StoredLocalView>, OpenError> {
         match store.current_view_for(key, reason).await {
-            Err(error) if is_needs_recovery(&error) => {
+            Err(error @ OpenError::NeedsRecovery) => {
                 self.repair_damaged(key)
                     .await
                     .map_err(|failed| failed.or(error))?;
@@ -346,7 +346,7 @@ impl LineageRegistry {
         };
         // Read only now, when something kept the fork from being answered.
         match store.current_view_for(key, "fork").await {
-            Err(error) if is_needs_recovery(&error) => {}
+            Err(OpenError::NeedsRecovery) => {}
             _ => return Err(refused()),
         }
         match self.repair_damaged(key).await {

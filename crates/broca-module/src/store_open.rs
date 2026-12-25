@@ -810,7 +810,7 @@ impl StoreRuntime {
     /// `Session::view`). The view is kept, and served again while the session stays where it
     /// was read (see `store_reads::ViewCache`). A session whose creation never committed holds no
     /// record, so it reads as having none (`None`). A log that needs a recovery refuses,
-    /// transiently ([`is_needs_recovery`]): a request has it repaired and reads it again
+    /// transiently ([`OpenError::NeedsRecovery`]): a request has it repaired and reads it again
     /// (`LineageRegistry::repaired_view`).
     pub async fn current_view(
         &self,
@@ -2365,15 +2365,9 @@ pub fn is_key_unavailable(error: &OpenError) -> bool {
     )
 }
 
-/// Whether `error` is the refusal of a session whose damaged log must be repaired before it can be
-/// read ([`view_error`]).
-pub(crate) fn is_needs_recovery(error: &OpenError) -> bool {
-    matches!(
-        error,
-        OpenError::Classified { reason, class: broca_protocol::ErrorClass::Transient }
-            if reason.starts_with("session_needs_recovery:")
-    )
-}
+/// What a request that can't have a session's damaged log repaired is told, a transient refusal.
+pub(crate) const NEEDS_RECOVERY: &str = "session_needs_recovery: the session's log must be \
+                                         repaired before it can be read; its next send repairs it";
 
 /// The refusal of a session whose head is in two of the session store's roots: damage, which an
 /// operator must look at, so it is permanent and never served from either root.
@@ -2473,12 +2467,7 @@ pub(crate) fn view_error(key: &BindIdentity, error: SessionError) -> OpenError {
         SessionError::SessionMoving { cut_id } => OpenError::SessionMoving { cut_id },
         SessionError::SessionMoved { holder } => OpenError::SessionMoved { holder },
         SessionError::SessionArchived { archive } => OpenError::SessionArchived { archive },
-        SessionError::NeedsRecovery => OpenError::Classified {
-            reason: "session_needs_recovery: the session's log must be repaired before it can be \
-                     read; its next send repairs it"
-                .into(),
-            class: broca_protocol::ErrorClass::Transient,
-        },
+        SessionError::NeedsRecovery => OpenError::NeedsRecovery,
         error => {
             tracing::warn!(session = ?key, ?error, "load the session's stored view");
             OpenError::Open(

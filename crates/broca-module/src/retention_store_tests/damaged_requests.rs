@@ -858,6 +858,29 @@ async fn a_message_waits_for_the_pass_that_repairs_its_chat() {
     assert!(rig.registry.stop_and_seal().await);
 }
 
+/// A pass of retention that repairs a chat for long keeps a person's message waiting no longer
+/// than a request's own repair does.
+#[tokio::test(start_paused = true)]
+async fn a_long_repair_by_a_pass_answers_try_again_as_soon() {
+    let rig = Rig::new("damaged-long-pass", Duration::from_secs(600)).await;
+    let records = finished(&owner(), None, now_ms());
+    let key = chat(&rig, CLASS, "long-pass", &records, true).await;
+    let _repairing = super::super::Deleting::start(&rig.service.store.repairing, &key);
+    let _lease = rig.service.lease(&key).unwrap();
+    let began = tokio::time::Instant::now();
+    let sent = send(&rig, &key, &owner(), SendScope::Unstamped).await;
+    let waited = began.elapsed();
+    assert!(
+        matches!(&sent, Err(ServeError::Open(said, _)) if said.contains("is being repaired")),
+        "{sent:?}"
+    );
+    let wait = crate::registry::repair::WAIT;
+    assert!(
+        (wait..wait + Duration::from_secs(1)).contains(&waited),
+        "{waited:?}"
+    );
+}
+
 /// The repair of a chat that nothing ever makes due doesn't read its old messages to look for a
 /// deadline. So one of them that can't be read any more doesn't keep the chat from being repaired,
 /// and a long chat's repair stays as short as its open log.
