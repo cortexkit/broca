@@ -68,21 +68,15 @@ impl Delivering {
         }
     }
 
-    /// Fills the messages into the whole `batch`, which follows `conversation` and `operations`.
-    pub(super) fn fill(
-        self,
-        batch: &mut [Record],
-        conversation: &Conversation,
-        operations: &Operations,
-    ) {
+    /// Fills the messages into the whole `batch`, using `operations` for the steers that wait.
+    pub(super) fn fill(self, batch: &mut [Record], operations: &Operations) {
+        // `restate_for_ride` has already written an `EntryFacts` for every stored ride's results
+        // message into `batch` (even when an earlier batch placed it), and non-ride deliveries and
+        // steers only name messages placed in `batch`, so `batch` alone suffices.
         let id_of = |batch: &[Record], ordinal: u64| {
-            let written = batch.iter().rev().find_map(|record| match record {
+            batch.iter().rev().find_map(|record| match record {
                 Record::EntryFacts(facts) if facts.ordinal == ordinal => Some(facts.mid.clone()),
                 _ => None,
-            });
-            written.or_else(|| {
-                let (_, state) = conversation.window_entry(ordinal)?;
-                Some(state.facts.as_ref()?.mid.clone())
             })
         };
         for (index, ordinal) in &self.rides {

@@ -1436,7 +1436,7 @@ pub fn with_facts_and_messages(
             turn_facts_with_open(ordinal, &assistant, &events, open_batch, at.first_seq).into(),
         ));
     }
-    delivering.fill(&mut out, at.conversation, at.operations);
+    delivering.fill(&mut out, at.operations);
     let messages = assistants
         .into_iter()
         .filter_map(|(ordinal, run_id, step_id)| {
