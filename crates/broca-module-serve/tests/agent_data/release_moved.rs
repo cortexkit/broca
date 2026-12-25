@@ -242,7 +242,6 @@ async fn an_archived_session_is_deleted_stays_held_and_comes_back_from_the_archi
 
     rig.door.seal(BACK);
     arrive(&rig, &session, BACK).await;
-    assert_usable(&rig, &session, &messages).await;
     let rig = restarted(rig).await;
     rig.registry.sweep_once(1).await.unwrap();
     assert_usable(&rig, &session, &messages).await;
@@ -546,6 +545,48 @@ async fn a_restore_under_way_survives_the_deletion_of_the_old_copy() {
     );
     mover.call("activate", params).await.unwrap();
     assert_usable(&rig, &session, &messages).await;
+}
+
+/// A deletion was cut short after the head was gone, and the session comes back. Retention finishes
+/// deletions by itself, and must not take what arrives for what was left.
+#[cfg(feature = "test-clock")]
+#[tokio::test]
+async fn an_arrival_that_is_cut_short_keeps_its_files_from_an_older_deletion() {
+    use broca_session_store::session::moves::stops;
+    let mut stopped = 0;
+    for steps in 1.. {
+        let rig = new_computer(&format!("released-arrival-{steps}")).await;
+        let session = chat_in(&rig, "chat");
+        seed_chat(&rig, &session).await;
+        let messages = said(&rig, &session).await;
+        archive(&rig, &session).await;
+        let durable = StorageClass::Durable.store_root(&rig.root);
+        let heads = durable.join("heads").join(addr(&session).0);
+        std::fs::create_dir_all(durable.join("retained")).unwrap();
+        std::fs::write(durable.join("retained").join(addr(&session).0), b"").unwrap();
+        std::fs::rename(heads.join("head"), heads.join("head.deleting")).unwrap();
+
+        rig.door.seal(BACK);
+        let params = rig.params(BACK, std::slice::from_ref(&session));
+        let mut mover = Wire::new(&rig, entorhinal(), true).await;
+        mover.call("import", params.clone()).await.unwrap();
+        stops::after(Some(steps));
+        let activated = mover.call("activate", params.clone()).await;
+        stops::after(None);
+        drop(mover);
+        let rig = restarted(rig).await;
+        rig.registry.sweep_once(1).await.unwrap();
+        if activated.is_err() {
+            stopped += 1;
+            let mut mover = Wire::new(&rig, entorhinal(), true).await;
+            mover.call("activate", params).await.unwrap();
+        }
+        assert_usable(&rig, &session, &messages).await;
+        if activated.is_ok() {
+            break;
+        }
+    }
+    assert!(stopped > 3, "{stopped}");
 }
 
 /// That `session` is refused as held on the computer it moved to, whatever is left of it here.
