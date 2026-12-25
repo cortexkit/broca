@@ -560,12 +560,16 @@ async fn an_arrival_that_is_cut_short_keeps_its_files_from_an_older_deletion() {
         seed_chat(&rig, &session).await;
         let messages = said(&rig, &session).await;
         archive(&rig, &session).await;
-        let durable = StorageClass::Durable.store_root(&rig.root);
+        let (root, door) = (rig.root.clone(), rig.door.clone());
+        // Windows changes no file that is still open.
+        drop(rig);
+        let durable = StorageClass::Durable.store_root(&root);
         let heads = durable.join("heads").join(addr(&session).0);
         std::fs::create_dir_all(durable.join("retained")).unwrap();
         std::fs::write(durable.join("retained").join(addr(&session).0), b"").unwrap();
         std::fs::rename(heads.join("head"), heads.join("head.deleting")).unwrap();
 
+        let rig = computer(root, door).await;
         rig.door.seal(BACK);
         let params = rig.params(BACK, std::slice::from_ref(&session));
         let mut mover = Wire::new(&rig, entorhinal(), true).await;
@@ -605,7 +609,7 @@ async fn assert_held(rig: &Rig, session: &BindIdentity, state: &str) {
 
 fn remove(path: &std::path::Path) {
     if path.is_dir() {
-        std::fs::remove_dir_all(path).unwrap();
+        broca_test_support::remove_rig_dir(path);
     } else {
         let _ = std::fs::remove_file(path);
     }
@@ -642,26 +646,27 @@ async fn a_deletion_cut_at_any_step_leaves_the_name_held_and_is_finished_by_a_re
             )
             .await;
             let address = addr(&session).0;
-            let durable = StorageClass::Durable.store_root(&rig.root);
+            let (stored, _) = store(&rig)
+                .read_stored_head(&addr(&session))
+                .unwrap()
+                .unwrap();
+            let (head, _) = broca_session_store::head::open(&stored, &deployment_key()).unwrap();
+            let (mut fence, fence_path) = (fence_says(&rig, &session), fence_file(&rig, &session));
+            let (root, door) = (rig.root.clone(), rig.door.clone());
+            // Windows changes no file that is still open.
+            drop(rig);
+            let durable = StorageClass::Durable.store_root(&root);
             let heads = durable.join("heads").join(&address);
             let mark = durable.join("retained").join(&address);
             for step in 1..=reached {
                 match step {
                     1 => {
-                        let mut fence = fence_says(&rig, &session);
                         fence["holderBox"] = json!(BOX);
-                        let path = fence_file(&rig, &session);
-                        std::fs::write(path, serde_json::to_vec(&fence).unwrap()).unwrap();
+                        std::fs::write(&fence_path, serde_json::to_vec(&fence).unwrap()).unwrap();
                     }
                     2 => {
-                        let (stored, _) = store(&rig)
-                            .read_stored_head(&addr(&session))
-                            .unwrap()
-                            .unwrap();
-                        let (head, _) =
-                            broca_session_store::head::open(&stored, &deployment_key()).unwrap();
                         broca_session_store::expired::write(
-                            &StorageClass::Ephemeral.store_root(&rig.root),
+                            &StorageClass::Ephemeral.store_root(&root),
                             &addr(&session),
                             &head.session_id,
                             broca_session_store::expired::Marker {
@@ -684,7 +689,7 @@ async fn a_deletion_cut_at_any_step_leaves_the_name_held_and_is_finished_by_a_re
                         std::fs::create_dir_all(mark.parent().unwrap()).unwrap();
                         std::fs::write(&mark, b"").unwrap();
                     }
-                    4 => remove(&rig.root.join("session-store-moves/streams").join(&address)),
+                    4 => remove(&root.join("session-store-moves/streams").join(&address)),
                     5 => std::fs::rename(heads.join("head"), heads.join("head.deleting")).unwrap(),
                     6 => remove(&durable.join("logs").join(&address)),
                     7 => remove(&durable.join("objects").join(&address)),
@@ -693,7 +698,7 @@ async fn a_deletion_cut_at_any_step_leaves_the_name_held_and_is_finished_by_a_re
                     _ => unreachable!("one step for each state"),
                 }
             }
-            let rig = restarted(rig).await;
+            let rig = computer(root, door).await;
             let whole = reached < 5;
             assert_held(&rig, &session, state).await;
             if repeated {
