@@ -95,6 +95,30 @@ fn an_ask_lowers_its_effort_from_the_base_runs_frozen_config() {
 }
 
 #[test]
+fn a_numbered_base_recorded_before_answer_cleaning_replays_raw_text() {
+    let recorded: Value = serde_json::from_str(include_str!(
+        "fork_answer_tests/numbered_base_before_cleanup.json"
+    ))
+    .unwrap();
+    let base: Base = serde_json::from_value(recorded.clone()).unwrap();
+    assert!(base.config.render_tags);
+    assert!(!base.answer_cleaned);
+    assert_eq!(serde_json::to_value(&base).unwrap(), recorded);
+
+    let raw = "§57481§ Yes, §3§ it does.";
+    let stored = crate::fork_state::StoredAnswer {
+        answer: raw.into(),
+        finish: "end_turn".into(),
+        usage: usage_value(&RunUsage::default()),
+        effort_applied: None,
+        at_ms: 0,
+    };
+    let key = BindIdentity::new("/p", "runner", "head");
+    let reply = stored_reply(&key, &stored, base.answer_cleaned).unwrap();
+    assert_eq!(serde_json::to_value(reply).unwrap()["answer"], raw);
+}
+
+#[test]
 fn note_free_fork_matches_the_0149_primary_and_actual_fallback_bytes() {
     use broca_protocol::{CallOptions, ContentBlock, Message, ModelHandle, Role};
     use broca_provider::{

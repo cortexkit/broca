@@ -284,6 +284,10 @@ struct Base {
     /// covers its bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prepared_sha256: Option<String>,
+    /// Whether answers are cleaned for callers, as the base run's replies are. The fork's
+    /// own history keeps the model's text for the next request.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    answer_cleaned: bool,
     /// The head's config when the base was sent: what a restart releases the fork's routing
     /// admissions under, when the base can no longer be rebuilt, and what the fork's spend is
     /// billed under.
@@ -1028,6 +1032,10 @@ impl ForkManager {
             step_id,
             request_body_sha256: request.request_body_sha256,
             prepared_sha256,
+            answer_cleaned: broca_core::compaction_v2::metadata::clean_replies(
+                request.config.render_tags,
+                &request.config.frozen_render_config,
+            ),
             config: request.config,
             route: request.route,
         };
@@ -1176,7 +1184,7 @@ impl ForkManager {
                 if ask.question != request.question || ask.effort != hint {
                     return Err(ForkError::AskIdReuse);
                 }
-                return stored_reply(&fork.key, answer);
+                return stored_reply(&fork.key, answer, fork.base(None)?.answer_cleaned);
             }
         }
         if fork.state.in_flight.is_some() {
@@ -1343,12 +1351,15 @@ impl ForkManager {
                 finished.effort_applied.clone_from(&applied);
                 finished.detail = spend_detail(&spent);
                 facts.push(finished);
-                // A reply that called a tool ends the fork: its answer stands as given.
+                // A reply that called a tool ends the fork but still returns its text.
                 if refused && fork.state.ended_at_ms.is_none() {
                     facts.push(record(&fork_id, ForkEvent::Ended, now));
                 }
-                Ok(with_effort(
-                    ForkAskReply::new(answer, ForkFinish::parse(&finish), usage),
+                Ok(ask_reply(
+                    base.answer_cleaned,
+                    &answer,
+                    ForkFinish::parse(&finish),
+                    usage,
                     applied.as_deref(),
                 ))
             }
@@ -1367,8 +1378,11 @@ impl ForkManager {
                 }
                 finished.detail = Some(detail);
                 facts.push(finished);
-                Ok(with_effort(
-                    ForkAskReply::new("", ForkFinish::ModelError, usage),
+                Ok(ask_reply(
+                    base.answer_cleaned,
+                    "",
+                    ForkFinish::ModelError,
+                    usage,
                     applied.as_deref(),
                 ))
             }
@@ -1468,6 +1482,7 @@ impl ForkManager {
 fn stored_reply(
     session: &BindIdentity,
     answer: &crate::fork_state::StoredAnswer,
+    clean: bool,
 ) -> Result<ForkAskReply, ForkError> {
     let usage: RunUsage = serde_json::from_value(answer.usage.clone()).map_err(|error| {
         transient(
@@ -1478,12 +1493,11 @@ fn stored_reply(
             error,
         )
     })?;
-    Ok(with_effort(
-        ForkAskReply::new(
-            answer.answer.clone(),
-            ForkFinish::parse(&answer.finish),
-            usage,
-        ),
+    Ok(ask_reply(
+        clean,
+        &answer.answer,
+        ForkFinish::parse(&answer.finish),
+        usage,
         answer.effort_applied.as_deref(),
     ))
 }
@@ -1496,9 +1510,16 @@ fn effort_name(effort: ForkEffort) -> String {
         .expect("an effort hint spells as a string")
 }
 
-/// `reply` naming the lowered effort its answer was given at, if any (llm-runner
-/// `fork_answer.effort_applied_values`).
-fn with_effort(mut reply: ForkAskReply, applied: Option<&str>) -> ForkAskReply {
+/// The answer for the caller, with the fork's frozen cleaning rule and any lowered effort.
+fn ask_reply(
+    clean: bool,
+    answer: &str,
+    finish: ForkFinish,
+    usage: RunUsage,
+    applied: Option<&str>,
+) -> ForkAskReply {
+    let answer = broca_protocol::tags::exposed_model_text(clean, answer).into_owned();
+    let mut reply = ForkAskReply::new(answer, finish, usage);
     reply.effort_applied = applied.and_then(|effort| serde_json::from_value(json!(effort)).ok());
     reply
 }
