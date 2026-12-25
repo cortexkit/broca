@@ -1,0 +1,424 @@
+//! Forks against the production executor and session store, with a loopback model.
+
+use super::*;
+use broca_module::fork_answer::{fork_session, ForkError, ForkManager};
+use broca_module::session_cmd::SendPlan;
+use broca_module::step_events::{StepEventPublisher, StepEvents};
+use broca_protocol::BindPrincipal;
+use broca_session_store::record::{Fork, ForkEvent};
+use cortexkit_role_llm_runner::fork_answer::{ForkAskReply, ForkAskRequest};
+
+const ASKER: &str = "test-fork-asker";
+
+fn principal(module_id: &str) -> BindPrincipal {
+    BindPrincipal::Reserved {
+        module_id: module_id.into(),
+    }
+}
+
+async fn serve_head(broca: &Broca, model: &mut Model, run: &str, output: u64) {
+    let plan = SendPlan {
+        identity: "fork-plan".into(),
+        model_check: None,
+        manifest: Some(Arc::new(broca_records::record::PlanManifest {
+            plan: broca_records::record::OpaqueJson::from_json_text(
+                json!({"fork_callers": [ASKER]}).to_string(),
+            )
+            .unwrap(),
+            plan_identity: "fork-plan".into(),
+            composition_digest: "composition".into(),
+            system_text: "test instruction".into(),
+            system_digest: "system".into(),
+            tools: Arc::new(Vec::new()),
+            route_providers: Vec::new(),
+            rich_ui: None,
+            join_version: 1,
+            role_versions: Default::default(),
+            fetches: Vec::new(),
+            declarations: Vec::new(),
+        })),
+    };
+    let req = serde_json::from_value(json!({
+        "model": {"provider_module_id": "deepseek", "model_id": "listed"},
+        "input": [{"role": "user", "content": [{"type": "text", "text": run}]}],
+        "auth": {"method": "apikey"},
+    }))
+    .unwrap();
+    let outcome = broca
+        .registry
+        .route_submission_with_order(
+            &session(),
+            RunId(run.into()),
+            req,
+            broca_module::executor::RunKind::FreshOrResume,
+            SendKey::SendId(run.into()),
+            false,
+            broca_protocol::Delivery::Queue,
+            Some(plan),
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(outcome, SendOutcome::Active { .. }), "{outcome:?}");
+    let request = model.next().await;
+    assert_eq!(request.body["max_tokens"], output);
+    request.answering().await.finish().await;
+    assert_eq!(broca.ended(run).await["state"], "completed");
+}
+
+async fn prepare(broca: &Broca) -> String {
+    broca
+        .registry
+        .fork_manager()
+        .unwrap()
+        .prepare(&session(), Some(&principal(ASKER)))
+        .await
+        .unwrap()
+        .fork_id
+}
+
+async fn ask_as(
+    broca: &Broca,
+    fork: &str,
+    id: &str,
+    question: &str,
+    caller: &str,
+) -> Result<ForkAskReply, ForkError> {
+    let manager = broca.registry.fork_manager().unwrap();
+    ask_through(&manager, fork, id, question, caller).await
+}
+
+async fn ask_through(
+    manager: &ForkManager,
+    fork: &str,
+    id: &str,
+    question: &str,
+    caller: &str,
+) -> Result<ForkAskReply, ForkError> {
+    let request: ForkAskRequest = serde_json::from_value(json!({
+        "fork_id": fork, "ask_id": id, "question": question,
+    }))
+    .unwrap();
+    manager
+        .ask(&session(), Some(&principal(caller)), request)
+        .await
+}
+
+async fn ask(
+    broca: &Broca,
+    fork: &str,
+    id: &str,
+    question: &str,
+) -> Result<ForkAskReply, ForkError> {
+    ask_as(broca, fork, id, question, ASKER).await
+}
+
+async fn answer_ask(
+    broca: &Broca,
+    model: &mut Model,
+    fork: &str,
+    id: &str,
+    output: u64,
+) -> ForkAskReply {
+    let (reply, ()) = tokio::join!(ask(broca, fork, id, "question"), async {
+        let request = model.next().await;
+        assert_eq!(request.body["max_tokens"], output);
+        request.answering().await.finish().await;
+    });
+    let reply = reply.unwrap();
+    assert_eq!(reply.answer, "done");
+    reply
+}
+
+async fn fork_records(broca: &Broca, fork: &str) -> Vec<Fork> {
+    let key = fork_session(&session(), fork);
+    let view = broca.runtime.current_view(&key).await.unwrap().unwrap();
+    view.open_log_records()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|(_, record)| match record {
+            Record::Fork(record) => Some(record),
+            _ => None,
+        })
+        .collect()
+}
+
+fn assert_block(error: ForkError, cause: Option<&str>) {
+    assert_eq!(error.code(), "catalog_withdrawn");
+    assert_eq!(
+        error.detail(),
+        Some(cause.map_or(json!({}), |cause| json!({"cause": cause})))
+    );
+    if cause == Some("trust_record_unreadable") {
+        assert!(error.message().contains("could not be checked"));
+        assert!(!error.message().contains("withdrawn"));
+    }
+}
+
+#[tokio::test]
+async fn fork_trust_replays_answers_but_new_asks_need_a_current_served_base() {
+    if !run_catalog_drift_child(
+        "model_list_id::requests::endings::forks::fork_trust_replays_answers_but_new_asks_need_a_current_served_base",
+    ) {
+        return;
+    }
+    let _a = install_catalog(list(Some(A), 1111));
+    let computer = Computer::new("fork-trust-replay").await;
+    let mut model = Model::start().await;
+    let broca = computer.start(&model.url, verified(A)).await;
+    serve_head(&broca, &mut model, "head-a", 1111).await;
+    let head_before = broca.records().await;
+    let fork = prepare(&broca).await;
+    model.assert_no_request();
+    let answer = answer_ask(&broca, &mut model, &fork, "answered", 1111).await;
+    let answered = serde_json::to_value(answer).unwrap();
+
+    turn(&broca.trust, Some(withdrawn()));
+    let before = fork_records(&broca, &fork).await;
+    let reads = broca.trust.reads();
+    assert_eq!(
+        serde_json::to_value(ask(&broca, &fork, "answered", "question").await.unwrap()).unwrap(),
+        answered
+    );
+    assert_eq!(
+        ask(&broca, &fork, "answered", "changed").await.unwrap_err(),
+        ForkError::AskIdReuse
+    );
+    assert_eq!(
+        ask_as(&broca, &fork, "answered", "question", "stranger")
+            .await
+            .unwrap_err(),
+        ForkError::UnknownFork
+    );
+    assert_eq!(
+        broca.trust.reads(),
+        reads,
+        "replay and identity refusals need no trust read"
+    );
+    assert_eq!(fork_records(&broca, &fork).await, before);
+
+    assert_block(
+        ask(&broca, &fork, "retry", "refused question")
+            .await
+            .unwrap_err(),
+        None,
+    );
+    turn(&broca.trust, None);
+    assert_block(
+        ask(&broca, &fork, "retry", "refused again")
+            .await
+            .unwrap_err(),
+        Some("trust_record_unreadable"),
+    );
+    model.assert_no_request();
+    assert_eq!(broca.records().await, head_before);
+    broca.stop().await;
+
+    let _b = install_catalog(list(Some(B), 2222));
+    let broca = computer.start(&model.url, verified(B)).await;
+    assert_eq!(
+        serde_json::to_value(ask(&broca, &fork, "answered", "question").await.unwrap()).unwrap(),
+        answered
+    );
+    let replaced = Some("model_list_replaced");
+    assert_block(
+        ask(&broca, &fork, "retry", "after restart")
+            .await
+            .unwrap_err(),
+        replaced,
+    );
+    let records = fork_records(&broca, &fork).await;
+    let starts: Vec<_> = records
+        .iter()
+        .filter(|r| r.event == ForkEvent::AskStarted && r.ask_id.as_deref() == Some("retry"))
+        .collect();
+    assert_eq!(
+        starts
+            .iter()
+            .map(|r| r.attempt.unwrap())
+            .collect::<Vec<_>>(),
+        [1, 2, 3]
+    );
+    for (i, start) in starts.into_iter().enumerate() {
+        let admission = broca_module::executor::fork_admission_id(&fork, "retry", i as u64 + 1);
+        assert_eq!(start.admission_id.as_deref(), Some(admission.as_str()));
+        assert!(records
+            .iter()
+            .any(|r| r.event == ForkEvent::Released && r.admission_id == start.admission_id));
+    }
+    assert!(records
+        .iter()
+        .filter(|r| r.ask_id.as_deref() == Some("retry"))
+        .all(
+            |r| matches!(r.event, ForkEvent::AskStarted | ForkEvent::AskRefused)
+                && r.answer.is_none()
+                && r.usage.is_none()
+        ));
+
+    let prepared_again = prepare(&broca).await;
+    assert_block(
+        ask(&broca, &prepared_again, "unused", "still stale")
+            .await
+            .unwrap_err(),
+        replaced,
+    );
+    model.assert_no_request();
+    assert_eq!(broca.records().await, head_before);
+
+    serve_head(&broca, &mut model, "head-b", 2222).await;
+    let refreshed = prepare(&broca).await;
+    model.assert_no_request();
+    answer_ask(&broca, &mut model, &refreshed, "current", 2222).await;
+    assert_block(
+        ask(&broca, &fork, "retry", "still stale")
+            .await
+            .unwrap_err(),
+        replaced,
+    );
+    model.assert_no_request();
+    broca.stop().await;
+}
+
+#[tokio::test]
+async fn fork_trust_downgrade_after_reboot_does_not_use_legacy_settings() {
+    if !run_catalog_drift_child(
+        "model_list_id::requests::endings::forks::fork_trust_downgrade_after_reboot_does_not_use_legacy_settings",
+    ) {
+        return;
+    }
+    let _a = install_catalog(list(Some(A), 1111));
+    let computer = Computer::new("fork-trust-downgrade").await;
+    let mut model = Model::start().await;
+    let broca = computer.start(&model.url, verified(A)).await;
+    serve_head(&broca, &mut model, "head-a", 1111).await;
+    let fork = prepare(&broca).await;
+    broca.stop().await;
+
+    let _older = install_catalog(list(None, 2222));
+    let broca = computer.start(&model.url, verified(A)).await;
+    broca.trust.answer_legacy();
+    assert_block(
+        ask(&broca, &fork, "unused", "question").await.unwrap_err(),
+        Some("model_list_replaced"),
+    );
+    model.assert_no_request();
+    broca.stop().await;
+}
+
+struct StepSink(mpsc::UnboundedSender<Value>);
+
+#[async_trait]
+impl StepEventPublisher for StepSink {
+    async fn publish(&self, _subject: &str, body: Vec<u8>) -> Result<(), String> {
+        self.0
+            .send(serde_json::from_slice(&body).unwrap())
+            .map_err(|error| error.to_string())
+    }
+}
+
+#[tokio::test]
+async fn fork_trust_block_after_a_sent_attempt_stores_its_usage_and_replays() {
+    if !run_catalog_drift_child(
+        "model_list_id::requests::endings::forks::fork_trust_block_after_a_sent_attempt_stores_its_usage_and_replays",
+    ) {
+        return;
+    }
+    let _a = install_catalog(list(Some(A), 1111));
+    let mut computer = Computer::new("fork-trust-spent").await;
+    let export = Arc::new(broca_store::SqliteStore::open(computer.root.join("export.db")).unwrap());
+    computer.spending = Some(export.clone());
+    let mut model = Model::start().await;
+    let broca = computer.start(&model.url, verified(A)).await;
+    serve_head(&broca, &mut model, "head-a", 1111).await;
+    let head_before = broca.records().await;
+    let fork = prepare(&broca).await;
+    let (tx, mut events) = mpsc::unbounded_channel();
+    let publisher = Arc::new(StepEvents::start("test", "broca", Arc::new(StepSink(tx))).unwrap());
+    let manager = ForkManager::new(broca.runtime.clone(), broca_core::Clock::default())
+        .with_step_events(Some(publisher));
+    let (reply, ()) = tokio::join!(
+        ask_through(&manager, &fork, "spent", "question", ASKER),
+        async {
+            let chunk = json!({"id": "cut", "choices": [], "usage": {"prompt_tokens": 9, "completion_tokens": 0}});
+            let response = model.next().await.open(format!("data: {chunk}\n\n")).await;
+            turn(&broca.trust, Some(withdrawn()));
+            // Close before the completion marker. The retry must not send, but the provider's
+            // reported usage from the cut stream is real.
+            drop(response);
+        }
+    );
+    let reply = serde_json::to_value(reply.unwrap()).unwrap();
+    assert_eq!(reply["answer"], "");
+    assert_eq!(reply["finish"], "model_error");
+    assert_eq!(reply["usage"]["input_tokens"], 9);
+    assert_eq!(
+        serde_json::to_value(
+            ask_through(&manager, &fork, "spent", "question", ASKER)
+                .await
+                .unwrap()
+        )
+        .unwrap(),
+        reply
+    );
+    let records = fork_records(&broca, &fork).await;
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| r.event == ForkEvent::AskStarted)
+            .count(),
+        1
+    );
+    let stored = records
+        .iter()
+        .find(|r| r.event == ForkEvent::AskFinished)
+        .unwrap();
+    assert_eq!(stored.usage.as_ref(), Some(&reply["usage"]));
+    assert_eq!(
+        stored.detail.as_ref().unwrap()["error"],
+        "The model list was withdrawn. The next request was not sent."
+    );
+    use broca_core::ExportIndex as _;
+    let fork_key = fork_session(&session(), &fork);
+    let spend: Vec<_> = export
+        .read_page(None, 1000)
+        .unwrap()
+        .facts
+        .into_iter()
+        .filter_map(|fact| fact.segment.as_session().cloned())
+        .filter(|segment| segment.session == fork_key)
+        .collect();
+    assert_eq!(spend.len(), 1);
+    assert_eq!(spend[0].usage.input_tokens, Some(9));
+    assert_eq!(broca.records().await, head_before);
+    model.assert_no_request();
+
+    let _b = install_catalog(list(Some(B), 2222));
+    turn(&broca.trust, Some(verified(B)));
+    serve_head(&broca, &mut model, "head-b", 2222).await;
+    let fork = prepare(&broca).await;
+    let (reply, ()) = tokio::join!(
+        ask_through(&manager, &fork, "paid", "question", ASKER),
+        async {
+            model.next().await.answering().await.finish().await;
+        }
+    );
+    assert_eq!(reply.unwrap().answer, "done");
+    let event =
+        broca_test_support::wait_for("the completed fork's step event", events.recv(), || {
+            "no step event".into()
+        })
+        .await
+        .unwrap();
+    // Both asks use the same publisher, which drains in order. Only the completed step emits.
+    assert_eq!(
+        event["run_id"],
+        broca_module::executor::fork_admission_id(&fork, "paid", 1)
+    );
+    broca.stop().await;
+}

@@ -382,7 +382,9 @@ impl RunExecutor for StoreLoop {
             });
         // A call the model answered, or failed in, reports what it spent; a refusal made none.
         if let (
-            ForkCallOutcome::Answered { usage, .. } | ForkCallOutcome::ModelFailed { usage, .. },
+            ForkCallOutcome::Answered { usage, .. }
+            | ForkCallOutcome::ModelFailed { usage, .. }
+            | ForkCallOutcome::ModelBlockedAfterSend { usage, .. },
             Some(on_step),
         ) = (&outcome, &job.on_step)
         {
@@ -1320,6 +1322,79 @@ async fn refusals_before_a_model_call_store_nothing_and_each_retry_is_a_new_atte
             .collect::<Vec<_>>(),
         [calls[4].run_id.as_str()]
     );
+}
+
+#[tokio::test]
+async fn fork_trust_refusals_serialize_under_the_published_fork_contract() {
+    use broca_core::run::CatalogWithdrawn;
+    use cortexkit_role_llm_runner::errors::{self, causes};
+
+    let vectors: Value = serde_json::from_str(include_str!(
+        "../fixtures/catalog-trust/catalog-withdrawn.json"
+    ))
+    .unwrap();
+    let replaced = &vectors["refused_side_questions"][0];
+    let mut rig = Rig::head("fork-trust-wire", vec![text_step("a", "head reply")]).await;
+    let fork = rig.prepare(1).await.unwrap();
+    let head_before = rig.head_state().await;
+    rig.forks
+        .answer(ForkCallOutcome::Refused(ForkCallRefusal::CatalogWithdrawn(
+            CatalogWithdrawn {
+                cause: Some(causes::MODEL_LIST_REPLACED.into()),
+            },
+        )));
+    rig.sample_next("fork_ask.catalog_withdrawn.model_list_replaced.json");
+    let error = rig.ask(1, &fork, "unused", "refused").await.unwrap_err();
+    assert_eq!(error["code"], replaced["code"]);
+    assert_eq!(error["detail"], replaced["detail"]);
+    assert_eq!(
+        json!(errors::is_retryable(code(&error))),
+        replaced["retryable"]
+    );
+    assert!(!errors::is_wait(code(&error)));
+    assert!(error["message"].as_str().unwrap().contains("new base"));
+
+    for (cause, detail) in [
+        (None, json!({})),
+        (
+            Some(causes::TRUST_RECORD_UNREADABLE),
+            json!({"cause": "trust_record_unreadable"}),
+        ),
+    ] {
+        rig.forks
+            .answer(ForkCallOutcome::Refused(ForkCallRefusal::CatalogWithdrawn(
+                CatalogWithdrawn {
+                    cause: cause.map(str::to_owned),
+                },
+            )));
+        let error = rig
+            .ask(1, &fork, "unused", "refused again")
+            .await
+            .unwrap_err();
+        assert_eq!(code(&error), errors::CATALOG_WITHDRAWN);
+        assert_eq!(error["detail"], detail);
+        assert!(errors::is_retryable(code(&error)));
+    }
+    rig.forks
+        .answer(ForkCallOutcome::Refused(ForkCallRefusal::Transient(
+            "no model list".into(),
+        )));
+    let error = rig.ask(1, &fork, "unused", "pending").await.unwrap_err();
+    assert_eq!(code(&error), errors::TRANSIENT);
+    assert!(error.get("detail").is_none());
+
+    rig.forks.answer(answered("usable"));
+    assert_eq!(
+        rig.ask(1, &fork, "unused", "first answer").await.unwrap()["answer"],
+        "usable"
+    );
+    let calls = rig.forks.calls();
+    let texts = texts(&calls.last().unwrap().request);
+    assert!(!texts
+        .iter()
+        .any(|text| ["refused", "refused again", "pending"].contains(&text.as_str())));
+    assert_eq!(rig.fork_facts().len(), 1);
+    assert_eq!(rig.head_state().await, head_before);
 }
 
 /// The system text the head's plan gives it, first in every request it sends.

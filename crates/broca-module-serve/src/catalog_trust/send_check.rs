@@ -39,12 +39,14 @@ impl CatalogTrustReader {
         })
     }
 
-    /// What a check permits for `data` at this moment.
-    async fn data_use_now(self: &Arc<Self>, data: CatalogData<'_>) -> DataUse {
-        let deadline = self.now() + SAVE_BUDGET;
-        self.judge_by(deadline, |decision| decision.data_use(data))
-            .await
-            .1
+    /// A fork shares a single wait budget across its early check and every transport check.
+    pub fn fork_check(self: &Arc<Self>, id: Option<&str>) -> Arc<ForkListCheck> {
+        Arc::new(ForkListCheck {
+            reader: self.clone(),
+            id: id.map(str::to_owned),
+            left: tokio::sync::Mutex::new(SAVE_BUDGET),
+            refusal: Mutex::new(None),
+        })
     }
 
     /// The decision of a check, and what `data_use` makes of it at this moment. A permission that
@@ -82,19 +84,79 @@ struct RequestCheck {
 impl BeforeAttempt for RequestCheck {
     async fn check(&self) -> Result<(), ProviderError> {
         // A request before the settings are frozen has no list to be judged by, so it is refused.
-        let data_use = match self.list.0.get() {
-            Some(id) => {
-                let data = CatalogData::Frozen(id.as_deref());
-                self.reader.data_use_now(data).await
-            }
-            None => DataUse::Blocked(Some(causes::TRUST_RECORD_UNREADABLE)),
+        let Some(id) = self.list.0.get() else {
+            return Err(next_request_withdrawn(Some(
+                causes::TRUST_RECORD_UNREADABLE,
+            )));
         };
-        match data_use {
-            DataUse::Current => Ok(()),
-            DataUse::Blocked(cause) => Err(next_request_withdrawn(cause)),
-            // Frozen settings are never refreshed, so `Refresh` doesn't occur for them.
-            DataUse::NoCatalog | DataUse::Refresh => Err(no_catalog_error()),
-        }
+        frozen_refusal(&self.reader, id.as_deref(), self.reader.now() + SAVE_BUDGET)
+            .await
+            .map_or(Ok(()), Err)
+    }
+}
+
+async fn frozen_refusal(
+    reader: &Arc<CatalogTrustReader>,
+    id: Option<&str>,
+    deadline: Instant,
+) -> Option<ProviderError> {
+    let data = CatalogData::Frozen(id);
+    match reader
+        .judge_by(deadline, |decision| decision.data_use(data))
+        .await
+        .1
+    {
+        DataUse::Current => None,
+        DataUse::Blocked(cause) => Some(next_request_withdrawn(cause)),
+        // Frozen settings are never refreshed, so `Refresh` doesn't occur for them.
+        DataUse::NoCatalog | DataUse::Refresh => Some(no_catalog_error()),
+    }
+}
+
+/// A fork's immutable base and the trust time still available to its ask.
+pub struct ForkListCheck {
+    reader: Arc<CatalogTrustReader>,
+    id: Option<String>,
+    left: tokio::sync::Mutex<Duration>,
+    refusal: Mutex<Option<ProviderError>>,
+}
+
+impl ForkListCheck {
+    /// Whether the transport ended on the local check's error, not a provider error.
+    pub fn refused(&self, error: &ProviderError) -> bool {
+        self.refusal.lock().unwrap().as_ref() == Some(error)
+    }
+}
+
+#[async_trait::async_trait]
+impl BeforeAttempt for ForkListCheck {
+    async fn check(&self) -> Result<(), ProviderError> {
+        let left = self.left.lock().await;
+        let wait = TrustWait {
+            left,
+            reader: &self.reader,
+            started: self.reader.now(),
+        };
+        let refusal =
+            frozen_refusal(&self.reader, self.id.as_deref(), wait.started + *wait.left).await;
+        *self.refusal.lock().unwrap() = refusal.clone();
+        refusal.map_or(Ok(()), Err)
+    }
+}
+
+// Charge a cancelled transport check as well; routing, the vault, and the provider don't
+// spend this budget when no trust check is running.
+struct TrustWait<'a> {
+    left: tokio::sync::MutexGuard<'a, Duration>,
+    reader: &'a CatalogTrustReader,
+    started: Instant,
+}
+
+impl Drop for TrustWait<'_> {
+    fn drop(&mut self) {
+        *self.left = self
+            .left
+            .saturating_sub(self.reader.now().saturating_duration_since(self.started));
     }
 }
 

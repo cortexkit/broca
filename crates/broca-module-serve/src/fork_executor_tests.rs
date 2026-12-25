@@ -17,7 +17,10 @@ impl broca_module_serve::account_routing::RoutingTransport for ForkRouting {
         name: &str,
     ) -> broca_module_serve::routing_capabilities::CapabilitySupport {
         use broca_module_serve::routing_capabilities::CapabilitySupport;
-        match (self.fork_of, name == cortexkit_role_routing::capabilities::ACCOUNT_FORK_OF) {
+        match (
+            self.fork_of,
+            name == cortexkit_role_routing::capabilities::ACCOUNT_FORK_OF,
+        ) {
             (true, true) => CapabilitySupport::Declared,
             (true, false) => CapabilitySupport::NotDeclared,
             (false, _) => CapabilitySupport::Unknown,
@@ -206,20 +209,141 @@ fork_refusal_test!(fork_withdrawn_list, "catalog_withdrawn", true);
 #[tokio::test]
 async fn a_fork_that_routing_refuses_for_its_list_is_refused_as_withdrawn() {
     use broca_module_serve::catalog_trust::TestTrust;
-    let trusted = serde_json::from_value(serde_json::json!({"format": "cortexkit-catalog-trust/v1",
-        "state": "verified", "id": "a".repeat(32), "since_ms": 0, "key_list_seq": 0, "reason": ""}));
     let router = fork_routing(Ok(Err(serde_json::to_vec(
         &serde_json::json!({"code": "catalog_withdrawn", "detail": {"state": "withdrawn"}}),
     )
     .unwrap())));
     let (root, _vault, executor, server) = fork_fixture("list-withdrawn", router.clone()).await;
-    let trust = TestTrust::open(&root, trusted.unwrap());
+    let trust = TestTrust::open(&root, fork_trust_record("verified", 'a'));
     let executor = executor.with_catalog_trust(trust.reader.clone());
     assert_eq!(
         executor.fork_call(fork_job(&root, &server.url)).await,
-        ForkCallOutcome::Refused(ForkCallRefusal::CatalogWithdrawn)
+        fork_list_block(None)
     );
     assert_eq!(router.requests.lock().unwrap().len(), 1);
+    assert!(server.requests.lock().unwrap().is_empty());
+
+    // Routing's refusal invalidates a current permit but must not be remembered as a withdrawal.
+    assert_eq!(trust.reads(), 1);
+    trust.answer_legacy();
+    let mut retry = fork_job(&root, &server.url);
+    retry
+        .base
+        .config
+        .auth_selection
+        .as_mut()
+        .unwrap()
+        .account_decision
+        .as_mut()
+        .unwrap()
+        .path = "legacy_static".into();
+    assert!(matches!(
+        executor.fork_call(retry).await,
+        ForkCallOutcome::Answered { .. }
+    ));
+    assert_eq!(trust.reads(), 2);
+    assert_eq!(server.requests.lock().unwrap().len(), 1);
+}
+
+#[cfg(feature = "test-clock")]
+fn fork_trust_record(state: &str, digit: char) -> fusiform_protocol::CatalogTrust {
+    serde_json::from_value(serde_json::json!({"format": "cortexkit-catalog-trust/v1",
+        "state": state, "id": digit.to_string().repeat(32), "since_ms": 0,
+        "key_list_seq": 0, "reason": ""}))
+    .unwrap()
+}
+
+#[cfg(feature = "test-clock")]
+fn fork_list_block(cause: Option<&str>) -> ForkCallOutcome {
+    ForkCallOutcome::Refused(ForkCallRefusal::CatalogWithdrawn(
+        broca_core::run::CatalogWithdrawn {
+            cause: cause.map(str::to_owned),
+        },
+    ))
+}
+
+#[cfg(feature = "test-clock")]
+#[tokio::test]
+async fn fork_trust_refuses_before_routing_and_does_not_replace_the_frozen_base() {
+    use broca_module_serve::catalog_trust::TestTrust;
+    use cortexkit_role_llm_runner::errors::causes;
+
+    let router = fork_routing(fork_chosen("head-account", "apikey:anthropic", None));
+    let (root, _vault, executor, server) = fork_fixture("frozen-list", router.clone()).await;
+    let a = fork_trust_record("verified", 'a');
+    let b = fork_trust_record("verified", 'b');
+    let trust = TestTrust::open(&root, a.clone());
+    let executor = executor.with_catalog_trust(trust.reader.clone());
+    let job = |id: Option<&str>| {
+        let mut job = fork_job(&root, &server.url);
+        job.base.config.trust_id = id.map(str::to_owned);
+        job
+    };
+
+    assert!(matches!(
+        executor.fork_call(job(Some(&a.id))).await,
+        ForkCallOutcome::Answered { .. }
+    ));
+    assert_eq!(server.requests.lock().unwrap().len(), 1);
+    router.requests.lock().unwrap().clear();
+
+    trust.answer(Some(b.clone()));
+    trust.expire_permission();
+    let replaced = fork_list_block(Some(causes::MODEL_LIST_REPLACED));
+    assert_eq!(executor.fork_call(job(Some(&a.id))).await, replaced);
+    assert_eq!(executor.fork_call(job(Some(&a.id))).await, replaced);
+
+    trust.answer_legacy();
+    trust.expire_permission();
+    assert_eq!(executor.fork_call(job(Some(&a.id))).await, replaced);
+
+    trust.answer(None);
+    trust.expire_permission();
+    assert_eq!(
+        executor.fork_call(job(Some(&a.id))).await,
+        fork_list_block(Some(causes::TRUST_RECORD_UNREADABLE))
+    );
+
+    trust.refuse_as_withdrawn();
+    assert_eq!(
+        executor.fork_call(job(Some(&a.id))).await,
+        fork_list_block(None)
+    );
+
+    trust.answer(Some(fork_trust_record("first_release_pending", 'c')));
+    trust.expire_permission();
+    assert_eq!(executor.fork_call(job(Some(&a.id))).await, replaced);
+    assert!(matches!(
+        executor.fork_call(job(None)).await,
+        ForkCallOutcome::Refused(ForkCallRefusal::Transient(_))
+    ));
+    assert!(router.requests.lock().unwrap().is_empty());
+    assert_eq!(server.requests.lock().unwrap().len(), 1);
+
+    trust.answer(Some(b.clone()));
+    trust.expire_permission();
+    assert!(matches!(
+        executor.fork_call(job(Some(&b.id))).await,
+        ForkCallOutcome::Answered { .. }
+    ));
+    assert_eq!(server.requests.lock().unwrap().len(), 2);
+}
+
+#[cfg(feature = "test-clock")]
+#[tokio::test]
+async fn fork_trust_block_at_the_transport_releases_admission_without_a_request() {
+    use broca_module_serve::catalog_trust::TestTrust;
+    let router = fork_routing(fork_chosen("head-account", "apikey:anthropic", None));
+    let (root, _vault, executor, server) =
+        fork_fixture("list-withdrawn-at-send", router.clone()).await;
+    let trust = TestTrust::open(&root, fork_trust_record("verified", 'a'));
+    let executor = executor.with_catalog_trust(trust.reader.clone());
+    trust.withdraw_after_answers(1);
+    assert_eq!(
+        executor.fork_call(fork_job(&root, &server.url)).await,
+        fork_list_block(None)
+    );
+    assert_fork_release(&router, 1);
     assert!(server.requests.lock().unwrap().is_empty());
 }
 
@@ -364,7 +488,10 @@ async fn fork_refuses_a_step_down_from_the_heads_frozen_fast_tier() {
         "fork admission asked for {asked_tier:?}; model speeds sent: {wire_speeds:?}"
     );
     assert_eq!(asked_tier, Some(serde_json::json!("fast")));
-    assert!(wire_speeds.is_empty(), "the refusal must not call the model");
+    assert!(
+        wire_speeds.is_empty(),
+        "the refusal must not call the model"
+    );
     assert_fork_release(&router, 1);
 }
 
@@ -574,7 +701,9 @@ async fn fork_answer_fixture(
     job.on_usage = Some(Arc::new(move |usage| captured.lock().unwrap().push(usage)));
     let steps = Arc::new(Mutex::new(Vec::new()));
     let step_capture = steps.clone();
-    job.on_step = Some(Arc::new(move |step| step_capture.lock().unwrap().push(step)));
+    job.on_step = Some(Arc::new(move |step| {
+        step_capture.lock().unwrap().push(step)
+    }));
     let result = executor.fork_call(job).await;
     // The provider's own account of the call came with every usage report, for the export.
     let steps = steps.lock().unwrap().clone();
@@ -653,7 +782,10 @@ async fn fork_names_the_head_admission_when_routing_declares_fork_of() {
     ));
     let routing = router.requests.lock().unwrap();
     let params = &routing[0]["params"];
-    assert_eq!(params["fork_of"], serde_json::json!({"admission_id": "head-admission"}));
+    assert_eq!(
+        params["fork_of"],
+        serde_json::json!({"admission_id": "head-admission"})
+    );
     assert!(params.get("requested_account").is_none(), "{params}");
     assert_eq!(params["admission_id"], "fork-admission");
     assert_eq!(params["mode"], "admit");
@@ -661,7 +793,10 @@ async fn fork_names_the_head_admission_when_routing_declares_fork_of() {
         params,
         &[cortexkit_role_routing::capabilities::ACCOUNT_FORK_OF.to_owned()],
     );
-    assert!(checked.is_ok(), "routing's own parser refuses it: {checked:?}");
+    assert!(
+        checked.is_ok(),
+        "routing's own parser refuses it: {checked:?}"
+    );
 }
 
 #[tokio::test]
@@ -796,12 +931,13 @@ impl broca_core::Provider for ForkRetiredProvider {
         use broca_protocol::{NormalizedEvent, ProviderControl};
         let (tx, rx) = mpsc::channel(3);
         for ordinal in 0u32..2 {
-            let mut attempt: broca_protocol::ModelAttempt = serde_json::from_value(serde_json::json!({
-                "attempt": ordinal, "request_body_len": 10, "request_body_sha256": "aa",
-                "http_status": 410, "response_body_len": 0, "response_body_sha256": "bb",
-                "ts_ms": 1_000, "outcome": "http_error",
-            }))
-            .unwrap();
+            let mut attempt: broca_protocol::ModelAttempt =
+                serde_json::from_value(serde_json::json!({
+                    "attempt": ordinal, "request_body_len": 10, "request_body_sha256": "aa",
+                    "http_status": 410, "response_body_len": 0, "response_body_sha256": "bb",
+                    "ts_ms": 1_000, "outcome": "http_error",
+                }))
+                .unwrap();
             if self.retired {
                 attempt.account_observation.model_retired =
                     Some(broca_protocol::AttemptModelRetired {
@@ -812,9 +948,11 @@ impl broca_core::Provider for ForkRetiredProvider {
                         replacement: None,
                     });
             }
-            tx.send(NormalizedEvent::Control(ProviderControl::AttemptFinished { attempt }))
-                .await
-                .unwrap();
+            tx.send(NormalizedEvent::Control(ProviderControl::AttemptFinished {
+                attempt,
+            }))
+            .await
+            .unwrap();
         }
         tx.send(NormalizedEvent::Control(ProviderControl::Error {
             error: serde_json::from_value(
@@ -836,20 +974,41 @@ async fn a_fork_step_keeps_its_first_retired_attempt_and_answers_unchanged() {
     let root = broca_test_support::scratch_root();
     let job = fork_job(&root, "http://unused.invalid");
     let mut retired = None;
-    let outcome = fork_step_noting(&ForkRetiredProvider { retired: true }, &job, &mut retired).await;
+    let outcome = fork_step_noting(
+        &ForkRetiredProvider { retired: true },
+        &job,
+        None,
+        &mut retired,
+    )
+    .await;
     let attempt = retired.expect("the refused attempt is kept");
     assert_eq!(attempt.attempt, 0);
     assert_eq!(
-        attempt.account_observation.model_retired.as_ref().map(|retired| retired.observed_at_ms),
+        attempt
+            .account_observation
+            .model_retired
+            .as_ref()
+            .map(|retired| retired.observed_at_ms),
         Some(900)
     );
-    assert_eq!(outcome, fork_step(&ForkRetiredProvider { retired: false }, &job).await);
+    assert_eq!(
+        outcome,
+        fork_step(&ForkRetiredProvider { retired: false }, &job).await
+    );
     let mut none = None;
-    fork_step_noting(&ForkRetiredProvider { retired: false }, &job, &mut none).await;
+    fork_step_noting(
+        &ForkRetiredProvider { retired: false },
+        &job,
+        None,
+        &mut none,
+    )
+    .await;
     assert!(none.is_none());
 }
 
-fn fork_reply_message(blocks: Vec<broca_protocol::content::ContentBlock>) -> broca_protocol::content::AssistantMessage {
+fn fork_reply_message(
+    blocks: Vec<broca_protocol::content::ContentBlock>,
+) -> broca_protocol::content::AssistantMessage {
     broca_protocol::content::AssistantMessage {
         message_id: broca_protocol::MessageId("fork-reply".into()),
         content: blocks,
@@ -884,7 +1043,9 @@ fn fork_reply_call() -> broca_protocol::content::ContentBlock {
 fn fork_reply_answer(outcome: ForkCallOutcome) -> (String, String) {
     match outcome {
         ForkCallOutcome::Answered { answer, finish, .. } => (answer, finish),
-        ForkCallOutcome::ModelFailed { .. } => (String::new(), "model_error".into()),
+        ForkCallOutcome::ModelFailed { .. } | ForkCallOutcome::ModelBlockedAfterSend { .. } => {
+            (String::new(), "model_error".into())
+        }
         other => panic!("{other:?}"),
     }
 }
@@ -942,7 +1103,10 @@ fn a_fork_end_turn_keeps_responses_text_with_state() {
         &StreamedText::default(),
         Default::default(),
     );
-    assert_eq!(fork_reply_answer(result), ("the answer".into(), "end_turn".into()));
+    assert_eq!(
+        fork_reply_answer(result),
+        ("the answer".into(), "end_turn".into())
+    );
 }
 
 #[test]
@@ -964,7 +1128,10 @@ fn a_refused_tool_call_answers_with_the_text_streamed_before_it() {
         delta: "{}".into(),
     };
     // OpenAI Chat assembles every text of the reply into one block ahead of its calls.
-    let chat = fork_reply_message(vec![fork_reply_text("before toolafter tool"), fork_reply_call()]);
+    let chat = fork_reply_message(vec![
+        fork_reply_text("before toolafter tool"),
+        fork_reply_call(),
+    ]);
     let stream = |events: &[DisplayEvent]| {
         let mut streamed = StreamedText::default();
         for event in events {
@@ -993,7 +1160,10 @@ fn a_refused_tool_call_answers_with_the_text_streamed_before_it() {
         DisplayEvent::DisplayGap { dropped: 1 },
     ]);
     assert_eq!(answer(&chat, &gapped).0, "before toolafter tool");
-    assert_eq!(answer(&chat, &StreamedText::default()).0, "before toolafter tool");
+    assert_eq!(
+        answer(&chat, &StreamedText::default()).0,
+        "before toolafter tool"
+    );
     // Formats that keep block order answer the same either way.
     let ordered_blocks = fork_reply_message(vec![
         fork_reply_text("before tool"),
@@ -1001,12 +1171,18 @@ fn a_refused_tool_call_answers_with_the_text_streamed_before_it() {
         fork_reply_text("after tool"),
     ]);
     assert_eq!(answer(&ordered_blocks, &ordered).0, "before tool");
-    assert_eq!(answer(&ordered_blocks, &StreamedText::default()).0, "before tool");
+    assert_eq!(
+        answer(&ordered_blocks, &StreamedText::default()).0,
+        "before tool"
+    );
 
     let stateful = fork_reply_message(vec![
         fork_reply_text_with_state("before toolafter tool"),
         fork_reply_call(),
     ]);
     assert_eq!(answer(&stateful, &ordered).0, "before tool");
-    assert_eq!(answer(&stateful, &StreamedText::default()).0, "before toolafter tool");
+    assert_eq!(
+        answer(&stateful, &StreamedText::default()).0,
+        "before toolafter tool"
+    );
 }
