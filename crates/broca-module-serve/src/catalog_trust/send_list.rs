@@ -190,7 +190,7 @@ impl SendListCheck for SendList {
                 done = reading => {
                     refresh = None;
                     if let Err(error) = done {
-                        tracing::warn!(target: "catalog", %error, "a send could not refresh the model list");
+                        warn_refresh_failed(&error);
                         refresh_ended = true;
                     }
                 }
@@ -198,13 +198,23 @@ impl SendListCheck for SendList {
                 // started the refresh.
                 () = self.trust.outdated(&mut changes) => {}
                 () = tokio::time::sleep(left - LAST_LOOK) => {
-                    tracing::warn!(target: "catalog", "a send stopped waiting for the model list");
+                    warn_stopped_waiting();
                     refresh = None;
                     refresh_ended = true;
                 }
             }
         }
     }
+}
+
+// Functions of their own, because the list of Broca's log sentences can't show one that is written
+// inside `select!`.
+fn warn_refresh_failed(error: &PollError) {
+    tracing::warn!(target: "catalog", %error, "a send could not refresh the model list");
+}
+
+fn warn_stopped_waiting() {
+    tracing::warn!(target: "catalog", "a send stopped waiting for the model list");
 }
 
 fn withdrawn(cause: Option<&str>) -> RunError {
