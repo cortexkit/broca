@@ -353,9 +353,9 @@ async fn an_operation_on_a_part_that_stops_anywhere_is_finished_later() {
                 for earlier in done_before {
                     mover.call(earlier, params.clone()).await.unwrap();
                 }
-                stops::after(Some(stop));
+                stops::after(&rig.root, Some(stop));
                 let answer = mover.call(op, request.clone()).await;
-                stops::after(None);
+                stops::after(&rig.root, None);
                 answer.is_err()
             };
             let at = format!("{op} after {done_before:?}, step {stop}");

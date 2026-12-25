@@ -334,7 +334,7 @@ impl StoreRuntime {
         naming: &SessionAddr,
     ) -> Result<(), String> {
         for earlier in parts.iter().filter(|earlier| earlier.store == PART_STORE) {
-            broca_session_store::session::moves::activation_step()
+            broca_session_store::session::moves::activation_step(&self.state_root)
                 .map_err(|error| error.to_string())?;
             let part = broca_session_store::session::PartSession::of(
                 &earlier.part.locator,

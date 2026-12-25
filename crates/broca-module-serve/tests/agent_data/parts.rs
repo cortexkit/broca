@@ -698,12 +698,12 @@ async fn an_activation_that_stops_anywhere_starts_no_left_session_and_is_finishe
         if step > 0 {
             remove(used).await;
         }
-        stops::after(Some(step));
+        stops::after(&chat.home.root, Some(step));
         let activated = {
             let mut to = Wire::new(&chat.home, entorhinal(), true).await;
             to.call("activate", params.clone()).await
         };
-        stops::after(None);
+        stops::after(&chat.home.root, None);
         let finished = activated.is_ok();
         if !finished {
             let refusal = activated.unwrap_err().to_string();

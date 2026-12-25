@@ -805,12 +805,12 @@ async fn a_session_that_arrives_for_the_first_time_refuses_sends_until_its_activ
             let here = root("first-arrival-stops");
             copy_tree(&receiver.root, &here);
             let mut rig = rig(here, door.clone(), deployment_key()).await;
-            moves::stops::after(Some(step));
+            moves::stops::after(&rig.root, Some(step));
             let activated = {
                 let mut to = Wire::new(&rig, entorhinal(), true).await;
                 to.call("activate", params.clone()).await
             };
-            moves::stops::after(None);
+            moves::stops::after(&rig.root, None);
             let finished = activated.is_ok();
             if let Err(refusal) = activated {
                 assert!(

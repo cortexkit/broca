@@ -157,7 +157,7 @@ pub(super) fn end_source(
     cut: &str,
     plan: &PlannedSession,
 ) -> Result<(), ErrorBody> {
-    let step = || moves::activation_step().map_err(unavailable);
+    let step = || moves::activation_step(state_root).map_err(unavailable);
     let addr = addr_of(plan);
     let copy = hold::part_copy_path(state_root, &addr.0, cut);
     let held = held_by(state_root, plan)?.is_some_and(|hold| hold.cut_id == cut);
@@ -179,7 +179,7 @@ impl FileCutArtifacts {
         cut: &str,
         plan: &PlannedSession,
     ) -> Result<(), ErrorBody> {
-        let step = || moves::activation_step().map_err(unavailable);
+        let step = || moves::activation_step(&self.state_root).map_err(unavailable);
         let hold = plan
             .hold
             .as_ref()
@@ -216,7 +216,7 @@ impl FileCutArtifacts {
             let addr = SessionAddr(broca_core::session_addr(&plan.session));
             let export = self.store_export(plan)?;
             if let Some(mark) = &export.header.left {
-                moves::activation_step().map_err(unavailable)?;
+                moves::activation_step(&self.state_root).map_err(unavailable)?;
                 let mark = mark.mark(&export.header.triple);
                 left::write_left(&self.state_root, &addr.0, &mark).map_err(unavailable)?;
             }
@@ -234,7 +234,7 @@ impl FileCutArtifacts {
             Some(runtime.name_parts_of(needs).await.map_err(unavailable)?)
         };
         if !needs.is_empty() {
-            moves::activation_step().map_err(unavailable)?;
+            moves::activation_step(&self.state_root).map_err(unavailable)?;
             let parts = needs.iter().flat_map(|(_, parts)| parts);
             crate::store_open::awaited_parts::expect(&self.state_root, parts)
                 .map_err(unavailable)?;
@@ -244,7 +244,7 @@ impl FileCutArtifacts {
             self.store_apply(cut, plan, Op::Activate, request).await?;
         }
         for plan in parts {
-            moves::activation_step().map_err(unavailable)?;
+            moves::activation_step(&self.state_root).map_err(unavailable)?;
             hold::note_used_stream(&self.state_root, &plan.reference).map_err(unavailable)?;
         }
         Ok(())

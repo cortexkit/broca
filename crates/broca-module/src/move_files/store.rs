@@ -606,9 +606,9 @@ impl FileCutArtifacts {
                 );
                 activated.map_err(failure)?;
                 runtime.forget_sealed_view_summary(&addr);
-                moves::activation_step().map_err(unavailable)?;
+                moves::activation_step(&self.state_root).map_err(unavailable)?;
                 move_fence::unlink(&sidecar.with_extension("moved")).map_err(unavailable)?;
-                moves::activation_step().map_err(unavailable)?;
+                moves::activation_step(&self.state_root).map_err(unavailable)?;
             }
             _ => {}
         }
