@@ -227,6 +227,16 @@ impl StoreRuntime {
             None => None,
         };
         let Some(view) = view else {
+            // A session found in its root and gone by now may have been deleted since the markers
+            // were read, which then named no deletion.
+            let markers = match class {
+                Some(_) => self.expiry_markers(key)?,
+                None => markers,
+            };
+            let current = ExpiryRead {
+                deletion_generation: deletion_generation(&markers),
+                ..current
+            };
             let newest = newest_marker(&markers);
             if newest.is_some_and(|marker| marker.policy_deleted == Some(true)) {
                 return Err(OpenError::UnknownSession);
@@ -294,7 +304,7 @@ impl StoreRuntime {
     ///
     /// It doesn't look at whether the session was left, which gives it no deadline at any
     /// position: a caller that finds the deadline has come asks [`Self::deadline_of`], which does.
-    pub(super) async fn deadline_at(
+    pub(crate) async fn deadline_at(
         &self,
         key: &BindIdentity,
         class: StorageClass,

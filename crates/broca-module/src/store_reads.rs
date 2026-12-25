@@ -1783,6 +1783,73 @@ mod tests {
         assert_eq!(small.usage(), (0, 0));
     }
 
+    /// A view let go while it loads still answers the reads that wait for it, is counted as one
+    /// load and isn't kept; another session's view stays.
+    #[tokio::test]
+    async fn a_view_let_go_while_it_loads_answers_its_reads_and_is_not_kept() {
+        let cache: ViewCache<u64> = ViewCache::new(4, u64::MAX);
+        let load = |value: u64| async move { Ok::<_, ()>(value) };
+        cache
+            .view("other", at(1, 1), "test", load(5))
+            .await
+            .unwrap();
+        let (release, gate) = tokio::sync::oneshot::channel::<()>();
+        let mut first = std::pin::pin!(cache.view("s", at(1, 1), "run.result", async {
+            gate.await.unwrap();
+            Ok::<_, ()>(7)
+        }));
+        let mut second = std::pin::pin!(cache.view("s", at(1, 1), "test", load(9)));
+        broca_test_support::wait_until("the view is loading", || {
+            let loading = futures::FutureExt::now_or_never(&mut first).is_none();
+            assert!(loading && futures::FutureExt::now_or_never(&mut second).is_none());
+            let views = cache.usage().0;
+            async move { (views == 2).then_some(()).ok_or("no load yet".into()) }
+        })
+        .await;
+        cache.let_go("s");
+        assert_eq!(cache.usage(), (1, 5));
+        release.send(()).unwrap();
+        assert_eq!((*first.await.unwrap(), *second.await.unwrap()), (7, 7));
+        assert_eq!(cache.usage(), (1, 5));
+        let memory = cache.memory(|view| *view as usize);
+        assert_eq!((memory.entries, memory.estimated_bytes), (1, 5));
+        assert_eq!((memory.loads, memory.loaded_bytes), (Some(2), Some(5 + 7)));
+        let reasons = memory.loads_by_reason.unwrap();
+        assert_eq!((reasons["run.result"].loads, reasons["test"].loads), (1, 1));
+        cache.let_go("never read");
+        assert_eq!(cache.usage(), (1, 5));
+    }
+
+    /// The token counts beside a view outlive it, and still count against the byte cap: reads of
+    /// the session go on using them, and so does its next view, which replaces none.
+    #[cfg(feature = "test-clock")]
+    #[tokio::test]
+    async fn the_token_counts_of_a_view_let_go_are_kept() {
+        let cache: ViewCache<u64> = ViewCache::new(4, u64::MAX);
+        let load = |value: u64| async move { Ok::<_, ()>(value) };
+        cache.view("s", at(1, 1), "test", load(10)).await.unwrap();
+        let counts = cache.token_counts("s");
+        counts.lock().unwrap().count_parts_for_test(1_000);
+        let held = counts.lock().unwrap().held_bytes() as u64;
+        cache.let_go("s");
+        assert_eq!(cache.usage(), (0, held));
+        assert!(cache.kept("s", at(1, 1), "test").is_none());
+        assert!(Arc::ptr_eq(&counts, &cache.token_counts("s")));
+        let memory = cache.memory(|view| *view as usize);
+        assert_eq!((memory.entries, memory.estimated_bytes), (0, held));
+
+        cache.view("s", at(2, 1), "test", load(20)).await.unwrap();
+        assert!(Arc::ptr_eq(&counts, &cache.token_counts("s")));
+        assert_eq!(cache.usage(), (1, 20 + held));
+        assert_eq!(cache.memory(|_| 0).reloads, Some(0));
+        // Nothing but its counts is left of a view let go, so the cache can still drop them.
+        cache.let_go("s");
+        for name in ["a", "b", "c", "d"] {
+            cache.view(name, at(1, 1), "test", load(1)).await.unwrap();
+        }
+        assert_eq!(cache.usage(), (4, 4));
+    }
+
     /// Readers of one session at one position share one load; the next read is served from the
     /// cache without loading.
     #[tokio::test]
