@@ -72,6 +72,8 @@ suites=(
     # The gate's phase order (fmt, clippy, prewarm, tests) and its log, with cargo stubbed.
     scripts/test-gate-phases.py
     scripts/test-ci-pipeline.py
+    # Master-push test reuse decisions on recorded API replies, without the network.
+    scripts/tests/test-already-tested.py
     scripts/tests/test-download-ci-artifact.py
     scripts/test-prepush-npm.py
     scripts/test-prepush-coverage.py
