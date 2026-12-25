@@ -814,6 +814,30 @@ fn recorded_sessions(sessions: &[BindIdentity]) -> BTreeMap<String, BindIdentity
         })
         .collect()
 }
+/// A mover archives only what `prepare` names in the format that `describe` says its kind is
+/// written in, as the same text.
+async fn assert_format_as_described(wire: &mut Wire, prepared: &Value) {
+    let described = wire.call("describe", json!({})).await.unwrap();
+    let items = prepared["items"].as_array().unwrap();
+    assert!(!items.is_empty(), "{prepared}");
+    for item in items {
+        let written = &described["formats"]["writes"][item["ref_kind"].as_str().unwrap()];
+        assert!(written.is_string(), "{described}");
+        assert_eq!(&item["format"], written, "{item}");
+    }
+}
+
+/// Stops the rig and deletes its folder. The runtime goes on meanwhile, because the tasks of a
+/// dropped connection hold the rig's database until they ran once more and ended.
+#[cfg(feature = "test-clock")]
+async fn remove(rig: Rig) {
+    let root = rig.root.clone();
+    drop(rig);
+    tokio::task::spawn_blocking(move || broca_test_support::remove_rig_dir(root))
+        .await
+        .unwrap();
+}
+
 fn assert_code(result: Result<Value, Value>, code: &str) -> Value {
     let error = result.unwrap_err();
     assert_eq!(error["code"], code, "{error}");

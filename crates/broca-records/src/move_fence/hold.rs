@@ -33,8 +33,6 @@ pub struct Hold {
     pub end_offset: u64,
     /// The digest of the stream up to `end_offset`.
     pub digest: String,
-    pub format: String,
-    pub lineage_id: String,
 }
 
 fn path(state_root: &Path, address: &str) -> PathBuf {
@@ -149,8 +147,6 @@ mod tests {
             },
             end_offset: 9,
             digest: "d".repeat(64),
-            format: "a format".into(),
-            lineage_id: "a session".into(),
         }
     }
 

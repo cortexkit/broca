@@ -89,8 +89,7 @@ async fn a_part_is_held_until_its_move_is_over_and_stays_as_it_was() {
     assert_eq!(item["endOffset"], copy.len());
     assert_eq!(item["digest"], broca_records::move_fence::digest(&copy));
     assert_eq!(item["frozen"], true);
-    let format = item["format"].as_str().unwrap();
-    assert!(format.starts_with("broca-store-export/1;"), "{format}");
+    assert_format_as_described(&mut mover, &prepared).await;
     // Nothing went to the door yet, and a repeat is told the same.
     assert!(!chat
         .door
@@ -396,9 +395,7 @@ async fn an_operation_on_a_part_that_stops_anywhere_is_finished_later() {
                 mover.call("prepare", other).await.unwrap();
             }
             drop(mover);
-            let used = rig.root.clone();
-            drop(rig);
-            broca_test_support::remove_rig_dir(used);
+            remove(rig).await;
             if !stopped {
                 break;
             }

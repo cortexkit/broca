@@ -87,23 +87,13 @@ impl Driver {
             ));
         }
         let bytes = export(&runtime, &session).await?;
-        let addr = SessionAddr(broca_core::session_addr(&session));
-        let (head, _) = moves::last_export(&bytes)
-            .and_then(|frame| Export::decode(frame, &addr, runtime.deployment()))
-            .and_then(|export| export.head(&addr, runtime.deployment()))
-            .map_err(failure)?;
-        let format = format!("{};features={}", moves::FORMAT, head.features.join(","));
-        let lineage_id = broca_session_store::codec::hex(&head.session_id.0);
+        let address = broca_core::session_addr(&session);
         let stream = contract::stream_ref(kind.name(), locator);
-        let hold = self
-            .planned_hold(&stream, &addr.0, cut, &bytes, (format, lineage_id))
-            .await?;
+        let hold = self.planned_hold(&stream, &address, cut, &bytes).await?;
         Ok(PlannedSession {
             end_offset: hold.end_offset,
             digest: hold.digest.clone(),
             bytes,
-            format: hold.format.clone(),
-            lineage_id: hold.lineage_id.clone(),
             hold: Some(hold),
             ..named
         })

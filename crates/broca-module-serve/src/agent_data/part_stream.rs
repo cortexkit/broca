@@ -204,7 +204,6 @@ impl Driver {
         address: &str,
         cut: &str,
         copy: &[u8],
-        (format, lineage_id): (String, String),
     ) -> Result<Hold, ErrorBody> {
         let _stream = self.streams.lock(&self.part_stream(address)).await;
         // Another cut that took the part since then sends its copy to the same stream.
@@ -219,8 +218,6 @@ impl Driver {
             midstate,
             end_offset: running.len(),
             digest: running.digest(),
-            format,
-            lineage_id,
         })
     }
 
@@ -319,8 +316,6 @@ impl Driver {
             bytes,
             end_offset: hold.end_offset,
             digest: hold.digest.clone(),
-            format: hold.format.clone(),
-            lineage_id: hold.lineage_id.clone(),
             hold: Some(hold),
             ..store::named_only(RefKind::SealedPart, locator, session)
         })

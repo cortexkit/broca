@@ -263,8 +263,6 @@ impl Driver {
                 Value::Null,
             ));
         }
-        let (head, _) = export.head(&addr, runtime.deployment()).map_err(failure)?;
-        let format = format!("{};features={}", moves::FORMAT, head.features.join(","));
         Ok(PlannedSession {
             store_prefix: None,
             hold: None,
@@ -274,7 +272,6 @@ impl Driver {
             digest: digest.clone(),
             sealed_digest: Some(digest),
             bytes,
-            format,
             lineage_id: broca_session_store::codec::hex(&head.session_id.0),
             local_archive: None,
             divergence: None,
@@ -526,7 +523,7 @@ impl Driver {
             Some(self.streams.lock(&cached).await)
         };
         let (bytes, end_offset, digest, store_prefix) = if op == Op::Busy || streamless {
-            // A busy answer names only the session's state and format, never a stream.
+            // A busy answer names only the session's state, never a stream.
             (Vec::new(), 0, String::new(), None)
         } else if op == Op::Prepare {
             // Prepare reports the digest of the copy up to the door's durable end plus the new
@@ -614,7 +611,6 @@ impl Driver {
             digest,
             sealed_digest: None,
             bytes,
-            format: format!("{};features={}", moves::FORMAT, head.features.join(",")),
             lineage_id: broca_session_store::codec::hex(&head.session_id.0),
             local_archive: None,
             divergence,
@@ -658,9 +654,9 @@ impl Driver {
     }
 
     /// The plan a `busy` probe needs for a stored session without a machine cut: its state
-    /// read from a view of the session's open window and its format from the head. A probe never
-    /// builds an export, so it costs what reading the session's window costs, whatever the
-    /// length of the history behind it.
+    /// read from a view of the session's open window. A probe never builds an export, so it
+    /// costs what reading the session's window costs, whatever the length of the history behind
+    /// it.
     async fn busy_store_plan(
         &self,
         reference: &str,
@@ -678,29 +674,11 @@ impl Driver {
         )
         .await
         .map_err(|e| unavailable(format!("{e:?}")))?;
-        let (stored, _) = backend
-            .read_stored_head(addr)
-            .map_err(|e| unavailable(format!("{e:?}")))?
-            .ok_or_else(|| unavailable("store head missing"))?;
-        let (head, _) = broca_session_store::head::open(&stored, deployment)
-            .map_err(|e| unavailable(format!("{e:?}")))?;
         let busy = self.busy_reason(session, &view).await?;
         Ok(PlannedSession {
-            kind: RefKind::Session,
-            store_prefix: None,
-            hold: None,
-            reference: reference.into(),
-            session: session.clone(),
-            end_offset: 0,
-            digest: String::new(),
-            sealed_digest: None,
-            bytes: Vec::new(),
-            format: format!("{};features={}", moves::FORMAT, head.features.join(",")),
-            lineage_id: broca_session_store::codec::hex(&head.session_id.0),
-            local_archive: None,
-            divergence: None,
             divergence_reason: busy.map(str::to_owned),
             busy_run_id: store_busy_run_id(&view, busy),
+            ..named_only(RefKind::Session, reference, session)
         })
     }
 }
@@ -718,7 +696,6 @@ pub(super) fn named_only(kind: RefKind, reference: &str, session: &BindIdentity)
         digest: String::new(),
         sealed_digest: None,
         bytes: vec![],
-        format: moves::FORMAT.into(),
         lineage_id: String::new(),
         local_archive: None,
         divergence: None,

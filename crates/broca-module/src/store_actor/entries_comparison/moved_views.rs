@@ -88,7 +88,6 @@ impl MoveDriver for Carrier {
             sealed_digest: arrives.then(|| digest.clone()),
             digest,
             bytes,
-            format: moves::FORMAT.into(),
             lineage_id: "chat".into(),
             local_archive: None,
             divergence: None,

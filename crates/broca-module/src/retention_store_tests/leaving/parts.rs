@@ -338,8 +338,6 @@ async fn nothing_deletes_a_part_that_a_move_holds() {
         },
         end_offset: 1,
         digest: "0".repeat(64),
-        format: "a format".into(),
-        lineage_id: "a session".into(),
     };
     hold::take_hold(&rig.root, &addr(&first).0, &hold)
         .unwrap()
