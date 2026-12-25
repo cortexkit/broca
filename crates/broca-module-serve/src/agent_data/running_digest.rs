@@ -36,12 +36,13 @@ impl RunningDigest {
     pub(super) fn resume(state: &Midstate, len: u64) -> Option<Self> {
         let chaining = bytes_of(&state.chaining)?;
         let tail = bytes_of(&state.tail)?;
-        if chaining.len() != 32 || tail.len() as u64 != len % BLOCK as u64 {
+        let chaining: [u8; 32] = chaining.try_into().ok()?;
+        if tail.len() as u64 != len % BLOCK as u64 {
             return None;
         }
         let mut words = [0; 8];
-        for (word, bytes) in words.iter_mut().zip(chaining.chunks_exact(4)) {
-            *word = u32::from_be_bytes(bytes.try_into().ok()?);
+        for (word, bytes) in words.iter_mut().zip(chaining.as_chunks::<4>().0) {
+            *word = u32::from_be_bytes(*bytes);
         }
         Some(Self { words, tail, len })
     }
@@ -93,7 +94,7 @@ impl RunningDigest {
 
 /// `blocks` holds whole blocks.
 fn compress(words: &mut [u32; 8], blocks: &[u8]) {
-    for block in blocks.chunks_exact(BLOCK) {
+    for block in blocks.as_chunks::<BLOCK>().0 {
         sha2::compress256(words, &[*GenericArray::from_slice(block)]);
     }
 }
@@ -103,11 +104,9 @@ fn bytes_of(hex: &str) -> Option<Vec<u8>> {
         .chars()
         .map(|digit| digit.to_digit(16).map(|digit| digit as u8))
         .collect::<Option<Vec<_>>>()?;
-    let pairs = digits.chunks_exact(2);
-    pairs
-        .remainder()
-        .is_empty()
-        .then(|| pairs.map(|pair| pair[0] << 4 | pair[1]).collect())
+    let (pairs, odd) = digits.as_chunks::<2>();
+    let bytes = || pairs.iter().map(|[high, low]| high << 4 | low).collect();
+    odd.is_empty().then(bytes)
 }
 
 #[cfg(test)]

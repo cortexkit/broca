@@ -305,8 +305,8 @@ fn midstate(bytes: &[u8]) -> broca_subc::session_door::DoorMidstate {
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
         0x5be0cd19,
     ];
-    let blocks = bytes.chunks_exact(64);
-    let tail = broca_session_store::codec::hex(blocks.remainder());
+    let (blocks, tail) = bytes.as_chunks::<64>();
+    let tail = broca_session_store::codec::hex(tail);
     for block in blocks {
         sha2::compress256(
             &mut words,
@@ -624,7 +624,9 @@ async fn store_session_with(
     writer.close().await.unwrap();
 }
 
-/// Copies the folder `from` to `to`, as of a computer's state when it stopped.
+/// Copies the folder `from` to `to`, as of a computer's state when it stopped. Windows doesn't let a
+/// locked file be read; only lock files and databases that are open here are, and a rig makes its
+/// own.
 fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
     std::fs::create_dir_all(to).unwrap();
     for entry in std::fs::read_dir(from).unwrap() {
@@ -633,7 +635,10 @@ fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
         if entry.file_type().unwrap().is_dir() {
             copy_tree(&entry.path(), &target);
         } else {
-            std::fs::copy(entry.path(), target).unwrap();
+            match std::fs::copy(entry.path(), target) {
+                Err(error) if cfg!(windows) && error.raw_os_error() == Some(33) => {}
+                copied => drop(copied.unwrap()),
+            }
         }
     }
 }

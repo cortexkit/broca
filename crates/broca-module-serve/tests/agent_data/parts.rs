@@ -654,7 +654,11 @@ async fn an_activation_that_stops_anywhere_starts_no_left_session_and_is_finishe
     loop {
         let here = root("activation-stops-at");
         copy_tree(&imported, &here);
+        let used = chat.home.root.clone();
         chat.home = rig(here, chat.door.clone(), deployment_key()).await;
+        if step > 0 {
+            broca_test_support::remove_rig_dir(used);
+        }
         stops::after(Some(step));
         let activated = {
             let mut to = Wire::new(&chat.home, entorhinal(), true).await;
@@ -694,7 +698,6 @@ async fn an_activation_that_stops_anywhere_starts_no_left_session_and_is_finishe
         }
         chat.home.registry.check_move(&chat.now, true).unwrap();
         assert_eq!(messages(&chat.home, &chat.now).await, before, "step {step}");
-        std::fs::remove_dir_all(&chat.home.root).unwrap();
         if finished {
             break;
         }

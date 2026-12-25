@@ -765,7 +765,7 @@ async fn a_session_that_arrives_for_the_first_time_refuses_sends_until_its_activ
     source.seed(&session, true).await;
     let named = source.params(CUT, std::slice::from_ref(&session));
     let root_name = session.project_root.to_string_lossy();
-    // A mover may still name the session by the ref it had before refs left the folder out.
+    // A mover may still name the session by its older ref, which was made from the project folder too.
     let mut named_before = named.clone();
     named_before["refs"][0]["ref"] = json!(broca_core::session_refs::legacy_session_ref(
         &session.harness,
@@ -781,7 +781,7 @@ async fn a_session_that_arrives_for_the_first_time_refuses_sends_until_its_activ
         assert_eq!(sent.expect_err(at)["code"], "session_moving", "{at}");
         assert!(matches!(
             rig.registry.check_move(&session, true),
-            Err(OpenError::SessionMoving { cut_id }) if cut_id != ""
+            Err(OpenError::SessionMoving { cut_id }) if !cut_id.is_empty()
         ));
         assert!(rig.registry.actor_for(&session).await.is_err(), "{at}");
         assert_eq!(rig.stored(&session), before, "{at}");

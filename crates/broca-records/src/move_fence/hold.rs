@@ -198,7 +198,7 @@ mod tests {
         let locator = format!("p1.{ADDRESS}.{}", "a".repeat(64));
         note_used_stream(&root, &locator).unwrap();
         note_used_stream(&root, &locator).unwrap();
-        assert_eq!(used_part_streams(&root).unwrap(), [locator.clone()]);
+        assert_eq!(used_part_streams(&root).unwrap(), [&*locator]);
         forget_used_stream(&root, &locator).unwrap();
         forget_used_stream(&root, &locator).unwrap();
         assert!(used_part_streams(&root).unwrap().is_empty());

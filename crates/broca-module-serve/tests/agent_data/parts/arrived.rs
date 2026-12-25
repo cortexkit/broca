@@ -78,7 +78,8 @@ async fn a_part_that_arrived_waits_for_nothing() {
 }
 
 /// A session stays in the storage root it was created in, on every computer. So one that is here
-/// in another root is another session or damage, and taking the part in would leave two heads.
+/// in another root is another session or damage. Taking the part in as well would leave a session
+/// with a head in each of two roots, which nothing opens any more.
 #[tokio::test]
 async fn a_part_in_another_storage_root_is_refused() {
     let chat = switched("part-other-root").await;
@@ -151,14 +152,13 @@ async fn a_part_that_is_still_on_its_way_is_not_said_to_be_gone() {
         }
     };
     let folder = |rig: &Rig| rig.root.join(THEIR_STORE);
+    // A chat that never moved is told at once. The folder is moved before anything opens its files.
+    let aside = chat.away.root.join("aside");
+    std::fs::rename(folder(&chat.away), &aside).unwrap();
+    assert_eq!(read(&chat.away).await, Err(PartError::Missing));
+    std::fs::rename(&aside, folder(&chat.away)).unwrap();
     let opened = read(&chat.away).await.unwrap();
     assert!(opened.to_string().contains("seventh"), "{opened}");
-    // A chat that never moved is told at once.
-    let aside = chat.away.root.join("aside");
-    let away = chat.away.reopen().await;
-    std::fs::rename(folder(&away), &aside).unwrap();
-    assert_eq!(read(&away).await, Err(PartError::Missing));
-    std::fs::rename(&aside, folder(&away)).unwrap();
 
     let parts = [&chat.lived, &chat.between];
     let locator = &part.part.locator;
