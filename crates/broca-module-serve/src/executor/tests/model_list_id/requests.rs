@@ -13,6 +13,15 @@ mod endings;
 mod pictures;
 mod sites;
 
+/// Optionally write the synthetic replies for reviewers; assertions never read the captures.
+fn capture_sample(name: &str, body: &serde_json::Value) {
+    if let Some(dir) = std::env::var_os("BROCA_CATALOG_TRUST_SAMPLE_DIR") {
+        let body = serde_json::to_string_pretty(body).unwrap();
+        let path = std::path::PathBuf::from(dir).join(format!("{name}.json"));
+        std::fs::write(path, body + "\n").unwrap();
+    }
+}
+
 fn record(state: CatalogTrustState, id: &str, since_ms: i64) -> CatalogTrust {
     CatalogTrust {
         format: CatalogTrustFormat::V1,

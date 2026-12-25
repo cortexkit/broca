@@ -126,6 +126,15 @@ impl TestTrust {
         self.reader.save_observed_for_test().await;
     }
 
+    /// End the verification requirement only when a verified record permits the installed catalog.
+    pub fn follow_installed_list(&self) {
+        self.reader.follow_saved_list(|| {
+            broca_catalog::catalog()
+                .ok()
+                .map(|catalog| catalog.trust_id().map(str::to_owned))
+        });
+    }
+
     /// How often the record was read so far. Checks within a second of a read share its answer.
     pub fn reads(&self) -> usize {
         self.reads.load(Ordering::SeqCst)
