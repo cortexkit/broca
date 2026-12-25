@@ -497,9 +497,8 @@ async fn completion_routing_list_block_does_not_start_a_run_or_record_spend() {
         .is_none());
     trust.answer_legacy();
     check.check().await.unwrap();
+    // The folder stays: the reader of the trust record may still be writing in it.
     assert_eq!(trust.reads(), reads + 1);
-    drop((tool, store));
-    std::fs::remove_dir_all(&temp).unwrap();
 }
 
 /// A text completion asks routing as its caller and scope kind, sends the caller's text on the
