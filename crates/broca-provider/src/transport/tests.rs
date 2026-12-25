@@ -5538,7 +5538,7 @@ mod computer_tls_certs;
 #[path = "tests/network_retry.rs"]
 mod network_retry;
 #[path = "tests/offline_wait.rs"]
-mod offline_wait;
+pub(super) mod offline_wait;
 #[path = "tests/proxy.rs"]
 pub(super) mod proxy;
 

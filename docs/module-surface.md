@@ -1380,9 +1380,8 @@ tool's `reply`: `max_ms`, never less than its default 120-second wait. Without `
 keeps the default wait. If a dispatched call passes its deadline, goes silent past the provider
 keepalive bound, loses its route or otherwise has an unknown outcome, broca records a durable
 `outcome_unknown` result naming why and warning that the call may have run. The next model
-request includes that result; broca does not re-dispatch the call. If the daemon confirms that
-the run's own scope or its parent ended, broca records the batch's results and ends the run
-`interrupted` without another model request. For a tool fetched through the
+request includes that result; broca does not re-dispatch the call. What becomes of a run whose
+own scope or its parent has ended stands under "A run whose scope has ended" below. For a tool fetched through the
 run's plan, the `reply` bound broca recorded from its catalog at admission takes precedence. The deadline is
 frozen with the tool in the run's `RunStart` (a resume keeps it, and a later send or catalog
 cannot change it); a send that omits `tools` inherits it with the rest of the tool. It is never
@@ -1391,6 +1390,35 @@ a missing, zero, too large or non-integer `max_ms`, or any other member inside `
 refused `invalid_params` naming the member (`tools[0].reply.max_ms`, `tools[0].reply.grace_ms`,
 ...) before anything is written. Other unknown members of a tool stay tolerated and ignored, as
 before.
+
+**A run whose scope has ended** (llm-runner §9, `scope_end_wait`). A run that needs a tool route
+while its session's scope, or that scope's parent, has ended waits for it: broca asks
+`scope.describe` again, at most two seconds apart, until the daemon has said for 60 seconds that
+the scope is gone (`ended`, `not_live`, its parent ended, or live only at an epoch that the run
+may not follow). The time counts only while the answer says `owner_synced: true` or
+`owner_configured: false`. Any other answer, a failed one included, starts it anew.
+- A live later epoch goes on at once. A call of which nothing has left broca is sent once, under
+  that epoch, with its key and its arguments. A request that did leave keeps its epoch: refused
+  before delivery, it is stored as not run (`scope_agent_changed`), and the run goes on.
+- Calls of one step wait together. Results of calls that are out are stored as they arrive, and a
+  route that closed under such a call ends no run.
+- After the minute the calls that weren't sent are stored as not run, and the run ends `error`
+  with `class: "permanent"` and `provider_code: "scope_ended"`. It isn't retried or resumed; a
+  new send under a live scope starts a new run. Broca before 0.4.287 ended such a run at once, as
+  `interrupted` with the reason `scope_ended`, `scope_not_live` or `scope_parent_ended`, and
+  stored runs keep reading so.
+- A person's stop ends the wait and the run at once, as `cancelled`. A drain or a stop of broca
+  ends the wait and pauses the run; after the restart the minute starts anew.
+- An owner that hasn't synced since the daemon started never ends the run. Each wait for it is
+  bounded at 45 seconds. Then the step's calls are stored as not sent (`scope_unverifiable`), the
+  model goes on with that, and its next calls ask again.
+- A run that needs no route doesn't notice an ended scope. A run that is resumed only for the
+  late results of held calls needs none.
+
+Three rare cases end such a run sooner, each with its own reason: `pre_user_unavailable` when a
+`pre_user` hook under `on_unavailable: "refuse"` can't be asked, `compaction_unavailable` when the
+provider refused a request for its length and compaction can't be asked for a shorter one, and the
+account's own limit error when routing can't be asked for another account.
 
 `role.describe.capabilities` includes `fetch-plan-optional-tools/v1`. A caller may mark
 a plan's tool item `optional: true`; literal `false`, optional compaction/transform items,
@@ -1470,11 +1498,23 @@ identity: the same `send_id` with another mode is refused `send_id_reuse` naming
   reason}`), nothing written.
 - `interrupt`: the message is durably queued FIRST (a `queued` record with `delivery:
   "interrupt"`), then the running run is cancelled through the `run.cancel` path (it ends
-  `cancelled`; a running tool call is waited on up to its deadline, never killed), then the
-  message starts as the next turn, ahead of any plain queued sends. The reply is `pending`. A
-  paused run is ended the same way. With no run active it is a plain send. A crash at any
-  point neither loses the message nor runs it twice; an unfinished interrupted run is sealed
-  `interrupted` on restart.
+  `cancelled`), then the message starts as the next turn, ahead of any plain queued sends. The
+  reply is `pending`. A paused run is ended the same way. With no run active it is a plain send. A
+  crash at any point neither loses the message nor runs it twice; an unfinished interrupted run is
+  sealed `interrupted` on restart.
+
+What happens to a tool call that is running when the message arrives:
+
+- `queue` doesn't touch it.
+- `steer` never ends it. The message waits for the call's result. It doesn't have to wait when it
+  comes from the person or is sent with `yield: true`, and the tool can hand a running call back:
+  broca then asks the tool with `tool.yield`, the work goes on in the background, and the message
+  reaches the model right away.
+- `interrupt` ends the call as `run.cancel` does. Broca sends the tool a CANCEL and doesn't wait for
+  its answer. The tool decides what that means: AFT's `bash` kills a command in the foreground and
+  leaves one that already runs in the background alone. The model reads that the call was sent and
+  may have run (`outcome_unknown`), and broca never sends it again. An app that offers an interrupt
+  should tell the person so.
 
 A session whose last run is PAUSED (awaiting re-authentication) takes no new message: any
 `session.send` that is not the paused run's own retry is refused `run_paused` (`detail: {kind:
@@ -2187,7 +2227,10 @@ keep their existing behavior and omit this diagnostic.
 - **Waiting without a network:** a model request that couldn't connect is tried again for 30
   minutes, and then the step ends with the transient `connection_failed` (or `proxy_unreachable`,
   see "A proxy between the runner and the provider"). Before each new try the
-  runner asks whether this computer has a network at all. It has one when a provider answered any
+  runner asks whether this computer has a network at all. It asks the same before it retries a
+  request that was sent and then lost its connection: no answer came, or the answer was cut in the
+  middle or fell silent, over HTTPS or over the ChatGPT WebSocket. An answer with an error status
+  is no lost connection. The computer has a network when a provider answered any
   run of this process after the failure, when a TCP connection to the request's own host and port
   opens, or when one to `models.cortexkit.io:443` does. For a request that goes through a proxy,
   the proxy is asked in place of the request's host; the other connection stays direct, so a
@@ -2200,14 +2243,18 @@ keep their existing behavior and omit this diagnostic.
   since_ms, message: {text: "Waiting for the network.", from: "runner"}}` on `run.status`,
   `session.head` and the subscribe stream. It has no `next_ms` and no `deadline_ms`: nobody knows
   when, and broca doesn't give up. While there is a network and only the provider can't be
-  reached, `awaits` is an ordinary `provider_retry` with `next_ms`. The plain 30 minutes apply,
+  reached, `awaits` is an ordinary `provider_retry` with `next_ms`. A lost connection is then
+  retried after the ordinary delay and within the ordinary limits. With or without a wait, the lost
+  attempt keeps its record and counts as a retry; the wait spends none of those limits. The plain
+  30 minutes or the ordinary retries apply,
   and nothing is asked, for a host on this computer or in the local network (loopback, private and
   link-local addresses), for a refused certificate, for a proxy that refuses or wants a sign-in, and
   for the run of a send with `one_shot` (`llm_complete` among them), whose caller waits in a call
   of its own. A cancel ends the wait at once. So does a restart: a step that waits without a
   network has no request out, so the run pauses for the restart right away, in an accepting drain
   too, and sends the step again afterwards. Such a pause isn't one of the cuts that end a run with
-  `restart_loop`.
+  `restart_loop`, except when the step's newest attempt was sent and lost its connection: then it
+  counts as one cut, and later restarts in the same outage, whose attempts can't connect, don't.
 - **A proxy between the runner and the provider:** every connection to a provider takes the proxy
   that is set on the computer: the one from `HTTPS_PROXY` (`HTTP_PROXY` for an `http://` address),
   else from `ALL_PROXY`, else from the network settings of macOS or Windows. This computer and
@@ -3144,22 +3191,29 @@ database starts no scan, reads no session and gains no writes; boot adds only a 
 of the rebuild fence. An unreadable session keeps the rebuild fence pinned until a rescan
 succeeds.
 
-After a held run's cancel seal is synced, `tool.withdraw` is sent on the original provider's
-tool route with its frozen scope, under broca's carrier identity. The cancellation outcome
-does not wait for withdrawal. A private SQLite outbox retains registrations independently of
-intake pruning and records attempts and replies, so recovery retries the seal-to-send crash
-gap without reopening or dispatching the call. Transport failures and transient route refusals
-have at most three attempts across process restarts while that outbox is retained; a database
-loss/rebuild does not reconstruct prior attempt counts. Final answers and terminal route
-refusals do not retry. Provider answers are idempotent under tool-provider 0.13.2 contract §5,
+After a held run's cancel seal is synced, broca first opens the original provider's tool route
+for `tool.withdraw` with the call's frozen scope, under broca's carrier identity. Only if the
+daemon refuses that open with `scope_not_live` or `scope_ended` does broca check for a live later
+epoch of the same owner and scope ref, keeping any frozen run, flow and agent identity. If it
+finds one, it opens a route once under that epoch for the same withdrawal. A provider reply
+does not trigger this fallback, and neither the call nor its stored epoch changes. The
+cancellation outcome does not wait for withdrawal. A private SQLite outbox retains registrations
+independently of intake pruning and records attempts and replies, so recovery retries the
+seal-to-send crash gap without reopening or dispatching the call. Transport failures and
+transient route refusals have at most three attempts in a retry cycle; a later startup can ask
+a failed withdrawal again with a fresh budget. A database rebuild cannot recover prior attempt
+counts. Final answers and terminal route refusals end the current retry cycle. Providers that
+implement tool-provider before 0.15.43 refuse a later epoch with `withdraw_not_permitted`.
+That refusal and an `unknown_call` answer are final even across a restart; broca logs either
+reply at a later epoch. Provider answers are idempotent under tool-provider 0.15.43 contract §5,
 including the ambiguous send-to-record crash gap. Recovery may resend an outstanding withdrawal
 for an already-durably-cancelled call. Neither shutdown nor restart creates a withdrawal intent
 by itself, and a call that completed before its sibling was cancelled is not withdrawn. The
 registry's stop signal suppresses new withdrawal attempts and retries during drain; an earlier
 request may already have reached the provider. Health exposes pending/failed withdrawals and
-their refusal codes. Route refusals `scope_not_live` and `scope_ended` mean withdrawal is
-impossible under the original scope, not that the held call was cancelled or its outcome is
-known. They count in `provider_held.withdrawals.scope_gone`, not `failed`, and do not degrade
+their refusal codes. Route refusals `scope_not_live` and `scope_ended` with no usable later route
+mean no withdrawal was confirmed, not that the held call was cancelled or its outcome is known.
+They count in `provider_held.withdrawals.scope_gone`, not `failed`, and do not degrade
 health; `scope_gone_details` retains at most ten diagnostics with the same `code`, `answer`
 and `reason` fields as `failure_details`. All other refusals and errors still count as failures.
 After a cancelled call's terminal is durable, a later result is only receipted and acked as a
@@ -3189,9 +3243,10 @@ operator deletes a session, broca sends `tool.withdraw` for every call a provide
 in it: a held call with no completed terminal, one its run cancelled included. Nobody can
 collect a result once the session is gone, so the provider is asked to stop work that would
 only be thrown away. Each withdrawal carries the identity read from the session's plan while
-its ledger still says whose call it is. A call already withdrawn, or never registered for
-withdrawal, is not asked again. Deletion doesn't wait for the answers. A withdrawal the
-provider asks to repeat is retried after the deletion with that same identity, and an attempted
+its ledger still says whose call it is, and can follow a later epoch by the same rule.
+A call already withdrawn, or never registered for withdrawal, is not asked again. Deletion waits
+only for the first bounded attempt. A withdrawal the provider asks to repeat is retried after
+the deletion with that same identity, and an attempted
 withdrawal of a deleted session that can't be repeated any more counts in
 `provider_held.withdrawals.scope_gone`, not `failed`.
 

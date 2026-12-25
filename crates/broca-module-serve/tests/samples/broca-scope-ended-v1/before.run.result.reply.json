@@ -1,0 +1,1 @@
+{"result":{"usage":{"steps":1,"unreported_steps":1,"by_model":[{"provider":"fake","model":"fake","steps":1,"unreported_steps":1}]},"run_id":"sample-scope-ended-run","state":"interrupted","reason":"scope_ended"}}

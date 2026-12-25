@@ -54,6 +54,36 @@ pub struct ProjectedLedger<B> {
     open_ids: BTreeMap<(IdKind, String), Vec<usize>>,
     kinds: Vec<IdKind>,
     project: fn(Record) -> Option<Record>,
+    /// The times of the open log's records of both streams, kept or not.
+    times: RecordTimes,
+    /// The activity of the records before the open log, as its checkpoint gives it.
+    checkpoint_activity_ms: Option<u64>,
+}
+
+/// The ledger of a [`ProjectedLedger`], sealed records included.
+pub struct WholeLedger {
+    /// The records the projection keeps, in seq order.
+    pub records: Vec<(u64, Record)>,
+    /// The newest time any record of the session carries, of both streams
+    /// ([`Record::activity_ms`]; `Some(None)` when none carries one), as a read of every record
+    /// finds it. `None` when only the sealed transcript can tell.
+    pub newest_activity_ms: Option<Option<u64>>,
+}
+
+/// What the records read say about the newest time a record of the session carries.
+#[derive(Clone, Copy, Default)]
+struct RecordTimes {
+    newest_ms: Option<u64>,
+    /// A record was read after which a checkpoint's activity need not reach the newest time of
+    /// the records before it: a move sets it back to the source's, and a revert starts it afresh.
+    restarted: bool,
+}
+
+impl RecordTimes {
+    fn note(&mut self, record: &Record) {
+        self.newest_ms = self.newest_ms.max(record.activity_ms());
+        self.restarted |= matches!(record, Record::Moved(_) | Record::TranscriptReverted(_));
+    }
 }
 
 struct OpenRead {
@@ -62,6 +92,8 @@ struct OpenRead {
     last_seq: Option<u64>,
     attempts: AttemptTail,
     confirmed_through: u64,
+    /// Only noted for a projection.
+    times: RecordTimes,
 }
 
 struct OpenLedger {
@@ -131,6 +163,7 @@ impl<B: SessionBackend> StoredLedger<B> {
             mut state,
             last_seq,
             attempts,
+            times,
             ..
         } = ledger.scan_open(true, Some(project)).await?;
         let mut open_ids: BTreeMap<_, Vec<_>> = BTreeMap::new();
@@ -159,6 +192,8 @@ impl<B: SessionBackend> StoredLedger<B> {
             open_ids,
             kinds: kinds.to_vec(),
             project,
+            times,
+            checkpoint_activity_ms: state.activity_ms,
         }))
     }
 
@@ -364,6 +399,7 @@ fn read_ledger(
     let mut checkpoint = None;
     let mut failure = None;
     let mut attempts = AttemptTail::default();
+    let mut times = RecordTimes::default();
     let mut batch_ends = Vec::new();
     while let Some(batch) = reader.next_batch()? {
         if replay && project.is_none() {
@@ -402,6 +438,7 @@ fn read_ledger(
                 let record = match project {
                     Some(project) => {
                         attempts.note(seq, &record);
+                        times.note(&record);
                         project(record)
                     }
                     None => ledger.then_some(record),
@@ -455,6 +492,7 @@ fn read_ledger(
         last_seq: read.last_seq,
         attempts,
         confirmed_through,
+        times,
     })
 }
 
@@ -503,6 +541,39 @@ impl<B: SessionBackend> ProjectedLedger<B> {
         self.ledger
             .tail_from_open(self.records, self.covers_through, stop, self.project)
             .await
+    }
+
+    /// Every ledger record, sealed or open, without reading a sealed transcript segment.
+    pub async fn whole_ledger(&self) -> Result<WholeLedger, SessionError> {
+        let mut times = self.times;
+        let mut records: Vec<_> = self
+            .records
+            .iter()
+            .filter(|(_, record)| record.stream() == Stream::Ledger)
+            .cloned()
+            .collect();
+        self.ledger
+            .place()
+            .sealed_ledger_tail_until(
+                &mut records,
+                |_, _| false,
+                |record| {
+                    times.note(&record);
+                    (self.project)(record)
+                },
+            )
+            .await?;
+        records.sort_by_key(|(seq, _)| *seq);
+        // The checkpoint's activity covers the sealed transcript. When a record read here is at
+        // least as new, no sealed message is newer than it.
+        let covered = self.head().transcript_dir.is_none()
+            || (!times.restarted
+                && self.checkpoint_activity_ms.is_some()
+                && self.checkpoint_activity_ms <= times.newest_ms);
+        Ok(WholeLedger {
+            records,
+            newest_activity_ms: covered.then_some(times.newest_ms),
+        })
     }
 
     /// Read indexed receipts from sealed blocks and match only records after the checkpoint
@@ -816,7 +887,7 @@ impl<B: SessionBackend> Place<'_, B> {
         &self,
         out: &mut Vec<(u64, Record)>,
         mut stop: impl FnMut(u64, &Record) -> bool,
-        project: fn(Record) -> Option<Record>,
+        mut project: impl FnMut(Record) -> Option<Record>,
     ) -> Result<(), SessionError> {
         let Some(root) = self.head.ledger_dir.as_ref() else {
             return Ok(());

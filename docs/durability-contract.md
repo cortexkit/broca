@@ -45,16 +45,17 @@ refused call gets an error result and is never dispatched. A dispatched call end
 | Completed | the tool's result | no | continues |
 | Not sent: the call never left the process | an error result naming why | no | continues |
 | Sent, outcome unknown (including deadline or provider silence) | an `outcome_unknown` result naming why and saying the call may have run | never | continues |
-| Run's scope already ended when its batch opened | every unsent call gets a `route_drained` result saying it was not run | no | ends `Interrupted` after settling the batch |
-| Scoped route closed before the call was sent | a `route_drained` error result saying it was not run | no | continues unless the run's scope ended |
-| Scoped route closed after the call was sent | an `outcome_unknown` result saying the route closed and the call may have run | never | continues unless the run's scope ended |
+| Run's scope gone when its batch opened, and still gone a minute later | every unsent call gets a `route_drained` result saying it was not run | no | ends `Error` (`scope_ended`) after settling the batch |
+| Scoped route closed before the call was sent | a `route_drained` error result saying it was not run | no | continues unless the run's scope has been gone for a minute |
+| Scoped route closed after the call was sent | an `outcome_unknown` result saying the route closed and the call may have run | never | continues |
 
 A scoped route is one the daemon opened under a scope (an agent's identity and epoch); it closes
 when that scope ends. A call whose route closed before it was sent was definitely not run, so, as
 llm-runner's contract has it, it is refused like a denied call: `run.tool_calls` lists it as
-`refused`. Losing a tool route does not prove the run's scope ended. If the daemon confirms the
-run's scope or its parent ended, broca settles the batch, records the scope reason on the
-`Interrupted` terminal, and makes no further model request. Caller cancellation, run stop
+`refused`. Losing a tool route does not prove the run's scope ended. When the daemon
+says that the run's scope or its parent ended, the calls that weren't sent wait a minute for it to
+come back. When it doesn't, broca settles the batch, ends the run with the error `scope_ended`, and
+makes no further model request. A sent call doesn't wait, and its closed route ends no run. Caller cancellation, run stop
 conditions, model request errors and runner or host shutdown also end a run independently of
 tool results.
 

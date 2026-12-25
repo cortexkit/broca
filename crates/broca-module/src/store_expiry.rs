@@ -2,6 +2,9 @@
 
 use super::*;
 use broca_session_store::expired::{self, Marker};
+use broca_session_store::fold::operations::Operations;
+use broca_session_store::head::Residence;
+use broca_session_store::session::StoredLedger;
 use std::io;
 
 #[derive(Default)]
@@ -11,6 +14,9 @@ pub(crate) struct ExpiryRead {
     /// The exact position at which a retained deadline proved the session wasn't due.
     pub(crate) unexpired_position: Option<Position>,
     pub(crate) deletion_generation: u64,
+    /// Whether the session's log must be repaired before anything can be decided from it. The
+    /// operation goes on, and the opener that repairs the log decides the expiry then.
+    pub(crate) needs_repair: bool,
 }
 
 pub(super) fn deletion_generation(markers: &[Marker]) -> u64 {
@@ -131,6 +137,7 @@ impl StoreRuntime {
             .map(|(deadline, _)| deadline)
     }
 
+    #[cfg(test)]
     pub(crate) async fn expiry_with_view(
         &self,
         key: &BindIdentity,
@@ -195,33 +202,53 @@ impl StoreRuntime {
         if class.is_some_and(|class| class != StorageClass::Ephemeral) {
             return Ok(current);
         }
-        // A deadline retention already knows for the session's current head decides it without
-        // its records: a pass or an earlier read worked it out, and the head hasn't moved since.
-        // Without this, every open of a closed session in the ephemeral root (by now most of
-        // them) read the whole session here and dropped it, before its actor read it again.
+        // A deadline known for the session's current head, or read from its ledger alone, decides
+        // it without loading the session: every open of a closed session in the ephemeral root
+        // (by now most of them) would otherwise read the whole session here and drop it, before
+        // its actor read it again. A session that is due is loaded all the same: its refusal
+        // reads the policy, and may read the runs.
         if let (Some(class), Some(retention)) = (class, retention) {
             let addr = SessionAddr(broca_core::session_addr(key));
             if let Ok(Some(position)) =
                 Session::stored_position(&self.backend(class), &addr, self.deployment()).await
             {
-                if let Some(deadline) = retention.kept_deadline(&addr.0, &position) {
-                    if deadline.is_none_or(|deadline| deadline > now_ms) {
-                        return Ok(ExpiryRead {
-                            unexpired_position: Some(position),
-                            ..current
-                        });
-                    }
+                let deadline = Box::pin(self.deadline_at(key, class, position, retention)).await;
+                if deadline
+                    .is_some_and(|deadline| deadline.is_none_or(|deadline| deadline > now_ms))
+                {
+                    return Ok(ExpiryRead {
+                        unexpired_position: Some(position),
+                        ..current
+                    });
                 }
             }
         }
         let view = match class {
-            Some(class) => self
-                .current_view_in(key, class, "expiry")
-                .await
-                .map_err(|error| view_error(key, error))?,
+            Some(class) => match self.current_view_in(key, class, "expiry").await {
+                // Only an open repairs a damaged log, and a read opens the session for it. A
+                // refusal here would come before both, on every try, so the session would never
+                // be repaired.
+                Err(SessionError::NeedsRecovery) => {
+                    return Ok(ExpiryRead {
+                        needs_repair: true,
+                        ..current
+                    });
+                }
+                loaded => loaded.map_err(|error| view_error(key, error))?,
+            },
             None => None,
         };
         let Some(view) = view else {
+            // A session found in its root and gone by now may have been deleted since the markers
+            // were read, which then named no deletion.
+            let markers = match class {
+                Some(_) => self.expiry_markers(key)?,
+                None => markers,
+            };
+            let current = ExpiryRead {
+                deletion_generation: deletion_generation(&markers),
+                ..current
+            };
             let newest = newest_marker(&markers);
             if newest.is_some_and(|marker| marker.policy_deleted == Some(true)) {
                 return Err(OpenError::UnknownSession);
@@ -281,6 +308,81 @@ impl StoreRuntime {
         OpenError::Expired { expired_at_ms }
     }
 
+    /// The deadline the session `key`, kept in the root of `class`, has at `position`, without
+    /// loading a view of it: the one `retention` already knows there, else the one its ledger
+    /// gives, which is then kept there. `None` when only a view can tell: the ledger doesn't
+    /// read back cleanly at `position`, the session is moving, its frozen policy no longer
+    /// decodes, or its newest message may be newer than everything in its ledger.
+    ///
+    /// It doesn't look at whether the session was left, which gives it no deadline at any
+    /// position: a caller that finds the deadline has come asks [`Self::deadline_of`], which does.
+    pub(crate) async fn deadline_at(
+        &self,
+        key: &BindIdentity,
+        class: StorageClass,
+        position: Position,
+        retention: &crate::retention::RetentionService,
+    ) -> Option<Option<u64>> {
+        let addr = SessionAddr(broca_core::session_addr(key));
+        if let Some(deadline) = retention.kept_deadline(&addr.0, &position) {
+            return Some(deadline);
+        }
+        let _slot = closed_view_load::acquire(&addr.0, "expiry").await;
+        // Another check of the session may have read it while this one waited for the slot.
+        if let Some(deadline) = retention.kept_deadline(&addr.0, &position) {
+            return Some(deadline);
+        }
+        let deadline = self
+            .deadline_from_ledger(key, class, &addr, position)
+            .await?;
+        retention.keep_deadline(&addr.0, position, deadline);
+        Some(deadline)
+    }
+
+    async fn deadline_from_ledger(
+        &self,
+        key: &BindIdentity,
+        class: StorageClass,
+        addr: &SessionAddr,
+        position: Position,
+    ) -> Option<Option<u64>> {
+        use crate::retention::store::{
+            deadline_record, harness_freeze_blocks_deletion, has_work, session_deadline_at,
+        };
+        let ledger = Box::pin(StoredLedger::project_at(
+            self.backend(class),
+            addr.clone(),
+            &triple(key),
+            self.deployment(),
+            Some(position),
+            deadline_record,
+            &[],
+        ))
+        .await
+        .ok()??;
+        let ledger = ClosedProjection::new(ledger);
+        if !matches!(ledger.head().residence, Residence::Local(())) {
+            return None;
+        }
+        let operations = ledger.operations();
+        if without_retention(operations) {
+            return Some(None);
+        }
+        let timed = operations.retention_policy.is_some() || operations.released_at_ms.is_some();
+        // Neither needs a record: a harness move holds the session, or it still has work to do.
+        if harness_freeze_blocks_deletion(operations).is_some() || (timed && has_work(operations)) {
+            return session_deadline_at(&[], operations, None).ok();
+        }
+        let whole = ledger.whole_ledger().await.ok()?;
+        // The older retention seconds are decided by the ledger's records alone.
+        let activity = if timed {
+            whole.newest_activity_ms?
+        } else {
+            None
+        };
+        session_deadline_at(&whole.records, operations, activity).ok()
+    }
+
     /// The deadline of the session `key`, kept in the ephemeral root and read as `view`, by the
     /// rule retention's pass deletes it by (`retention::store::session_deadline`): a storage
     /// policy its starter froze, else its older retention seconds, ended sooner by a release. That
@@ -298,16 +400,7 @@ impl StoreRuntime {
         if self.keeps_off(&SessionAddr(broca_core::session_addr(key))) {
             return Ok(None);
         }
-        // A session whose first run set no retention seconds, with no storage policy and no
-        // release, has no deadline, which its folded state alone says.
-        if operations.retention_policy.is_none()
-            && operations.released_at_ms.is_none()
-            && operations
-                .owner
-                .first_start
-                .as_ref()
-                .is_some_and(|start| start.retention_secs.is_none())
-        {
+        if without_retention(operations) {
             return Ok(None);
         }
         let addr = broca_core::session_addr(key);
@@ -329,6 +422,18 @@ impl StoreRuntime {
         }
         Ok(deadline)
     }
+}
+
+/// Whether the session's folded state alone says it has no deadline: its first run set no
+/// retention seconds, and it has no storage policy and no release.
+fn without_retention(operations: &Operations) -> bool {
+    operations.retention_policy.is_none()
+        && operations.released_at_ms.is_none()
+        && operations
+            .owner
+            .first_start
+            .as_ref()
+            .is_some_and(|start| start.retention_secs.is_none())
 }
 
 fn expired_run_marker<'a>(markers: &'a [Marker], run: &str) -> Option<&'a Marker> {

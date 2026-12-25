@@ -55,8 +55,17 @@ async fn abort(side: &Side, actor: &crate::registry::ActorHandle, name: &str) {
     let runtime = side.registry.store_runtime().unwrap();
     let view = runtime.current_view(&side.key).await.unwrap().unwrap();
     let owner = view.operations.owner.first_principal.clone().unwrap();
-    let owner = serde_json::from_value(owner).unwrap();
-    let answer = move_request(actor, owner, MoveRequest::Abort(request)).await;
+    let owner: broca_protocol::BindPrincipal = serde_json::from_value(owner).unwrap();
+    let abort = MoveRequest::Abort(request);
+    // A slow test may have let the idle chat close since it took `actor`. Open it again then, as
+    // serving the request does.
+    let answer = match try_move_request(actor, owner.clone(), abort.clone()).await {
+        Some(answer) => answer,
+        None => {
+            let reopened = side.registry.actor_for(&side.key).await.unwrap();
+            move_request(&reopened, owner, abort).await
+        }
+    };
     assert_eq!(answer, MoveAnswer::Aborted);
     assert_eq!(side.registry.slot_state(&side.key), Some("open"));
 }
@@ -66,6 +75,17 @@ async fn move_request(
     principal: broca_protocol::BindPrincipal,
     request: MoveRequest,
 ) -> MoveAnswer {
+    try_move_request(actor, principal, request)
+        .await
+        .expect("the actor is open")
+}
+
+/// The answer to `request`, or `None` when the actor has closed.
+async fn try_move_request(
+    actor: &crate::registry::ActorHandle,
+    principal: broca_protocol::BindPrincipal,
+    request: MoveRequest,
+) -> Option<MoveAnswer> {
     let (reply, result) = tokio::sync::oneshot::channel();
     let caller = MoveCaller {
         principal: Some(principal),
@@ -76,8 +96,8 @@ async fn move_request(
         request: Box::new(request),
         reply,
     };
-    assert!(actor.send(command).await.is_ok());
-    result.await.unwrap().expect("the actor is open").unwrap()
+    actor.send(command).await.ok()?;
+    result.await.ok()?.map(Result::unwrap)
 }
 
 /// Append at the crash boundary, before the replacement actor takes the writer lease.

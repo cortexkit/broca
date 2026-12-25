@@ -909,8 +909,9 @@ fn diagnostics_error_floors_require_bursts_but_auth_requires_one() {
 
 /// Three runs on one model ending in the same permanent error within fifteen minutes are an error
 /// finding at once, below `run_errors`' floor, and its summary names the model, step and status.
-/// Two runs, a third outside the fifteen minutes, the same code split across two models, or a
-/// burst of transient errors raise nothing, and `run_errors` is unchanged by the burst.
+/// Two runs, a third outside the fifteen minutes, the same code split across two models, a
+/// burst of transient errors, or chats that were closed under their runs raise nothing, and
+/// `run_errors` is unchanged by the burst.
 #[test]
 fn model_failing_names_one_model_failing_the_same_way_three_times_in_fifteen_minutes() {
     let since = NOW - DEFAULT_WINDOW_MS;
@@ -983,6 +984,18 @@ fn model_failing_names_one_model_failing_the_same_way_three_times_in_fifteen_min
         })
         .collect();
     assert!(failing(limited).is_empty());
+    let closed_chats = (0..5)
+        .map(|n| {
+            refused(
+                &format!("closed-{n}"),
+                NOW - minute,
+                "claude-sonnet",
+                "permanent",
+                "scope_ended",
+            )
+        })
+        .collect();
+    assert!(failing(closed_chats).is_empty());
 }
 
 #[test]

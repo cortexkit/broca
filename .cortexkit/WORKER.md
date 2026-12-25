@@ -19,6 +19,10 @@ them. Start with `CONTRIBUTING.md` and the public contracts under `docs/`.
   waiting job to send it again: it loses its place in the line.
 - Windows-only behaviour runs on `runon: "windows"`. `cfg(windows)` code is checked on Linux with
   clippy and `--target x86_64-pc-windows-gnu`.
+- Windows deletes, renames and replaces no file that is still open, and copies none that is
+  locked. A test that does this with a rig's folder first drops everything that holds the store
+  (the rig, `failure_diagnostics`), clears with `broca_test_support::remove_rig_dir`, and leaves
+  out locked files when it copies (error 33). Then run it once with `runon: "windows,12gb"`.
 - A remote job sees your checkout as it is, but no ignored file and nothing under `.cortexkit/`. It
   can't change files git tracks, so edit those here, and name any file a job regenerates in
   `return_paths`. A returned file overwrites what you changed here meanwhile.
@@ -48,11 +52,17 @@ testing proves your change, in minutes, not hours:
   request try again for ever.
 - Keep the normal build directory. Never set a separate `CARGO_TARGET_DIR` for a run.
 - Update any pin, golden, manifest count or lockfile check your change covers.
+- A log line's message is one fixed sentence, written as a literal in the `tracing` macro: no
+  `{…}` in it and no variable for it. What changes goes into fields. GitHub refuses anything else.
 
 Commit with a plain `git commit` on your own branch, after formatting the files you changed,
 `bash scripts/check-file-sizes.sh` and the filtered tests above. Don't run
 `scripts/linux-quickcheck-attest.sh` or `scripts/gated-commit.sh`: the head runs the complete check
 once, on the tree your work is merged into, and nothing reaches master without it.
+
+A brief or a slice's acceptance text may still name one of these gates, `cargo fmt --all`, a planted
+break, or an older version of a contract crate than your base has. Leave them out without asking:
+this guide and your base win.
 
 Report each command, its pass and fail counts, and every failing test name.
 

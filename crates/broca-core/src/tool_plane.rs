@@ -207,7 +207,7 @@ pub enum ToolPlaneError {
     /// A route of this session closed while no call was in flight on it, and the daemon says
     /// (asked with `scope.describe`) that the scope or its parent is gone (`reason`: `scope_ended`, `scope_not_live` or
     /// `scope_parent_ended`). The loop gives every call of the batch a `route_drained` result
-    /// naming `reason` and stops the run Interrupted. Nothing was sent.
+    /// naming `reason` and ends the run (llm-runner `scope_ended`). Nothing was sent.
     ScopeDrained { reason: String },
 }
 
@@ -541,6 +541,7 @@ impl From<&DispatchSignals> for ToolOpenGuard {
             deadline: signals.deadline,
             release_baseline: signals.release_baseline,
             call_step: signals.call_step.clone(),
+            sends_nothing: false,
         }
     }
 }
@@ -660,6 +661,7 @@ pub struct ToolOpenGuard {
     steer_yields: Option<SteerYields>,
     release_baseline: Option<u64>,
     call_step: Option<CallStepSource>,
+    sends_nothing: bool,
     /// The run's step deadline, as an absolute instant: no route-open wait of the batch, and
     /// no open attempt in flight, outlasts it. `None` when the run has none, which leaves the
     /// plane's own patience as the only bound.
@@ -683,9 +685,22 @@ impl ToolOpenGuard {
             steer_yields: None,
             release_baseline: None,
             call_step: None,
+            sends_nothing: false,
             deadline: None,
         }
     }
+    /// The same guard for a batch taken up again only for the late results of calls that their
+    /// providers hold. It sends nothing, so its start opens no route and doesn't ask about the
+    /// run's scope.
+    pub fn sending_nothing(mut self) -> Self {
+        self.sends_nothing = true;
+        self
+    }
+
+    pub fn sends_nothing(&self) -> bool {
+        self.sends_nothing
+    }
+
     /// The same guard, observing steers its calls hand back on.
     pub fn with_steer_yields(mut self, steer_yields: Option<SteerYields>) -> Self {
         self.steer_yields = steer_yields;
@@ -721,7 +736,8 @@ impl ToolOpenGuard {
         self
     }
 
-    /// Carry the accepting drain only to the reply watcher of a dispatched call.
+    /// Carry the accepting drain to the reply watcher of a dispatched call and to the wait for an
+    /// ended scope ([`Self::drain_token`]). It cuts no route open and no send short.
     pub fn with_accepting_drain(
         mut self,
         drain: Option<&tokio_util::sync::CancellationToken>,
@@ -758,6 +774,10 @@ impl ToolOpenGuard {
     }
     pub fn stop_token(&self) -> Option<tokio_util::sync::CancellationToken> {
         self.stop.clone()
+    }
+    /// The accepting drain, which ends a run's wait for its ended scope.
+    pub fn drain_token(&self) -> Option<tokio_util::sync::CancellationToken> {
+        self.accepting_drain.clone()
     }
     pub fn interrupted(&self) -> bool {
         self.cancel

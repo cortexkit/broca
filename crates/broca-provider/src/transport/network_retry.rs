@@ -1,4 +1,5 @@
-//! A separate retry clock for model requests that could not be sent at all.
+//! A separate retry clock for model requests that could not be sent at all, and the wait for a
+//! network, which a request that lost its connection takes too.
 
 use super::certificate::{HostRefusals, Refusal};
 use super::*;
@@ -28,6 +29,23 @@ pub(super) fn is_unconnectable(failure: &AttemptFailure, trace: &AttemptTrace) -
         && !trace.model_request_may_be_written
         && !failure.retry_forbidden
         && failure.error.class.step_reissuable()
+}
+
+/// Whether an attempt ended because its connection was lost, or was silent until its time ran out.
+/// Keepalives until the content deadline come from a provider that is there, and one that named a
+/// time for the retry has answered.
+fn lost_connection(failure: &AttemptFailure) -> bool {
+    failure.cause == Some(AttemptCause::TransportTransient)
+        && failure.outcome != AttemptOutcome::ContentTimeout
+        && failure.error.retry_after_secs.is_none()
+}
+
+fn first_delay(request: &PreparedHttpRequest) -> Duration {
+    if codex_retry::applies(request.family) {
+        codex_retry::INITIAL_CONNECTION_RETRY_DELAY
+    } else {
+        attempt_policy::BASE_RETRY_DELAY
+    }
 }
 
 impl NetworkRetry {
@@ -72,35 +90,25 @@ impl NetworkRetry {
                 (refusal, failed_at, window)
             });
         }
-        let use_codex = codex_retry::applies(request.family);
-        let first_delay = if use_codex {
-            codex_retry::INITIAL_CONNECTION_RETRY_DELAY
-        } else {
-            attempt_policy::BASE_RETRY_DELAY
-        };
-        // Whatever refused the connection could be reached.
-        if backoff.seal.waits_out_outages()
-            && self.refused.is_none()
-            && self.network.can_tell(&request.url)
+        match self
+            .wait_out_outage(backoff, request, failed_at, &error)
+            .await
         {
-            match self.wait_out_outage(backoff, request, failed_at).await {
-                None => return Ok(false),
-                Some(false) => {}
-                // The request goes out at once. Should it fail again, the provider gets the
-                // whole time.
-                Some(true) => {
-                    self.first_failure = Some(backoff.clock.mark());
-                    self.next_delay = Some(first_delay);
-                    self.pending_error = None;
-                    return Ok(backoff.reset_display().await);
-                }
+            None => return Ok(false),
+            Some(false) => {}
+            // The request goes out at once. Should it fail again, the provider gets the
+            // whole `NETWORK_RETRY_WINDOW`.
+            Some(true) => {
+                self.first_failure = Some(backoff.clock.mark());
+                self.pending_error = None;
+                return Ok(backoff.reset_display().await);
             }
         }
-        let nominal_delay = self.next_delay.unwrap_or(first_delay);
+        let nominal_delay = self.next_delay.unwrap_or_else(|| first_delay(request));
         self.next_delay = Some((nominal_delay * 2).min(NETWORK_RETRY_CAP));
         let remaining = self.remaining(backoff.clock);
         if !remaining.is_zero() {
-            let jitter = if use_codex {
+            let jitter = if codex_retry::applies(request.family) {
                 codex_retry::jitter()
             } else {
                 retry_jitter()
@@ -125,14 +133,50 @@ impl NetworkRetry {
         Ok(backoff.reset_display().await)
     }
 
-    /// Waits while this computer has no network. Says whether there was a wait, or `None` when
-    /// the step was stopped meanwhile.
+    /// Waits `delay` before a failed attempt is sent again. If its connection was lost because this
+    /// computer has no network, the step waits for one instead, and the retry then goes out at
+    /// once. Returns the time that counts as spent on retries, which the wait for a network
+    /// doesn't, or `None` when the step was stopped meanwhile.
+    pub(super) async fn wait_to_resend(
+        &mut self,
+        backoff: &retry_wait::Backoff<'_>,
+        request: &PreparedHttpRequest,
+        failure: &AttemptFailure,
+        trace: &AttemptTrace,
+        delay: Duration,
+    ) -> Option<Duration> {
+        if lost_connection(failure)
+            && self
+                .wait_out_outage(backoff, request, backoff.clock.mark(), &failure.error)
+                .await?
+        {
+            // A provider that can't be reached afterwards gets the whole `NETWORK_RETRY_WINDOW`.
+            self.first_failure = None;
+            return Some(Duration::ZERO);
+        }
+        let run_id = request.run_id.as_deref();
+        let next_attempt = trace.attempt_ordinal.saturating_add(2);
+        backoff
+            .wait(run_id, &failure.error, delay, next_attempt)
+            .await
+    }
+
+    /// Waits while this computer has no network, in a step that waits out outages. Says whether
+    /// there was a wait, or `None` when the step was stopped meanwhile.
     async fn wait_out_outage(
-        &self,
+        &mut self,
         backoff: &retry_wait::Backoff<'_>,
         request: &PreparedHttpRequest,
         failed_at: RetryMark,
+        error: &ProviderError,
     ) -> Option<bool> {
+        // Whatever refused the connection could be reached.
+        if !backoff.seal.waits_out_outages()
+            || Refusal::of(error).is_some()
+            || !self.network.can_tell(&request.url)
+        {
+            return Some(false);
+        }
         let run_id = request.run_id.as_deref();
         let mut waits = false;
         let waited = backoff
@@ -162,6 +206,9 @@ impl NetworkRetry {
                 network = waited.is_some(),
                 "a model step stopped waiting for a network"
             );
+        }
+        if waited == Some(true) {
+            self.next_delay = Some(first_delay(request));
         }
         waited
     }

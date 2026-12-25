@@ -3890,6 +3890,8 @@ async fn a_non_waiting_bash_reply_after_120s_still_times_out() {
 /// refusals, and resolves a call whose route closed by the scope's current state
 /// (`scope.describe`) and by what the call had already done.
 mod scope_carrier {
+    mod scope_wait_tests;
+
     #[tokio::test]
     async fn session_close_drops_unfinished_fence_results_and_eviction_keys() {
         let (_, plane, _) = rig(vec![successful_tool_reply("a"), successful_tool_reply("b")]);
@@ -4419,17 +4421,14 @@ mod scope_carrier {
         );
     }
 
-    /// Every route.open scope refusal outside `scope_not_synced` and `scope_changed` is
-    /// terminal: answered by its own name after exactly one attempt, never held.
+    /// Every route.open scope refusal that says neither "not yet" nor "ended" is terminal:
+    /// answered by its own name after exactly one attempt, never held.
     #[tokio::test(start_paused = true)]
     async fn a_terminal_scope_refusal_is_never_retried_or_held() {
         for code in [
-            "scope_ended",
-            "scope_parent_ended",
             "scope_carrier_removed",
             "scope_epoch_ended",
             "scope_kind_changed",
-            "scope_not_live",
             "scope_owner_mismatch",
             "scope_not_carrier",
             "scope_epoch_required",
@@ -4458,18 +4457,12 @@ mod scope_carrier {
         }
     }
 
-    /// `scope_not_live` refuses the rest of the current run's calls at once, opening nothing
-    /// more; a later run of the same session is judged afresh and admitted.
-    #[tokio::test]
+    /// A scope that stayed gone for the whole wait refuses the rest of the current run's calls
+    /// at once, opening nothing; a later run of the same session is judged afresh and admitted.
+    #[tokio::test(start_paused = true)]
     async fn scope_not_live_refuses_the_rest_of_the_run_and_a_later_run_is_admitted() {
-        let (conn, plane, _) = rig(vec![successful_tool_reply("ok")]);
-        conn.script_route_open_sequence(
-            "aft",
-            vec![
-                RouteOpenScript::rejected("scope_not_live — not in the owner's set"),
-                RouteOpenScript::default(),
-            ],
-        );
+        let (conn, plane, describer) = rig(vec![successful_tool_reply("ok")]);
+        describer.script("head", vec![not_live(true)]);
         let read = call("read");
         let first = ctx("r1-b1", "s", "r1", Some(scope("head", 1)));
         assert!(plane
@@ -4477,6 +4470,7 @@ mod scope_carrier {
             .await
             .is_err());
         let later_batch = ctx("r1-b2", "s", "r1", Some(scope("head", 1)));
+        let refused_at = Instant::now();
         let refused = plane
             .batch_started(&later_batch, std::slice::from_ref(&read), &manifest())
             .await
@@ -4493,11 +4487,13 @@ mod scope_carrier {
             }
             other => panic!("expected scope_not_live, got {other:?}"),
         }
+        assert_eq!(refused_at.elapsed(), Duration::ZERO, "it waits only once");
         assert_eq!(
             conn.route_open_calls.load(Ordering::SeqCst),
-            1,
-            "the refused run opened nothing more"
+            0,
+            "the refused run opened nothing"
         );
+        describer.script("head", vec![live("head", 1, "none")]);
 
         let next_run = ctx("r2-b1", "s", "r2", Some(scope("head", 1)));
         plane
@@ -4539,13 +4535,12 @@ mod scope_carrier {
 
     /// A call not yet sent whose route closed while the scope, or its parent, is gone:
     /// `route_drained` naming what describe said, never re-dispatched, and the run's next
-    /// batch stops. A describe that answers for a different epoch counts as ended.
-    #[tokio::test]
+    /// batch stops, once the scope has stayed gone for the whole wait.
+    #[tokio::test(start_paused = true)]
     async fn an_unsent_call_whose_scope_is_gone_drains_later_tool_batches() {
         for (answer, reason) in [
             (ended(1), "scope_ended"),
             (not_live(true), "scope_not_live"),
-            (live("head", 2, "none"), "scope_ended"),
             (parent_ended("head", 1), "scope_parent_ended"),
         ] {
             // One reply is scripted so a plane that wrongly re-dispatched would complete the
@@ -4558,7 +4553,9 @@ mod scope_carrier {
             let (scoped, read) = started(&plane).await;
             conn.close(route_of(&plane, &scoped));
 
+            let gone_at = Instant::now();
             assert_drained(plane.dispatch(&scoped, &read).await, reason, false);
+            assert_eq!(gone_at.elapsed(), SCOPE_END_WAIT, "{reason}");
             assert_eq!(conn.tool_calls.load(Ordering::SeqCst), 0, "{reason}: sent");
             assert_eq!(
                 conn.route_open_calls.load(Ordering::SeqCst),
@@ -4653,6 +4650,9 @@ mod scope_carrier {
                 &CancellationToken::new(),
                 None,
                 &ToolOpenGuard::default(),
+                ScopeWait::UntilGone {
+                    guard: &ToolOpenGuard::default(),
+                },
                 |selector, _hold| {
                     opened.lock().unwrap().push(selector);
                     std::future::ready(Ok(RouteHandle::synthetic(7)))
@@ -4717,8 +4717,9 @@ mod scope_carrier {
 
     /// A later epoch is followed only for the same agent: against a stamp the plane holds at
     /// the run's epoch, or for an agent-run scope against its frozen agent. An ended scope, a
-    /// lower epoch and a later epoch whose parent ended keep refusing as before. Nothing opens.
-    #[tokio::test]
+    /// lower epoch and a later epoch whose parent ended are waited out and refused. Nothing
+    /// opens.
+    #[tokio::test(start_paused = true)]
     async fn a_route_open_refuses_a_later_epoch_it_may_not_follow() {
         let (_conn, plane, describer) = rig(Vec::new());
         let bind = BindIdentity::new("/tmp/scope-carrier", "test", "moved");
@@ -5140,7 +5141,7 @@ mod scope_carrier {
                 "aft",
                 route,
                 None,
-                TOOL_DISPATCH_PATIENCE,
+                false,
                 &ToolOpenGuard::default(),
                 (
                     SubcToolPlane::session_key(&scoped.bind),
@@ -5194,9 +5195,9 @@ mod scope_carrier {
     }
 
     /// With nothing in flight, a closed route whose scope or parent is gone stops the rest
-    /// of the run at its next batch, before anything opens. A live scope is ordinary route
-    /// loss: the next batch re-opens. A later run is judged afresh.
-    #[tokio::test]
+    /// of the run at its next batch, before anything opens, after the wait for it. A live scope
+    /// is ordinary route loss: the next batch re-opens. A later run is judged afresh.
+    #[tokio::test(start_paused = true)]
     async fn a_close_with_nothing_in_flight_drains_later_tool_batches_only_if_the_scope_is_gone() {
         for (answer, reason) in [
             (ended(1), Some("scope_ended")),

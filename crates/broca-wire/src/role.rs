@@ -636,6 +636,9 @@ pub fn broca_role_describe_with_writers(
     capabilities.extend([
         cortexkit_role_llm_runner::capabilities::ADOPT.into(),
         cortexkit_role_llm_runner::capabilities::ADOPT_OPEN.into(),
+        // A run whose session's scope has ended waits a minute for a later epoch, and then
+        // ends with the error `scope_ended`.
+        cortexkit_role_llm_runner::capabilities::SCOPE_END_WAIT.into(),
     ]);
     // The operation is bound to the destination on the compaction-runner route.
     ops.push(crate::head_import::OP_HARNESS_MOVE_LIST_PAGE.into());
@@ -1778,7 +1781,7 @@ mod pinned_reply_bytes {
         assert_golden(
             broca_role_describe("0.0.0-reader-golden"),
             "role_describe_reader.json",
-            "e2f98e966aabd5a4142955de3a1af29cb245ba60c7c8fe3fe46cbd32e36aeb62",
+            "4420e1fe285e3f4dc6a975af8fa8d7aa290315b05eee11bf477164535eca2031",
         );
     }
 
@@ -1990,7 +1993,7 @@ mod pinned_reply_bytes {
     const SEND_REPLY_PENDING_SHA256: &str =
         "64757351eb175035f70b80cb349f0ecc17f83549bd912d17a739a5351f628772";
     const ROLE_DESCRIBE_SHA256: &str =
-        "4e0185984d597f5a737007c98722511997de902e73ddea6f5128720d394797e8";
+        "a729a78e4904df2fb75117464750e7c1e8393f690f88c9202af3df04a242d620";
     const RUN_TOOL_CALLS_PAGE_SHA256: &str =
         "6978763bd48c30edffbf61a4b4a0966d7efdfc146b94023f4a36cca4bda0881d";
     const DELIVERED_STEP_SHA256: &str =

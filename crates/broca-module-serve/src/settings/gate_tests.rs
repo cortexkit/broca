@@ -787,6 +787,74 @@ async fn an_unstamped_change_is_compared_by_its_settings_and_never_acknowledged(
     }
 }
 
+/// Turning settings protection on, off and on again changes no setting, but the daemon stops a
+/// module that doesn't acknowledge what it offers. So broca acknowledges the settings it already
+/// runs on under every generation and attempt, also when a new stamp counts from below the last.
+#[tokio::test]
+async fn settings_broca_already_runs_on_are_acknowledged_under_every_stamp() {
+    let _policy = crate::transport_config::MANAGED_TEST_LOCK.lock().await;
+    let settings = json!({"storage_sync": {"full_flush": true}, "chatgpt_force_https": true});
+    let gate = std::sync::Arc::new(super::Gate {
+        calls: super::Calls::new(subc_protocol::PROTOCOL_VERSION),
+        schema: crate::settings::schema(),
+        user_file: None,
+        startup_at: std::sync::Mutex::new(None),
+        applied: std::sync::Mutex::new(Some(super::Applied {
+            effective: settings.clone(),
+            generation: 0,
+            attempt: None,
+            started: settings.clone(),
+            waiting_restart: Vec::new(),
+            refused_at: None,
+        })),
+    });
+    let (tx, sent) = tokio::sync::mpsc::channel(8);
+    *gate.calls.writer.lock().unwrap() = Some(tx.into());
+    let mut served = Served { gate, sent };
+    for (generation, attempt) in [(5, 1), (5, 2), (0, 0), (1, 1), (1, 2), (2, 1)] {
+        let push = json!({"op": "config.changed", "generation": generation, "fields": []});
+        let changed = tokio::spawn({
+            let gate = served.gate.clone();
+            async move { gate.on_changed(&serde_json::to_vec(&push).unwrap()).await }
+        });
+        let (corr, _) = served.request("config.get").await;
+        let offered = match generation {
+            0 => get_reply(
+                Some(ConfigView::new(
+                    0,
+                    settings.clone(),
+                    Default::default(),
+                    Vec::new(),
+                    ConfigStatus::Unstamped,
+                )),
+                None,
+            ),
+            _ => {
+                let pending = ConfigStatus::Pending;
+                let view = view(generation, attempt, settings.clone(), pending);
+                get_reply(None, Some(view))
+            }
+        };
+        served.answer(corr, offered);
+        if generation != 0 {
+            let (corr, applied) = served.request("config.applied").await;
+            assert_eq!(
+                (
+                    &applied["result"],
+                    &applied["generation"],
+                    &applied["attempt"]
+                ),
+                (&json!("ack"), &json!(generation), &json!(attempt))
+            );
+            served.answer(corr, json!({"op": "config.applied"}));
+        }
+        changed.await.unwrap().unwrap();
+        let health = served.gate.health().unwrap();
+        assert_eq!(health["generation"], generation, "{health}");
+        assert!(served.sent.try_recv().is_err(), "nothing more is sent");
+    }
+}
+
 /// What broca sends the daemon through the gate, byte for byte, for the daemon's readers to
 /// check: the declaration, the request for the view, three reviews (no base yet, a change on a
 /// base, and a value the schema refuses) and the update that makes broca ready. The view is an

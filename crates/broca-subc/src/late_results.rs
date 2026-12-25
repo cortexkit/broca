@@ -16,13 +16,17 @@ use cortexkit_role_tool_provider::late_results::{
     AckRequest, Cursor, LateResultsReply, LateResultsRequest,
 };
 use serde::Serialize;
+use subc_protocol::error_codes::SCOPE_NOT_LIVE;
 
 use crate::connection::{ConnError, RouteHandle, SubcConnection};
+use crate::subc_plane::{followed_scope_selector, frozen_scope_selector, SCOPE_ENDED};
+use crate::ScopeDescriber;
 
-/// Withdraw on the original call's frozen scope and carrier connection, not the unscoped
-/// late-results route. The provider rejects a scoped record reached through another scope.
+/// Ask under the call's frozen scope first, using its original carrier's connection. A refused
+/// route open can follow the same session to a later epoch; a provider reply cannot.
 pub async fn withdraw_held_call(
     conn: &SubcConnection,
+    describer: &dyn ScopeDescriber,
     call: &broca_core::tool_plane::LateResultRegistration,
     session_identity: bool,
 ) -> (
@@ -37,12 +41,7 @@ pub async fn withdraw_held_call(
             ),
         );
     }
-    let selector = match call
-        .scope
-        .as_ref()
-        .map(crate::subc_plane::frozen_scope_selector)
-        .transpose()
-    {
+    let selector = match call.scope.as_ref().map(frozen_scope_selector).transpose() {
         Ok(selector) => selector,
         Err(message) => return withdraw_error(false, ConnError::Protocol(message)),
     };
@@ -61,15 +60,56 @@ pub async fn withdraw_held_call(
         &call.module,
         session_identity,
     );
-    let route = match conn
-        .route_open_tool_provider_with_policy(&call.module, &call.bind, selector, policy)
-        .await
-    {
+    let open = |selector| {
+        conn.route_open_tool_provider_with_policy(
+            &call.module,
+            &call.bind,
+            selector,
+            policy.clone(),
+        )
+    };
+    let mut later_epoch = None;
+    let opened = match (open(selector).await, &call.scope) {
+        (Err(error), Some(scope))
+            if matches!(&error, ConnError::Rejected(refusal)
+                if matches!(refusal.code(), SCOPE_ENDED | SCOPE_NOT_LIVE)) =>
+        {
+            // A refused open made no route and sent no withdrawal. Only this path may ask
+            // again at a later epoch; keep the stored registration at the call's own epoch.
+            match followed_scope_selector(Some(describer), scope, None, &call.bind, &call.module)
+                .await
+            {
+                Ok(later)
+                    if later
+                        .selector
+                        .scope_epoch
+                        .is_some_and(|epoch| epoch > scope.scope_epoch) =>
+                {
+                    later_epoch = later.selector.scope_epoch;
+                    open(Some(later.selector)).await
+                }
+                _ => Err(error),
+            }
+        }
+        (opened, _) => opened,
+    };
+    let route = match opened {
         Ok(route) => route,
         Err(error) => return withdraw_error(federated, error),
     };
     let result = withdraw_on_route(conn, &route, &call.call_key, federated).await;
     let _ = conn.route_close(&route).await;
+    if let Some(epoch) = later_epoch {
+        if result.1["code"] == "withdraw_not_permitted" {
+            tracing::warn!(target: "late_results", module = %call.module, call_key = %call.call_key,
+                scope_epoch = epoch,
+                "The provider refused to withdraw the held call at the later scope epoch.");
+        } else if result.1["answer"] == "unknown_call" {
+            tracing::warn!(target: "late_results", module = %call.module, call_key = %call.call_key,
+                scope_epoch = epoch,
+                "The provider did not recognize the held call at the later scope epoch.");
+        }
+    }
     result
 }
 

@@ -1296,9 +1296,9 @@ fn reading_then_done() -> Vec<Vec<NormalizedEvent>> {
     vec![store::read_step("a1"), store::text_step("a2", "done")]
 }
 
-/// An interrupt while a tool call is in flight: the call is answered, not abandoned; then the
-/// run ends `cancelled` at its boundary, with the result kept, and the interrupt runs next,
-/// alike.
+/// An interrupt while a tool call is in flight, with a tool that pays no attention to the
+/// cancellation and answers: the run ends `cancelled` with the result kept, and the interrupt runs
+/// next, alike.
 async fn an_interrupt_during_a_tool_call_waits_for_it_then_runs_alike(cipher: Cipher) {
     let (store_planes, store_reached, store_release) = tool_gated();
     let pair = Pair::with_planes(reading_then_done(), false, store_planes, cipher).await;

@@ -69,6 +69,9 @@ const CHANGES: [&str; 4] = [
     "scope_parent_ended",
 ];
 
+/// How long the plane under test waits for an ended scope to come back.
+const END_WAIT: Duration = Duration::from_secs(1);
+
 fn sibling_bin(name: &str, env_key: &str) -> PathBuf {
     broca_test_support::subc_bin(name, env_key)
 }
@@ -264,7 +267,9 @@ impl Rig {
             SubcConnection::connect_with_consumer_identity(&self.connection_file, Some(identity))
                 .await
                 .expect("connect as the carrier");
-        let plane = SubcToolPlane::new(conn, PROVIDER).with_scope_sync_hold_for_test(hold);
+        let plane = SubcToolPlane::new(conn, PROVIDER)
+            .with_scope_sync_hold_for_test(hold)
+            .with_scope_end_wait_for_test(END_WAIT);
         plane.set_scope_describer(describer);
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
@@ -829,7 +834,7 @@ async fn broca_carries_the_frozen_scope_and_resolves_each_close_by_the_scopes_cu
     assert!(!rig.received("held"), "nothing was dispatched");
 
     // --- A ref missing from the scope set its owner synced is gone: the call is refused
-    // `scope_not_live` at once, with no wait. ---
+    // `scope_not_live` once the (here shortened) wait for it to come back is over. ---
     let not_live = scope(OWNER, "not-in-the-owners-set");
     let not_live_ctx = ctx(&rig.session("not-live"), "b1", "run-not-live", &not_live);
     let started = Instant::now();
@@ -842,8 +847,8 @@ async fn broca_carries_the_frozen_scope_and_resolves_each_close_by_the_scopes_cu
         "{refused:?}"
     );
     assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "a scope that is gone is never held"
+        started.elapsed() >= END_WAIT,
+        "a scope that is gone may come back"
     );
     assert!(rig.binds_for("not-live").is_empty(), "nothing was opened");
 }

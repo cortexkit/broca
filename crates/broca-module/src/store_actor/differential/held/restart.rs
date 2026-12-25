@@ -551,3 +551,95 @@ async fn steer_accounting(side: &Side) -> (usize, usize) {
     }
     (steps, placements)
 }
+
+cipher_tests!(a_damaged_short_lived_chat_is_repaired_and_its_paused_turn_goes_on);
+
+/// A chat with a storage policy, whose log lost its first frame in a power cut while its run was
+/// paused for the restart. The start's sweep repairs it and the run goes on, also when the first
+/// retention pass met the chat before the sweep did.
+async fn a_damaged_short_lived_chat_is_repaired_and_its_paused_turn_goes_on(cipher: Cipher) {
+    use broca_records::session_storage::StorageClass;
+    use broca_session_store::backend::{LocalBackend, SessionAddr};
+    use cortexkit_role_llm_runner::session_retention::{Keep, RetentionPolicy};
+
+    for pass_first in [false, true] {
+        let dir = scratch_dir();
+        let key = BindIdentity::new(dir.join("project"), "restart-comparison", "s1");
+        let side = async |steps| {
+            let (dir, key) = (dir.clone(), key.clone());
+            let side = Side::at(dir, key, true, cipher, steps, Arc::default(), None).await;
+            let leases = Arc::new(FileLeaseStore::new(side.dir.join("leases")));
+            let service = crate::retention::RetentionService::new(&side.dir, leases).unwrap();
+            side.registry.set_retention_service(Arc::new(service));
+            side
+        };
+        let original = side(vec![super::super::super::tests::auth_failure()]).await;
+        *original.executor.pause_as.lock().unwrap() = Some(broca_protocol::PauseReason::Restart);
+        let mut first = request("first");
+        first.on_restart = Some(broca_protocol::request::OnRestart::Resume);
+        first.retention_policy = Some(RetentionPolicy::new(Keep::days(1), 0, false, false));
+        let sent = original
+            .registry
+            .route_submission_with_order(
+                &key,
+                RunId("r1".into()),
+                first,
+                RunKind::FreshOrResume,
+                SendKey::Minted,
+                false,
+                broca_protocol::Delivery::Queue,
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(sent, SendOutcome::Active { .. }));
+        original.idle().await;
+        assert!(original.registry.stop_and_seal().await);
+        let before = story(&original).await;
+        let last = before.last().unwrap();
+        assert!(last.starts_with("pause r1 Restart"), "{before:?}");
+
+        let restarted = side(vec![super::super::super::tests::text_step("m2", "done")]).await;
+        let runtime = restarted.registry.store_runtime().unwrap();
+        assert_eq!(
+            runtime.class_of(&key).unwrap(),
+            Some(StorageClass::Ephemeral)
+        );
+        let root = StorageClass::Ephemeral.store_root(&dir);
+        let addr = SessionAddr(broca_core::session_addr(&key));
+        let at = Session::stored_position(&LocalBackend::new(&root), &addr, runtime.deployment())
+            .await
+            .unwrap()
+            .unwrap();
+        let log = root
+            .join("logs")
+            .join(&addr.0)
+            .join(broca_session_store::codec::hex(&at.log.0));
+        let mut bytes = std::fs::read(&log).unwrap();
+        bytes[60] ^= 0x40;
+        std::fs::write(&log, bytes).unwrap();
+        assert!(runtime.current_view(&key).await.is_err());
+
+        if pass_first {
+            let now_ms = crate::store_awaits::now_ms();
+            assert_eq!(restarted.registry.sweep_once(now_ms).await.unwrap(), 0);
+            assert_eq!(story(&restarted).await, before);
+        }
+        restarted.registry.enable_restart_resumes();
+        let sweep = restarted.registry.recover_store_crash_orphans().await;
+        let sweep = sweep.unwrap();
+        assert!(sweep.failed.is_empty(), "{sweep:?}");
+        ended_without_reading(&restarted, "r1").await;
+        assert_eq!(restarted.status().await["state"], "completed");
+        assert_eq!(restarted.executor.provider.inner.calls().len(), 1);
+        let after = story(&restarted).await;
+        assert_eq!(after[..before.len()], before, "{after:?}");
+        assert!(restarted.registry.stop_and_seal().await);
+    }
+}

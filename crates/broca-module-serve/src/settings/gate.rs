@@ -262,7 +262,7 @@ pub enum GateStart {
 
 /// What [`Gate::take_in_place`] did with a changed view.
 enum InPlace {
-    /// broca already runs on this view or a newer one.
+    /// broca runs on a newer view with other settings.
     Stale,
     /// A field read at start changed: the view waits for the restart the daemon makes.
     WaitsForRestart,
@@ -781,18 +781,9 @@ impl Gate {
         let Ok(changed) = serde_json::from_slice::<ConfigChanged>(push) else {
             return Ok(());
         };
-        let newer = |generation: u64| {
-            self.applied
-                .lock()
-                .unwrap()
-                .as_ref()
-                .is_some_and(|applied| generation > applied.generation)
-        };
-        // An unstamped install sends every change as generation 0 (as it does after a stamp is
-        // removed), so only reading the view again tells whether anything changed.
-        if changed.generation != 0 && !newer(changed.generation) {
-            return Ok(());
-        }
+        // Read the view whatever generation the push names. An unstamped install sends every
+        // change as generation 0, and when settings protection is turned on, the daemon offers
+        // the settings broca already runs on and stops a module that doesn't acknowledge them.
         let view = match view_from(self.calls.call(&ConfigGetRequest::new()).await?) {
             Ok(view) => view,
             Err(why) => {
@@ -822,21 +813,21 @@ impl Gate {
         if let Some(attempt) = view.attempt {
             self.acknowledge(view.generation, attempt).await?;
         }
-        tracing::info!(target: "config", generation = view.generation, "applied changed settings in place");
+        tracing::info!(target: "config", generation = view.generation, "took the settings the daemon offers");
         Ok(())
     }
 
     /// Takes a stamped `view` when it is newer than the one broca runs on and changes only fields
-    /// applied in place. Each `config.changed` push runs as its own task, so two pushes can both
+    /// applied in place, or when it holds the very settings broca runs on: those are in force
+    /// under any generation, and each attempt to deliver them wants its acknowledgement. Each `config.changed` push runs as its own task, so two pushes can both
     /// pass the freshness check; checking and installing under one hold of the lock keeps an older
     /// view from overwriting a newer one's live value or generation.
     fn take_in_place(&self, view: &ConfigView) -> InPlace {
         let taken = {
             let mut applied = self.applied.lock().unwrap();
-            let Some(applied) = applied
-                .as_mut()
-                .filter(|applied| view.generation > applied.generation)
-            else {
+            let Some(applied) = applied.as_mut().filter(|applied| {
+                view.generation > applied.generation || view.effective == applied.effective
+            }) else {
                 return InPlace::Stale;
             };
             if restart_fields_differ(self.schema, &applied.effective, &view.effective) {
@@ -844,7 +835,7 @@ impl Gate {
             }
             crate::transport_config::set_managed(force_https(&view.effective));
             applied.effective = view.effective.clone();
-            applied.generation = view.generation;
+            applied.generation = applied.generation.max(view.generation);
             applied.attempt = view.attempt;
             applied.refused_at = None;
             InPlace::Taken
@@ -862,6 +853,10 @@ impl Gate {
         let Some(applied) = applied.as_mut() else {
             return;
         };
+        // A stamp that was removed takes its count of generations with it: the next one may
+        // start below the last.
+        applied.generation = 0;
+        applied.attempt = None;
         if view.effective == applied.effective {
             return;
         }
@@ -875,8 +870,6 @@ impl Gate {
         applied.waiting_restart =
             restart_fields_changed(self.schema, &applied.started, &view.effective);
         applied.effective = view.effective;
-        applied.generation = 0;
-        applied.attempt = None;
         applied.refused_at = None;
         if applied.waiting_restart.is_empty() {
             tracing::info!(target: "config", "applied changed settings in place");

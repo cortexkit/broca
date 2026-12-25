@@ -189,9 +189,10 @@ impl HeldWithdrawals {
         // A failed withdrawal is asked again once per start, with a fresh retry budget: what made
         // the provider refuse may be gone since (it restarted, was fixed, or its task ended), and
         // until it answers the row keeps the module's health degraded with nothing to clear it.
-        // A withdrawal whose scope is gone never is: no route can carry it any more.
+        // A withdrawal settled without a usable scope stays settled. A provider's
+        // withdraw_not_permitted refusal is also left out: the caller policy makes it final.
         for (call, state, attempts) in self.store.withdrawal_rows()? {
-            if state != "scope_gone" {
+            if !matches!(state.as_str(), "scope_gone" | "not_permitted") {
                 sessions
                     .entry(call.bind.clone())
                     .or_default()

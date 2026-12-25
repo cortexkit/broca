@@ -27,6 +27,12 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 filter = 'package(=broca-module-serve) and binary(=llm_runner_conformance) and test(=ck_broca_passes_the_llm_runner_conformance_suite)'
 slow-timeout = { period = "60s", terminate-after = 15 }
 
+[[profile.ci.overrides]]
+# These tests run the same kit and skip most of its cases, each still over a session of its own.
+# Hosted Windows needs two to three minutes for that, and a slow machine needed more than five.
+filter = 'package(=broca-module-serve) and binary(=llm_runner_conformance) and test(/::the_kits_/)'
+slow-timeout = { period = "60s", terminate-after = 10 }
+
 [test-groups]
 # These families spawn enough subprocesses that they need their own caps even
 # when the wider integration suite runs in parallel.
