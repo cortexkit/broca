@@ -8,6 +8,7 @@ use std::time::Instant;
 use tokio::sync::oneshot;
 
 mod old_list;
+mod queued;
 mod refusals;
 
 /// Routing as its contract describes it: the same admission id with the same request gets the first

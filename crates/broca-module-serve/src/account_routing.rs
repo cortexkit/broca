@@ -2965,7 +2965,7 @@ where
     let mut answer = client
         .account_for_inner(request(&admission), deadline, false)
         .await;
-    if let Some(new) = client.id_after_conflict(inputs.run_id, &admission, &answer.outcome) {
+    if let Some(new) = client.id_after_conflict(inputs.run_id, &answer.outcome) {
         answer = client
             .account_for_inner(request(&new), deadline, false)
             .await;
@@ -2992,8 +2992,9 @@ where
         selection.account_decision = Some(decision(ACCOUNT_DECISION_UNREACHABLE, None, None));
         Ok(AccountChoice::Reused(Box::new(selection), method))
     };
-    // A spending pause can only keep a request made under the run id. Without one, the send is
-    // refused instead of paused, and asks again under the same new id when it is repeated.
+    // A spending pause can only keep a request made under the run id. Without one, the run is
+    // refused instead of paused: a new send asks again under the same new id when it is repeated,
+    // and a queued one ends with the refusal.
     if let Some(params) = refused_params.filter(|_| admission == inputs.run_id) {
         *refused = Some(Box::new(RefusedAdmission::new(
             *params,

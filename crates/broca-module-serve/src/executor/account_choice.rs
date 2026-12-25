@@ -132,7 +132,7 @@ impl LiveLoopExecutor {
         let routing = routing.for_session(&self.plane, &req.session, req.scope.as_ref());
         let routing = match preference.admission_id {
             Some(id) => routing.for_started_run(&req.run_id.0, Some(id)),
-            None => Cow::Owned(routing.for_unstarted_run(send.is_some())),
+            None => Cow::Owned(routing.for_unstarted_run()),
         };
         let mut refused = None;
         let chosen = broca_module_serve::account_routing::choose_account_keeping_refused(

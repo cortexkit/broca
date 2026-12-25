@@ -6,10 +6,20 @@
 //! for again under that id: the send's next ask gets a new one. The id that a run started with is
 //! part of its account decision, which every later report and question reads it from.
 //!
+//! A run that hasn't started can be asked for again with another request, too: a queued send whose
+//! sign-in couldn't be read for a moment asks again after a wait, and the accounts it offers or
+//! the time it would wait for one can have changed. Routing then answers `admission_conflict`. No
+//! run uses the earlier admission, so the same ask goes out once more under a new id. That
+//! admission isn't given back: it lapses at routing.
+//!
 //! New ids are remembered in memory only. After a restart a repeated send asks under its run id
-//! again. If its request changed since, routing answers `admission_conflict`, and the send asks
-//! once more under a new id. If it didn't, routing repeats its first answer, which names an
-//! admission that is already finished: routing then doesn't count the run against its account.
+//! again. If its request changed since, that is such a conflict. If it didn't, routing repeats its
+//! first answer, which names an admission that may be finished already: routing then doesn't count
+//! the run against its account.
+//!
+//! At a spending limit, a run pauses until the person approves the spending. The pause can only
+//! keep a request made under the run id (`RoutingAdmission`). So a run that asked under a new id
+//! doesn't pause. It is refused, and a queued send ends with that refusal.
 
 use super::*;
 
@@ -70,19 +80,16 @@ pub(super) enum AsksFor {
     #[default]
     AnyRun,
     /// A run that hasn't started.
-    Unstarted { again_on_conflict: bool },
+    Unstarted,
     /// A run that started under this admission id.
     Started(String),
 }
 
 impl RoutingClient {
-    /// This client for a run that hasn't started. A send asks a second time when routing already
-    /// knows its admission id with another request.
-    pub fn for_unstarted_run(&self, is_send: bool) -> Self {
+    /// This client for a run that hasn't started.
+    pub fn for_unstarted_run(&self) -> Self {
         Self {
-            asks_for: AsksFor::Unstarted {
-                again_on_conflict: is_send,
-            },
+            asks_for: AsksFor::Unstarted,
             ..self.clone()
         }
     }
@@ -101,32 +108,27 @@ impl RoutingClient {
     pub(super) fn admission_id_of(&self, run_id: &str) -> String {
         match &self.asks_for {
             AsksFor::AnyRun => None,
-            AsksFor::Unstarted { .. } => self.new_ids.get(run_id),
+            AsksFor::Unstarted => self.new_ids.get(run_id),
             AsksFor::Started(id) => Some(id.clone()),
         }
         .unwrap_or_else(|| admission_id(run_id))
     }
 
-    /// A new id to ask under after `outcome` refused `asked`, or `None` to keep that answer.
+    /// A new id to ask under once more after `outcome`, or `None` to keep that answer. The caller
+    /// asks this once for each ask, so a conflict under an id made a moment ago is an answer.
     pub(super) fn id_after_conflict(
         &self,
         run_id: &str,
-        asked: &str,
         outcome: &AccountForOutcome,
     ) -> Option<String> {
-        let asks_again = matches!(
-            self.asks_for,
-            AsksFor::Unstarted {
-                again_on_conflict: true
-            }
-        );
+        let unstarted = matches!(self.asks_for, AsksFor::Unstarted);
         let conflict = matches!(outcome, AccountForOutcome::Refused(refusal)
             if refusal.routing_code == "admission_conflict");
-        (asks_again && conflict && asked == run_id).then(|| {
+        (unstarted && conflict).then(|| {
             tracing::info!(
                 target: "accounts",
                 run_id,
-                "routing knows the send's run id with another request; asking under a new id"
+                "routing knows the run's admission id with another request; asking under a new id"
             );
             self.new_ids.renew(run_id)
         })
