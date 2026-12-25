@@ -617,7 +617,7 @@ impl RetentionService {
         }
         // Decided first without the lease, so a session that hasn't expired costs no lease.
         let decided = self
-            .store_deadline(runtime, backend, addr, &key, memory)
+            .store_deadline(runtime, backend, class, addr, &key, memory)
             .await?;
         let deadline = match decided {
             Decided::Deadline(deadline) => deadline,
@@ -697,13 +697,15 @@ impl RetentionService {
             .is_some_and(|(_, deadline)| deadline.is_none_or(|deadline| deadline > now_ms))
     }
 
-    /// The deadline of the session `key` at `addr`, from its records at its stored position: the
-    /// kept one when the session hasn't changed since it was read. A deadline of `None`: no
-    /// retention policy, a run active or paused, or no record yet.
+    /// The deadline of the session `key` at `addr`, kept in the root of `class`, at its stored
+    /// position: the kept one when the session hasn't changed since it was read, else the one its
+    /// ledger gives, else, when the ledger can't tell, the one its whole history gives. A deadline
+    /// of `None`: no retention policy, a run active or paused, or no record yet.
     async fn store_deadline(
         &self,
         runtime: &StoreRuntime,
         backend: &LocalBackend,
+        class: StorageClass,
         addr: &SessionAddr,
         key: &BindIdentity,
         memory: Option<&mut crate::startup_memory::SessionMemory<'_>>,
@@ -719,7 +721,7 @@ impl RetentionService {
         if let Some(memory) = memory {
             memory.open_log_bytes(position.len);
         }
-        if let Some(deadline) = self.kept_deadline(&addr.0, &position) {
+        if let Some(deadline) = Box::pin(runtime.deadline_at(key, class, position, self)).await {
             return Ok(Decided::Deadline(deadline));
         }
         // A writer moved the head between the probe and the read: decided on the next pass.

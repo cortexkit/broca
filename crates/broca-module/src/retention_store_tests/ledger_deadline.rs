@@ -594,3 +594,46 @@ async fn a_read_that_overlaps_an_open_keeps_no_view() {
     assert_eq!(entries.len(), 4);
     assert_eq!(rig.runtime.views().usage(), (0, 0), "after the read");
 }
+
+/// The first pass after a start reads the deadline of a chat that isn't due from its ledger too:
+/// it decides chats whose messages it could not have read, and keeps what it found.
+#[tokio::test]
+async fn a_pass_over_long_chats_that_are_not_due_reads_no_message() {
+    let rig = Rig::new("pass-long-chats", Duration::from_secs(600)).await;
+    let mut chats = Vec::new();
+    for (name, seconds, last, due) in [
+        ("seconds", Some(SECONDS), vec![], DEADLINE_MS),
+        ("days", None, vec![kept(Keep::days(1))], ENDED_MS + DAY_MS),
+        (
+            "days, again",
+            None,
+            vec![kept(Keep::days(1))],
+            ENDED_MS + DAY_MS,
+        ),
+    ] {
+        let key = rig.key(name);
+        seed_cut(&rig, &key, &chat(seconds, ENDED_MS, last), true).await;
+        assert!(remove_messages(&rig, &key) > 0, "{name}: sealed messages");
+        chats.push((key, due));
+    }
+    let deleted = rig
+        .service
+        .sweep_store(&rig.runtime, DEADLINE_MS - 1, true)
+        .await;
+    assert!(deleted.is_empty());
+    assert_eq!(rig.service.unreadable_sessions(), 0);
+    for (key, due) in &chats {
+        let at = position(&rig, key).await;
+        let known = rig.service.kept_deadline(&addr(key).0, &at);
+        assert_eq!(known, Some(Some(*due)), "{}", key.session);
+    }
+
+    // A chat that is due is judged from its whole history before it goes: this one can't be read.
+    let deleted = rig
+        .service
+        .sweep_store(&rig.runtime, DEADLINE_MS, false)
+        .await;
+    assert!(deleted.is_empty());
+    assert!(rig.holds(&chats[0].0));
+    assert_eq!(rig.service.unreadable_sessions(), 1);
+}
