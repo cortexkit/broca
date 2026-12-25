@@ -20,6 +20,10 @@ use broca_session_store::{
     setup::SetupStore,
 };
 
+// Uses the chats that the helpers here write.
+#[path = "release_moved.rs"]
+mod release_moved;
+
 /// The module that sent the chat's messages, and so owns its sessions.
 const OWNER: &str = "prefrontal-core";
 const PHOTO: &[u8] = b"a picture nobody can open";

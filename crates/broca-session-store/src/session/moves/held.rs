@@ -7,7 +7,7 @@
 use super::*;
 use crate::{
     record::{Record, Stream},
-    session::{restore::RestoreError, Session},
+    session::{restore::RestoreError, Session, SessionError, SessionView},
 };
 use broca_records::move_fence::left::{Left, LeftSession};
 
@@ -45,6 +45,34 @@ impl LeftMark {
             hex(&self.incarnation.0),
             self.own_part,
         )
+    }
+}
+
+impl<B: SessionBackend> Session<B> {
+    /// [`Session::view`], also of a session that moved to another computer or into an archive,
+    /// whose copy here is still whole. It reads as the session it was before it went. Only for
+    /// deciding whether that copy may be deleted, and deleting it: nothing else may be answered
+    /// from it.
+    pub async fn view_also_moved(
+        backend: B,
+        addr: SessionAddr,
+        triple: &SessionTriple,
+        deployment: &DeploymentKey,
+    ) -> Result<SessionView<B>, SessionError> {
+        let (stored, version) = backend
+            .read_head(&addr)
+            .await?
+            .ok_or(SessionError::Missing)?;
+        let (mut head, key) = head::open(&stored, deployment).map_err(SessionError::Head)?;
+        if !matches!(head.residence, Residence::Moved(_) | Residence::Archived(_)) {
+            return Self::view(backend, addr, triple, deployment).await;
+        }
+        if &head.triple != triple {
+            return Err(SessionError::TripleMismatch);
+        }
+        head.residence = Residence::Local(());
+        let read = Self::read_under(backend, addr, (head, key, version), None, false);
+        Self::loaded_view(read.await?)
     }
 }
 

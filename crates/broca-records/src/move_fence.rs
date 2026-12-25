@@ -38,6 +38,11 @@ pub struct Moved {
     pub cut_id: String,
     pub holder: String,
     pub lineage_id: String,
+    /// The receiving computer's box id, which a refused caller may be told, unlike `holder`. The
+    /// session's head has it for as long as the copy here exists, so it is written here only
+    /// when that copy is deleted ([`keep_moved`]).
+    #[serde(rename = "holderBox", default, skip_serializing_if = "Option::is_none")]
+    pub holder_box: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -412,6 +417,7 @@ pub fn release(
             cut_id: cut_id.to_owned(),
             holder: holder.to_owned(),
             lineage_id,
+            holder_box: None,
         })
     })
 }
@@ -438,7 +444,11 @@ fn release_to(
     tombstone: impl FnOnce(String) -> Tombstone,
 ) -> io::Result<Result<(), MoveRefusal>> {
     let moved_path = sidecar.with_extension("moved");
-    if let Some(existing) = read_json::<Tombstone>(&moved_path)? {
+    if let Some(mut existing) = read_json::<Tombstone>(&moved_path)? {
+        // Added when the copy here was deleted. The move is the same one.
+        if let Tombstone::Moved(moved) = &mut existing {
+            moved.holder_box = None;
+        }
         let lineage_id = match &existing {
             Tombstone::Moved(moved) => &moved.lineage_id,
             Tombstone::Archived(archived) => &archived.lineage_id,
@@ -468,6 +478,35 @@ fn release_to(
     atomic_json(state_root, &moved_path, &tombstone(owner.lineage_id))?;
     unlink(&sidecar.with_extension("moving"))?;
     Ok(Ok(()))
+}
+
+/// Makes the `.moved` file beside `sidecar` hold the session's name without the session's head,
+/// which is about to be deleted: `head` is what the head says of the finished move. The file is
+/// durable when this returns. A file that names another move is an error, and is left as it is.
+pub fn keep_moved(state_root: &Path, sidecar: &Path, head: &Tombstone) -> io::Result<()> {
+    let path = sidecar.with_extension("moved");
+    let kept = match (read_json::<Tombstone>(&path)?, head) {
+        // The roots of sessions can be restored from a backup, and this file can't.
+        (None, head) => head.clone(),
+        (Some(Tombstone::Moved(kept)), Tombstone::Moved(head))
+            if kept.cut_id == head.cut_id && kept.holder == head.holder =>
+        {
+            if kept.holder_box == head.holder_box {
+                return sync_dir(path.parent().unwrap_or(Path::new(".")));
+            }
+            Tombstone::Moved(Moved {
+                holder_box: head.holder_box.clone(),
+                ..kept
+            })
+        }
+        (Some(Tombstone::Archived(kept)), Tombstone::Archived(head))
+            if kept.cut_id == head.cut_id && kept.archive == head.archive =>
+        {
+            return sync_dir(path.parent().unwrap_or(Path::new(".")));
+        }
+        _ => return Err(invalid("the move fence names another move than the head")),
+    };
+    atomic_json(state_root, &path, &kept)
 }
 
 /// Whether a cut's ref of `kind` names data of a session here: the session itself, or the part of

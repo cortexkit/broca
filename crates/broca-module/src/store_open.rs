@@ -647,21 +647,6 @@ impl StoreRuntime {
             self.refuse_left(&SessionAddr(broca_core::session_addr(key)))?;
         }
         let write = access == MoveAccess::Write;
-        let reference = broca_wire::agent_data::session_ref(
-            &key.harness,
-            &key.project_root.to_string_lossy(),
-            &key.session,
-        );
-        let sidecar = self
-            .state_root
-            .join("session-store-moves/fences")
-            .join(broca_core::session_addr(key));
-        let read = |error: std::io::Error| {
-            tracing::warn!(session = ?key, ?error, "read the session's move fence");
-            OpenError::Open(
-                "broca could not check whether this session has moved. Try again.".into(),
-            )
-        };
         // The session's head, when a root keeps it.
         let head = || -> Result<Option<broca_session_store::head::Head>, OpenError> {
             let Some(class) = self.class_of(key)? else {
@@ -683,19 +668,21 @@ impl StoreRuntime {
         };
         use broca_records::move_fence::Tombstone;
         if let Some(tombstone) =
-            broca_records::move_fence::read_json::<Tombstone>(&sidecar.with_extension("moved"))
-                .map_err(read)?
+            broca_records::move_fence::read_json::<Tombstone>(&self.moved_file(key))
+                .map_err(|error| fence_unread(key, &error))?
         {
             if let Tombstone::Archived(archived) = tombstone {
                 return Err(OpenError::SessionArchived {
                     archive: archived.archive,
                 });
             }
-            // The fence names the new computer only by its backup author id, which a caller is
-            // never told. The head names its box id when the release gave one; a head that
-            // can't be read yet still leaves the session refused, naming no computer.
-            let holder = match head() {
-                Ok(Some(head)) => match head.residence {
+            // The fence names the new computer by its backup author id, which a caller is never
+            // told. The head names its box id when the release gave one, and the fence does
+            // once the head is deleted. A head that can't be read yet still leaves the session
+            // refused, naming no computer.
+            let holder = match (tombstone, head()) {
+                (Tombstone::Moved(moved), _) if moved.holder_box.is_some() => moved.holder_box,
+                (_, Ok(Some(head))) => match head.residence {
                     broca_session_store::head::Residence::Moved(moved) => moved.holder_box,
                     _ => None,
                 },
@@ -704,21 +691,7 @@ impl StoreRuntime {
             return Err(OpenError::SessionMoved { holder });
         }
         if write {
-            if let Some(freeze) = broca_records::move_fence::read_json::<
-                broca_records::move_fence::Freeze,
-            >(&sidecar.with_extension("moving"))
-            .map_err(read)?
-            {
-                return Err(OpenError::SessionMoving {
-                    cut_id: freeze.cut_id,
-                });
-            }
-            if let Some(cut_id) =
-                broca_records::move_fence::cut_fence(&self.state_root, &reference).map_err(read)?
-            {
-                return Err(OpenError::SessionMoving { cut_id });
-            }
-            self.check_part_arrives(key)?;
+            self.refuse_unfinished_move(key)?;
         }
         let Some(head) = head()? else {
             return Ok(());
@@ -739,16 +712,56 @@ impl StoreRuntime {
         }
     }
 
+    /// Refuses the session `key` while a move takes it away or brings it here, whatever its head
+    /// says. A release that is being finished has already written that the session moved, and an
+    /// arrival leaves that in place until its last step.
+    pub(crate) fn refuse_unfinished_move(&self, key: &BindIdentity) -> Result<(), OpenError> {
+        use broca_records::move_fence::{cut_fence, read_json, Freeze};
+        let moving = self.moved_file(key).with_extension("moving");
+        let reference = broca_wire::agent_data::session_ref(
+            &key.harness,
+            &key.project_root.to_string_lossy(),
+            &key.session,
+        );
+        let cut_id = match read_json::<Freeze>(&moving) {
+            Ok(Some(freeze)) => Ok(Some(freeze.cut_id)),
+            Ok(None) => cut_fence(&self.state_root, &reference),
+            Err(error) => Err(error),
+        };
+        match cut_id.map_err(|error| fence_unread(key, &error))? {
+            Some(cut_id) => Err(OpenError::SessionMoving { cut_id }),
+            None => self.check_part_arrives(key),
+        }
+    }
+
+    /// Refuses the session `key`, which no root holds, when it moved away and its copy here was
+    /// deleted since: its name stays held until it comes back. With `write`, also while a move
+    /// brings it here as a part of a chat.
+    pub(crate) fn check_absent(&self, key: &BindIdentity, write: bool) -> Result<(), OpenError> {
+        use broca_records::move_fence::{read_json, Tombstone};
+        let fence = read_json::<Tombstone>(&self.moved_file(key))
+            .map_err(|error| fence_unread(key, &error))?;
+        match fence {
+            Some(_) => self.check_move(key, write),
+            None if write => self.check_part_arrives(key),
+            None => Ok(()),
+        }
+    }
+
+    /// The file that says that the session `key` has moved to another computer or into an archive.
+    pub(crate) fn moved_file(&self, key: &BindIdentity) -> PathBuf {
+        self.state_root
+            .join("session-store-moves/fences")
+            .join(broca_core::session_addr(key))
+            .with_extension("moved")
+    }
+
     /// Whether the session `key` has moved to another computer or into an archive, by its move
     /// fence alone. Every finished release leaves that file and only the session's return removes
     /// it, so a caller that asks often needn't look for the session's head as
     /// [`check_move`](Self::check_move) does. A fence that can't be read counts as still here.
     pub(crate) fn has_left(&self, key: &BindIdentity) -> bool {
-        let fence = self
-            .state_root
-            .join("session-store-moves/fences")
-            .join(broca_core::session_addr(key))
-            .with_extension("moved");
+        let fence = self.moved_file(key);
         broca_records::move_fence::read_json::<broca_records::move_fence::Tombstone>(&fence)
             .is_ok_and(|tombstone| tombstone.is_some())
     }
@@ -2472,6 +2485,12 @@ const POSITION_TRIES: usize = 3;
 
 fn recovery_changes_reads(view: &Session<LocalBackend>) -> bool {
     crate::store_actor::recovery_changes_reads(&view.operations)
+}
+
+/// The refusal when a file that says where the session `key` is can't be read.
+fn fence_unread(key: &BindIdentity, error: &std::io::Error) -> OpenError {
+    tracing::warn!(session = ?key, ?error, "read the session's move fence");
+    OpenError::Open("broca could not check whether this session has moved. Try again.".into())
 }
 
 /// A view that couldn't be loaded, as the opener reports it.

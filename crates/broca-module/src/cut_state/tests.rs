@@ -469,6 +469,7 @@ async fn abort_intent_after_staging_unlink_is_not_mistaken_for_activation() {
                 cut_id: "old-cut".into(),
                 holder: "remote".into(),
                 lineage_id: name.into(),
+                holder_box: None,
             },
         )
         .unwrap();

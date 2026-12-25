@@ -250,6 +250,7 @@ fn release_publishes_tombstone_before_unlink_and_repeats_clean_its_own_freeze() 
             cut_id: "a".into(),
             holder: "target".into(),
             lineage_id: "lineage".into(),
+            holder_box: None,
         },
     )
     .unwrap();
@@ -269,6 +270,61 @@ fn release_publishes_tombstone_before_unlink_and_repeats_clean_its_own_freeze() 
         Err(MoveRefusal::Moved {
             holder: "target".into()
         })
+    );
+}
+
+/// The fence of a session whose copy here is about to be deleted takes over what only the head
+/// says of the move. It still answers a repeated release, and never becomes another move's.
+#[test]
+fn a_fence_that_holds_a_name_alone_names_the_box_and_no_other_move() {
+    let root = root("keep-moved");
+    let sidecar = root.join("fences/a");
+    let path = sidecar.with_extension("moved");
+    let head = |cut: &str, holder_box: Option<&str>| {
+        Tombstone::Moved(Moved {
+            cut_id: cut.into(),
+            holder: "target".into(),
+            lineage_id: "lineage".into(),
+            holder_box: holder_box.map(Into::into),
+        })
+    };
+    freeze(&root, &sidecar, &owner("a")).unwrap().unwrap();
+    release(&root, &sidecar, "a", "target").unwrap().unwrap();
+    // What a release writes, today as before the box had a place in it.
+    let plain = br#"{"cutId":"a","holder":"target","lineage_id":"lineage"}"#;
+    assert_eq!(fs::read(&path).unwrap(), plain);
+    keep_moved(&root, &sidecar, &head("a", None)).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), plain);
+
+    keep_moved(&root, &sidecar, &head("b", Some("box"))).unwrap_err();
+    let archived = Archived {
+        cut_id: "a".into(),
+        archive: "target".into(),
+        lineage_id: "lineage".into(),
+    };
+    keep_moved(&root, &sidecar, &Tombstone::Archived(archived.clone())).unwrap_err();
+    assert_eq!(fs::read(&path).unwrap(), plain);
+
+    for _ in 0..2 {
+        keep_moved(&root, &sidecar, &head("a", Some("box"))).unwrap();
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            br#"{"cutId":"a","holder":"target","lineage_id":"lineage","holderBox":"box"}"#
+        );
+    }
+    let kept = fs::read(&path).unwrap();
+    release(&root, &sidecar, "a", "target").unwrap().unwrap();
+    release(&root, &sidecar, "a", "another")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(fs::read(&path).unwrap(), kept);
+
+    // Sessions come back from a backup without their fences.
+    fs::remove_file(&path).unwrap();
+    keep_moved(&root, &sidecar, &Tombstone::Archived(archived.clone())).unwrap();
+    assert_eq!(
+        read_json::<Tombstone>(&path).unwrap(),
+        Some(Tombstone::Archived(archived))
     );
 }
 

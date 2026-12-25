@@ -239,6 +239,9 @@ impl StoreRuntime {
             None => None,
         };
         let Some(view) = view else {
+            // The copy of a session that moved away can be deleted here. Its name stays held, so
+            // it is still refused as moved, never as gone.
+            self.check_absent(key, false)?;
             // A session found in its root and gone by now may have been deleted since the markers
             // were read, which then named no deletion.
             let markers = match class {

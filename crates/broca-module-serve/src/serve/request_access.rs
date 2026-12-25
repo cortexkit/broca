@@ -108,9 +108,19 @@ pub(super) async fn authorize_route_request<H: ServeHandler>(
             .authorize_session_owner(session, bind.principal.as_ref(), &bind.scope)
             .await
     } else {
-        handler
+        let admission = handler
             .authorize_session(session, bind.principal.as_ref())
-            .await
+            .await;
+        match admission {
+            // Who owns a session that moved away can't be told here. Its release reads that from
+            // the copy it deletes, and refuses anybody else.
+            Err(ServeError::SessionMoved { .. } | ServeError::SessionArchived { .. })
+                if method == OP_RELEASE =>
+            {
+                Ok(())
+            }
+            admission => admission,
+        }
     }
 }
 
