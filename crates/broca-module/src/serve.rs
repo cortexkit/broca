@@ -235,6 +235,9 @@ pub struct SessionImportResponse {
 /// A `session.send` request: start a run now (idle lineage) or durably queue new work.
 #[derive(Clone)]
 pub struct SendRequest {
+    /// What the send has waited for its model list so far, and its place among the session's
+    /// waiting sends.
+    pub list_wait: crate::SendListWait,
     pub session_class: Option<String>,
     pub retention: Option<u64>,
     /// Routing affinity for this send's admission, never frozen into run data.
@@ -1957,6 +1960,7 @@ pub trait ServeHandler: Send + Sync {
         _send_id: Option<&str>,
         _principal: Option<&broca_protocol::BindPrincipal>,
         _scope: &broca_protocol::SendScope,
+        _wait: &crate::SendListWait,
     ) -> Result<bool, ServeError> {
         Ok(false)
     }
@@ -2913,8 +2917,9 @@ impl ServeHandler for crate::LineageRegistry {
         send_id: Option<&str>,
         principal: Option<&broca_protocol::BindPrincipal>,
         scope: &broca_protocol::SendScope,
+        wait: &crate::SendListWait,
     ) -> Result<bool, ServeError> {
-        crate::send_list::check_before_plan(self, session, send_id, principal, scope).await
+        crate::send_list::check_before_plan(self, session, send_id, principal, scope, wait).await
     }
 
     fn cached_session_owner(
@@ -3342,7 +3347,7 @@ impl ServeHandler for crate::LineageRegistry {
             .await?;
         }
         if !req.request.content.is_empty() && !self.session_written(&req.session)? {
-            crate::send_list::check_before_creating(self, &req.session).await?;
+            crate::send_list::check_before_creating(self, &req.session, &req.list_wait).await?;
             let mut request = (*req.request).clone();
             crate::person_media::stage(self.upload_store().as_ref(), &req.session, &mut request)
                 .map_err(media_preflight_error)?;
@@ -3427,10 +3432,11 @@ impl ServeHandler for crate::LineageRegistry {
                 }
             }
         }
-        crate::send_list::check_before_creating(self, &req.session).await?;
+        crate::send_list::check_before_creating(self, &req.session, &req.list_wait).await?;
         let uploads = crate::uploads::NamedUploads::of(self, &req);
         let outcome = self
-            .route_submission_with_order(
+            .route_waiting_submission(
+                req.list_wait,
                 &req.session,
                 req.run_id,
                 *req.request,
@@ -3499,8 +3505,10 @@ impl ServeHandler for crate::LineageRegistry {
                 submission_id: submission_id.0,
                 send_awaits: send_awaits.map(|wait| *wait),
             }),
-            // Reopen is consumed by the registry's retry loop; Error surfaces as Open.
-            SendOutcome::Reopen => unreachable!("registry retry consumes Reopen"),
+            // The registry's retry loop consumes these two; Error surfaces as Open.
+            SendOutcome::Reopen | SendOutcome::WaitsForList => {
+                unreachable!("the registry sends it to the actor again")
+            }
             SendOutcome::Retracted { submission_id } => Err(ServeError::SendRetracted {
                 submission_id: submission_id.0,
             }),

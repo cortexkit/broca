@@ -469,12 +469,14 @@ where
                 }
             }
             use broca_module::executor::CreatingPlanSelectionError;
+            let list_wait = broca_module::SendListWait::default();
             let plan_selection = match send_plan::creating_plan_selection(
                 &**handler,
                 session,
                 &req.params,
                 bind.principal.as_ref(),
                 &bind.scope,
+                &list_wait,
             )
             .await
             {
@@ -776,6 +778,7 @@ where
             send_req.request.principal = bind.principal.clone();
             send_req.request.scope = bind.scope.clone();
             send_req.plan = plan;
+            send_req.list_wait = list_wait;
             // Measured here, after every serve-side refusal, so only sends that reach the
             // session are counted. Compare against the resolved storage identity.
             if matches!(&bind.scope, broca_protocol::SendScope::Stamped(_)) {

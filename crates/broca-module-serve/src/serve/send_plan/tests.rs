@@ -23,6 +23,7 @@ impl ServeHandler for NoList {
         send_id: Option<&str>,
         _: Option<&BindPrincipal>,
         _: &SendScope,
+        _: &broca_module::SendListWait,
     ) -> Result<bool, ServeError> {
         if send_id == Some("known") {
             return Ok(true);
@@ -83,7 +84,15 @@ async fn a_first_sends_plan_waits_for_a_list_it_may_use() {
     let selected = |params: serde_json::Value| {
         let session = session.clone();
         async move {
-            creating_plan_selection(&NoList, &session, &params, None, &SendScope::Unstamped).await
+            creating_plan_selection(
+                &NoList,
+                &session,
+                &params,
+                None,
+                &SendScope::Unstamped,
+                &Default::default(),
+            )
+            .await
         }
     };
     let planned = json!({"send_id": "first", "plan": {"model": {"provider": "p", "model": "m"}}});
@@ -106,7 +115,15 @@ async fn a_repeated_first_sends_plan_is_not_looked_up() {
     let named = json!({"provider": "p", "model": "m", "variant": "high", "service_tier": "fast"});
     let params = json!({"send_id": "known", "plan": {"model": named}});
     let scope = SendScope::Unstamped;
-    let selected = creating_plan_selection(&NoList, &session, &params, None, &scope).await;
+    let selected = creating_plan_selection(
+        &NoList,
+        &session,
+        &params,
+        None,
+        &scope,
+        &Default::default(),
+    )
+    .await;
     let model = selected.unwrap().unwrap().unwrap();
     assert_eq!((&*model.provider, &*model.model), ("p", "m"));
     assert_eq!(model.variant.as_deref(), Some("high"));

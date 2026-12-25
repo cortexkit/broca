@@ -1048,6 +1048,7 @@ pub(super) async fn send_exactly(
     let (reply, answer) = oneshot::channel();
     commands
         .send(LineageCmd::Send {
+            list_wait: Default::default(),
             session_class: session_class.map(str::to_owned),
             retention: None,
             stop_sequences_named: false,
@@ -1336,6 +1337,7 @@ async fn a_refused_send_writes_nothing() {
     refused.stop_when = vec![StopCondition::StepCount { n: 0 }];
     commands
         .send(LineageCmd::Send {
+            list_wait: Default::default(),
             session_class: None,
             retention: None,
             stop_sequences_named: false,
@@ -1374,6 +1376,7 @@ async fn a_retained_send_records_its_policy() {
     let (reply, answer) = oneshot::channel();
     commands
         .send(LineageCmd::Send {
+            list_wait: Default::default(),
             session_class: None,
             retention: Some(3_600),
             stop_sequences_named: false,
@@ -1483,6 +1486,7 @@ async fn a_cancel_behind_a_send_lands_after_the_runs_start() {
     let (reply, sent) = oneshot::channel();
     commands
         .send(LineageCmd::Send {
+            list_wait: Default::default(),
             session_class: None,
             retention: None,
             stop_sequences_named: false,
@@ -2648,6 +2652,7 @@ pub(super) async fn send_planned(
     let (reply, answer) = oneshot::channel();
     commands
         .send(LineageCmd::Send {
+            list_wait: Default::default(),
             session_class: None,
             retention: None,
             stop_sequences_named: false,
@@ -2801,6 +2806,7 @@ fn send_ordered(
     let (reply, answer) = oneshot::channel();
     commands
         .send(LineageCmd::Send {
+            list_wait: Default::default(),
             session_class: None,
             retention: None,
             stop_sequences_named: false,

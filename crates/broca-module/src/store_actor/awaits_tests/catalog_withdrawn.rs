@@ -190,6 +190,7 @@ async fn a_direct_send_refused_for_its_model_list_keeps_its_code_and_cause() {
         let session = broca_protocol::BindIdentity::new(root.join("project"), "runner", "direct");
         for _ in 0..2 {
             let sent = registry.send(SendRequest {
+                list_wait: Default::default(),
                 session_class: None,
                 retention: None,
                 conversation_key: None,

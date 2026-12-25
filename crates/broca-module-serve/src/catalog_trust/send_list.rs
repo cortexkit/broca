@@ -7,12 +7,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use broca_core::run::{CatalogWithdrawn, RunError};
 use broca_module::executor::SendListCheck;
+use broca_module::SEND_LIST_LIMIT;
 use cortexkit_role_llm_runner::errors::causes;
 
 use crate::catalog_refresh::{CatalogPoller, PollError};
 
-/// How long one check may hold its send. A refresh that takes longer goes on without the send.
-const SEND_BUDGET: Duration = Duration::from_secs(3);
+/// A send stops waiting for a refresh this long before its time is up, which leaves time for one
+/// more check. That is enough even when the trust record can't be read from its file and Model
+/// Catalog has to be asked for it.
+const LAST_LOOK: Duration = Duration::from_millis(200);
 
 /// The installed model list and the refresh that replaces it.
 #[async_trait::async_trait]
@@ -58,60 +61,89 @@ impl SendList {
     /// disk at a start is no permission to use it, so this asks until a check has found the
     /// installed list usable once.
     pub async fn is_proven(&self) -> bool {
-        self.proven.load(Ordering::Acquire) || self.may_admit().await.is_ok()
+        self.proven.load(Ordering::Acquire) || self.may_admit(SEND_LIST_LIMIT).await.is_ok()
+    }
+
+    /// What `decision` makes of the installed list, and whether there is one.
+    fn list_use(&self, decision: &TrustDecision) -> (DataUse, bool) {
+        let installed = self.lists.installed();
+        let data = match &installed {
+            None => CatalogData::NoCopy,
+            Some(id) => CatalogData::SavedCopy(id.as_deref()),
+        };
+        (decision.data_use(data), installed.is_some())
     }
 }
 
 #[async_trait::async_trait]
 impl SendListCheck for SendList {
-    async fn may_admit(&self) -> Result<(), RunError> {
-        let deadline = self.trust.now() + SEND_BUDGET;
-        // The answer after a refresh rests on what is known then, not on the check that started
-        // it. That takes one more check, so the refresh doesn't get all of the time.
-        let refresh_until = deadline - CHECK_WINDOW;
-        let mut refresh_failed = false;
+    fn permitted_for(&self) -> Option<Duration> {
+        let (decision, usable_for) = self.trust.decision_now()?;
+        if self.list_use(&decision).0 != DataUse::Current {
+            return None;
+        }
+        self.proven.store(true, Ordering::Release);
+        Some(usable_for)
+    }
+
+    async fn may_admit(&self, left: Duration) -> Result<(), RunError> {
+        let deadline = self.trust.now() + left;
+        let mut changes = self.trust.changes();
+        let mut refresh = None;
+        let mut refresh_ended = false;
         loop {
+            changes.borrow_and_update();
             let mut has_list = false;
             let judged = self.trust.judge_by(deadline, |decision| {
-                let installed = self.lists.installed();
-                has_list = installed.is_some();
-                decision.data_use(match &installed {
-                    None => CatalogData::NoCopy,
-                    Some(id) => CatalogData::SavedCopy(id.as_deref()),
-                })
+                let (data_use, installed) = self.list_use(decision);
+                has_list = installed;
+                data_use
             });
             let (decision, data_use) = judged.await;
-            match data_use {
+            let (refusal, waits) = match data_use {
                 DataUse::Current => {
                     self.proven.store(true, Ordering::Release);
                     return Ok(());
                 }
-                DataUse::Blocked(cause) => return Err(withdrawn(cause)),
-                DataUse::Refresh | DataUse::NoCatalog => {}
-            }
-            let can_refresh =
-                matches!(decision, TrustDecision::Verified(_) | TrustDecision::Legacy);
-            if refresh_failed || !can_refresh {
-                return Err(match decision {
+                // While the list is being read, a check without an answer decides nothing yet:
+                // the next one may have one.
+                DataUse::Blocked(cause) => (withdrawn(cause), refresh.is_some() && cause.is_some()),
+                DataUse::Refresh | DataUse::NoCatalog => match decision {
                     // Only a verified record proves that the saved list was replaced.
                     TrustDecision::Verified(_) if has_list => {
-                        withdrawn(Some(causes::MODEL_LIST_REFRESH_FAILED))
+                        let cause = causes::MODEL_LIST_REFRESH_FAILED;
+                        (withdrawn(Some(cause)), true)
                     }
-                    _ => RunError::Transient("no model list may be used right now".into()),
-                });
-            }
-            let left = refresh_until.saturating_duration_since(self.trust.now());
-            refresh_failed = match tokio::time::timeout(left, self.lists.refresh()).await {
-                Ok(Ok(())) => false,
-                Ok(Err(error)) => {
-                    tracing::warn!(target: "catalog", %error, "a send could not refresh the model list");
-                    true
-                }
-                Err(_) => {
-                    tracing::warn!(target: "catalog", "a send stopped waiting for the model list");
-                    true
-                }
+                    decision => (
+                        RunError::Transient("no model list may be used right now".into()),
+                        matches!(decision, TrustDecision::Verified(_) | TrustDecision::Legacy),
+                    ),
+                },
             };
+            let left = deadline.saturating_duration_since(self.trust.now());
+            if refresh_ended || !waits || left <= LAST_LOOK {
+                return Err(refusal);
+            }
+            // The refresh goes on when the send stops waiting for it.
+            let reading = refresh.get_or_insert_with(|| self.lists.refresh());
+            tokio::select! {
+                biased;
+                done = reading => {
+                    refresh = None;
+                    if let Err(error) = done {
+                        tracing::warn!(target: "catalog", %error, "a send could not refresh the model list");
+                        refresh_ended = true;
+                    }
+                }
+                // The answer rests on what is known at the end of the wait, not on the check that
+                // started the refresh.
+                () = self.trust.outdated(&mut changes) => {}
+                () = tokio::time::sleep(left - LAST_LOOK) => {
+                    tracing::warn!(target: "catalog", "a send stopped waiting for the model list");
+                    refresh = None;
+                    refresh_ended = true;
+                }
+            }
         }
     }
 }

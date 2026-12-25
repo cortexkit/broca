@@ -356,6 +356,7 @@ async fn a_started_head_answers_later_sends_from_its_history_not_its_reservation
         assert!(matches!(first, SendOutcome::Active { .. }), "{first:?}");
         module.closed().await;
         let later = SendRequest {
+            list_wait: Default::default(),
             session_class: None,
             retention: None,
             conversation_key: None,

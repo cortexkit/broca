@@ -255,6 +255,7 @@ impl Fixture {
         let (reply, answer) = oneshot::channel();
         self.actor
             .handle(LineageCmd::Send {
+                list_wait: Default::default(),
                 session_class: None,
                 retention: None,
                 stop_sequences_named: false,

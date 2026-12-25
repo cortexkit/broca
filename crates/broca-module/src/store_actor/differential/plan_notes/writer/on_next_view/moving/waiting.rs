@@ -29,6 +29,7 @@ pub(super) async fn send(
     next.scope = broca_protocol::SendScope::Unstamped;
     let (reply, outcome) = oneshot::channel();
     let command = LineageCmd::Send {
+        list_wait: Default::default(),
         session_class: None,
         retention: None,
         stop_sequences_named: false,

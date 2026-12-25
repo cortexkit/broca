@@ -4,6 +4,7 @@ use super::*;
 use crate::catalog_trust::SendList;
 use broca_core::run::{CatalogWithdrawn, RunError};
 use broca_module::executor::SendListCheck as _;
+use broca_module::SEND_LIST_LIMIT;
 use cortexkit_role_llm_runner::errors::causes;
 
 /// The answers of a [`SendList`], in the words of the send's caller.
@@ -185,7 +186,11 @@ async fn a_send_is_answered_by_the_list_in_force_after_at_most_one_refresh() {
         let poller = trusted_poller(&dir, route.clone(), cache.clone(), move || seen.clone());
         let trust = poller.trust.clone().unwrap();
         let list = SendList::new(trust, poller);
-        assert_eq!(answer(list.may_admit().await), expected, "{case}");
+        assert_eq!(
+            answer(list.may_admit(SEND_LIST_LIMIT).await),
+            expected,
+            "{case}"
+        );
         assert_eq!(route.arguments.lock().unwrap().len(), reads, "{case}");
         // What isn't a send reads the list only once a check has permitted it.
         assert_eq!(
@@ -212,13 +217,16 @@ async fn a_send_stops_waiting_after_three_seconds_and_leaves_the_refresh_running
     });
     let list = SendList::new(poller.trust.clone().unwrap(), poller);
     let started = Instant::now();
-    let refused = answer(list.may_admit().await);
+    let refused = answer(list.may_admit(SEND_LIST_LIMIT).await);
     assert_eq!(
         refused,
         Answer::Withdrawn(Some(causes::MODEL_LIST_REFRESH_FAILED))
     );
     assert!(started.elapsed() <= Duration::from_secs(3));
     gate.release.add_permits(1);
-    assert_eq!(answer(list.may_admit().await), Answer::Admitted);
+    assert_eq!(
+        answer(list.may_admit(SEND_LIST_LIMIT).await),
+        Answer::Admitted
+    );
     assert_eq!(route.arguments.lock().unwrap().len(), 2);
 }

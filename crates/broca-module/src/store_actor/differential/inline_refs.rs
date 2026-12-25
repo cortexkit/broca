@@ -201,6 +201,7 @@ async fn queued_conversation_keys_and_key_reuse_are_served_alike() {
         let (reply, answer) = oneshot::channel();
         commands
             .send(LineageCmd::Send {
+                list_wait: Default::default(),
                 session_class: None,
                 retention: None,
                 stop_sequences_named: false,
