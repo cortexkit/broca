@@ -806,8 +806,10 @@ mod records {
         step_id,
         mid,
         started_at_ms,
-        account_ref
+        account_ref,
+        steers,
     });
+    crate::fuzzing::gen::fields!(SteerPlace { seq, mid });
     crate::fuzzing::gen::fields!(StepEnd {
         run_id,
         step_id,
@@ -1029,7 +1031,9 @@ mod records {
         written_at_ms,
         tags_v1,
         input_listed,
+        message,
     });
+    crate::fuzzing::gen::fields!(DeliveredMessage { mid, call_key });
     crate::fuzzing::gen::fields!(Retraction {
         submission_id,
         failure,

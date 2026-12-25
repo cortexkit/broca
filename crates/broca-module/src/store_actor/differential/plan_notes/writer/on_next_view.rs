@@ -1300,6 +1300,7 @@ async fn on_next_view_accepted_after_step_start_still_waits_after_restart() {
         mid: None,
         started_at_ms: None,
         account_ref: None,
+        steers: Vec::new(),
     });
     prefix.extend([start.clone(), acceptance]);
     prefix.extend(view);

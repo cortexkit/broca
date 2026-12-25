@@ -241,6 +241,7 @@ fn step_start(step: u64) -> Record {
         mid: Some(format!("m{step}")),
         started_at_ms: None,
         account_ref: None,
+        steers: Vec::new(),
     })
 }
 

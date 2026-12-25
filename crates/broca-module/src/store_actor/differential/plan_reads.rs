@@ -520,6 +520,7 @@ async fn closed_plan_reads_recover_an_unfinished_cut_before_replying() {
                     mid: None,
                     started_at_ms: None,
                     account_ref: None,
+                    steers: Vec::new(),
                 }),
             ],
             true,

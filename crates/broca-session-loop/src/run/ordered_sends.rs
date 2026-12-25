@@ -446,7 +446,20 @@ pub(super) fn tool_batch_deliveries(
             written_at_ms: send.written_at_ms,
             tags_v1: None,
             input_listed: None,
+            message: None,
         }));
     }
     records
+}
+
+/// The messages a `turn_system` delivery of `send` places: its text as turn-scoped system text
+/// (`broca_core::delivery_order::system_messages`).
+pub(super) fn turn_system_input(send: &OrderedSend, submission_id: &str) -> Vec<Message> {
+    broca_core::delivery_order::system_messages(&broca_core::delivery_order::OrderedSend {
+        admitted_at_ms: send.written_at_ms,
+        submission_id: broca_protocol::SubmissionId(submission_id.into()),
+        order: send.order.clone(),
+        principal: None,
+        input: send.input.clone(),
+    })
 }

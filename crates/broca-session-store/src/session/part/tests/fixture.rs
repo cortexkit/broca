@@ -526,6 +526,7 @@ fn step(run: &str, step_id: u64) -> Record {
         mid: None,
         started_at_ms: None,
         account_ref: None,
+        steers: Vec::new(),
     })
 }
 

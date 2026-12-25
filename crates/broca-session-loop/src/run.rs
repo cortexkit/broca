@@ -129,7 +129,7 @@ mod setup;
 use setup::{store_setup, Setup};
 mod ordered_sends;
 mod start_config;
-use ordered_sends::{ordered_sends, tool_batch_deliveries, OrderedSend, OrderedSendsRead};
+use ordered_sends::{ordered_sends, tool_batch_deliveries, turn_system_input, OrderedSendsRead};
 use start_config::differs_only_in_persona;
 mod tag_numbering;
 pub use start_config::{
@@ -2263,6 +2263,7 @@ where
                             mid: None,
                             started_at_ms,
                             account_ref,
+                            steers: Vec::new(),
                         });
                         if replaying_boundary {
                             // Keep the accepted messages pending until a new step can show them
@@ -2364,6 +2365,7 @@ where
                                 written_at_ms: send.written_at_ms,
                                 tags_v1: None,
                                 input_listed: Some(true),
+                                message: None,
                             }));
                         }
                         batch.extend(placed_copies(operations, &run_id));
@@ -4898,18 +4900,6 @@ fn structured_result(
 /// results; queried from the provider before a batch commits.
 fn system_after_results<P: Provider>(provider: &P) -> bool {
     provider.turn_system_possible(Some(&Message::new(Role::Tool, Vec::new())), false)
-}
-
-/// The messages a `turn_system` delivery of `send` places: its text as turn-scoped system text
-/// (`broca_core::delivery_order::system_messages`).
-fn turn_system_input(send: &OrderedSend, submission_id: &str) -> Vec<Message> {
-    broca_core::delivery_order::system_messages(&broca_core::delivery_order::OrderedSend {
-        admitted_at_ms: send.written_at_ms,
-        submission_id: broca_protocol::SubmissionId(submission_id.into()),
-        order: send.order.clone(),
-        principal: None,
-        input: send.input.clone(),
-    })
 }
 
 /// The result a call gets when the run stopped before the call was dispatched.

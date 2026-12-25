@@ -7,6 +7,7 @@ use broca_session_store::record::{
 };
 use serde_json::json;
 
+mod delivered_message;
 mod memory_relief;
 mod undelivered;
 
@@ -354,6 +355,7 @@ async fn closed_status_projection_checks_legacy_steer_and_the_ordered_delivery_c
                     written_at_ms: None,
                     tags_v1: None,
                     input_listed: None,
+                    message: None,
                 }),
             ],
             true,
@@ -440,6 +442,7 @@ async fn closed_status_projection_uses_the_carrier_key_only_for_legacy_tool_resu
                     written_at_ms: None,
                     tags_v1: None,
                     input_listed: None,
+                    message: None,
                 }),
             ]
         });

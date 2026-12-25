@@ -941,6 +941,26 @@ message! {
         /// which the round compares with its last step's.
         #[serde(skip_serializing_if = "Option::is_none")]
         5 opt account_ref: String,
+        /// The steers that waited when the step started, and the message each became. A steer
+        /// listed here has a receipt that names its message. The receipt of one that no step of
+        /// its run lists names the run instead: broca answered so before it recorded this, and a
+        /// receipt that was given once never changes. A reader that doesn't know the field
+        /// answers that older form.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        6 rep steers: SteerPlace,
+    }
+}
+
+message! {
+    /// What a step's start did with a steer that waited for it.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+    pub struct SteerPlace {
+        /// The seq of the `Steer` record.
+        1 req seq: u64,
+        /// The id of the message the steer became, its first one if it has several. Absent when
+        /// this start didn't place it, as when a step refused for an account limit is sent again:
+        /// the steer then waits for the next step.
+        2 opt mid: String,
     }
 }
 
@@ -2127,6 +2147,26 @@ message! {
         8 opt tags_v1: serde_json::Value,
         /// Whether the record listed `input` at all, which an empty list can't show.
         9 opt input_listed: bool,
+        /// The message the send became, which its receipt names. Absent on every delivery that
+        /// was recorded without it, whose receipt names the run instead: a receipt that was given
+        /// once never changes. A reader that doesn't know the field answers that older form.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        10 opt message: DeliveredMessage,
+    }
+}
+
+message! {
+    /// The stored message a delivered send's receipt names. It is kept with the delivery because
+    /// the message itself can go: an undo takes it out of the conversation, and the send's receipt
+    /// has to stay as it was.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+    pub struct DeliveredMessage {
+        /// The message's id, as `EntryFacts::mid` has it: the send's own message, its first one if
+        /// it has several, or for text appended to a tool result the message holding that result.
+        /// Absent only when that result's message wasn't stored yet.
+        1 opt mid: String,
+        /// For text appended to a tool result: the key of the call whose result carries it.
+        2 opt call_key: String,
     }
 }
 

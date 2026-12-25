@@ -303,6 +303,7 @@ fn ledger_records_and_misplaced_records_refuse() {
         mid: None,
         started_at_ms: None,
         account_ref: None,
+        steers: Vec::new(),
     });
     assert_eq!(
         fold(&[ledger], false).unwrap_err(),

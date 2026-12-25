@@ -2282,6 +2282,27 @@ keep their existing behavior and omit this diagnostic.
   from the queue, `session.send` and the status methods answer Y's state with `run_id: Y` and
   `delivered: {as: "turn", ref: Y}`. These receipts come from durable delivery or start records,
   so a restart never takes them back to `pending` or absent.
+- **A step's receipt that names the message:** the receipts above give the id of the run X in a
+  step's `ref`, while the runner contract (§9) has `ref` name the stored message. The repair is
+  built, but off in this build: `DELIVERED_MESSAGE_RECORDED` in `broca_protocol::delivered_message`
+  turns it on, once every caller that takes the run from a step's `ref` takes it from `run_id`
+  instead. Then:
+  - `delivered: {as: "step", ref}` has in `ref` the `mid` that `session.read` serves for the
+    message. If one send placed several messages, it is the first one's. This holds for a steer, a
+    promoted message, and a queued send delivered in `steer` or `turn_system` mode, in the answers
+    of `session.send`, `session.send_status`, `send.status` and of `run.status` on the send's run id.
+  - A send that rode on a tool result (`tool_result` mode) has in `ref` the `mid` of the message that
+    holds the result, beside `call_key`. If that message isn't stored yet, `ref` is absent and is
+    added once it is. `run.status` on the send's run id gives `call_key` too, which it doesn't for
+    a receipt that names the run.
+  - That `run.status` answer has no `run_id`, so once its `ref` names the message, it no longer says
+    which run the send joined. `session.send` and `session.send_status` do.
+  - `as: "turn"` doesn't change: `ref` is the id of the run the send started.
+  - The message is stored with the delivery (see [Session storage](session-store.md)), so the
+    receipt stays the same after a restart, a seal and an undo that takes the message away. What
+    was delivered without it keeps answering with the run's id for good, and what was delivered with
+    it keeps naming the message, however the switch stands.
+  - `crates/broca-module-serve/tests/samples/broca-delivered-message-v1` has the recorded answers.
 
 ### Run waits on the new storage
 
