@@ -12,6 +12,8 @@ use cortexkit_role_llm_runner::errors::causes;
 enum Answer {
     Admitted,
     Transient,
+    /// Also transient for the sender, but a queued send ends with it instead of waiting.
+    TransientNoWait,
     Withdrawn(Option<&'static str>),
 }
 
@@ -19,6 +21,7 @@ fn answer(result: Result<(), RunError>) -> Answer {
     match result {
         Ok(()) => Answer::Admitted,
         Err(RunError::Transient(_)) => Answer::Transient,
+        Err(RunError::WaitingCantHelp(_)) => Answer::TransientNoWait,
         Err(RunError::CatalogWithdrawn(CatalogWithdrawn { cause })) => {
             Answer::Withdrawn(cause.map(|cause| {
                 let known = [
@@ -141,14 +144,14 @@ async fn a_send_is_answered_by_the_list_in_force_after_at_most_one_refresh() {
             &marked,
             Record(pending.clone()),
             vec![],
-            Answer::Transient,
+            Answer::TransientNoWait,
         ),
         (
             "no copy, pending",
             &None,
             Record(pending),
             vec![],
-            Answer::Transient,
+            Answer::TransientNoWait,
         ),
         ("bad status", &marked, InvalidStatus, vec![], unreadable()),
         ("no answer", &marked, NoAnswer, vec![], unreadable()),
