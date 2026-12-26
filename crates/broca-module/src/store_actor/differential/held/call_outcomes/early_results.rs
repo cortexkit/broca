@@ -488,7 +488,12 @@ async fn a_step_of_held_calls_only_is_unchanged() {
     for id in ["held", "held_too"] {
         step.feed(id).await.tick().await;
         side.idle().await;
-        let kinds: Vec<_> = side.records().await.iter().map(kind).collect();
+        // A chat that waits for a result can close meanwhile, and is then opened again for it.
+        // Only the first opening always comes.
+        let mut kinds: Vec<_> = side.records().await.iter().map(kind).collect();
+        let first = kinds.remove(0);
+        kinds.retain(|kind| *kind != first);
+        kinds.insert(0, first);
         broca_test_support::pin!("records", Text(kinds.join("\n")));
     }
     step.ended("completed").await;

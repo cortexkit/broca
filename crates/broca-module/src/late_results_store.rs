@@ -7,7 +7,7 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
 use broca_core::tool_plane::{LateResultRegistration, LateResultsIntake};
@@ -15,6 +15,9 @@ use broca_protocol::canonical_module;
 use cortexkit_role_tool_provider::late_results::{Cursor, IntakeKey};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
+
+mod shared_commit;
+use shared_commit::{Change, SharedCommits};
 
 pub(crate) const REGISTRATION_MARKER: &str = "late-results-registered";
 pub const REBUILD_REQUIRED_MARKER: &str = "late-results-rebuild-required";
@@ -150,7 +153,9 @@ pub struct RegistrationRow {
 }
 
 pub struct LateResultsStore {
-    connection: Mutex<Connection>,
+    connection: Arc<Mutex<Connection>>,
+    /// The writes of running turns. Everything else locks the connection itself.
+    shared: Arc<SharedCommits>,
     path: PathBuf,
     held_history: std::sync::atomic::AtomicBool,
     /// The providers with a registered call that ended since their feed was last read for such
@@ -265,8 +270,11 @@ impl LateResultsStore {
         Self::initialize_schema(&mut connection)?;
         tracing::debug!(target: "lifecycle", elapsed_ms = schema_at.elapsed().as_millis() as u64,
             "startup late-results schema complete");
+        let connection = Arc::new(Mutex::new(connection));
+        let root = path.parent().ok_or("intake store has no state root")?;
         let store = Self {
-            connection: Mutex::new(connection),
+            shared: SharedCommits::new(Arc::clone(&connection), root.to_path_buf()),
+            connection,
             path,
             held_history: std::sync::atomic::AtomicBool::new(false),
             ended_calls: Mutex::default(),
@@ -751,55 +759,14 @@ impl LateResultsStore {
         if calls.is_empty() {
             return Ok(());
         }
-        // The projection may later be deleted for rebuild. Keep durable evidence that absence
-        // no longer proves this state root has never registered a provider-held-capable call.
-        let root = self.path.parent().ok_or("intake store has no state root")?;
-        sync_marker(root, REGISTRATION_MARKER)?;
+        mark_registered(self.path.parent().ok_or("intake store has no state root")?)?;
         let mut connection = self.lock()?;
         #[cfg(test)]
         boot_io::record(|counts| counts.writes += 1);
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        for call in calls {
-            let json = serde_json::to_string(call).map_err(|error| error.to_string())?;
-            // A repeated registration must name exactly the same lineage and scope. Never
-            // retarget an already-issued provider key to a different session.
-            let changed = transaction.execute(
-                "INSERT INTO registrations (module, call_key, lineage, registration, state) VALUES (?1, ?2, ?3, ?4, 'registered')
-                 ON CONFLICT (module, call_key) DO UPDATE SET registration = excluded.registration
-                 WHERE registrations.registration = excluded.registration",
-                params![canonical_module(&call.module), call.call_key, call.lineage, json],
-            ).map_err(|error| error.to_string())?;
-            if changed != 1 {
-                return Err(
-                    "late-results key already registered to another session or scope".into(),
-                );
-            }
-            // Keep the registration independently of intake pruning: a cancel seal can be
-            // durable just before a crash, before any withdrawal has been sent.
-            transaction
-                .execute_batch(
-                    "CREATE TABLE IF NOT EXISTS held_withdrawals (
-                module TEXT NOT NULL, call_key TEXT NOT NULL, registration TEXT NOT NULL,
-                state TEXT NOT NULL DEFAULT 'watching', attempts INTEGER NOT NULL DEFAULT 0,
-                detail TEXT, PRIMARY KEY (module, call_key));",
-                )
-                .map_err(|error| error.to_string())?;
-            let changed = transaction.execute("INSERT INTO held_withdrawals (module, call_key, registration) VALUES (?1, ?2, ?3)
-                ON CONFLICT (module, call_key) DO UPDATE SET registration = excluded.registration
-                WHERE held_withdrawals.registration = excluded.registration", params![canonical_module(&call.module), call.call_key, json]).map_err(|error| error.to_string())?;
-            if changed != 1 {
-                return Err("withdrawal key already registered to another session or scope".into());
-            }
-            transaction
-                .execute(
-                    "INSERT INTO feeds (module, ack_owed) VALUES (?1, 0)
-                     ON CONFLICT (module) DO NOTHING",
-                    params![canonical_module(&call.module)],
-                )
-                .map_err(|error| error.to_string())?;
-        }
+        insert_calls(&transaction, calls)?;
         transaction.commit().map_err(|error| error.to_string())?;
         self.held_history
             .store(true, std::sync::atomic::Ordering::Release);
@@ -950,16 +917,7 @@ impl LateResultsStore {
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        let mut removed = 0;
-        for (module, key) in calls {
-            transaction
-                .execute(
-                    "DELETE FROM registrations WHERE module=?1 AND call_key=?2",
-                    params![canonical_module(module), key],
-                )
-                .map_err(|error| error.to_string())?;
-            removed += transaction.execute("DELETE FROM held_withdrawals WHERE module=?1 AND call_key=?2 AND state='watching' AND attempts=0", params![canonical_module(module), key]).map_err(|error| error.to_string())?;
-        }
+        let removed = delete_spent_calls(&transaction, calls)?;
         transaction.commit().map_err(|error| error.to_string())?;
         Ok(removed)
     }
@@ -1004,32 +962,117 @@ impl LateResultsStore {
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        for (module, call_key) in calls {
-            transaction
-                .execute(
-                    "DELETE FROM registrations WHERE module = ?1 AND call_key = ?2",
-                    params![canonical_module(module), call_key],
-                )
-                .map_err(|error| error.to_string())?;
-        }
+        delete_calls(&transaction, calls)?;
         transaction.commit().map_err(|error| error.to_string())
     }
+}
+
+/// Keeps durable evidence in `root` that a call was registered, before the first registration is.
+/// The database may later be deleted to be rebuilt, and then its absence no longer proves that
+/// this root never registered a call that a provider could hold.
+fn mark_registered(root: &Path) -> Result<(), String> {
+    sync_marker(root, REGISTRATION_MARKER)
+}
+
+fn insert_calls(transaction: &Connection, calls: &[LateResultRegistration]) -> Result<(), String> {
+    transaction
+        .execute_batch(
+            "CREATE TABLE IF NOT EXISTS held_withdrawals (
+                module TEXT NOT NULL, call_key TEXT NOT NULL, registration TEXT NOT NULL,
+                state TEXT NOT NULL DEFAULT 'watching', attempts INTEGER NOT NULL DEFAULT 0,
+                detail TEXT, PRIMARY KEY (module, call_key));",
+        )
+        .map_err(|error| error.to_string())?;
+    for call in calls {
+        let json = serde_json::to_string(call).map_err(|error| error.to_string())?;
+        // A repeated registration must name exactly the same lineage and scope. Never
+        // retarget an already-issued provider key to a different session.
+        let changed = transaction.execute(
+            "INSERT INTO registrations (module, call_key, lineage, registration, state) VALUES (?1, ?2, ?3, ?4, 'registered')
+                 ON CONFLICT (module, call_key) DO UPDATE SET registration = excluded.registration
+                 WHERE registrations.registration = excluded.registration",
+            params![canonical_module(&call.module), call.call_key, call.lineage, json],
+        ).map_err(|error| error.to_string())?;
+        if changed != 1 {
+            return Err("late-results key already registered to another session or scope".into());
+        }
+        // Keep the registration independently of intake pruning: a cancel seal can be
+        // durable just before a crash, before any withdrawal has been sent.
+        let changed = transaction
+            .execute(
+                "INSERT INTO held_withdrawals (module, call_key, registration) VALUES (?1, ?2, ?3)
+                ON CONFLICT (module, call_key) DO UPDATE SET registration = excluded.registration
+                WHERE held_withdrawals.registration = excluded.registration",
+                params![canonical_module(&call.module), call.call_key, json],
+            )
+            .map_err(|error| error.to_string())?;
+        if changed != 1 {
+            return Err("withdrawal key already registered to another session or scope".into());
+        }
+        transaction
+            .execute(
+                "INSERT INTO feeds (module, ack_owed) VALUES (?1, 0)
+                     ON CONFLICT (module) DO NOTHING",
+                params![canonical_module(&call.module)],
+            )
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+fn delete_calls(transaction: &Connection, calls: &[(String, String)]) -> Result<(), String> {
+    for (module, call_key) in calls {
+        transaction
+            .execute(
+                "DELETE FROM registrations WHERE module = ?1 AND call_key = ?2",
+                params![canonical_module(module), call_key],
+            )
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+/// The number of withdrawal watches that went with the calls.
+fn delete_spent_calls(
+    transaction: &Connection,
+    calls: &[(String, String)],
+) -> Result<usize, String> {
+    delete_calls(transaction, calls)?;
+    let mut removed = 0;
+    for (module, key) in calls {
+        removed += transaction.execute("DELETE FROM held_withdrawals WHERE module=?1 AND call_key=?2 AND state='watching' AND attempts=0", params![canonical_module(module), key]).map_err(|error| error.to_string())?;
+    }
+    Ok(removed)
 }
 
 #[async_trait::async_trait]
 impl LateResultsIntake for LateResultsStore {
     async fn register_group(&self, calls: &[LateResultRegistration]) -> Result<(), String> {
-        self.register_calls(calls)
+        if calls.is_empty() {
+            return Ok(());
+        }
+        self.shared.commit(Change::Register(calls.into())).await?;
+        self.held_history
+            .store(true, std::sync::atomic::Ordering::Release);
+        Ok(())
     }
 
     async fn prune(&self, calls: &[(String, String)]) -> Result<(), String> {
-        self.remove_calls(calls)?;
+        if calls.is_empty() {
+            return Ok(());
+        }
+        self.shared.commit(Change::Forget(calls.into())).await?;
         self.note_ended_calls(calls.iter().map(|(module, _)| module.as_str()));
         Ok(())
     }
 
     async fn prune_inline(&self, calls: &[(String, String)]) -> Result<(), String> {
-        self.remove_spent_calls(calls)?;
+        if calls.is_empty() {
+            return Ok(());
+        }
+        self.shared
+            .commit(Change::ForgetSpent(calls.into()))
+            .await?;
         self.note_ended_calls(calls.iter().map(|(module, _)| module.as_str()));
         Ok(())
     }
