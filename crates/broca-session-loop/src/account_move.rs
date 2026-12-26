@@ -192,7 +192,12 @@ pub trait AccountContinue<P>: Send + Sync {
     fn recheck_sign_in(&self) -> bool {
         true
     }
+    /// Whether this is a look at the sign-in of a paused run that nobody sent again.
     fn probe_only(&self) -> bool {
+        false
+    }
+    /// Whether such a look goes on with the run when its own sign-in works again.
+    fn probe_goes_on(&self) -> bool {
         false
     }
     /// The clock a wait for a saved reset is measured on. Without it the wait sleeps for the

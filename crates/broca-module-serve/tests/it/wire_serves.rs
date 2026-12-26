@@ -37,6 +37,7 @@ impl Vault {
                 charge_basis: None,
                 charge_basis_source: None,
                 charge_basis_until_ms: None,
+                incarnation: None,
             }],
             grants: 1,
             grant_tuples: vec![],

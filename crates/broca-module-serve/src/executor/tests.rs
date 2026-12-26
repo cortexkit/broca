@@ -38,6 +38,7 @@ mod google_selection;
 mod media_admission;
 mod model_list_id;
 mod model_list_levels;
+mod model_resolution_refusals;
 mod move_models;
 mod recorded_tier_reader;
 mod route_limits_rollback;
@@ -96,6 +97,7 @@ mod signed_out {
     include!("../signed_out_own_auth_tests.rs");
     include!("../signed_out_window_tests.rs");
     include!("../missing_sign_in_tests.rs");
+    include!("../sign_in_at_start_tests.rs");
     #[cfg(feature = "test-clock")]
     include!("../sign_in_list_tests.rs");
     include!("../signed_out_audit_tests.rs");
@@ -774,6 +776,9 @@ fn connectivity_vault_errors_fail_admission_transiently() {
         VaultError::Transport("connection reset".into()),
         VaultError::VaultLocked,
         VaultError::RefreshFailed,
+        VaultError::Unavailable {
+            code: "home_unreachable".into(),
+        },
     ] {
         match vault_outcome_to_decision(Err(err.clone())) {
             AuthDecision::FailAdmissionTransient(message) => {
@@ -1011,6 +1016,9 @@ fn an_authoritative_negative_evicts_so_an_outage_cannot_resurrect_it() {
 fn a_request_shaped_refusal_does_not_evict_a_good_token() {
     for benign in [
         VaultError::RefreshFailed,
+        VaultError::Unavailable {
+            code: "credential_moving".into(),
+        },
         VaultError::TtlUnsatisfiable,
         VaultError::TooManyItems,
     ] {
@@ -1175,6 +1183,32 @@ fn late_older_vault_reply_cannot_regress_lkg() {
         VAULT_MIN_TTL_MS,
     )
     .is_err());
+}
+
+/// A token that is still valid stands in for a sign-in that a sleeping computer keeps, as when the
+/// vault itself can't be reached.
+#[test]
+fn a_sign_in_kept_by_a_sleeping_computer_is_served_from_memory() {
+    let credential_id = "oauth:anthropic";
+    let cache = VaultLkgCache::default();
+    let gauge = broca_module_serve::serve::VaultGauge::disconnected();
+    let now_ms = 1_000_000;
+    let ask = || {
+        resolve_vault_outcome(
+            &cache,
+            gauge.as_ref(),
+            credential_id,
+            VaultGet::replied(Err(VaultError::Unavailable {
+                code: "home_unreachable".into(),
+            })),
+            now_ms,
+            VAULT_MIN_TTL_MS,
+        )
+    };
+    assert!(matches!(ask(), Err(VaultError::Unavailable { .. })));
+    let token = cached_token(Some(now_ms + VAULT_MIN_TTL_MS));
+    cache.insert(credential_id.into(), token.clone());
+    assert_eq!(ask().unwrap(), token);
 }
 
 #[test]

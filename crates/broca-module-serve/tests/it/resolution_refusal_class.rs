@@ -535,12 +535,19 @@ fn cases() -> Vec<Case> {
         // broca-catalog live.rs, resolve_provider: no served row for the model.
         Case {
             name: "model_no_catalog_row",
-            error: config(
-                "catalog has no served model 'google/antigravity-gemini-4-carbon' (unknown \
-                 provider/model, or the provider is pending — not yet catalog-served; pass a \
-                 base_url to reach it as an openai-compatible endpoint)",
-            ),
-            body: r#"{"code":"open_failed","message":"open failed: run resolution failed: catalog has no served model 'google/antigravity-gemini-4-carbon' (unknown provider/model, or the provider is pending — not yet catalog-served; pass a base_url to reach it as an openai-compatible endpoint)","detail":{"class":"permanent"}}"#,
+            error: RunError::ModelUnknown(broca_core::run::ModelUnknown {
+                provider: "example-provider".into(),
+                model: "missing-model".into(),
+            }),
+            body: r#"{"code":"model_unknown","message":"catalog has no served model 'example-provider/missing-model' (unknown provider/model, or the provider is pending — not yet catalog-served; pass a base_url to reach it as an openai-compatible endpoint)","detail":{"class":"permanent","model":"missing-model","provider":"example-provider"}}"#,
+        },
+        Case {
+            name: "provider_not_signed_in",
+            error: RunError::ProviderNotSignedIn(broca_core::run::ProviderNotSignedIn {
+                provider: "example-gateway".into(),
+                model: Some("example-model".into()),
+            }),
+            body: r#"{"code":"provider_not_signed_in","message":"there is no usable sign-in or key for the provider 'example-gateway'; sign in to it or add a key","detail":{"class":"permanent","model":"example-model","provider":"example-gateway"}}"#,
         },
         // broca-catalog live.rs, resolve_provider: the model was withdrawn upstream.
         Case {

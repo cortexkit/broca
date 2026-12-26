@@ -194,6 +194,19 @@ pub fn admission_refusal(error: &ServeError) -> Option<AdmissionRefusal> {
                 "class": "permanent", "provider": refusal.provider, "placeholder": refusal.placeholder,
             })),
         ),
+        ServeError::ProviderNotSignedIn(refusal) => {
+            let mut detail = json!({"class": "permanent", "provider": refusal.provider});
+            if let Some(model) = &refusal.model {
+                detail["model"] = json!(model);
+            }
+            (broca_core::run::ProviderNotSignedIn::CODE, Some(detail))
+        }
+        ServeError::ModelUnknown(refusal) => (
+            broca_core::run::ModelUnknown::CODE,
+            Some(json!({
+                "class": "permanent", "provider": refusal.provider, "model": refusal.model,
+            })),
+        ),
         ServeError::DeliveryRefused { code, .. } => (*code, Some(json!({"field": "delivery"}))),
         ServeError::MoveModelMismatch(detail) => ("move_model_mismatch", Some(detail.clone())),
         ServeError::NotServedOnNewStorage { feature } => (
@@ -324,6 +337,8 @@ pub(crate) fn queued_admission_error(error: RunError) -> (ProviderError, Option<
         RunError::VariantUnsupported(refusal) => ServeError::VariantUnsupported(refusal),
         RunError::ReasoningModeRefused(refusal) => ServeError::ReasoningModeRefused(refusal),
         RunError::ProviderUrlUnresolved(refusal) => ServeError::ProviderUrlUnresolved(refusal),
+        RunError::ProviderNotSignedIn(refusal) => ServeError::ProviderNotSignedIn(refusal),
+        RunError::ModelUnknown(refusal) => ServeError::ModelUnknown(refusal),
         RunError::AccountSelectionRefused(refusal) => ServeError::AccountSelectionRefused(refusal),
         RunError::RoutingUnavailable(unavailable) => ServeError::RoutingUnavailable(unavailable),
         RunError::SendIdReuse { differing } => ServeError::SendIdReuse {
@@ -383,7 +398,14 @@ pub(crate) fn queued_admission_error(error: RunError) -> (ProviderError, Option<
             )
         }
         AdmissionRefusal::RoutingUnavailable(body) => (body.code, body.message, None, None, None),
-        AdmissionRefusal::Other(body) if matches!(served, ServeError::ProviderUrlUnresolved(_)) => {
+        AdmissionRefusal::Other(body)
+            if matches!(
+                served,
+                ServeError::ProviderUrlUnresolved(_)
+                    | ServeError::ProviderNotSignedIn(_)
+                    | ServeError::ModelUnknown(_)
+            ) =>
+        {
             (body.code, body.message, None, None, body.detail)
         }
         AdmissionRefusal::Other(body) => (body.code, body.message, None, None, None),
@@ -850,7 +872,10 @@ mod tests {
             body.detail,
             Some(json!({"class": "transient", "cause": "open_failed"}))
         );
-        let permanent = ServeError::Open("no such model".into(), Some(ErrorClass::Permanent));
+        let permanent = ServeError::Open(
+            "invalid run configuration".into(),
+            Some(ErrorClass::Permanent),
+        );
         let Some(AdmissionRefusal::Other(body)) = admission_refusal(&permanent) else {
             panic!("an open refusal has a plain body");
         };
@@ -860,12 +885,13 @@ mod tests {
 
     #[test]
     fn queued_permanent_and_transient_refusals_use_the_direct_send_code_and_message() {
-        let (permanent, _) = queued_admission_error(RunError::Config("unknown model".into()));
+        let (permanent, _) =
+            queued_admission_error(RunError::Config("invalid run configuration".into()));
         assert_eq!(permanent.class, ErrorClass::Permanent);
         assert_eq!(permanent.provider_code.as_deref(), Some("open_failed"));
         assert_eq!(
             permanent.message,
-            "open failed: run resolution failed: unknown model"
+            "open failed: run resolution failed: invalid run configuration"
         );
         let (transient, _) = queued_admission_error(RunError::Transient("catalog offline".into()));
         assert_eq!(transient.class, ErrorClass::Transient);
@@ -874,6 +900,44 @@ mod tests {
             transient.message,
             ServeError::Transient(super::super::RUN_ADMISSION_RETRY.into()).to_string()
         );
+    }
+
+    #[test]
+    fn queued_model_resolution_refusals_keep_the_provider_and_model() {
+        use broca_core::run::{ModelUnknown, ProviderNotSignedIn};
+        for (refusal, code, model) in [
+            (
+                RunError::ProviderNotSignedIn(ProviderNotSignedIn {
+                    provider: "example-provider".into(),
+                    model: None,
+                }),
+                "provider_not_signed_in",
+                None,
+            ),
+            (
+                RunError::ModelUnknown(ModelUnknown {
+                    provider: "example-provider".into(),
+                    model: "example-model".into(),
+                }),
+                "model_unknown",
+                Some("example-model"),
+            ),
+        ] {
+            let preflight = super::super::media_preflight_error(refusal.clone());
+            let Some(AdmissionRefusal::Other(preflight)) = admission_refusal(&preflight) else {
+                panic!("a media preflight model refusal has a plain body");
+            };
+            let (error, detail) = queued_admission_error(refusal);
+            assert_eq!(error.class, ErrorClass::Permanent);
+            assert_eq!(error.provider_code.as_deref(), Some(code));
+            assert_eq!(preflight.code, code);
+            let mut expected = json!({"class":"permanent", "provider":"example-provider"});
+            if let Some(model) = model {
+                expected["model"] = json!(model);
+            }
+            assert_eq!(detail.as_ref(), Some(&expected));
+            assert_eq!(preflight.detail, Some(expected));
+        }
     }
 
     #[test]

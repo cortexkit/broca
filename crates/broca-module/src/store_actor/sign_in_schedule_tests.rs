@@ -151,10 +151,10 @@ impl RunExecutor for ScriptedExecutor {
         let now = || self.clock.now_ms();
         let continuation = Continuation {
             executor: self,
-            probe: mode == StoreRunMode::ProbeSignIn,
+            probe: matches!(mode, StoreRunMode::ProbeSignIn { .. }),
             recheck: matches!(
                 mode,
-                StoreRunMode::ProbeSignIn | StoreRunMode::RecheckSignIn
+                StoreRunMode::ProbeSignIn { .. } | StoreRunMode::RecheckSignIn
             ),
         };
         let result = async {
@@ -360,7 +360,7 @@ async fn harness_freeze_clears_a_due_sign_in_timer_and_an_owed_probe() {
             fixture.actor.sign_in_open_owed = true;
             fixture.actor.sign_in_open_deadline =
                 Some(tokio::time::Instant::now() + std::time::Duration::from_secs(120));
-            fixture.actor.probe_sign_in_on_open().await;
+            fixture.actor.probe_sign_in().await;
             assert!(fixture.actor.run.is_none(), "no probe is on its way");
             assert!(!fixture.actor.sign_in_open_owed);
             assert!(fixture.actor.sign_in_open_deadline.is_none());

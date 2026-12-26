@@ -105,15 +105,17 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     return;
                 }
                 if run.paused == Some(broca_protocol::PauseReason::AuthRequired) {
-                    // The boot sweep skips the same unrouted pauses (`recovery::needs_recovery`).
-                    if !crate::store_open::recovery::sign_in_move_routed(run, &self.parts) {
+                    // The boot sweep skips the same pauses (`recovery::needs_recovery`).
+                    if !self.waits_for_sign_in()
+                        && !crate::store_open::recovery::sign_in_move_routed(run, &self.parts)
+                    {
                         return;
                     }
                     self.sign_in_open_owed = true;
                     self.sign_in_open_deadline.get_or_insert_with(|| {
                         tokio::time::Instant::now() + std::time::Duration::from_secs(120)
                     });
-                    self.probe_sign_in_on_open().await;
+                    self.probe_sign_in().await;
                     return;
                 }
                 if !matches!(run.paused, Some(broca_protocol::PauseReason::AuthRequired)) {

@@ -33,7 +33,7 @@ mod cache_markers;
 mod extra_spend;
 use account_choice::{resume_asks_routing, resumed_choice, EpisodeAccountPreference};
 pub use account_listing::refresh_listing;
-use account_listing::{latest_listing, vault_login_is_missing};
+use account_listing::{latest_listing, login_to_wait_for, vault_login_is_missing};
 use account_persona::{persona_for_resumed_account, refreeze_persona};
 use admission_list::AdmissionList;
 use cache_markers::warn_single_call_cache_markers;
@@ -618,6 +618,9 @@ pub fn vault_outcome_to_decision(result: Result<VaultToken, VaultError>) -> Auth
         Err(e @ VaultError::RefreshFailed) => AuthDecision::FailAdmissionTransient(format!(
             "credential refresh failed (transient — retry): {e}"
         )),
+        Err(e @ VaultError::Unavailable { .. }) => {
+            AuthDecision::FailAdmissionTransient(format!("{e} (transient — retry)"))
+        }
         Err(e) => {
             AuthDecision::FailAdmission(format!("credential not configured or unusable: {e}"))
         }
@@ -759,7 +762,9 @@ fn epoch_millis() -> i64 {
 
 fn lkg_error_class(error: &VaultError) -> LkgErrorClass {
     match error {
-        VaultError::Transport(_) | VaultError::VaultLocked => LkgErrorClass::Connectivity,
+        VaultError::Transport(_) | VaultError::VaultLocked | VaultError::Unavailable { .. } => {
+            LkgErrorClass::Connectivity
+        }
         // AUTHORITATIVE NEGATIVES: the vault replied, and the reply says this credential
         // cannot be used -- the grant needs re-auth, or the handle does not exist at all.
         // Both evict, because the doc on LkgErrorClass promises an authoritative reply never
@@ -843,6 +848,8 @@ fn resolve_vault_outcome(
                 return Err(error);
             }
 
+            // The vault itself answered; what can't be reached is behind it.
+            let vault_works = matches!(error, VaultError::Unavailable { .. });
             let cached = cache.get(vault_id);
             let cached_meta = cached.as_ref().map(|token| CachedCredentialMeta {
                 expires_at_ms: token.expires_at_ms,
@@ -850,10 +857,18 @@ fn resolve_vault_outcome(
             if lkg_decision(cached_meta.as_ref(), now_ms, min_ttl_ms, error_class)
                 == LkgDecision::Serve
             {
-                gauge.stamp_serving_cached();
+                if vault_works {
+                    gauge.stamp_ok();
+                } else {
+                    gauge.stamp_serving_cached();
+                }
                 Ok(cached.expect("Serve requires a cached credential"))
             } else {
-                gauge.stamp_error();
+                if vault_works {
+                    gauge.stamp_ok();
+                } else {
+                    gauge.stamp_error();
+                }
                 Err(error)
             }
         }
@@ -1414,6 +1429,7 @@ struct AccountMoves<'a> {
     adopted: std::sync::Mutex<Option<MovedCredential>>,
     recheck_sign_in: bool,
     probe_only: bool,
+    probe_goes_on: bool,
     spend_budget: Option<&'a broca_session_loop::spend_limit::RunBudget>,
     spend_at_admission: Option<Box<broca_session_store::record::SpendLimitPause>>,
     routing_admission: Option<Box<broca_session_store::record::RoutingAdmission>>,
@@ -1440,6 +1456,7 @@ impl<'a> AccountMoves<'a> {
             adopted: Default::default(),
             recheck_sign_in: true,
             probe_only: false,
+            probe_goes_on: false,
             spend_budget: None,
             spend_at_admission: None,
             routing_admission: None,
@@ -1882,6 +1899,9 @@ impl broca_session_loop::account_move::AccountContinue<Box<dyn broca_core::provi
     }
     fn probe_only(&self) -> bool {
         self.probe_only
+    }
+    fn probe_goes_on(&self) -> bool {
+        self.probe_goes_on
     }
     fn clock(&self) -> Option<&broca_core::Clock> {
         self.clock
@@ -2432,6 +2452,7 @@ impl LiveLoopExecutor {
         let served_provider = if fresh_episode {
             self.served_provider_for(
                 job.req.model.provider_module_id.as_str(),
+                job.req.model.model_id.as_str(),
                 model_list.read().ok(),
             )
             .await?
@@ -2796,7 +2817,11 @@ impl LiveLoopExecutor {
             }
             match decided {
                 Ok(v) => v,
-                Err(e) => {
+                Err(mut e) => {
+                    if let RunError::ProviderNotSignedIn(refusal) = &mut e {
+                        let model = job.req.model.model_id.clone();
+                        refusal.model.get_or_insert(model);
+                    }
                     self.provider_client
                         .chatgpt_connections()
                         .retire_session(&job.req.session);
@@ -3193,6 +3218,18 @@ impl LiveLoopExecutor {
         timing.finish("provider_rebuild", started);
         let resolved = match resolved {
             Ok(r) => r,
+            Err(RunError::ModelUnknown(mut refusal)) if fresh_episode => {
+                // A gateway can look up another provider's catalog rows. Name the provider the
+                // caller can select, not the catalog provider behind that gateway.
+                refusal
+                    .provider
+                    .clone_from(&job.req.model.provider_module_id);
+                return Err(RunError::ModelUnknown(refusal));
+            }
+            // Older runs without a frozen renderer still use their original rebuild error.
+            Err(RunError::ModelUnknown(refusal)) => {
+                return Err(RunError::Config(refusal.to_string()));
+            }
             Err(e) => {
                 // Pre-loop resolution failure → fire the admission ack with the error and
                 // return WITHOUT touching the log (no RunStarted, no ghost run).
@@ -3614,7 +3651,7 @@ impl LiveLoopExecutor {
                 clock: control.clock.as_ref(),
                 continue_offer: None,
                 routing_serves_continuation,
-                probe_sign_in: mode == StoreRunMode::ProbeSignIn,
+                probe_sign_in: matches!(mode, StoreRunMode::ProbeSignIn { .. }),
                 spend_budget: spend_budget.as_deref(),
                 recheck_spend_admission,
                 saved_admission: saved_admission.as_ref(),
@@ -3775,9 +3812,10 @@ impl LiveLoopExecutor {
         let mut moves = AccountMoves::new(self, req, clock.as_ref(), media_renderer);
         moves.recheck_sign_in = matches!(
             mode,
-            StoreRunMode::RecheckSignIn | StoreRunMode::ProbeSignIn
+            StoreRunMode::RecheckSignIn | StoreRunMode::ProbeSignIn { .. }
         );
-        moves.probe_only = mode == StoreRunMode::ProbeSignIn;
+        moves.probe_only = matches!(mode, StoreRunMode::ProbeSignIn { .. });
+        moves.probe_goes_on = matches!(mode, StoreRunMode::ProbeSignIn { goes_on: true });
         moves.recheck_spend_limit = mode == StoreRunMode::RecheckSpendLimit;
         moves.lowered_output_on_resume = lowered_output_on_resume;
         moves.lowered_window_on_resume = lowered_window_on_resume;
@@ -4136,36 +4174,46 @@ impl LiveLoopExecutor {
                     // scoped not_found is final: nothing retries it another way, which
                     // would hide the misconfiguration the operator needs to see.
                     let vault_id = match frozen_resolved_id {
-                        Some(id) => id.to_owned(),
+                        Some(id) => Some(id.to_owned()),
                         None if fresh_episode
                             && frozen_credential_id.is_none()
                             && pinned_account.is_some()
                             && key.method == AuthMethod::ApiKey =>
                         {
-                            vault.addressing.vault_id_for_pin(&key)?
+                            Some(vault.addressing.vault_id_for_pin(&key)?)
+                        }
+                        None if frozen_credential_id.is_none()
+                            && pinned_method.is_none()
+                            && vault.methods.method_for(provider_id).is_none() =>
+                        {
+                            None
+                        }
+                        None => vault.addressing.vault_id_for(&key)?,
+                    };
+                    match vault_id {
+                        Some(vault_id) => (key.to_id_string(), vault_id, key.method, false),
+                        // Routing said that a sign-in is missing. The run waits for the login
+                        // that ran out; without any login there is nothing to wait for.
+                        None if matches!(account, AccountChoice::AuthRequired(_))
+                            && pinned_account.is_none() =>
+                        {
+                            let (id, method) =
+                                login_to_wait_for(vault, provider_id, pinned_method)?;
+                            (id.clone(), id, method, true)
                         }
                         None => {
-                            let row = if frozen_credential_id.is_none()
-                                && pinned_method.is_none()
-                                && vault.methods.method_for(provider_id).is_none()
-                            {
-                                None
-                            } else {
-                                vault.addressing.vault_id_for(&key)?
-                            };
-                            row.ok_or_else(|| {
-                                RunError::Config(broca_module_serve::scoped_not_found_message(
+                            return Err(RunError::Config(
+                                broca_module_serve::scoped_not_found_message(
                                     &vault
                                         .client
                                         .scoped_principal()
                                         .unwrap_or_else(|| "this process's principal".into()),
                                     &key.to_id_string(),
                                     &key.to_id_string(),
-                                ))
-                            })?
+                                ),
+                            ))
                         }
-                    };
-                    (key.to_id_string(), vault_id, key.method, false)
+                    }
                 }
             };
         // The request is built once and the call reads its arguments from it, so what the
@@ -4566,7 +4614,7 @@ impl RunExecutor for LiveLoopExecutor {
         let account_provider = request.model.provider_module_id.as_str();
         let model_id = request.model.model_id.as_str();
         let served_provider = self
-            .served_provider_for(account_provider, Some(&catalog))
+            .served_provider_for(account_provider, model_id, Some(&catalog))
             .await?;
         let catalog_provider = served_provider.as_deref().unwrap_or(account_provider);
         let Some((provider, model)) = catalog.model_for_serving(catalog_provider, model_id) else {

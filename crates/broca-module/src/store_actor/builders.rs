@@ -77,7 +77,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         self
     }
 
-    pub(crate) fn with_class_placement(
+    pub fn with_class_placement(
         mut self,
         class: broca_records::session_storage::StorageClass,
         backup_classes: Vec<String>,

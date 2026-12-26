@@ -165,11 +165,15 @@ async fn fresh_media_refuses_unresolved_or_ambiguous_paid_routes() {
     )
     .await;
     let request = jpeg_submission(OPENAI_ALIAS, ASTRA, 1);
+    list_rows(
+        &listing,
+        vec![openai_alias_row("other-provider", &["openai"])],
+        "fixture",
+    );
+    assert!(matches!(live.media_profile(&request).await,
+        Err(RunError::ProviderNotSignedIn(refusal))
+        if refusal.provider == OPENAI_ALIAS && refusal.model.as_deref() == Some(ASTRA)));
     for (rows, reason) in [
-        (
-            vec![openai_alias_row("other-provider", &["openai"])],
-            "no active credential is listed under it",
-        ),
         (
             vec![openai_alias_row(OPENAI_ALIAS, &[])],
             "its credentials name no catalog provider",

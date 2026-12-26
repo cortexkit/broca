@@ -176,6 +176,15 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             prepared,
             message_marks,
         } = start;
+        // A queued send took its inherited limit when it was accepted. One accepted by an earlier
+        // version took the window that the run before it froze.
+        if mode == StoreRunMode::Fresh
+            && request
+                .inherit_frozen
+                .contains(&broca_protocol::request::InheritedParam::ContextLimit)
+        {
+            request.context_limit = self.asked_context_limit();
+        }
         // The executor resolves the send's credential selection; only the result is frozen.
         let auth = request.auth.take();
         // A plan whose hooks a refresh changed governs the runs that start after it was accepted,
@@ -470,7 +479,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             cancelling_pause,
             one_shot,
             account_limit_resume: false,
-            preserve_auth_pause: mode == StoreRunMode::ProbeSignIn,
+            preserve_auth_pause: matches!(mode, StoreRunMode::ProbeSignIn { .. }),
             run_id,
             link,
             writer_gone: false,

@@ -905,6 +905,120 @@ async fn diverged_sees_work_done_here_after_the_move_landed() {
     );
 }
 
+/// Prepares and exports `session` on `from` under `cut`, and asks `to` whether its copy has newer
+/// data than that.
+async fn divergence_of(
+    door: &FakeDoor,
+    (from, from_rig): (&mut Wire, &Rig),
+    to: &mut Wire,
+    session: &BindIdentity,
+    cut: &str,
+) -> (Value, Value) {
+    let params = from_rig.params(cut, std::slice::from_ref(session));
+    from.call("prepare", params.clone()).await.unwrap();
+    from.call("export", params.clone()).await.unwrap();
+    door.seal(cut);
+    let reply = to.call("diverged", params.clone()).await.unwrap();
+    (params, reply["refs"][0]["state"].clone())
+}
+
+/// A session goes back to a computer it left before, and the move is called off after its import.
+/// The stream that arrived stays there beside the older copy. That copy still has nothing newer
+/// than any later move brings, so the next try goes through.
+#[tokio::test]
+async fn a_move_back_that_was_called_off_after_its_import_can_be_tried_again() {
+    const BACK: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const AGAIN: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    for cipher in [Cipher::XChaCha20Poly1305, Cipher::None] {
+        let key = || DeploymentKey::new(7, &[4; 32]).creating(cipher);
+        let door = Arc::new(FakeDoor::default());
+        let laptop = rig(root("called-off-laptop"), door.clone(), key()).await;
+        let desktop = rig(root("called-off-desktop"), door.clone(), key()).await;
+        let session = laptop.session("called-off");
+        seed(&laptop, &session, true).await;
+        let mut at_laptop = Wire::new(&laptop, entorhinal(), true).await;
+        let mut at_desktop = Wire::new(&desktop, entorhinal(), true).await;
+
+        let (params, state) = divergence_of(
+            &door,
+            (&mut at_laptop, &laptop),
+            &mut at_desktop,
+            &session,
+            CUT,
+        )
+        .await;
+        assert_eq!(state, "at_cut");
+        at_desktop.call("import", params.clone()).await.unwrap();
+        at_desktop.call("activate", params.clone()).await.unwrap();
+        let release = json!({"cutId":CUT,"refs":params["refs"],"holder":"desktop"});
+        at_laptop.call("release", release).await.unwrap();
+        desktop.extend(&session).await;
+
+        let (params, state) = divergence_of(
+            &door,
+            (&mut at_desktop, &desktop),
+            &mut at_laptop,
+            &session,
+            BACK,
+        )
+        .await;
+        assert_eq!(state, "at_cut");
+        at_laptop.call("import", params.clone()).await.unwrap();
+        at_laptop.call("abort", params.clone()).await.unwrap();
+        at_desktop.call("abort", params).await.unwrap();
+        desktop.extend(&session).await;
+
+        let (params, state) = divergence_of(
+            &door,
+            (&mut at_desktop, &desktop),
+            &mut at_laptop,
+            &session,
+            AGAIN,
+        )
+        .await;
+        assert_eq!(state, "at_cut");
+        at_laptop.call("import", params.clone()).await.unwrap();
+        at_laptop.call("activate", params).await.unwrap();
+        laptop.registry.check_move(&session, true).unwrap();
+    }
+}
+
+/// The copy that a session left behind stays `advanced` for a move that brings another session of
+/// the same name: its records are nowhere in that one.
+#[tokio::test]
+async fn a_left_copy_is_advanced_when_the_move_brings_another_session_of_that_name() {
+    let key = || DeploymentKey::new(7, &[4; 32]);
+    let door = Arc::new(FakeDoor::default());
+    let laptop = rig(root("other-chat-laptop"), door.clone(), key()).await;
+    let desktop = rig(root("other-chat-desktop"), door.clone(), key()).await;
+    let session = laptop.session("other-chat");
+    seed(&laptop, &session, true).await;
+    let mut at_laptop = Wire::new(&laptop, entorhinal(), true).await;
+    let mut at_desktop = Wire::new(&desktop, entorhinal(), true).await;
+    let (params, _) = divergence_of(
+        &door,
+        (&mut at_laptop, &laptop),
+        &mut at_desktop,
+        &session,
+        CUT,
+    )
+    .await;
+    let release = json!({"cutId":CUT,"refs":params["refs"],"holder":"desktop"});
+    at_laptop.call("release", release).await.unwrap();
+
+    door.streams.lock().unwrap().clear();
+    seed(&desktop, &session, true).await;
+    let (_, state) = divergence_of(
+        &door,
+        (&mut at_desktop, &desktop),
+        &mut at_laptop,
+        &session,
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    )
+    .await;
+    assert_eq!(state, "advanced");
+}
+
 /// A receiver that stopped mid-activation of an encrypted session can't finish it at boot: the
 /// session can't be read before the storage key loads, so the activation stays pending and the
 /// session fenced. Once the key loads, the pending activation finishes without a retry of the

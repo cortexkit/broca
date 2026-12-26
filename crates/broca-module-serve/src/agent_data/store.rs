@@ -433,6 +433,8 @@ impl Driver {
             .as_ref()
             .and_then(|freeze| freeze.store_head_version)
             .unwrap_or(current);
+        // The session went to another computer or into an archive, and this is its old copy.
+        let mut left_here = false;
         if freeze.is_none() {
             let (head, _) = broca_session_store::head::open(&stored, runtime.deployment())
                 .map_err(|e| unavailable(format!("{e:?}")))?;
@@ -441,6 +443,7 @@ impl Driver {
                 broca_session_store::head::Residence::Moved(_)
                     | broca_session_store::head::Residence::Archived(_)
             ) {
+                left_here = true;
                 for kept in backend
                     .head_versions(&addr)
                     .map_err(|e| unavailable(format!("{e:?}")))?
@@ -553,25 +556,6 @@ impl Driver {
         let mut divergence_reason = busy.map(str::to_owned);
         let divergence = if op == Op::Diverged {
             match self.incoming(reference, cut, op).await {
-                Ok(incoming) if streamless => Some(
-                    match same_files(
-                        &incoming.bytes,
-                        &backend,
-                        &addr,
-                        (class.name(), version),
-                        runtime.deployment(),
-                    )
-                    .await
-                    {
-                        Ok(true) => LocalDivergence::AtCut,
-                        Ok(false) => LocalDivergence::Advanced,
-                        Err(cause) => {
-                            tracing::error!(session_ref = %reference, cut, cause, "agent-data cannot compare the cut with a held ref");
-                            divergence_reason = Some(cause);
-                            LocalDivergence::Unknown
-                        }
-                    },
-                ),
                 Ok(incoming) => {
                     // The cached stream is what the last move here brought or sent. Every move
                     // appends one export to the session's stream, so a cut whose stream starts
@@ -580,15 +564,40 @@ impl Driver {
                     // on here since, which the stream never shows. So the copy is at the cut only
                     // when the cut's stream passes through the cached stream's end with the same
                     // digest, and the session holds no record past the stream's last export.
-                    let at_cut =
-                        incoming.frame_ends.iter().any(|(end, frame_digest)| {
+                    //
+                    // Without a cached stream the two are compared file by file.
+                    let mut at_cut = if streamless {
+                        same_files(
+                            &incoming.bytes,
+                            &backend,
+                            &addr,
+                            (class.name(), version),
+                            runtime.deployment(),
+                        )
+                        .await
+                    } else {
+                        Ok(incoming.frame_ends.iter().any(|(end, frame_digest)| {
                             *end == end_offset && *frame_digest == digest
                         }) && view.next_seq()
-                            == exported_next_seq(&bytes, &addr, runtime.deployment()).await?;
-                    Some(if at_cut {
-                        LocalDivergence::AtCut
-                    } else {
-                        LocalDivergence::Advanced
+                            == exported_next_seq(&bytes, &addr, runtime.deployment()).await?)
+                    };
+                    // An old copy can fall behind its cached stream: a move back here that was
+                    // called off after its import has left the stream it brought. And a copy that
+                    // came from a backup has none, or an older one. Such a copy is still at the
+                    // cut when the cut holds every record of it, which takes reading both.
+                    if left_here && matches!(at_cut, Ok(false)) {
+                        at_cut =
+                            holds_all_of(&incoming.bytes, &export, &addr, runtime.deployment())
+                                .await;
+                    }
+                    Some(match at_cut {
+                        Ok(true) => LocalDivergence::AtCut,
+                        Ok(false) => LocalDivergence::Advanced,
+                        Err(cause) => {
+                            tracing::error!(session_ref = %reference, cut, cause, "agent-data cannot compare the cut with a held ref");
+                            divergence_reason = Some(cause);
+                            LocalDivergence::Unknown
+                        }
                     })
                 }
                 Err(error) => {
@@ -732,6 +741,25 @@ async fn same_files(
     }
     incoming
         .matches_pinned(store, addr, version, deployment)
+        .await
+        .map_err(|error| format!("{error:?}"))
+}
+
+/// Whether the session that the move stream `stream` brings holds every record of `held`, the copy
+/// of it that stayed here.
+async fn holds_all_of(
+    stream: &[u8],
+    held: &Export,
+    addr: &SessionAddr,
+    deployment: &broca_session_store::keys::DeploymentKey,
+) -> Result<bool, String> {
+    let frame = moves::last_export(stream).map_err(|error| format!("{error:?}"))?;
+    let incoming = Export::decode(frame, addr, deployment).map_err(|error| format!("{error:?}"))?;
+    if incoming.header.class != held.header.class {
+        return Ok(false);
+    }
+    incoming
+        .continues(held, addr, deployment)
         .await
         .map_err(|error| format!("{error:?}"))
 }

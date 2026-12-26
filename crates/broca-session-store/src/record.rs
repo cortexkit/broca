@@ -781,6 +781,12 @@ impl RunStart {
             .is_some_and(|choices| choices["config"]["routed_limits"] == true)
     }
 
+    /// The context limit that the run's caller asked for. `context_limit` is what the run froze,
+    /// which routing or the model list may have decided alone. Earlier versions kept only that.
+    pub fn asked_context_limit(&self) -> Option<u64> {
+        self.run_choices.as_ref()?["config"]["asked_context_limit"].as_u64()
+    }
+
     /// Once the session declares this capability, later starts carry it forward.
     pub fn declares_mid_run_apply(&self) -> bool {
         self.run_choices

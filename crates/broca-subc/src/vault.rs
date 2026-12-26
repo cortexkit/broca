@@ -81,6 +81,10 @@ pub enum VaultError {
     /// The vault daemon is locked (its master key was rotated out from under it; it needs a
     /// restart). The caller backs off — not a per-credential fault.
     VaultLocked,
+    /// The vault can't serve this credential now and says nothing against it: another computer
+    /// keeps the sign-in and can't be reached, or it is being moved. The same read can succeed
+    /// later. `code` is the vault's own, at most 64 characters of `[a-z0-9_]`.
+    Unavailable { code: String },
     /// No credential record for this handle — the handle is wrong or revoked. This is a
     /// CONFIG error on OUR side (the handle map), NOT a user re-auth event; fail loud so
     /// the misconfiguration is fixed, never silently paused.
@@ -110,7 +114,7 @@ pub enum VaultError {
     /// it is worth a variant while it cannot fire: without it the code fails to DECODE and
     /// surfaces as "protocol error", which sends the reader to the handle map, the one thing
     /// that is not wrong; and the classification below was previously safe only BY ACCIDENT
-    /// (see `ReadErrorCode`).
+    /// (see `ReadError::into_error`).
     TtlUnsatisfiable,
     /// A PROTOCOL error: the request was malformed (an `Error` frame), or the reply could
     /// not be decoded to the contract. A bug in THIS code or a contract drift — fail loud,
@@ -132,6 +136,9 @@ impl std::fmt::Debug for VaultError {
             VaultError::NeedsReauth => f.write_str("NeedsReauth"),
             VaultError::RefreshFailed => f.write_str("RefreshFailed"),
             VaultError::VaultLocked => f.write_str("VaultLocked"),
+            VaultError::Unavailable { code } => {
+                f.debug_struct("Unavailable").field("code", code).finish()
+            }
             VaultError::NotFound => f.write_str("NotFound"),
             VaultError::RefreshUnsupported => f.write_str("RefreshUnsupported"),
             VaultError::Corrupt => f.write_str("Corrupt"),
@@ -153,6 +160,20 @@ impl std::fmt::Display for VaultError {
             VaultError::NeedsReauth => write!(f, "credential needs re-authentication"),
             VaultError::RefreshFailed => write!(f, "credential refresh failed (transient)"),
             VaultError::VaultLocked => write!(f, "credential vault is locked"),
+            VaultError::Unavailable { code } => match code.as_str() {
+                "home_unreachable" | "home_unavailable" => write!(
+                    f,
+                    "the computer that keeps this sign-in can't be reached right now ({code})"
+                ),
+                "credential_moving" => write!(
+                    f,
+                    "this sign-in is being moved to another computer right now ({code})"
+                ),
+                _ => write!(
+                    f,
+                    "the credential vault can't serve this sign-in right now ({code})"
+                ),
+            },
             VaultError::NotFound => write!(f, "credential handle not found"),
             VaultError::RefreshUnsupported => write!(f, "credential is not refreshable"),
             VaultError::Corrupt => write!(f, "credential record is corrupt"),
@@ -485,37 +506,48 @@ struct GatewayAuth {
     scheme: String,
 }
 
+/// The vault's refusal of one read. The code names the remedy, the class says whether the same
+/// read can succeed later.
 #[derive(Deserialize)]
 struct ReadError {
-    code: ReadErrorCode,
+    code: String,
+    // Left as it came: a class of another shape must not hide a code that is known here.
+    #[serde(default)]
+    class: Option<serde_json::Value>,
 }
 
-/// The vault's `ReadError` codes (serde `rename_all = "snake_case"`), mapped 1:1 to
-/// [`VaultError`] variants by [`ReadErrorCode::into_error`].
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum ReadErrorCode {
-    NotFound,
-    NeedsReauth,
-    RefreshUnsupported,
-    RefreshFailed,
-    VaultLocked,
-    Corrupt,
-    TooManyItems,
-    TtlUnsatisfiable,
-}
-
-impl ReadErrorCode {
+impl ReadError {
     fn into_error(self) -> VaultError {
-        match self {
-            ReadErrorCode::NotFound => VaultError::NotFound,
-            ReadErrorCode::NeedsReauth => VaultError::NeedsReauth,
-            ReadErrorCode::RefreshUnsupported => VaultError::RefreshUnsupported,
-            ReadErrorCode::RefreshFailed => VaultError::RefreshFailed,
-            ReadErrorCode::VaultLocked => VaultError::VaultLocked,
-            ReadErrorCode::Corrupt => VaultError::Corrupt,
-            ReadErrorCode::TooManyItems => VaultError::TooManyItems,
-            ReadErrorCode::TtlUnsatisfiable => VaultError::TtlUnsatisfiable,
+        match self.code.as_str() {
+            "not_found" => VaultError::NotFound,
+            "needs_reauth" => VaultError::NeedsReauth,
+            "refresh_unsupported" => VaultError::RefreshUnsupported,
+            "refresh_failed" => VaultError::RefreshFailed,
+            "vault_locked" => VaultError::VaultLocked,
+            "corrupt" => VaultError::Corrupt,
+            "too_many_items" => VaultError::TooManyItems,
+            "ttl_unsatisfiable" => VaultError::TtlUnsatisfiable,
+            _ => self.unlisted(),
+        }
+    }
+
+    /// A code that isn't listed above follows its class. The vault adds codes without a new
+    /// contract version, as it did for a sign-in that another computer keeps.
+    fn unlisted(self) -> VaultError {
+        let named = (1..=64).contains(&self.code.len())
+            && self
+                .code
+                .bytes()
+                .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'_'));
+        let code = if named {
+            self.code
+        } else {
+            "unreadable_code".into()
+        };
+        match self.class.as_ref().and_then(serde_json::Value::as_str) {
+            Some("transient") => VaultError::Unavailable { code },
+            Some("auth_required") => VaultError::NeedsReauth,
+            _ => VaultError::Protocol(format!("the vault refused with '{code}'")),
         }
     }
 }
@@ -563,7 +595,7 @@ fn decode_get_reply(body: &serde_json::Value) -> Result<VaultToken, VaultError> 
                 gateway,
             })
         }
-        GetOutcome::AppError { error } => Err(error.code.into_error()),
+        GetOutcome::AppError { error } => Err(error.into_error()),
     }
 }
 
@@ -670,6 +702,9 @@ pub struct ScopedCredential {
     pub charge_basis_source: Option<String>,
     #[serde(default, skip_serializing, deserialize_with = "lenient_u64")]
     pub charge_basis_until_ms: Option<u64>,
+    /// The record's identity across a delete and re-create under the same id.
+    #[serde(default, skip_serializing, deserialize_with = "lenient_word")]
+    pub incarnation: Option<String>,
 }
 
 impl ScopedCredential {
@@ -759,7 +794,7 @@ fn decode_list_scoped_reply(body: &serde_json::Value) -> Result<ScopedList, Vaul
         .map_err(|e| VaultError::Protocol(format!("decode credential.list_scoped result: {e}")))?;
     match parsed.result {
         ListScopedOutcome::Listed(list) => Ok(list),
-        ListScopedOutcome::AppError { error } => Err(error.code.into_error()),
+        ListScopedOutcome::AppError { error } => Err(error.into_error()),
     }
 }
 
@@ -3410,7 +3445,46 @@ mod tests {
         }
     }
 
-    /// An unknown error code is a protocol/contract-drift error, not a silently-dropped one.
+    /// A code that this client doesn't know follows its class: the computer that keeps a sign-in
+    /// can sleep, and the read succeeds once it's awake.
+    #[test]
+    fn an_unknown_error_code_follows_its_class() {
+        let refused = |error: serde_json::Value| {
+            decode_get_reply(&json!({ "result": { "error": error } })).unwrap_err()
+        };
+        for code in [
+            "home_unreachable",
+            "home_unavailable",
+            "credential_moving",
+            "store_error",
+            "brand_new_code",
+        ] {
+            let error = refused(json!({ "code": code, "class": "transient" }));
+            assert_eq!(error, VaultError::Unavailable { code: code.into() });
+            assert!(error.to_string().contains(code), "{error}");
+        }
+        assert_eq!(
+            refused(json!({ "code": "brand_new_code", "class": "auth_required" })),
+            VaultError::NeedsReauth
+        );
+        for class in [json!("permanent"), json!("another"), json!(7), json!(null)] {
+            let error = refused(json!({ "code": "brand_new_code", "class": class }));
+            assert!(matches!(error, VaultError::Protocol(_)), "{error:?}");
+        }
+        // A known code keeps its meaning, and text that isn't a code isn't passed on.
+        assert_eq!(
+            refused(json!({ "code": "not_found", "class": "transient" })),
+            VaultError::NotFound
+        );
+        assert_eq!(
+            refused(json!({ "code": "A secret!", "class": "transient" })),
+            VaultError::Unavailable {
+                code: "unreadable_code".into()
+            }
+        );
+    }
+
+    /// An unknown error code without a class is a contract drift, not a silently-dropped one.
     #[test]
     fn unknown_error_code_is_protocol_error() {
         let body = json!({ "result": { "error": { "code": "brand_new_code" } } });

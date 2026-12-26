@@ -648,6 +648,42 @@ async fn wait_for(label: &'static str, ready: impl Fn() -> bool) {
 const CLEF: &str = "cloudflare-workers-ai/@cf/cloudflare/clef";
 const UNSERVED_DECISION: &str = "openai/unserved-decision";
 
+/// A recent spending hold remained to be released when the batch's seven days ended.
+/// The archived row has no questions, answers or run to rebuild the release from.
+#[tokio::test]
+async fn recovery_reads_a_pending_spending_release_after_content_expiry() {
+    use crate::system_one::budget_tests::{Says, Tracker};
+    let mut rig = routed_rig(true, true);
+    let tracker = Tracker::new(Says::NotInstalled);
+    Arc::get_mut(&mut rig.service).unwrap().spend_budget = Some(tracker.clone());
+    rig.provider
+        .script("paid", vec![Script::Answer(answered(Some(10)))]);
+    call(&rig, &routed_request(&["paid"])).await.unwrap();
+    assert!(tracker.released().is_empty());
+    let owner = &rig.service.owner;
+    assert!(rig
+        .store
+        .claim_routing_recovery(STORE_ROLE, "routed", owner, 1_000_000)
+        .unwrap());
+    let archived = json!({"expired":true,"outbox":[],"releases":{
+        "old":{"hold_id":"already-expired","expires_at_ms":1},
+        "latest":{"hold_id":"still-owed","expires_at_ms":2_800_000}
+    }});
+    rig.store
+        .expire_routed(STORE_ROLE, "routed", owner, Some(&archived.to_string()))
+        .unwrap();
+    rig.store.release(STORE_ROLE, "routed", owner).unwrap();
+    rig.service.recover_routing().await.unwrap();
+    assert_eq!(tracker.released(), ["still-owed"]);
+    let saved = rig.store.routing(STORE_ROLE, "routed").unwrap().unwrap();
+    assert!(saved.pending && !saved.runs.contains("already-expired"));
+    tracker.say(Says::Allow);
+    rig.service.recover_routing().await.unwrap();
+    assert!(rig.store.lookup(STORE_ROLE, "routed").unwrap().is_none());
+    assert_eq!(tracker.released(), ["still-owed", "still-owed"]);
+    assert_eq!(rig.provider.calls("paid"), 1);
+}
+
 #[tokio::test]
 async fn audit_paid_answer_is_committed_before_observation_crash() {
     for crash in [false, true] {

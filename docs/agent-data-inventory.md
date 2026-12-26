@@ -58,6 +58,11 @@ sends again; an `abort` drops only that restore's staging and leaves the archive
 its tombstone as the release left them. `sourceCutId` is part of the request a repeat is
 compared with, so adding or dropping it on a repeat is refused `id_reused`.
 
+After a move or an archive, the original computer keeps its old copy. When the session returns,
+`diverged` checks whether installing it would lose any local records. The answer `at_cut` means
+the returning copy contains every record in the local copy. An earlier move cancelled after
+`import` can leave a newer transfer stream on disk. That stream is not the local chat.
+
 `agent_data.describe` advertises archive support with `archive: true`, and
 `agent_data.release` accepts releases to an archive. Releases to another Mac are unchanged.
 `describe` also declares `formats`: for each ref kind it holds, `writes` names the newest

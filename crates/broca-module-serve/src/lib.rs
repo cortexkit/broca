@@ -76,6 +76,7 @@ mod session_inventory;
 pub mod session_lookup;
 mod session_readers;
 pub mod settings;
+pub mod sign_in_follow;
 pub mod stall;
 pub mod start_databases;
 pub mod state_root;

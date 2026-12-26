@@ -870,6 +870,13 @@ impl StoreControl {
                     .as_ref()
                     .filter(|_| !self.ends_a_send_beside_a_run(record))
                 {
+                    use broca_core::run::{ModelUnknown, ProviderNotSignedIn};
+                    let detail = match failure["error"]["provider_code"].as_str() {
+                        Some(ModelUnknown::CODE | ProviderNotSignedIn::CODE) => {
+                            failure["error"].get("detail").cloned().map(Box::new)
+                        }
+                        _ => None,
+                    };
                     let failure: broca_records::record::QueuedAdmissionFailure =
                         serde_json::from_value(failure.clone())
                             .map_err(|e| format!("a queued send's admission failure: {e}"))?;
@@ -885,7 +892,8 @@ impl StoreControl {
                     units.push(unit, event);
                     units.plain(ControlUnit::Error {
                         awaits: None,
-                        error: failure.error.into(),
+                        error: broca_protocol::caller::SharedProviderError::from(failure.error)
+                            .with_admission_detail(detail),
                     });
                     let (unit, event) = run_finished_unit(RunEndFacts {
                         run_id: Some(&failure.run_id),

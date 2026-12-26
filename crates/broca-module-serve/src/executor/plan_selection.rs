@@ -111,6 +111,7 @@ impl LiveLoopExecutor {
     pub(super) async fn served_provider_for(
         &self,
         provider: &str,
+        model: &str,
         catalog: Option<&broca_catalog::CatalogSnapshot>,
     ) -> Result<Option<String>, RunError> {
         let Some(vault) = &self.vault else {
@@ -134,7 +135,7 @@ impl LiveLoopExecutor {
         match catalog_provider(&listing, provider, |id| catalog.serves_provider(id)) {
             CatalogProvider::Own => Ok(None),
             CatalogProvider::Borrowed(served) => Ok(Some(served)),
-            CatalogProvider::Unresolved(why) => Err(RunError::Config(why.describe(provider))),
+            CatalogProvider::Unresolved(why) => Err(why.refusal(provider, model)),
         }
     }
 

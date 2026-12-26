@@ -1247,6 +1247,8 @@ pub enum ServeError {
     /// A reasoning mode the run can't be admitted with; nothing was written.
     ReasoningModeRefused(broca_core::run::ReasoningModeRefusal),
     ProviderUrlUnresolved(broca_core::run::ProviderUrlUnresolved),
+    ProviderNotSignedIn(broca_core::run::ProviderNotSignedIn),
+    ModelUnknown(broca_core::run::ModelUnknown),
     ServiceTierInvalid {
         reason: &'static str,
         message: String,
@@ -1475,6 +1477,8 @@ impl std::fmt::Display for ServeError {
             ServeError::VariantUnsupported(e) => write!(f, "open failed: run resolution failed: {e}"),
             ServeError::ReasoningModeRefused(e) => write!(f, "open failed: run resolution failed: {e}"),
             ServeError::ProviderUrlUnresolved(e) => write!(f, "{e}"),
+            ServeError::ProviderNotSignedIn(e) => write!(f, "{e}"),
+            ServeError::ModelUnknown(e) => write!(f, "{e}"),
             ServeError::ServiceTierInvalid { message, .. } => f.write_str(message),
             ServeError::Open(s, _) => write!(f, "open failed: {s}"),
             ServeError::ReplyTooLarge(_) => {
@@ -3203,6 +3207,8 @@ impl ServeHandler for crate::LineageRegistry {
             SendOutcome::VariantUnsupported(e) => Err(ServeError::VariantUnsupported(e)),
             SendOutcome::ReasoningModeRefused(e) => Err(ServeError::ReasoningModeRefused(e)),
             SendOutcome::ProviderUrlUnresolved(e) => Err(ServeError::ProviderUrlUnresolved(e)),
+            SendOutcome::ProviderNotSignedIn(e) => Err(ServeError::ProviderNotSignedIn(e)),
+            SendOutcome::ModelUnknown(e) => Err(ServeError::ModelUnknown(e)),
             SendOutcome::RouteDecisionFixed => Err(ServeError::InvalidParams {
                 field: "route_decision_id".into(),
                 message: "route_decision_id is fixed for the active run".into(),
@@ -4632,6 +4638,8 @@ mod context_ceiling_tests {
 fn media_preflight_error(error: broca_core::RunError) -> ServeError {
     match error {
         broca_core::RunError::Upload(error) => ServeError::Upload(error),
+        broca_core::RunError::ProviderNotSignedIn(error) => ServeError::ProviderNotSignedIn(error),
+        broca_core::RunError::ModelUnknown(error) => ServeError::ModelUnknown(error),
         broca_core::RunError::MediaTooLarge(detail) => ServeError::MediaTooLarge(detail),
         broca_core::RunError::MediaUnsupported(message) => ServeError::DeliveryRefused {
             code: "media_unsupported",

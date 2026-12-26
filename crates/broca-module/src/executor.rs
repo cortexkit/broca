@@ -432,8 +432,12 @@ pub enum StoreRunMode {
     Resume,
     /// Re-check a sign-in pause, allowing one fresh account-continuation question.
     RecheckSignIn,
-    /// At actor open, inspect sign-in and ask routing only; never resume the original account.
-    ProbeSignIn,
+    /// Look at the sign-in of a paused run that nobody sent again, and ask routing for another
+    /// account if it still doesn't work. A look that fails leaves the run paused.
+    ProbeSignIn {
+        /// Whether the run goes on when its own sign-in works again.
+        goes_on: bool,
+    },
     /// Ask again at a durable spend-limit pause before writing a resume.
     RecheckSpendLimit,
     /// End the session's unfinished run `Interrupted` without calling the model:

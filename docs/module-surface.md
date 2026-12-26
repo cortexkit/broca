@@ -883,8 +883,12 @@ The `llm-runner/v1` role ops (`role.describe`, `session.head`, `run.result`, `ru
   Its `title` is the newest title a send recorded.
 - A `steer` or `interrupt` into a session that has an episode takes every runner parameter it
   omits (`model` with its variant, `tool_choice`, `generation`, `stop_when`, `cache`, `budget`,
-  `context_limit`, `work_class`) from the session's latest frozen config, so its
-  turn renders the session's request prefix. An ordered delivery list inherits only if it
+  `context_limit`, `work_class`) from the configuration saved for the session's last turn.
+  The `context_limit` it takes is the one the latest
+  episode's caller asked for, never the window that routing or the model list gave that episode:
+  each run gets the window of its own model. Episodes recorded before 0.4.291 don't distinguish a
+  caller's limit from the model's, so the next run inherits no context limit from them.
+  An ordered delivery list inherits only if it
   contains a mode that can join an episode (`steer`, `tool_result`, or `turn_system`); an
   `idle_start`-only list takes defaults, like a plain queue send. A session with no episode
   has nothing to inherit: it requires `model` and takes defaults for other omitted runner
@@ -2842,14 +2846,26 @@ prior timed hold survives them.
 A hold time at or before receipt is clamped to a re-ask floor 30 seconds after receipt.
 Opening an actor probes an existing sign-in pause once after dependency routes are ready,
 including pauses written before this behavior existed. A usable offer moves the run; an explicit
-hold keeps it paused and schedules another check. Otherwise, if the vault listing has already
+hold keeps it paused and schedules another check. In a kept chat, a now-usable original credential
+resumes the run on its own account (see "A kept chat goes on by itself" below). Otherwise, if the vault listing has already
 loaded and a fresh, successful, nonempty listing confirms that the frozen credential is absent,
 retired or removed, broca ends the run as `interrupted`. The end detail names the missing login,
 and queued sends can proceed. A listed credential in `needs_reauth` still exists, so the run keeps
 waiting. A cold, failed or empty listing does not justify ending the run; broca can check again on
-the next open. A now-usable original credential or an unrelated admission failure leaves the
-pause unchanged during this probe.
+the next open. An unrelated admission failure leaves the pause unchanged during this probe, and so
+does a now-usable original credential in a session that isn't a kept chat.
 There is no new storage record or reply member.
+
+**A kept chat resumes automatically once its sign-in works again.** This applies to every session
+in `session-store-durable/`, including imported chats kept for backup. The `backup_classes` setting
+lists the session classes kept for backup by default. Changing it does not move existing chats.
+The person does not need to resend the message. The runner checks the
+sign-in when the session opens, and again whenever the vault's listing has a usable sign-in that it
+didn't have before: one that was signed out, a new one, or another key under the same id. A renewed
+token doesn't count. A session that is closed is opened for this look. If the run's own sign-in
+works, or routing offers another account, the run resumes under the same `run_id`. Otherwise it stays
+paused and nothing is written. In every other session the caller sends the paused run's message
+again, as before, because it may have started the work anew elsewhere meanwhile.
 
 A timed account-limit pause checks for this sign-in loss once its recorded deadline is due.
 An offer lifts that pause in the same account-move/resume batch, without an intermediate auth

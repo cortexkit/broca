@@ -1,6 +1,6 @@
 //! Read admission for plans in the session store, shared by live actors and stored views.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 
 use broca_protocol::{BindPrincipal, RunId};
 use broca_records::record::{OpaqueJson, PlanManifest};
@@ -160,6 +160,16 @@ impl ReadPlan {
         Self::Json(Value::Object(projection).to_string().into_boxed_str())
     }
 
+    /// The projection of `manifest`'s plan, made once for as long as the manifest is held. Every
+    /// read of an open session asks for it, and holders of one stored manifest share it.
+    fn of(manifest: Option<&Arc<PlanManifest>>) -> Arc<Self> {
+        static KEPT: Projections = Projections(Mutex::new(Vec::new()));
+        match manifest {
+            Some(manifest) => KEPT.of(manifest),
+            None => Arc::new(Self::Missing),
+        }
+    }
+
     fn decode(&self) -> Result<Map<String, Value>, String> {
         match self {
             Self::Missing => Ok(Map::new()),
@@ -176,6 +186,50 @@ impl ReadPlan {
     }
 }
 
+/// The projections made last, the ones asked for most recently at the end.
+struct Projections(Mutex<Vec<(Weak<PlanManifest>, Arc<ReadPlan>)>>);
+
+impl Projections {
+    const KEPT: usize = 512;
+
+    fn of(&self, manifest: &Arc<PlanManifest>) -> Arc<ReadPlan> {
+        if let Some(plan) = self.kept(manifest) {
+            return plan;
+        }
+        // Made outside the lock, since a plan can be hundreds of kilobytes. Two readers that miss
+        // together both make it, and one of the two equal results is kept.
+        let plan = Arc::new(ReadPlan::project(Some(&manifest.plan)));
+        let mut kept = self.lock();
+        kept.retain(|(of, _)| of.strong_count() > 0 && !Self::is(of, manifest));
+        if kept.len() >= Self::KEPT {
+            kept.remove(0);
+        }
+        kept.push((Arc::downgrade(manifest), Arc::clone(&plan)));
+        plan
+    }
+
+    fn kept(&self, manifest: &Arc<PlanManifest>) -> Option<Arc<ReadPlan>> {
+        let mut kept = self.lock();
+        let at = kept.iter().rposition(|(of, _)| Self::is(of, manifest))?;
+        let entry = kept.remove(at);
+        let plan = Arc::clone(&entry.1);
+        kept.push(entry);
+        Some(plan)
+    }
+
+    /// Whether `kept` points at `manifest`. While `kept` exists, its address isn't given to
+    /// another manifest, so an equal address is the same manifest.
+    fn is(kept: &Weak<PlanManifest>, manifest: &Arc<PlanManifest>) -> bool {
+        std::ptr::eq(kept.as_ptr(), Arc::as_ptr(manifest))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<(Weak<PlanManifest>, Arc<ReadPlan>)>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
 /// What a read's admission reads from a session: its ownership, the plan in force for reads
 /// (the latest run's, else the first run's) and the latest accepted plan, whose reader list
 /// governs. The closed-session authorization cache can admit a read without loading the session.
@@ -184,8 +238,8 @@ impl ReadPlan {
 #[derive(Clone)]
 pub struct ReadPolicy {
     ownership: broca_core::SessionOwnershipV1,
-    effective: ReadPlan,
-    accepted: ReadPlan,
+    effective: Arc<ReadPlan>,
+    accepted: Arc<ReadPlan>,
 }
 
 impl ReadPolicy {
@@ -224,13 +278,14 @@ impl ReadPolicy {
                 ServeError::Transient("broca could not read this session's plan. Try again.".into())
             })?,
         };
-        Ok(Self::from_plans(
+        Ok(Self {
             ownership,
-            effective.as_ref().map(|manifest| &manifest.plan),
-            accepted.as_ref().map(|manifest| &manifest.plan),
-        ))
+            effective: ReadPlan::of(effective.as_ref()),
+            accepted: ReadPlan::of(accepted.as_ref()),
+        })
     }
 
+    #[cfg(test)]
     fn from_plans(
         ownership: broca_core::SessionOwnershipV1,
         effective: Option<&OpaqueJson>,
@@ -238,8 +293,8 @@ impl ReadPolicy {
     ) -> Self {
         Self {
             ownership,
-            effective: ReadPlan::project(effective),
-            accepted: ReadPlan::project(accepted),
+            effective: ReadPlan::project(effective).into(),
+            accepted: ReadPlan::project(accepted).into(),
         }
     }
 
@@ -507,12 +562,12 @@ mod tests {
             ]
         });
         let cases: Vec<_> = cases.into_iter().chain(run_cases).collect();
-        let full_json = |plan: &OpaqueJson| ReadPlan::Json(plan.as_json_text().into());
+        let full_json = |plan: &OpaqueJson| Arc::new(ReadPlan::Json(plan.as_json_text().into()));
         for accepted in [Some(&pending), Some(&unrestricted), None] {
             let full = ReadPolicy {
                 ownership: ownership.clone(),
                 effective: full_json(&effective),
-                accepted: accepted.map_or(ReadPlan::Missing, full_json),
+                accepted: accepted.map_or(ReadPlan::Missing.into(), full_json),
             };
             let projected = ReadPolicy::from_plans(ownership.clone(), Some(&effective), accepted);
             for (principal, op, own_send, restricted) in &cases {
@@ -612,6 +667,57 @@ mod tests {
         }
     }
 
+    fn manifest(plan: Value) -> Arc<PlanManifest> {
+        Arc::new(
+            serde_json::from_value(json!({
+                "plan": plan.to_string(), "plan_identity": "", "composition_digest": "", "fetches": [],
+                "tools": [], "system_text": "", "system_digest": "", "join_version": 1, "role_versions": {},
+            }))
+            .expect("a manifest of a plan alone"),
+        )
+    }
+
+    #[test]
+    fn a_stored_plan_is_projected_once_while_it_is_held() {
+        let kept = Projections(Mutex::new(Vec::new()));
+        let first = manifest(json!({"readers": ["one"]}));
+        let second = manifest(json!({"readers": ["two"]}));
+        let plan = kept.of(&first);
+        assert!(!Arc::ptr_eq(&plan, &kept.of(&second)));
+        assert!(Arc::ptr_eq(&plan, &kept.of(&Arc::clone(&first))));
+        assert_eq!(plan.decode().unwrap()["readers"], json!(["one"]));
+        assert_eq!(
+            kept.of(&second).decode().unwrap()["readers"],
+            json!(["two"])
+        );
+
+        // An equal manifest that isn't the held one is projected on its own, and the entry of one
+        // that nobody holds any more goes with the next new projection.
+        drop(first);
+        assert_eq!(kept.lock().len(), 2);
+        kept.of(&manifest(json!({"readers": ["one"]})));
+        assert_eq!(kept.lock().len(), 2);
+    }
+
+    #[test]
+    fn the_projections_kept_are_bounded_and_the_oldest_goes_first() {
+        let kept = Projections(Mutex::new(Vec::new()));
+        let held: Vec<_> = (0..Projections::KEPT + 1)
+            .map(|index| manifest(json!({"readers": [index.to_string()]})))
+            .collect();
+        let plans: Vec<_> = held
+            .iter()
+            .take(Projections::KEPT)
+            .map(|m| kept.of(m))
+            .collect();
+        // Asked for again, so the second one is now the oldest.
+        assert!(Arc::ptr_eq(&plans[0], &kept.of(&held[0])));
+        kept.of(&held[Projections::KEPT]);
+        assert_eq!(kept.lock().len(), Projections::KEPT);
+        assert!(Arc::ptr_eq(&plans[0], &kept.of(&held[0])));
+        assert!(!Arc::ptr_eq(&plans[1], &kept.of(&held[1])));
+    }
+
     #[test]
     fn projection_preserves_malformed_stored_plan_refusals() {
         let access = ReadAccess {
@@ -641,8 +747,8 @@ mod tests {
         };
         let full = ReadPolicy {
             ownership: Default::default(),
-            effective: ReadPlan::Json(duplicate.as_json_text().into()),
-            accepted: ReadPlan::Json(duplicate.as_json_text().into()),
+            effective: ReadPlan::Json(duplicate.as_json_text().into()).into(),
+            accepted: ReadPlan::Json(duplicate.as_json_text().into()).into(),
         };
         let projected =
             ReadPolicy::from_plans(Default::default(), Some(&duplicate), Some(&duplicate));

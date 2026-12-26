@@ -447,7 +447,41 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         }
     }
 
-    pub(super) async fn probe_sign_in_on_open(&mut self) {
+    /// Whether the session's run waits for a sign-in and goes on by itself when that is back.
+    pub(super) fn waits_for_sign_in(&self) -> bool {
+        self.is_kept_chat()
+            && !self.harness_frozen()
+            && self.session.operations().run.as_ref().is_some_and(|run| {
+                run.finished.is_none()
+                    && run.cancel.is_none()
+                    && run.paused == Some(PauseReason::AuthRequired)
+            })
+    }
+
+    /// Whether this is a person's chat, which is kept and backed up. Nobody sends the message of
+    /// its paused run again, so the run goes on by itself. The caller of any other session does
+    /// send again, or has started its work anew elsewhere since: such a run that went on by itself
+    /// days later would do the work twice.
+    fn is_kept_chat(&self) -> bool {
+        self.storage_class() == broca_records::session_storage::StorageClass::Durable
+    }
+
+    /// Has the paused run's sign-in looked at again, now that the usable sign-ins changed.
+    /// Routing is asked again too, unless it named a time: it may have another account by now.
+    pub(super) fn owe_sign_in_look(&mut self) {
+        use broca_session_loop::account_move::SignInOutcome;
+        self.sign_in_check
+            .take_if(|check| !matches!(check.outcome, SignInOutcome::Hold { .. }));
+        self.sign_in_open_owed = true;
+        self.sign_in_open_deadline =
+            Some(tokio::time::Instant::now() + std::time::Duration::from_secs(120));
+    }
+
+    /// Looks whether the run paused for sign-in can go on, once after the session opened and once
+    /// after each change of the usable sign-ins: on another account that routing offers, or in a
+    /// kept chat on its own sign-in when that works again. Otherwise it stays paused, with nothing
+    /// written.
+    pub(super) async fn probe_sign_in(&mut self) {
         if !self.sign_in_open_owed {
             return;
         }
@@ -462,6 +496,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         }
         if self.run.is_some()
             || self.stopping
+            || self.is_accepting_drain()
             || self
                 .registry
                 .as_ref()
@@ -485,9 +520,16 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 return;
             }
         };
-        if self.sign_in_recheck_mode().await == StoreRunMode::RecheckSignIn {
-            self.start_run(start, None, None, StoreRunMode::ProbeSignIn)
-                .await;
+        let goes_on = self.is_kept_chat();
+        let mode = match self.sign_in_recheck_mode().await {
+            StoreRunMode::RecheckSignIn => StoreRunMode::ProbeSignIn { goes_on },
+            // Routing isn't asked again yet, which leaves the run's own sign-in to look at.
+            StoreRunMode::Resume if goes_on => StoreRunMode::Resume,
+            _ => return,
+        };
+        self.start_run(start, None, None, mode).await;
+        if let Some(active) = self.run.as_mut() {
+            active.preserve_auth_pause = true;
         }
     }
 

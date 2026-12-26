@@ -118,6 +118,22 @@ the HTTP attempt fills it using the credential it sends.
 Neither the message nor the detail includes the full URL or credential values. If the marker
 is malformed, `detail.placeholder` is just `${`.
 
+A fresh send whose provider has no login left in the vault is refused as `provider_not_signed_in`.
+For a provider that the model catalog doesn't have, such as a company gateway, a login that has
+run out counts as none, because only an active one says which models it serves.
+`detail` carries `class: "permanent"`, the requested `provider`, and `model` when known.
+When model resolution finds no served row for the requested model, it can instead refuse as
+`model_unknown`, with `detail: {class: "permanent", provider, model}`. This does not change the
+separate refusals for withdrawn models or explicitly retired models. For a provider
+in the catalog, a login that has run out starts the run, which then pauses for `auth_required` and
+goes on with that login after the person has signed in again. A model catalog or vault listing that
+isn't available yet remains transient.
+
+If the refusal happens when a queued send reaches admission, its send status is `finished`
+with reason `error` and the run id. `run.status`, `run.result`, and the stream's `error` event
+serve the same code as `error.provider_code`, with its permanent class and model detail.
+The refusal does not replace the last started run shown by `session.head`.
+
 Every served run error includes `class`, `message` and `provider_code`, on both storage
 implementations. Historical stored `ProviderError` records may omit the code; the
 `SharedProviderError` boundary supplies it from the caller-facing class without rewriting

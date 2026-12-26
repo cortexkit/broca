@@ -120,6 +120,7 @@ pub fn vault_error_label(error: &VaultError) -> &'static str {
         VaultError::RefreshFailed => "credential refresh failed",
         VaultError::RefreshUnsupported => "credential is not refreshable",
         VaultError::VaultLocked => "vault is locked",
+        VaultError::Unavailable { .. } => "credential is not available right now",
         VaultError::Corrupt => "credential record is corrupt",
         VaultError::TooManyItems => "vault reported too many items",
         VaultError::TtlUnsatisfiable => "vault could not satisfy the requested token lifetime",
@@ -154,6 +155,7 @@ mod tests {
             charge_basis: None,
             charge_basis_source: None,
             charge_basis_until_ms: None,
+            incarnation: None,
         }
     }
 

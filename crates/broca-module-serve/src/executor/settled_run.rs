@@ -22,7 +22,7 @@ pub(super) fn is_cancelled_resume(mode: StoreRunMode, control: &RunControl) -> b
         mode,
         StoreRunMode::Resume
             | StoreRunMode::RecheckSignIn
-            | StoreRunMode::ProbeSignIn
+            | StoreRunMode::ProbeSignIn { .. }
             | StoreRunMode::RecheckSpendLimit
     );
     let cancel = control.cancel.as_ref();

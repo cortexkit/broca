@@ -92,6 +92,7 @@ impl Event {
             | Self::IdleDeadline
             | Self::Collect
             | Self::AccountLimit(_)
+            | Self::SignInsChanged
             | Self::SpendLimit
             | Self::QueuedSend
             | Self::ListChecked

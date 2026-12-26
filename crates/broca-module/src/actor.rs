@@ -109,11 +109,14 @@ pub(crate) fn check_structured_output(
 
 /// Fill each runner parameter `request` left to the session (`inherit_frozen`) from `frozen`, the
 /// session's latest episode's config, so the new turn renders the same request prefix that
-/// episode did. The cache policy is not a send's parameter: each run takes it from the session
-/// (`store_actor::cache_policy`).
+/// episode did. The context limit is the one that episode's caller asked for (`asked_limit`), not
+/// the one it froze: routing and the model list set that for its model on that day, and a send
+/// that inherited it could never get a larger window, not even on another model. The cache policy
+/// is not a send's parameter: each run takes it from the session (`store_actor::cache_policy`).
 pub(crate) fn inherit_frozen_parameters(
     request: &mut SubmissionRequest,
     frozen: &broca_records::record::RunConfig,
+    asked_limit: Option<u64>,
 ) {
     use broca_protocol::request::InheritedParam;
     for param in request.inherit_frozen.clone() {
@@ -137,7 +140,7 @@ pub(crate) fn inherit_frozen_parameters(
                     budget.max_input_tokens = None;
                 }
             }
-            InheritedParam::ContextLimit => request.context_limit = frozen.context_limit,
+            InheritedParam::ContextLimit => request.context_limit = asked_limit,
             InheritedParam::WorkClass => request.work_class.clone_from(&frozen.work_class),
             InheritedParam::ServiceTier => request.service_tier = frozen.service_tier,
         }
@@ -344,6 +347,8 @@ pub(crate) fn admission_refusal_outcome(
         RunError::VariantUnsupported(e) => SendOutcome::VariantUnsupported(e),
         RunError::ReasoningModeRefused(e) => SendOutcome::ReasoningModeRefused(e),
         RunError::ProviderUrlUnresolved(e) => SendOutcome::ProviderUrlUnresolved(e),
+        RunError::ProviderNotSignedIn(e) => SendOutcome::ProviderNotSignedIn(e),
+        RunError::ModelUnknown(e) => SendOutcome::ModelUnknown(e),
         error @ RunError::CompactionContextLimitMissing => SendOutcome::DeliveryRefused {
             code: "invalid_params",
             field: "context_limit",

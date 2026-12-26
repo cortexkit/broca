@@ -5,12 +5,15 @@ use super::tests::{
 use super::*;
 use crate::session_cmd::SendKey;
 use broca_core::OutputEvent;
+use broca_records::session_storage::StorageClass;
 use broca_session_loop::parts::{MemoryParts, SharedParts};
 use broca_session_store::backend::{MemoryBackend, SessionAddr};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 struct CountAdmissions {
     inner: tests::LoopExecutor,
+    /// While set, a paused run's sign-in can't be read.
+    unreadable: AtomicBool,
     calls: AtomicUsize,
     /// Whether a fresh run's account is one routing chose, the kind a sign-in pause can ask
     /// routing to move off.
@@ -25,6 +28,14 @@ impl RunExecutor for CountAdmissions {
         out: mpsc::Sender<OutputEvent>,
     ) -> StoreRunEnd {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        if job.mode != StoreRunMode::Fresh && self.unreadable.load(Ordering::SeqCst) {
+            return StoreRunEnd {
+                parts: job.parts,
+                result: Err(StoreRunError::Admission(
+                    broca_core::RunError::CredentialsUnavailable,
+                )),
+            };
+        }
         if job.mode == StoreRunMode::Fresh && self.routed {
             job.control.auth_selection = Some(serde_json::from_value(serde_json::json!({
                 "credential_id":"credential-a","account_ref":"account-a","auth_method":"oauth",
@@ -67,6 +78,7 @@ async fn paused_on_with_key(
     inner.start_time = Some(Arc::new(std::sync::Mutex::new(Some(started))));
     let runner = Arc::new(CountAdmissions {
         inner,
+        unreadable: AtomicBool::new(false),
         calls: AtomicUsize::new(0),
         routed,
     });
@@ -119,24 +131,29 @@ async fn paused_on_with_key(
 /// leaves the pause as it is, so the actor retires the session's recovery registration and the
 /// next boot doesn't open it. The same pause on a routed account stays registered, since opening
 /// asks routing to move the run, and so does one on a run started longer ago than a sign-in may
-/// be waited for, since opening ends that run if its pause is as old.
+/// be waited for, since opening ends that run if its pause is as old. A kept chat's stays
+/// registered too, since opening goes on with it once the sign-in works.
 #[tokio::test]
-async fn only_a_routed_or_old_sign_in_pause_stays_registered_for_recovery() {
+async fn only_a_routed_old_or_kept_sign_in_pause_stays_registered_for_recovery() {
     const DAY_MS: u64 = 24 * 60 * 60 * 1000;
-    for (routed, started_ms_ago, registered) in [
-        (false, 0, false),
-        (true, 0, true),
-        (false, 13 * DAY_MS, false),
-        (false, 15 * DAY_MS, true),
+    for (routed, started_ms_ago, class, registered) in [
+        (false, 0, StorageClass::Ordinary, false),
+        (true, 0, StorageClass::Ordinary, true),
+        (false, 13 * DAY_MS, StorageClass::Ephemeral, false),
+        (false, 15 * DAY_MS, StorageClass::Ordinary, true),
+        (false, 0, StorageClass::Durable, true),
     ] {
-        let label = format!("{routed}-{started_ms_ago}");
+        let label = format!("{routed}-{started_ms_ago}-{}", class.name());
         let fixture = paused_on(&format!("registered-{label}"), routed, started_ms_ago).await;
         let index = broca_test_support::scratch_root()
             .join(format!("sign-in-index-{label}-{}", std::process::id()));
         // The actor registers and retires the session under its key's address.
         let addr = SessionAddr(broca_core::session_addr(&bind()));
         crate::store_open::recovery::register_candidate(&index, &addr).unwrap();
-        let actor = fixture.actor.with_recovery_index(index.clone());
+        let actor = fixture
+            .actor
+            .with_class_placement(class, vec!["head".into()])
+            .with_recovery_index(index.clone());
         let (tx, rx) = mpsc::unbounded_channel();
         let commands = Commands::over(tx, fixture.backend);
         let task = tokio::spawn(actor.serve(rx));
@@ -151,6 +168,111 @@ async fn only_a_routed_or_old_sign_in_pause_stays_registered_for_recovery() {
         drop(fixture.registry);
         let _ = std::fs::remove_dir_all(index);
     }
+}
+
+/// A chat that is kept goes on with its paused run by itself: when it opens and the sign-in works
+/// again, and when the usable sign-ins change while it is open. A look that fails leaves the pause
+/// as it was. The run of any other session waits for its caller to send it again.
+#[tokio::test]
+async fn a_kept_chats_run_goes_on_once_its_sign_in_works() {
+    for (class, routed) in [
+        (StorageClass::Durable, false),
+        (StorageClass::Durable, true),
+        (StorageClass::Ordinary, false),
+        (StorageClass::Ephemeral, false),
+    ] {
+        for works_at_open in [true, false] {
+            let label = format!("goes-on-{}-{routed}-{works_at_open}", class.name());
+            let ProbeFixture {
+                actor,
+                runner,
+                registry,
+                backend,
+            } = paused_on(&label, routed, 0).await;
+            let actor = actor.with_class_placement(class, vec!["head".into()]);
+            let before = actor.session.next_seq();
+            runner.unreadable.store(!works_at_open, Ordering::SeqCst);
+            registry.enable_restart_resumes();
+            let (tx, rx) = mpsc::unbounded_channel();
+            let commands = Commands::over(tx, backend);
+            let task = tokio::spawn(actor.serve(rx));
+            idle(&commands).await;
+            let kept = class == StorageClass::Durable;
+            assert_eq!(
+                runner.calls.load(Ordering::SeqCst),
+                1 + usize::from(kept),
+                "{label}: looks at the open"
+            );
+            if !works_at_open {
+                runner.unreadable.store(false, Ordering::SeqCst);
+                registry.sign_ins_changed().await;
+                if kept {
+                    broca_test_support::wait_until("the chat looks again", || async {
+                        match runner.calls.load(Ordering::SeqCst) {
+                            3 => Ok(()),
+                            calls => Err(format!("{calls} calls")),
+                        }
+                    })
+                    .await;
+                }
+                idle(&commands).await;
+            }
+            drop(commands);
+            let session = task.await.unwrap();
+            let run = session.operations().run.as_ref().unwrap();
+            if kept {
+                assert_eq!(
+                    run.finished,
+                    Some(broca_protocol::RunFinishReason::Completed),
+                    "{label}"
+                );
+            } else {
+                assert_eq!(
+                    run.paused,
+                    Some(broca_protocol::PauseReason::AuthRequired),
+                    "{label}"
+                );
+                assert_eq!(session.next_seq(), before, "{label}: nothing is written");
+                assert_eq!(runner.calls.load(Ordering::SeqCst), 1, "{label}");
+            }
+        }
+    }
+}
+
+/// A look that fails writes nothing and ends nothing, however often the sign-ins change.
+#[tokio::test]
+async fn a_look_that_fails_leaves_a_kept_chats_run_paused() {
+    let ProbeFixture {
+        actor,
+        runner,
+        registry,
+        backend,
+    } = paused_on("still-lost", false, 0).await;
+    let actor = actor.with_class_placement(StorageClass::Durable, vec!["head".into()]);
+    let before = actor.session.next_seq();
+    runner.unreadable.store(true, Ordering::SeqCst);
+    registry.enable_restart_resumes();
+    let (tx, rx) = mpsc::unbounded_channel();
+    let commands = Commands::over(tx, backend);
+    let task = tokio::spawn(actor.serve(rx));
+    idle(&commands).await;
+    for looks in 2..4 {
+        registry.sign_ins_changed().await;
+        broca_test_support::wait_until("the chat looks again", || async {
+            match runner.calls.load(Ordering::SeqCst) {
+                calls if calls == looks + 1 => Ok(()),
+                calls => Err(format!("{calls} calls")),
+            }
+        })
+        .await;
+        idle(&commands).await;
+    }
+    drop(commands);
+    let session = task.await.unwrap();
+    let run = session.operations().run.as_ref().unwrap();
+    assert_eq!(run.paused, Some(broca_protocol::PauseReason::AuthRequired));
+    assert_eq!(run.finished, None);
+    assert_eq!(session.next_seq(), before);
 }
 
 /// How long the probe tests' actors wait idle before their idle deadline.

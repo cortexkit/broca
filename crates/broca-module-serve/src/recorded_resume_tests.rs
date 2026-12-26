@@ -27,6 +27,13 @@ async fn resume_http_fixture_with_body(script: Option<&'static str>) -> ResumeHt
 async fn resume_http_fixture_with_response(
     script: impl Fn(&str) -> Option<(u16, String)> + Send + 'static,
 ) -> ResumeHttpFixture {
+    resume_http_fixture_with_gate(script, None).await
+}
+
+async fn resume_http_fixture_with_gate(
+    script: impl Fn(&str) -> Option<(u16, String)> + Send + 'static,
+    mut first_reply: Option<tokio::sync::oneshot::Receiver<()>>,
+) -> ResumeHttpFixture {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/v1", listener.local_addr().unwrap());
@@ -61,6 +68,9 @@ async fn resume_http_fixture_with_response(
             let anthropic = headers.lines().next().unwrap().contains("/messages ");
             let reply = script(&headers);
             captured.lock().unwrap().push(CapturedResumeRequest { headers, body: bytes[split..split + length].to_vec() });
+            if let Some(release) = first_reply.take() {
+                release.await.unwrap();
+            }
             let (status, body) = reply.as_ref().map(|(status, body)| (*status, body.as_str())).unwrap_or_else(|| (200,
                 if anthropic {
                     "data: {\"type\":\"message_start\",\"message\":{\"id\":\"resume\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":1}}}\n\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"done\"}}\n\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\ndata: {\"type\":\"message_stop\"}\n\n"
@@ -598,10 +608,11 @@ async fn unresolved_paid_alias_never_guesses_a_catalog_provider() {
     let _catalog = install_tier_catalog(true);
     assert!(broca_catalog::catalog().unwrap().serves_provider("anthropic"));
     for (rows, message) in [
-        (vec![], "no active credential is listed under it"),
+        (vec![], "no usable sign-in or key for the provider 'openai-platform'"),
         (vec![openai_alias_row(OPENAI_ALIAS, &[])], "its credentials name no catalog provider"),
         (vec![openai_alias_row(OPENAI_ALIAS, &["openai", "anthropic"])], "its credentials serve several catalog providers (anthropic, openai)"),
     ] {
+        let no_key = rows.is_empty();
         let root = fresh_vault_root("unresolved-paid-alias");
         let mut rig = AliasTierRig::start(&root, rows, None).await;
         for tier in ["fast", "ultrafast", "standard"] {
@@ -613,6 +624,18 @@ async fn unresolved_paid_alias_never_guesses_a_catalog_provider() {
                 assert_eq!(reply.header.ty, subc_protocol::FrameType::Error);
                 let error = tier_reply(&reply);
                 assert!(error["message"].as_str().unwrap().contains(message), "{error}");
+                if no_key {
+                    assert_eq!(error["code"], "provider_not_signed_in", "{error}");
+                    assert_eq!(
+                        error["detail"],
+                        json!({
+                            "class":"permanent", "provider":OPENAI_ALIAS, "model":"test-ultrafast"
+                        }),
+                        "{error}"
+                    );
+                } else {
+                    assert_eq!(error["code"], "open_failed", "{error}");
+                }
             } else {
                 assert_unsupported_tier(&reply);
             }

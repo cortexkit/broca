@@ -360,6 +360,48 @@ async fn actor_open_only_probes_and_never_resumes_the_original_account() {
     }
 }
 
+/// A kept chat goes on by itself, on the account it was started on, when it opens and the provider
+/// accepts its sign-in again. A vault that can't answer leaves the pause as it was.
+#[tokio::test]
+async fn a_kept_chat_goes_on_at_the_open_once_its_sign_in_works() {
+    use broca_records::session_storage::StorageClass;
+    for works in [true, false] {
+        let rig = SignedOutRig::new(
+            &format!("open-goes-on-{works}"),
+            false,
+            Some("account_continue_signed_out"),
+            vec![offer()],
+        )
+        .await;
+        let (backend, session) = seed_provider_auth_pause(&rig).await;
+        drop(session);
+        *rig.routing.missing.lock().unwrap() = None;
+        if works {
+            rig.status_a.store(200, Ordering::SeqCst);
+        } else {
+            rig.script_a(vec![vault_failure("refresh_failed")]);
+        }
+        let session = rig.reopen(backend).await;
+        let (commands, task) = rig.actor_in(session, StorageClass::Durable);
+        actor_idle(&commands).await;
+        drop(commands);
+        let session = task.await.unwrap();
+        let run = session.operations().run.as_ref().unwrap();
+        if works {
+            assert_eq!(
+                run.finished,
+                Some(broca_protocol::RunFinishReason::Completed)
+            );
+            assert_eq!(*rig.sent.lock().unwrap(), [A, A]);
+        } else {
+            assert_eq!(run.finished, None);
+            assert_eq!(run.paused, Some(broca_protocol::PauseReason::AuthRequired));
+            assert_eq!(*rig.sent.lock().unwrap(), [A]);
+        }
+        assert_signed_out_question(&rig.routing, 0);
+    }
+}
+
 #[tokio::test]
 async fn a_failed_open_admission_does_not_reserve_the_next_credential_recheck() {
     let rig = SignedOutRig::new(
@@ -630,7 +672,7 @@ async fn a_definite_rejection_cannot_authorize_a_later_steps_uncertain_rejection
     let moves = AccountMoves::new(&rig.executor, &request, None, None);
     let now = || now_ms() as u64;
     let seams = broca_session_loop::Seams {
-ordered: None,
+        ordered: None,
         steer_yields: None,
         provider: &resolved.provider,
         tools: &tools,

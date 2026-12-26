@@ -61,11 +61,11 @@ async fn a_refusal_from_a_list_that_went_out_of_use_is_not_the_sends_answer() {
         let answer = send.await.unwrap();
         match name {
             "in-use" => {
-                let error = format!("{:?}", answer.unwrap_err());
-                assert!(
-                    error.contains("no served model 'deepseek/listed'"),
-                    "{error}"
-                );
+                let unknown = json!({
+                    "code": "model_unknown",
+                    "detail": {"class": "permanent", "provider": "deepseek", "model": "listed"},
+                });
+                assert_eq!(refused(answer), unknown);
                 assert_eq!(router.log(), ["asked sent", "finished sent"]);
             }
             "withdrawn" => {

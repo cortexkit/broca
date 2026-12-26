@@ -193,6 +193,8 @@ pub struct Admission {
     /// The window the run's model may use, in tokens; compaction states its conditions from it,
     /// and a run on a plan with a compaction provider needs one.
     pub context_limit: Option<u64>,
+    /// The limit the run's caller asked for, which a later steer inherits.
+    pub asked_context_limit: Option<u64>,
     /// Compaction reserves the effective renderer cap when account admission resolved limits.
     pub routed_limits: bool,
     /// For a session's first run, this is the compaction plan version to start under, so it
@@ -720,7 +722,7 @@ where
     if resolution == Resolution::Paused(PauseReason::AuthRequired)
         && seams
             .account_continue
-            .is_some_and(|continuer| continuer.probe_only())
+            .is_some_and(|continuer| continuer.probe_only() && !continuer.probe_goes_on())
         && seams.pause_for_auth_at_start.is_none()
     {
         return Ok(Finished {
@@ -1532,6 +1534,7 @@ pub fn admission_of_start(
         },
         compaction_plan_version: start.compaction_plan_version,
         context_limit: start.context_limit,
+        asked_context_limit: start.asked_context_limit(),
         routed_limits: start.has_routed_limits(),
         manifest,
         hooks_manifest: crate::plan::hooks_manifest(start, parts).map_err(LoopError::Parts)?,
@@ -3664,6 +3667,9 @@ async fn admit<W: Writer>(
     }
     config.insert("tool_choice".into(), json!(admission.tool_choice));
     config.insert("generation".into(), json!(admission.generation));
+    if let Some(limit) = admission.asked_context_limit {
+        config.insert("asked_context_limit".into(), json!(limit));
+    }
     if admission.routed_limits {
         config.insert("routed_limits".into(), json!(true));
     }

@@ -537,6 +537,8 @@ enum Event {
     /// The session is idle and may hold deletions that have come due.
     Collect,
     AccountLimit(account_limit_pause::TimedPause),
+    /// The person's usable sign-ins changed while the session's run waits for one.
+    SignInsChanged,
     SpendLimit,
     /// The run of a queued send that waits is asked for again.
     QueuedSend,
@@ -745,15 +747,18 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
 
     /// Retires the session's recovery registration once its durable state owes a boot nothing,
     /// by the boot sweep's own rule (`recovery::needs_recovery`): a run paused for sign-in on an
-    /// account routing didn't choose stays paused but is retired, since opening does nothing for
-    /// it. A session whose latest run asked for warming stays registered, so a restart can find
-    /// it and rebuild its warming timer while its cache lives; the boot sweep retires it after.
+    /// account routing didn't choose stays paused but is retired, unless it is a kept chat's,
+    /// since opening does nothing for it. A session whose latest run asked for warming stays
+    /// registered, so a restart can find it and rebuild its warming timer; the boot sweep retires it.
     fn retire_recovery(&mut self) {
         if self.run.is_some()
             || crate::store_open::recovery::needs_recovery(
                 self.session.operations(),
                 self.billing.is_some(),
-                Some(&self.parts as &dyn broca_session_loop::parts::Parts),
+                Some((
+                    self.storage_class(),
+                    &self.parts as &dyn broca_session_loop::parts::Parts,
+                )),
             )
         {
             return;
@@ -788,6 +793,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         warm::run_config(run, start, &self.parts)
             .map(Some)
             .map_err(|error| format!("the session's latest run start: {error:?}"))
+    }
+
+    /// The context limit that the caller of the session's latest run asked for.
+    fn asked_context_limit(&self) -> Option<u64> {
+        let run = self.session.operations().run.as_ref()?;
+        run.start.as_ref()?.asked_context_limit()
     }
 
     /// Whether this actor created the session and nothing was appended to it since: no run
@@ -1076,6 +1087,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let mut admitted_due_turn = false;
         #[cfg(test)]
         let mut due_request = None;
+        let mut sign_ins = self
+            .registry
+            .as_ref()
+            .map(|registry| registry.sign_in_waits().changes());
+        // What the registry was last told about a run that waits for a sign-in.
+        let mut noted_sign_in = None;
         loop {
             if let Some(pending) = saved_wake.due(self) {
                 Box::pin(self.resume_saved_held()).await;
@@ -1084,7 +1101,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             if answered && self.run.is_none() && self.session.poisoned() {
                 return self.write_failed_exit().await;
             }
-            self.probe_sign_in_on_open().await;
+            self.probe_sign_in().await;
             // What the last event's writes handed over, before anything else reads the index.
             self.absorb_media();
             let expiry_deadline = self
@@ -1112,6 +1129,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     && registry.note_idle_holds(&self.key, gen, holds.clone())
                 {
                     noted = Some(holds);
+                }
+            }
+            let waits_for_sign_in = self.waits_for_sign_in();
+            if let Some(registry) = &self.registry {
+                if noted_sign_in != Some(waits_for_sign_in) {
+                    registry.sign_in_waits().note(&self.key, waits_for_sign_in);
+                    noted_sign_in = Some(waits_for_sign_in);
                 }
             }
             let spend_deadline = self.spend_deadline();
@@ -1210,6 +1234,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     _ = saved_wake.wait(self.registry.as_ref()), if wait_for_saved_readiness => continue,
                     _ = async { if !spend_due { expiry::wait(spend_deadline, &clock).await; } } => Event::SpendLimit,
                     _ = clock_changes.changed() => continue,
+                    () = crate::sign_in_waits::changed(&mut sign_ins), if waits_for_sign_in => Event::SignInsChanged,
                     _ = async {
                         match probe_wake {
                             Some(wake) => tokio::time::sleep_until(wake).await,
@@ -1287,6 +1312,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         tracing::warn!(target: "broca.store_actor", %error, "account-limit wake could not be recovered");
                     }
                 }
+                Event::SignInsChanged => self.owe_sign_in_look(),
                 Event::SpendLimit => self.wake_spend_limit().await,
                 Event::QueuedSend => self.wake_queued_send().await,
                 Event::ListChecked => self.due_list_checked().await,
@@ -1430,7 +1456,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 | Event::QueuedSend
                 | Event::ListChecked
                 | Event::VaultDeadline
-                | Event::RestartRetry => {
+                | Event::RestartRetry
+                | Event::SignInsChanged => {
                     unreachable!("no command is read here, and no idle deadline is waited on")
                 }
             }
@@ -2067,7 +2094,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     service_tier::own_level_wins(&mut request);
                     match send_phase!(phases, FrozenSettings, self.latest_run_config()) {
                         Ok(Some(config)) => {
-                            crate::actor::inherit_frozen_parameters(&mut request, &config)
+                            let asked_limit = self.asked_context_limit();
+                            crate::actor::inherit_frozen_parameters(
+                                &mut request,
+                                &config,
+                                asked_limit,
+                            )
                         }
                         Ok(None) => {}
                         Err(error) => {
@@ -3427,11 +3459,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         Some((RunId(run.run_id.clone()), reason))
     }
 
-    /// Whether the active run is a sign-in probe that hasn't decided yet. At open, and when a
-    /// timed recheck comes due, a run paused for sign-in on a routed account gets a probe, which
-    /// may ask routing for another account and move the run there. Until the probe records the
-    /// run resumed, the session's run is still the paused one, though the probe's task is out,
-    /// and commands treat it as paused.
+    /// Whether the active run is a sign-in probe that hasn't decided yet. At open, when the usable
+    /// sign-ins change and when a timed recheck comes due, a run paused for sign-in gets a probe
+    /// (see `probe_sign_in`). Until the probe records the run resumed, the session's run is still
+    /// the paused one, though the probe's task is out, and commands treat it as paused.
     fn sign_in_probing(&self) -> bool {
         self.run
             .as_ref()

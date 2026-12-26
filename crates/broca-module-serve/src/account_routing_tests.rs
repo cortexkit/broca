@@ -434,6 +434,7 @@ fn row(id: &str, account_id: Option<&str>, provider: &str, method: &str) -> Scop
         charge_basis: None,
         charge_basis_source: None,
         charge_basis_until_ms: None,
+        incarnation: None,
     }
 }
 

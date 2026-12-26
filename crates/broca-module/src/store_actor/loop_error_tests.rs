@@ -157,7 +157,7 @@ impl RunExecutor for FailingExecutor {
                 }
                 StoreRunMode::Resume
                 | StoreRunMode::RecheckSignIn
-                | StoreRunMode::ProbeSignIn
+                | StoreRunMode::ProbeSignIn { .. }
                 | StoreRunMode::RecheckSpendLimit => {
                     if self.temporarily_refuse_resume.swap(false, Ordering::SeqCst) {
                         return Err(StoreRunError::Admission(RunError::CredentialsUnavailable));

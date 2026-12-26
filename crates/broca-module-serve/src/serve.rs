@@ -3611,6 +3611,8 @@ fn refused_send_code(error: &ServeError) -> String {
             broca_core::run::ReasoningModeRefusalKind::Transient { .. } => "transient".into(),
         },
         ServeError::ProviderUrlUnresolved(_) => broca_core::run::ProviderUrlUnresolved::CODE.into(),
+        ServeError::ProviderNotSignedIn(_) => broca_core::run::ProviderNotSignedIn::CODE.into(),
+        ServeError::ModelUnknown(_) => broca_core::run::ModelUnknown::CODE.into(),
         ServeError::ServiceTierInvalid { .. } => "invalid_params".into(),
         ServeError::SessionHeld(_) => "session_held".into(),
         ServeError::Open(_, _) => "open_failed".into(),
@@ -3916,6 +3918,8 @@ async fn send_serve_error(
         | ServeError::VariantUnsupported(_)
         | ServeError::ReasoningModeRefused(_)
         | ServeError::ProviderUrlUnresolved(_)
+        | ServeError::ProviderNotSignedIn(_)
+        | ServeError::ModelUnknown(_)
         | ServeError::HarnessFrozen
         | ServeError::DeliveryRefused { .. }
         | ServeError::MoveModelMismatch(_)

@@ -45,13 +45,13 @@ impl LiveLoopExecutor {
             Err(error) => return Err(ModelFactsError::NotYet(error.to_string())),
         };
         let served = match self
-            .served_provider_for(account_provider, catalog.as_ref())
+            .served_provider_for(account_provider, model, catalog.as_ref())
             .await
         {
             Ok(served) => served,
             // No key says whose rows the provider borrows, so it is looked up under its own
             // name, and the caller hears from the catalog that it has no such model.
-            Err(RunError::Config(_)) => None,
+            Err(RunError::Config(_) | RunError::ProviderNotSignedIn(_)) => None,
             Err(error) => return Err(ModelFactsError::NotYet(error.to_string())),
         };
         let (provider, method) = match served {

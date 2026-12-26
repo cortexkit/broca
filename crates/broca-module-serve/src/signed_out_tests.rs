@@ -350,12 +350,25 @@ impl SignedOutRig {
     }
 
     fn actor(&self, session: StoreSession) -> (Commands, tokio::task::JoinHandle<StoreSession>) {
+        self.actor_in(
+            session,
+            broca_records::session_storage::StorageClass::Ordinary,
+        )
+    }
+
+    /// An actor of a session that is stored in `class`.
+    fn actor_in(
+        &self,
+        session: StoreSession,
+        class: broca_records::session_storage::StorageClass,
+    ) -> (Commands, tokio::task::JoinHandle<StoreSession>) {
         let actor = broca_module::store_actor::StoreActor::new(
             BindIdentity::new(&self.root, "test", "session"),
             session,
             self.executor.clone(),
             Box::new(self.parts.clone()),
-        );
+        )
+        .with_class_placement(class, vec!["head".into()]);
         let (commands, receiver) = mpsc::unbounded_channel();
         (commands, tokio::spawn(actor.serve(receiver)))
     }

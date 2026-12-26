@@ -264,6 +264,7 @@ pub struct ProviderResolution {
 pub enum ResolutionError {
     Config(String),
     ProviderUrlUnresolved(broca_core::run::ProviderUrlUnresolved),
+    ModelUnknown(broca_core::run::ModelUnknown),
     VariantUnsupported(broca_provider::variant::VariantRefusal),
     ReasoningModeRefused(broca_core::run::ReasoningModeRefusal),
 }
@@ -282,6 +283,7 @@ impl std::fmt::Display for ResolutionError {
         match self {
             Self::Config(s) => f.write_str(s),
             Self::ProviderUrlUnresolved(e) => e.fmt(f),
+            Self::ModelUnknown(e) => e.fmt(f),
             Self::VariantUnsupported(e) => e.fmt(f),
             Self::ReasoningModeRefused(e) => e.fmt(f),
         }
@@ -294,10 +296,9 @@ impl std::error::Error for ResolutionError {}
 ///
 /// A decision or extraction model (for example Cloudflare's `@cf/cloudflare/clef`) answers a
 /// typed schema, not a conversation, so `session.send` must not render a chat request to it.
-/// The refusal is a [`ResolutionError::Config`], the same permanent pre-admission refusal a
-/// withdrawn or unknown model gets: it surfaces as `open_failed` with class `permanent`, and
-/// nothing durable is written. A model with no stated kind admits exactly as before; absence is
-/// not a claim that the model is not chat.
+/// The refusal is a [`ResolutionError::Config`]: it surfaces as `open_failed` with class
+/// `permanent`, and nothing durable is written. A model with no stated kind admits exactly
+/// as before; absence is not a claim that the model is not chat.
 pub fn refuse_non_chat_model(
     catalog: &crate::CatalogSnapshot,
     provider_id: &str,
@@ -325,6 +326,7 @@ impl From<ResolutionError> for broca_core::RunError {
         match value {
             ResolutionError::Config(s) => Self::Config(s),
             ResolutionError::ProviderUrlUnresolved(e) => Self::ProviderUrlUnresolved(e),
+            ResolutionError::ModelUnknown(e) => Self::ModelUnknown(e),
             ResolutionError::VariantUnsupported(e) => Self::VariantUnsupported(e),
             ResolutionError::ReasoningModeRefused(e) => Self::ReasoningModeRefused(e),
         }
@@ -1496,18 +1498,17 @@ fn resolve_provider_inner(
             if catalog.is_withdrawn(provider_id, model_id) {
                 format!(
                     "catalog model '{provider_id}/{model_id}' was withdrawn upstream; choose a different model for this episode"
-                )
+                ).into()
             } else if catalog.is_overlay_removed(provider_id, model_id) {
                 format!(
                     "catalog model '{provider_id}/{model_id}' is retired by broca's own overlay \
                      (crates/broca-catalog/data/overlay.json `remove`), not missing upstream"
-                )
+                ).into()
             } else {
-                format!(
-                    "catalog has no served model '{provider_id}/{model_id}' (unknown provider/model, \
-                     or the provider is pending — not yet catalog-served; pass a base_url to reach it \
-                     as an openai-compatible endpoint)"
-                )
+                ResolutionError::ModelUnknown(broca_core::run::ModelUnknown {
+                    provider: provider_id.to_owned(),
+                    model: model_id.to_owned(),
+                })
             }
         })?;
 
@@ -2885,6 +2886,11 @@ mod tests {
              or the provider is pending — not yet catalog-served; pass a base_url to reach it \
              as an openai-compatible endpoint)"
         );
+        assert!(matches!(
+            broca_core::RunError::from(resolve_error("deepseek/no-such-model")),
+            broca_core::RunError::ModelUnknown(refusal)
+                if refusal.provider == "deepseek" && refusal.model == "no-such-model"
+        ));
     }
 
     /// The chat-send gate reads `model.kind`: a stated kind other than `chat` is refused as a

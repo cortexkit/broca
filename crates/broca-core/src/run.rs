@@ -328,6 +328,8 @@ pub enum RunError {
     /// (which is a normal short terminal run).
     Config(String),
     ProviderUrlUnresolved(ProviderUrlUnresolved),
+    ProviderNotSignedIn(ProviderNotSignedIn),
+    ModelUnknown(ModelUnknown),
     /// The cached vault listing has not arrived; admission must not guess a credential.
     CredentialsUnavailable,
     /// More than one active vault row serves the requested key.
@@ -441,6 +443,51 @@ impl std::fmt::Display for ProviderUrlUnresolved {
     }
 }
 
+/// The vault holds no sign-in or key with which a request to the provider could be made, and no
+/// login that a run could wait for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderNotSignedIn {
+    pub provider: String,
+    pub model: Option<String>,
+}
+
+impl ProviderNotSignedIn {
+    pub const CODE: &'static str = "provider_not_signed_in";
+}
+
+impl std::fmt::Display for ProviderNotSignedIn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "there is no usable sign-in or key for the provider '{}'; sign in to it or add a key",
+            self.provider
+        )
+    }
+}
+
+/// The model list does not serve the requested model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelUnknown {
+    pub provider: String,
+    pub model: String,
+}
+
+impl ModelUnknown {
+    pub const CODE: &'static str = "model_unknown";
+}
+
+impl std::fmt::Display for ModelUnknown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "catalog has no served model '{}/{}' (unknown provider/model, or the provider is \
+             pending — not yet catalog-served; pass a base_url to reach it as an openai-compatible \
+             endpoint)",
+            self.provider, self.model
+        )
+    }
+}
+
 /// Why broca could not get a usable account decision from routing for a send.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RoutingUnavailableReason {
@@ -522,6 +569,8 @@ impl RunError {
             Self::Upload(error) => error.error_class(),
             Self::Config(_)
             | Self::ProviderUrlUnresolved(_)
+            | Self::ProviderNotSignedIn(_)
+            | Self::ModelUnknown(_)
             | Self::CredentialAmbiguous { .. }
             | Self::CompactionContextLimitMissing
             | Self::MediaUnsupported(_)
@@ -561,6 +610,8 @@ impl std::fmt::Display for RunError {
             RunError::VariantUnsupported(s) => write!(f, "run resolution failed: {s}"),
             RunError::ReasoningModeRefused(s) => write!(f, "run resolution failed: {s}"),
             RunError::ProviderUrlUnresolved(s) => write!(f, "{s}"),
+            RunError::ProviderNotSignedIn(s) => write!(f, "{s}"),
+            RunError::ModelUnknown(s) => write!(f, "{s}"),
             RunError::Config(s) => write!(f, "run resolution failed: {s}"),
             RunError::CompactionContextLimitMissing => write!(f, "context_limit is required for mode-3 compaction"),
             RunError::MediaUnsupported(s) => write!(f, "{s}"),

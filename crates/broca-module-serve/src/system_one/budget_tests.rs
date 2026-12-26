@@ -88,7 +88,7 @@ impl CredentialSource for Changing {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Says {
+pub(super) enum Says {
     Allow,
     AllowWithoutHold,
     Refuse,
@@ -100,7 +100,7 @@ enum Says {
 }
 
 /// The spending service: what it says, what it was asked and which holds were released.
-struct Tracker {
+pub(super) struct Tracker {
     says: Mutex<Says>,
     takes_unpriced: bool,
     subscription: bool,
@@ -111,7 +111,7 @@ struct Tracker {
 }
 
 impl Tracker {
-    fn new(says: Says) -> Arc<Self> {
+    pub(super) fn new(says: Says) -> Arc<Self> {
         Self::with(says, true, false)
     }
 
@@ -126,7 +126,7 @@ impl Tracker {
         })
     }
 
-    fn say(&self, says: Says) {
+    pub(super) fn say(&self, says: Says) {
         *self.says.lock().unwrap() = says;
     }
 
@@ -134,7 +134,7 @@ impl Tracker {
         self.asked.lock().unwrap().clone()
     }
 
-    fn released(&self) -> Vec<String> {
+    pub(super) fn released(&self) -> Vec<String> {
         self.released.lock().unwrap().clone()
     }
 
@@ -207,7 +207,7 @@ impl BudgetOwner for Tracker {
 
     async fn release(&self, _: &str, hold_id: String) -> bool {
         self.released.lock().unwrap().push(hold_id);
-        true
+        *self.says.lock().unwrap() != Says::NotInstalled
     }
 }
 

@@ -245,13 +245,15 @@ pub(crate) fn addressed_vault_id(
 }
 
 /// A failed vault read as System One answers it: a vault that couldn't answer now
-/// (unreachable, locked, a refresh that failed transiently) is unavailable; every other answer
+/// (unreachable, locked, a sign-in kept by a computer that is away, a refresh that failed
+/// transiently) is unavailable; every other answer
 /// means this credential can't be used as it is.
 fn read_error(error: broca_subc::VaultError) -> CredentialError {
     let message = error.to_string();
     match error {
         broca_subc::VaultError::RefreshFailed
         | broca_subc::VaultError::VaultLocked
+        | broca_subc::VaultError::Unavailable { .. }
         | broca_subc::VaultError::Transport(_) => CredentialError::Unavailable(message),
         _ => CredentialError::Refused(message),
     }
@@ -280,6 +282,9 @@ mod tests {
         for error in [
             VaultError::RefreshFailed,
             VaultError::VaultLocked,
+            VaultError::Unavailable {
+                code: "home_unreachable".into(),
+            },
             VaultError::Transport("reset".into()),
         ] {
             assert!(matches!(read_error(error), CredentialError::Unavailable(_)));

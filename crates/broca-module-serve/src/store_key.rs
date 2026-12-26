@@ -146,6 +146,7 @@ pub async fn read_key(
             return Err(KeyUnavailable::NoConsumerIdentity)
         }
         Err(_) if !read.vault_replied => return Err(KeyUnavailable::Unreachable),
+        Err(VaultError::Unavailable { .. }) => return Err(KeyUnavailable::Unreachable),
         // The vault answered with something that doesn't decode, such as a payload that isn't
         // text: the record's value is malformed.
         Err(VaultError::Protocol(_)) => return Err(KeyUnavailable::Malformed),

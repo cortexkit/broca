@@ -1,6 +1,7 @@
 //! Routed classifier batches keep selection separate from dispatch. The batch owns its
 //! model/account choice; each dispatching call owns an admission and an immutable report.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -18,7 +19,7 @@ use cortexkit_role_classifier::{
     request::{parse_request, ClassifyRequest},
 };
 use cortexkit_role_routing::{
-    account::AccountForAnswer,
+    account::{AccountForAnswer, BudgetHold},
     describe::RoleDescribe,
     report::{Outcome as ReportOutcome, ReportRequest, Usage as ReportUsage},
     select::{Requirements, SelectAnswer, SelectRequest},
@@ -251,6 +252,10 @@ struct Journal {
     admission_refusal_pending: bool,
     runs: Vec<Run>,
     outbox: Vec<Rpc>,
+    /// Spending releases by run id. A retry just before the batch expires can have a fresh
+    /// hold, so these must survive the removal of the questions and answers too.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    releases: BTreeMap<String, BudgetHold>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_refusal: Option<Vec<u8>>,
 }
@@ -355,6 +360,7 @@ impl Journal {
             || self.admission_refusal_pending
             || pending_reselection(self)
             || self.runs.iter().any(|run| !run.finished)
+            || !self.releases.is_empty()
             || self.outbox.iter().any(|rpc| !rpc.closed)
     }
 
@@ -1294,6 +1300,34 @@ fn queue_finished_run(
     }
 }
 
+/// A lost acknowledgement leaves the id in the saved journal. Recovery releases that same
+/// hold, never requests another one, and can still deliver the routing reports in the meantime.
+async fn release_spending(
+    service: &Arc<SystemOne>,
+    batch_id: &str,
+    journal: &mut Journal,
+) -> Result<(), Error> {
+    let mut closed = Vec::new();
+    for (run_id, hold) in &journal.releases {
+        let expired = hold.expires_at_ms <= (service.clock)().max(0) as u64;
+        if expired
+            || match &service.spend_budget {
+                Some(owner) => owner.release(run_id, hold.hold_id.clone()).await,
+                None => false,
+            }
+        {
+            closed.push(run_id.clone());
+        }
+    }
+    if !closed.is_empty() {
+        for id in closed {
+            journal.releases.remove(&id);
+        }
+        save(service, batch_id, journal).await?;
+    }
+    Ok(())
+}
+
 async fn finish_run(
     service: &Arc<SystemOne>,
     batch_id: &str,
@@ -1307,6 +1341,7 @@ async fn finish_run(
         .map_err(|_| internal_refusal("routing usage recovery is unavailable"))?;
     queue_finished_run(journal, index, final_batch, batch.as_ref());
     save(service, batch_id, journal).await?;
+    release_spending(service, batch_id, journal).await?;
     flush(service, batch_id, journal).await
 }
 
@@ -1419,6 +1454,7 @@ async fn recover_claimed(
     if changed {
         save(service, batch_id, journal).await?;
     }
+    release_spending(service, batch_id, journal).await?;
     flush(service, batch_id, journal).await
 }
 
@@ -1527,10 +1563,13 @@ async fn recover_batch(service: &Arc<SystemOne>, batch_id: &str) -> Result<(), E
             }
             if let Some(selection) = &mut journal.reselection { selection.finished = true; }
             journal.outbox.retain(|rpc| !rpc.closed);
-            journal = Journal { expired: true, outbox: journal.outbox, ..Default::default() };
+            journal = Journal { expired: true, outbox: journal.outbox, releases: journal.releases, ..Default::default() };
             archive_expired(service, batch_id, &journal).await?;
         } else if !journal.expired {
             recover_claimed(service, batch_id, &mut journal).await?;
+        }
+        if journal.expired {
+            release_spending(service, batch_id, &mut journal).await?;
         }
         flush(service, batch_id, &mut journal).await?;
         // Content-free rows track pending routing reports. Once acknowledged, cleanup
@@ -1585,9 +1624,12 @@ async fn archive_expired(
         .iter()
         .filter(|rpc| !rpc.closed)
         .collect::<Vec<_>>();
-    let archive = (!owed.is_empty()).then(|| {
-        serde_json::to_string(&json!({"expired":true,"outbox":owed}))
-            .expect("outbox archive encodes")
+    let archive = (!owed.is_empty() || !journal.releases.is_empty()).then(|| {
+        let mut archive = json!({"expired":true,"outbox":owed});
+        if !journal.releases.is_empty() {
+            archive["releases"] = json!(journal.releases);
+        }
+        serde_json::to_string(&archive).expect("outbox archive encodes")
     });
     let (store, role, id, owner) = (
         service.store.clone(),

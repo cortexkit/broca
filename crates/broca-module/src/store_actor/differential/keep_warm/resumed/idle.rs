@@ -62,7 +62,7 @@ async fn tool_waits_stops_at_run_end(cipher: Cipher) {
     assert!(!crate::store_open::recovery::needs_recovery(
         actor.session.operations(),
         false,
-        Some(&actor.parts)
+        Some((actor.storage_class(), &actor.parts))
     ));
     actor.arm_idle_warm().await;
     assert!(!side.registry.handle().has_idle_warm(&bind()));

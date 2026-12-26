@@ -391,6 +391,8 @@ pub(super) struct LoopExecutor {
     /// The credential selection each fresh run freezes, as the module's executor freezes the
     /// account routing chose; `None` freezes none.
     pub(super) auth_selection: Option<broca_records::record::AuthSelection>,
+    /// The window routing gives a run on each model, by model id. A caller's limit only lowers it.
+    pub(super) windows: std::collections::BTreeMap<&'static str, u64>,
 }
 
 /// Waits for the media the actor sends a run, without rendering any.
@@ -582,6 +584,7 @@ pub(super) fn executor(
         steer_yields: Default::default(),
         rebuild_points: Default::default(),
         auth_selection: None,
+        windows: Default::default(),
     }
 }
 
@@ -687,6 +690,10 @@ impl LoopExecutor {
         // The module's executor admits a run's context limit from the caller's override when
         // the send names one.
         control.admitted_context_limit = control.admitted_context_limit.or(req.context_limit);
+        if let Some(&window) = self.windows.get(req.model.model_id.as_str()) {
+            let asked = control.admitted_context_limit;
+            control.admitted_context_limit = Some(asked.map_or(window, |asked| asked.min(window)));
+        }
         if mode == StoreRunMode::Fresh {
             if req.model.provider_module_id == BORROWS {
                 control.served_provider = Some(LENDS.into());

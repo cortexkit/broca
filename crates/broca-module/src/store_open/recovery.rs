@@ -39,18 +39,19 @@ pub fn register_candidate(root: &Path, addr: &SessionAddr) -> std::io::Result<()
 /// to the next boot's sweep.
 ///
 /// The one unfinished run opening leaves as it is: a run paused for sign-in on an account
-/// routing didn't choose. Only a person signing in or a caller's own command moves it, so
-/// opening it at boot changes nothing. Such pauses outlive the caller that started them (one-shot
+/// routing didn't choose, in a session that isn't a kept chat (see `StoreActor::is_kept_chat`).
+/// Only its caller's own command moves it, so opening it at boot changes nothing. Such pauses
+/// outlive the caller that started them (one-shot
 /// workers whose account was signed out weeks ago), and keeping them counted re-opened hundreds
 /// of sessions at every restart. The actor's open-time recovery makes the same decision (see
-/// `StoreActor::recover`). Without the session's setup `parts` the run's account can't be read,
-/// so every unfinished run counts.
+/// `StoreActor::recover`). Without the session's class and setup parts (`stored`) the run's
+/// account can't be read, so every unfinished run counts.
 pub(crate) fn needs_recovery(
     operations: &broca_session_store::fold::operations::Operations,
     billing: bool,
-    parts: Option<&dyn broca_session_loop::parts::Parts>,
+    stored: Option<(StorageClass, &dyn broca_session_loop::parts::Parts)>,
 ) -> bool {
-    owes_recovery(operations, billing, parts) || warms_itself(operations)
+    owes_recovery(operations, billing, stored) || warms_itself(operations)
 }
 
 /// Whether the session's latest run froze a keep-warm mode, so its cache is warmed while idle.
@@ -71,9 +72,9 @@ fn warms_itself(operations: &broca_session_store::fold::operations::Operations) 
 fn owes_recovery(
     operations: &broca_session_store::fold::operations::Operations,
     billing: bool,
-    parts: Option<&dyn broca_session_loop::parts::Parts>,
+    stored: Option<(StorageClass, &dyn broca_session_loop::parts::Parts)>,
 ) -> bool {
-    recovery_owed(operations, billing, parts).is_some()
+    recovery_owed(operations, billing, stored).is_some()
 }
 
 /// What the session owes that keeps it a recovery candidate, named for the boot sweep's
@@ -83,7 +84,7 @@ fn owes_recovery(
 pub(crate) fn recovery_owed(
     operations: &broca_session_store::fold::operations::Operations,
     billing: bool,
-    parts: Option<&dyn broca_session_loop::parts::Parts>,
+    stored: Option<(StorageClass, &dyn broca_session_loop::parts::Parts)>,
 ) -> Option<&'static str> {
     use broca_protocol::PauseReason;
     use broca_session_store::fold::operations::Resolution;
@@ -98,7 +99,10 @@ pub(crate) fn recovery_owed(
         return Some("billing_owed");
     }
     let run = operations.run.as_ref().filter(|run| {
-        run.finished.is_none() && !parts.is_some_and(|parts| waits_only_on_a_sign_in(run, parts))
+        run.finished.is_none()
+            && !stored.is_some_and(|(class, parts)| {
+                class != StorageClass::Durable && waits_only_on_a_sign_in(run, parts)
+            })
     })?;
     Some(match run.resolution() {
         Resolution::Idle(_) => "run_unsealed",
@@ -819,7 +823,8 @@ impl crate::registry::LineageRegistry {
                             triple: triple.clone(),
                         });
                     }
-                    let owed = recovery_owed(&operations, runtime.billing.is_some(), Some(parts));
+                    let owed =
+                        recovery_owed(&operations, runtime.billing.is_some(), Some((class, parts)));
                     if owed.is_none() && warms_itself(&operations) {
                         warm_due = self.idle_warm_due_at(
                             &operations,
@@ -923,7 +928,11 @@ impl crate::registry::LineageRegistry {
                 runtime
                     .check_recovery_setup(class, cipher, &operations)
                     .is_ok()
-                    && !owes_recovery(&operations, runtime.billing.is_some(), Some(parts))
+                    && !owes_recovery(
+                        &operations,
+                        runtime.billing.is_some(),
+                        Some((class, parts as &dyn broca_session_loop::parts::Parts)),
+                    )
                     && (!warms_itself(&operations)
                         || self
                             .idle_warm_due_at(

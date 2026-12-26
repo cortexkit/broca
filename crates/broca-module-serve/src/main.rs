@@ -1194,6 +1194,17 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
             registry.stopping_signal(),
         ))
     });
+    // Runs that wait for a sign-in go on when the listing has it again.
+    let _sign_ins = store_key_listing.clone().map(|listing| {
+        let registry = registry.as_ref().clone();
+        tokio::spawn(async move {
+            let stopping = registry.stopping_signal();
+            broca_module_serve::sign_in_follow::follow_sign_ins(&listing, stopping, || {
+                registry.sign_ins_changed()
+            })
+            .await
+        })
+    });
     // Store recovery has one owner: plain sessions open now, encrypted candidates wait for
     // the deployment key. Neither pass waits for discovery of the session's log.
     let _store_key = {

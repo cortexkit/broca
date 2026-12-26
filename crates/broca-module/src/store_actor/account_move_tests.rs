@@ -257,7 +257,7 @@ impl RunExecutor for MovingExecutor {
                 }
                 StoreRunMode::Resume
                 | StoreRunMode::RecheckSignIn
-                | StoreRunMode::ProbeSignIn
+                | StoreRunMode::ProbeSignIn { .. }
                 | StoreRunMode::RecheckSpendLimit => {
                     panic!("a run cut off mid-step is sealed, not resumed")
                 }

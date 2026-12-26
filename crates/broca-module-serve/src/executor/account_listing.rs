@@ -1,6 +1,6 @@
 //! Access to the cached vault listing for account admission and read-only heads.
 
-use super::{LiveLoopExecutor, VaultAuth, FALLBACK_METHOD};
+use super::{AuthMethod, LiveLoopExecutor, RunError, VaultAuth, FALLBACK_METHOD};
 use broca_core::refusal_fallback::RefusalFallbackMode;
 use broca_module_serve::auth_routing::{credential_row, resolve_credential_id};
 use broca_records::account_identity::same_account;
@@ -45,6 +45,27 @@ pub(super) async fn latest_listing(vault: Arc<VaultAuth>) -> Option<Arc<ScopedLi
             None
         }
     }
+}
+
+/// The login that a run waits for when routing says that `provider` needs a sign-in and no usable
+/// login is listed: the one that ran out. Without any login there is nothing to wait for.
+pub(super) fn login_to_wait_for(
+    vault: &VaultAuth,
+    provider: &str,
+    pinned: Option<AuthMethod>,
+) -> Result<(String, AuthMethod), RunError> {
+    vault
+        .listing
+        .get()
+        .and_then(|(listing, _)| {
+            broca_module_serve::auth_routing::login_that_ran_out(&listing, provider, pinned)
+        })
+        .ok_or_else(|| {
+            RunError::ProviderNotSignedIn(broca_core::run::ProviderNotSignedIn {
+                provider: provider.to_owned(),
+                model: None,
+            })
+        })
 }
 
 pub(super) async fn vault_login_is_missing(vault: &Arc<VaultAuth>, id: &str) -> bool {

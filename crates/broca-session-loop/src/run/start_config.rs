@@ -474,6 +474,25 @@ pub(super) mod tests {
         crate::run::admission_of_start(&start, &parts).unwrap()
     }
 
+    /// The limit a caller asked for comes back from a start apart from the one the run froze.
+    /// A start of an earlier version names none.
+    #[test]
+    fn an_admission_read_back_from_its_start_keeps_the_limit_its_caller_asked_for() {
+        let mut parts = Noting::default();
+        let mut start = without_manifest(&planned_start(&mut parts));
+        start.context_limit = Some(9_000);
+        let without = run_config_of_start(&start, &parts).unwrap();
+        for asked in [None, Some(10_000)] {
+            if let Some(asked) = asked {
+                start.run_choices.as_mut().unwrap()["config"]["asked_context_limit"] = json!(asked);
+            }
+            let admission = crate::run::admission_of_start(&start, &parts).unwrap();
+            assert_eq!(admission.asked_context_limit, asked);
+            assert_eq!(admission.context_limit, Some(9_000));
+            assert_eq!(run_config_of_start(&start, &parts).unwrap(), without);
+        }
+    }
+
     /// An admission read back from a start names the model list the run was frozen under, as the
     /// run config does.
     #[test]

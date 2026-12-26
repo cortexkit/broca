@@ -1717,6 +1717,8 @@ fn refuses_for_good(error: &ServeError) -> bool {
         | ServeError::RetentionInvalid(_)
         | ServeError::VariantUnsupported(_)
         | ServeError::ProviderUrlUnresolved(_)
+        | ServeError::ProviderNotSignedIn(_)
+        | ServeError::ModelUnknown(_)
         | ServeError::ServiceTierInvalid { .. }
         | ServeError::NotServedOnNewStorage { .. }
         | ServeError::ScopeRefused(_)

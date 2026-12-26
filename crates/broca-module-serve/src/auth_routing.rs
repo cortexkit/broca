@@ -2,6 +2,7 @@
 //! The vendor service name is not a catalog provider id; only `provider_ids` routes a row.
 
 use crate::account_routing::ListingCache;
+use broca_core::run::{ProviderNotSignedIn, RunError};
 use broca_subc::vault::{ScopedCredential, ScopedList};
 use std::sync::Arc;
 
@@ -117,22 +118,22 @@ pub enum Unresolved {
 }
 
 impl Unresolved {
-    /// The refusal text naming why `provider` can't be served.
-    pub fn describe(&self, provider: &str) -> String {
+    /// The refusal naming why `provider` can't be served.
+    pub fn refusal(&self, provider: &str, model: &str) -> RunError {
         match self {
-            Self::NoCredential => format!(
-                "provider '{provider}' is not in the model catalog and no active credential is \
-                 listed under it"
-            ),
-            Self::NoServedProvider => format!(
+            Self::NoCredential => RunError::ProviderNotSignedIn(ProviderNotSignedIn {
+                provider: provider.to_owned(),
+                model: Some(model.to_owned()),
+            }),
+            Self::NoServedProvider => RunError::Config(format!(
                 "provider '{provider}' is not in the model catalog and its credentials name no \
                  catalog provider they serve"
-            ),
-            Self::SeveralServedProviders(served) => format!(
+            )),
+            Self::SeveralServedProviders(served) => RunError::Config(format!(
                 "provider '{provider}' is not in the model catalog and its credentials serve \
                  several catalog providers ({}), so none stands in for it",
                 served.join(", ")
-            ),
+            )),
         }
     }
 }
@@ -227,6 +228,32 @@ pub fn credential_row<'a>(
             candidate_ids: candidates.into_iter().map(|row| row.id.clone()).collect(),
         }),
     }
+}
+
+/// Find the sign-in a paused run can wait for. The normal credential lookup returns only usable
+/// sign-ins, but the vault keeps an expired one under the same id until the person signs in again.
+/// Prefer the requested method, otherwise use the default method order, then the lowest id.
+pub fn login_that_ran_out(
+    listing: &ScopedList,
+    provider: &str,
+    pinned: Option<AuthMethod>,
+) -> Option<(String, AuthMethod)> {
+    DEFAULT_METHOD_ORDER
+        .into_iter()
+        .filter(|method| pinned.is_none_or(|pinned| pinned == *method))
+        .find_map(|method| {
+            listing
+                .credentials
+                .iter()
+                .filter(|row| {
+                    row.state == "needs_reauth"
+                        && row.auth_method.as_deref() == Some(method.as_token())
+                        && row.provider_ids.iter().any(|id| id == provider)
+                })
+                .map(|row| row.id.as_str())
+                .min()
+                .map(|id| (id.to_owned(), method))
+        })
 }
 
 /// The default-method view shares the daemon's listing cache; it has no file-backed defaults.
@@ -508,10 +535,16 @@ mod tests {
                 "openai".into()
             ]))
         );
-        assert_eq!(
-            catalog_provider(&listing, "gone", served),
-            CatalogProvider::Unresolved(Unresolved::NoCredential)
-        );
+        let CatalogProvider::Unresolved(why @ Unresolved::NoCredential) =
+            catalog_provider(&listing, "gone", served)
+        else {
+            panic!("a provider outside the catalog needs an active key");
+        };
+        assert!(matches!(
+            why.refusal("gone", "example-model"),
+            RunError::ProviderNotSignedIn(refusal)
+                if refusal.provider == "gone" && refusal.model.as_deref() == Some("example-model")
+        ));
         assert_eq!(
             catalog_provider(&listing, "odd", served),
             CatalogProvider::Unresolved(Unresolved::NoServedProvider)
@@ -642,6 +675,46 @@ mod tests {
                     .is_none(),
                 "{key}"
             );
+        }
+    }
+
+    #[test]
+    fn the_login_that_ran_out_is_found_by_provider_method_and_id() {
+        let rows = [
+            ("apikey:anthropic", "needs_reauth", "apikey", "anthropic"),
+            ("oauth:anthropic:b", "needs_reauth", "oauth", "anthropic"),
+            ("oauth:anthropic:a", "needs_reauth", "oauth", "anthropic"),
+            ("oauth:anthropic:0", "retired", "oauth", "anthropic"),
+            ("apikey:openai", "active", "apikey", "openai"),
+        ]
+        .map(|(id, state, method, provider)| {
+            serde_json::json!({
+                "id": id, "type": method, "categories": ["llm"], "serves": [provider],
+                "state": state, "record_version": 1, "operations": ["read"],
+                "auth_method": method, "provider_ids": [provider],
+            })
+        });
+        let listing: ScopedList = serde_json::from_value(serde_json::json!({
+            "credentials": rows, "grants": 1, "grant_tuples": [], "view": "example-view",
+        }))
+        .unwrap();
+        for (provider, pinned, expected) in [
+            (
+                "anthropic",
+                None,
+                Some(("oauth:anthropic:a", AuthMethod::Oauth)),
+            ),
+            (
+                "anthropic",
+                Some(AuthMethod::ApiKey),
+                Some(("apikey:anthropic", AuthMethod::ApiKey)),
+            ),
+            ("anthropic", Some(AuthMethod::Chatgpt), None),
+            ("openai", None, None),
+        ] {
+            let found = login_that_ran_out(&listing, provider, pinned);
+            let found = found.as_ref().map(|(id, method)| (id.as_str(), *method));
+            assert_eq!(found, expected, "{provider} {pinned:?}");
         }
     }
 

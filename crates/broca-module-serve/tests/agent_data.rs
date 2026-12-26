@@ -468,8 +468,7 @@ impl Rig {
         out
     }
     /// Appends a record to `session` as later work on this computer would, so its copy is
-    /// ahead of any cut taken before. Only the two-daemon test uses it.
-    #[cfg(any(unix, windows))]
+    /// ahead of any cut taken before.
     async fn extend(&self, session: &BindIdentity) {
         use broca_session_store::{
             backend::{LocalBackend, SessionAddr},

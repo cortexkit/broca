@@ -1207,7 +1207,8 @@ async fn module_options_with_render(
         executor,
         std::sync::Arc::new(crate::store_open::StoreSlot::loaded(Arc::new(runtime))),
     )
-    .with_idle_ttl(idle_ttl);
+    .with_idle_ttl(idle_ttl)
+    .with_backup_classes(vec!["head".into()]);
     if let Some(events) = step_events {
         opener = opener.with_step_events(events);
     }
@@ -1534,6 +1535,7 @@ mod absent;
 mod admission;
 mod controls;
 mod head;
+mod inherited_limit;
 mod inline_refs;
 mod keep_warm;
 mod media;
@@ -1551,6 +1553,7 @@ mod restart_cut;
 mod retention;
 mod scale_gate;
 mod scopes;
+mod sign_in_waits;
 mod step_events;
 mod streams;
 mod warm;

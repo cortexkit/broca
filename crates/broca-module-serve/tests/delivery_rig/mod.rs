@@ -972,7 +972,7 @@ impl RunExecutor for CoreExec {
                 }
                 StoreRunMode::Resume
                 | StoreRunMode::RecheckSignIn
-                | StoreRunMode::ProbeSignIn
+                | StoreRunMode::ProbeSignIn { .. }
                 | StoreRunMode::RecheckSpendLimit => {
                     broca_session_loop::run::resume(&mut writer, parts.as_ref(), &seams).await
                 }

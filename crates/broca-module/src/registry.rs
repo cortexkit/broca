@@ -1459,6 +1459,7 @@ impl LineageRegistry {
                 seal_state: Mutex::new(SealState::default()),
                 shutdown_report: Mutex::new(None),
                 restart_resume_generation: watch::channel(0).0,
+                sign_in_waits: Default::default(),
                 cache: crate::cache::CacheTable::default(),
                 packages: Default::default(),
             }),
@@ -3453,6 +3454,38 @@ impl LineageRegistry {
         (opened, failed)
     }
 
+    /// The person's usable sign-ins changed, so every run that waits for one looks again. A
+    /// session that is closed is opened for it, and opening looks.
+    pub async fn sign_ins_changed(&self) {
+        let waits = &self.inner.sign_in_waits;
+        waits.tell();
+        let waiting = waits.waiting();
+        if waiting.is_empty() {
+            return;
+        }
+        let (_, failed) = self.open_boot_sessions(waiting, 4, None).await;
+        for (session, error) in failed {
+            // Its run no longer waits on this computer. Any other failure may pass, and the
+            // session is tried again with the next change.
+            if matches!(
+                error,
+                OpenError::SessionMoved { .. }
+                    | OpenError::SessionArchived { .. }
+                    | OpenError::SessionLeft
+                    | OpenError::Expired { .. }
+                    | OpenError::UnknownSession
+            ) {
+                waits.note(&session, false);
+            }
+            tracing::info!(
+                target: "accounts",
+                session = %session.session,
+                %error,
+                "a session whose run waits for a sign-in could not be opened to look at it",
+            );
+        }
+    }
+
     /// Allows restart admission once dependency routes are registered. The deployment-key
     /// loader owns store discovery.
     pub fn enable_restart_resumes(&self) {
@@ -3512,6 +3545,11 @@ impl RegistryHandle {
 
     pub(crate) fn restart_resume_ready(&self) -> bool {
         *self.inner.restart_resume_generation.borrow() != 0
+    }
+
+    /// See [`crate::sign_in_waits`].
+    pub(crate) fn sign_in_waits(&self) -> &crate::sign_in_waits::SignInWaits {
+        &self.inner.sign_in_waits
     }
 
     pub(crate) fn restart_resume_changes(&self) -> watch::Receiver<u64> {
@@ -4053,6 +4091,7 @@ struct Inner {
     seal_state: Mutex<SealState>,
     shutdown_report: Mutex<Option<ShutdownReport>>,
     restart_resume_generation: watch::Sender<u64>,
+    sign_in_waits: crate::sign_in_waits::SignInWaits,
     /// Every session's prompt-cache facts. Kept here rather than in the actor so they outlive
     /// the actor's idle close: a caller warms a session minutes after its last round.
     cache: crate::cache::CacheTable,

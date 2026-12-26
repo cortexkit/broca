@@ -364,6 +364,8 @@ pub enum SendOutcome {
     /// mode couldn't be read just now; nothing was written.
     ReasoningModeRefused(broca_core::run::ReasoningModeRefusal),
     ProviderUrlUnresolved(broca_core::run::ProviderUrlUnresolved),
+    ProviderNotSignedIn(broca_core::run::ProviderNotSignedIn),
+    ModelUnknown(broca_core::run::ModelUnknown),
     Upload(broca_core::media_uploads::UploadError),
     MediaTooLarge(cortexkit_role_llm_runner::errors::MediaTooLargeDetail),
     /// The send started or joined an active run.

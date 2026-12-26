@@ -109,6 +109,9 @@ pub fn submission_difference(
         client_message_id: _,
     } = requested;
 
+    let inherits_limit = |inherited: &std::collections::BTreeSet<_>| {
+        inherited.contains(&broca_protocol::request::InheritedParam::ContextLimit)
+    };
     [
         (
             existing_route_decision_id != requested_route_decision_id,
@@ -137,7 +140,11 @@ pub fn submission_difference(
         (existing_budget != requested_budget, "budget"),
         (existing_auth != requested_auth, "auth"),
         (
-            existing_context_limit != requested_context_limit,
+            // An earlier version put another inherited limit into a queued send than this one
+            // puts into its repeat. Neither counts: the run takes it anew when it starts.
+            existing_context_limit != requested_context_limit
+                && !(inherits_limit(existing_inherit_frozen)
+                    && inherits_limit(requested_inherit_frozen)),
             "context_limit",
         ),
         (existing_variant != requested_variant, "variant"),
@@ -918,6 +925,27 @@ mod tests {
                 submission_identity_digest(&different)
             );
         }
+    }
+
+    /// A queued send of an earlier version holds the window of the run before it as the limit it
+    /// inherited, and its repeat holds what that run's caller asked for.
+    #[test]
+    fn an_inherited_context_limit_is_no_part_of_a_queued_sends_identity() {
+        let mut queued = request("same");
+        queued.context_limit = Some(180_000);
+        let mut repeat = request("same");
+        assert_eq!(
+            submission_difference(&queued, &repeat),
+            Some("context_limit")
+        );
+        let inherited = broca_protocol::request::InheritedParam::ContextLimit;
+        queued.inherit_frozen = [inherited].into();
+        assert_eq!(
+            submission_difference(&queued, &repeat),
+            Some("context_limit")
+        );
+        repeat.inherit_frozen = [inherited].into();
+        assert_eq!(submission_difference(&queued, &repeat), None);
     }
 
     #[test]

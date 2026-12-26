@@ -501,7 +501,7 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> su
             StoreRunMode::Fresh => fresh.is_some_and(KeepWarm::warms),
             StoreRunMode::Resume
             | StoreRunMode::RecheckSignIn
-            | StoreRunMode::ProbeSignIn
+            | StoreRunMode::ProbeSignIn { .. }
             | StoreRunMode::RecheckSpendLimit => latest
                 .and_then(|run| run.start.as_ref())
                 .and_then(|start| start.keep_warm.clone())
@@ -530,7 +530,7 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> su
             mode,
             StoreRunMode::Resume
                 | StoreRunMode::RecheckSignIn
-                | StoreRunMode::ProbeSignIn
+                | StoreRunMode::ProbeSignIn { .. }
                 | StoreRunMode::RecheckSpendLimit
         ) {
             Some(self.recorded_warm_request().await.and_then(|request| {
