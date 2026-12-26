@@ -31,6 +31,16 @@ const HISTORICAL_SYSTEM_ONE: &str = concat!(
 );
 
 #[test]
+fn outbox_replay_preserves_the_batch_admission_beside_the_parent_run() {
+    let row = HISTORICAL_SYSTEM_ONE.replace(
+        r#""flow_id":"flow""#,
+        r#""run_id":"parent","admission_id":"batch-admission""#,
+    );
+    let fact: UsageExportSegment = serde_json::from_str(&row).unwrap();
+    assert_eq!(serde_json::to_string(&fact).unwrap(), row);
+}
+
+#[test]
 fn usage_fact_historical_bytes_round_trip() {
     let stamped_segment = HISTORICAL_SEGMENT.replace(
         r#""charge_basis_mapping_version":1,"#,

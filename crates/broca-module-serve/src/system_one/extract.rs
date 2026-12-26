@@ -27,6 +27,7 @@ use zeroize::Zeroizing;
 use crate::llm_tools::spend::Spend;
 
 use super::{
+    budget::{self, SpendHold, Spending},
     caller_scope_for, clairic,
     classify::{self, blocking, Hold},
     error_body, images, internal_refusal,
@@ -149,6 +150,7 @@ impl SystemOne {
         service.tool_billing = self.tool_billing.clone();
         service.catalog_trust = self.catalog_trust.clone();
         service.send_list = self.send_list.clone();
+        service.spend_budget = self.spend_budget.clone();
         service.image_resolver = self.image_resolver.clone();
         Extractor {
             service: Arc::new(service),
@@ -174,6 +176,18 @@ impl SystemOne {
         body: &[u8],
         principal: Option<&BindPrincipal>,
         send: &SendScope,
+    ) -> Result<Box<RawValue>, Vec<u8>> {
+        self.answer_extractor_in_project(body, principal, send, None)
+            .await
+    }
+
+    /// [`Self::answer_extractor`] for a caller whose route the daemon stamped with `project_id`.
+    pub async fn answer_extractor_in_project(
+        &self,
+        body: &[u8],
+        principal: Option<&BindPrincipal>,
+        send: &SendScope,
+        project_id: Option<&str>,
     ) -> Result<Box<RawValue>, Vec<u8>> {
         let extractor = self.extractor.as_ref().ok_or_else(|| {
             error_body("unknown_method", "this build serves no extractor/v1 role")
@@ -214,12 +228,13 @@ impl SystemOne {
                 })?;
                 let (params, send, extractor) =
                     (params.to_owned(), send.clone(), extractor.clone());
+                let project_id = project_id.map(str::to_owned);
                 extractor
                     .service
                     .clone()
                     .spawn_batch_task(move |_| async move {
                         extractor
-                            .run(&params, &scope, &send)
+                            .run(&params, &scope, &send, project_id.as_deref())
                             .await
                             .map_err(|e| extraction_refusal_body(&e))
                     })
@@ -282,8 +297,9 @@ impl Extractor {
         params: &str,
         scope: &BatchScope,
         send: &SendScope,
+        project_id: Option<&str>,
     ) -> Result<Box<RawValue>, Refusal> {
-        self.run_inner(params, scope, send, None).await
+        self.run_inner(params, scope, send, project_id, None).await
     }
 
     async fn run_inner(
@@ -291,6 +307,7 @@ impl Extractor {
         params: &str,
         scope: &BatchScope,
         send: &SendScope,
+        project_id: Option<&str>,
         tool: Option<&mut ToolCall<'_>>,
     ) -> Result<Box<RawValue>, Refusal> {
         let service = &self.service;
@@ -314,9 +331,22 @@ impl Extractor {
             stored: false,
             local: true,
         };
+        let mut spend_hold = None;
         let reply = self
-            .run_held(&request, &limits, scope, send, &mut hold, tool)
+            .run_held(
+                &request,
+                &limits,
+                scope,
+                send,
+                project_id,
+                &mut hold,
+                &mut spend_hold,
+                tool,
+            )
             .await;
+        if let Some(spend_hold) = spend_hold {
+            spend_hold.release().await;
+        }
         hold.release().await;
         reply
     }
@@ -351,13 +381,18 @@ impl Extractor {
         }
     }
 
+    /// The part of a call that runs while it holds the batch. `run_inner` releases `hold` and
+    /// `spend_hold` after it, whatever it returns.
+    #[allow(clippy::too_many_arguments)]
     async fn run_held(
         &self,
         request: &ExtractRequest,
         limits: &Limits,
         scope: &BatchScope,
         send: &SendScope,
+        project_id: Option<&str>,
         hold: &mut Hold<'_>,
+        spend_hold: &mut Option<SpendHold>,
         tool: Option<&mut ToolCall<'_>>,
     ) -> Result<Box<RawValue>, Refusal> {
         let service = &self.service;
@@ -564,7 +599,8 @@ impl Extractor {
             }
         };
 
-        if let Some(replacement) = replacement.filter(|row| row.trust_id != trust_id) {
+        let replacement = replacement.filter(|row| row.trust_id != trust_id);
+        if let Some(replacement) = replacement {
             earlier.replace(
                 rate,
                 admission_rate,
@@ -574,13 +610,68 @@ impl Extractor {
             );
             rate = admission_rate;
             trust_id = replacement.trust_id.clone();
-            // A request denied by the ceiling does not install a new admission.
-            if estimates.iter().enumerate().any(|(index, estimate)| {
-                !outcomes
-                    .iter()
-                    .any(|item| item.index == index as u64 && retained(item))
-                    && spend::check_before_call(estimate, rate, spent, ceiling).is_ok()
-            }) {
+        }
+        // What each item this call may send could cost. Later items of the call can only have
+        // less room under the ceiling, so no item outside this list is sent.
+        let costs: Vec<u64> = estimates
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| {
+                !blocked
+                    && !outcomes
+                        .iter()
+                        .any(|item| item.index == *index as u64 && retained(item))
+            })
+            .filter_map(|(_, estimate)| {
+                spend::check_before_call(estimate, rate, spent, ceiling).ok()
+            })
+            .map(|estimate| estimate.map_or(u64::MAX, |estimate| estimate.cost_nanos))
+            .collect();
+        let mut sender = None;
+        if !costs.is_empty() {
+            let authorized = async {
+                // The extraction tool's client is checked for a sign-in billed per token first.
+                let clairic = if tool.is_some() {
+                    self.tool_clairic()?
+                } else {
+                    self.clairic.clone()
+                };
+                // Clairic bills only input. A published zero rate is not a missing price.
+                if rate == Some(0) {
+                    return Ok((clairic, None));
+                }
+                let spending = Spending {
+                    scope,
+                    project_id,
+                    credential: clairic.credential(),
+                    estimate_nanos: budget::estimate(
+                        rate,
+                        costs,
+                        ceiling.map(|limit| limit.saturating_sub(spent)),
+                    ),
+                };
+                let authorized = service.authorize_spending(spending).await?;
+                let clairic = match authorized.credential {
+                    Some(credential) => Arc::new(clairic.with_source(credential)),
+                    None => clairic,
+                };
+                Ok::<_, Refusal>((clairic, authorized.hold))
+            }
+            .await;
+            match authorized {
+                Ok((clairic, held)) => {
+                    sender = Some(clairic);
+                    *spend_hold = held;
+                }
+                Err(refusal) => {
+                    if fresh {
+                        self.discard_fresh(hold).await?;
+                    }
+                    return Err(refusal);
+                }
+            }
+            // A request denied by a ceiling or a spending limit does not install a new admission.
+            if replacement.is_some() {
                 let row = if earlier.is_empty() {
                     PriceRow::Rate(rate)
                 } else {
@@ -604,6 +695,7 @@ impl Extractor {
             request,
             fresh,
             rate,
+            sender: None,
             trust_id,
             ceiling,
             spent,
@@ -612,6 +704,7 @@ impl Extractor {
             spend: Spend::Nothing,
             blocked,
         };
+        batch.sender = sender.map(|clairic| self.checked(clairic, &batch));
         let items = self
             .dispatch(&mut batch, hold, outcomes, bodies, estimates)
             .await;
@@ -792,9 +885,6 @@ impl Extractor {
         let mut pending = Vec::new();
         let mut first_call = true;
         let mut stopped: Option<ItemError> = None;
-        // The client the items are sent with, chosen when the first item needs a call. The
-        // extraction tool's is checked for a sign-in billed per token first.
-        let mut sender: Option<Arc<WorkersAi>> = None;
         for (index, ((retained, body), estimate)) in
             kept.into_iter().zip(bodies).zip(estimates).enumerate()
         {
@@ -843,21 +933,9 @@ impl Extractor {
             }
 
             let body = body.expect("unanswered items have a prepared provider request");
-            let provider = match &sender {
-                Some(provider) => provider.clone(),
-                None if batch.tool => match self.tool_clairic() {
-                    Ok(provider) => sender.insert(self.checked(provider, batch)).clone(),
-                    Err(refusal) => {
-                        if first_call && batch.fresh {
-                            self.discard_fresh(hold).await?;
-                        }
-                        return Err(refusal);
-                    }
-                },
-                None => sender
-                    .insert(self.checked(self.clairic.clone(), batch))
-                    .clone(),
-            };
+            let provider = batch.sender.clone().ok_or_else(|| {
+                internal_refusal("the batch has no provider client; re-send the batch")
+            })?;
             batch.spend = Spend::Unknown;
             let answer = clairic::call(&self.service, &provider, CLAIRIC, &body).await;
             if let Err(failed) = &answer {
@@ -1039,6 +1117,8 @@ struct Dispatch<'a> {
     request: &'a ExtractRequest,
     fresh: bool,
     rate: Option<i64>,
+    /// The client the items are sent with. `None` when no item may be sent.
+    sender: Option<Arc<WorkersAi>>,
     /// The trust id of the model list `rate` came from.
     trust_id: Option<String>,
     ceiling: Option<u64>,

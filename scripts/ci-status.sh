@@ -162,8 +162,9 @@ if bad:
 # A successful workflow can contain skipped jobs. Check the named jobs before reporting OK.
 # The one skip accepted here is a master push that skipped its jobs because an earlier run
 # had already passed them on this commit: its precheck job ("already_tested / check")
-# succeeded, every job in it completed with success or skipped, and every required job is
-# skipped. Even then, another run of the same workflow must have passed every required job.
+# succeeded and every other job in it was skipped. Its jobs aren't looked up by name: GitHub shows
+# a skipped matrix job once, under its unfilled name ("Native release suites (${{ matrix.arch }})").
+# Even then, another run of the same workflow must have passed every required job.
 PRECHECK_JOB = "already_tested / check"
 
 for workflow in sorted(required_jobs):
@@ -183,6 +184,15 @@ for workflow in sorted(required_jobs):
         except (OSError, ValueError, subprocess.CalledProcessError) as error:
             print(f"ci-status: {workflow}: cannot read jobs for run {run_id}: {error}", file=sys.stderr)
             raise SystemExit(2)
+        others = [job for job in jobs if job.get("name") != PRECHECK_JOB]
+        prechecks = [job for job in jobs if job.get("name") == PRECHECK_JOB]
+        if (len(prechecks) == 1 and others
+                and prechecks[0].get("status") == "completed"
+                and prechecks[0].get("conclusion") == "success"
+                and all(job.get("status") == "completed" and job.get("conclusion") == "skipped"
+                        for job in others)):
+            skipped_only.append(run)
+            continue
         matched = {}
         for name in wanted:
             matches = [job for job in jobs if job.get("name") == name]
@@ -193,16 +203,6 @@ for workflow in sorted(required_jobs):
         if all(job.get("status") == "completed" and job.get("conclusion") == "success"
                for job in matched.values()):
             direct.append(run)
-            continue
-        prechecks = [job for job in jobs if job.get("name") == PRECHECK_JOB]
-        precheck_ok = (len(prechecks) == 1 and prechecks[0].get("status") == "completed"
-                       and prechecks[0].get("conclusion") == "success")
-        all_clean = all(job.get("status") == "completed" and job.get("conclusion") in ("success", "skipped")
-                        for job in jobs)
-        all_wanted_skipped = all(job.get("status") == "completed" and job.get("conclusion") == "skipped"
-                                 for job in matched.values())
-        if precheck_ok and all_clean and all_wanted_skipped:
-            skipped_only.append(run)
             continue
         for name in wanted:
             job = matched[name]

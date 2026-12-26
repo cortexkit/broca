@@ -124,6 +124,7 @@ fn fork_job_with_render(
         .unwrap(),
     );
     ForkCallJob {
+        reservation: Arc::default(),
         head: req.session,
         head_scope: None,
         fork_id: "fork-test".into(),

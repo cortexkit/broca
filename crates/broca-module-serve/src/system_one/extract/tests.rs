@@ -110,7 +110,7 @@ impl Rig {
 
     async fn run(&self, params: &str) -> Result<Box<RawValue>, Refusal> {
         self.extractor()
-            .run(params, &self.scope, &SendScope::Internal)
+            .run(params, &self.scope, &SendScope::Internal, None)
             .await
     }
 

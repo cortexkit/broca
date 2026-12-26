@@ -38,6 +38,7 @@ struct Warming {
     quota_configs: Mutex<Vec<broca_records::record::RunConfig>>,
     clock: Option<Arc<std::sync::atomic::AtomicU64>>,
     no_cache: bool,
+    paid: bool,
     fail: bool,
     /// The check before the send holds every warm back.
     withheld: bool,
@@ -78,7 +79,7 @@ impl RunExecutor for Warming {
         self.after_send_ms
     }
 
-    async fn warm(&self, job: WarmJob) -> Result<broca_core::WarmSent, WarmError> {
+    async fn warm(&self, job: WarmJob) -> crate::executor::WarmResult {
         if let Some((started, release)) = &self.gate {
             started.notify_one();
             release.notified().await;
@@ -108,7 +109,10 @@ impl RunExecutor for Warming {
         if self.no_cache {
             sent.usage.cached_input_tokens = Some(0);
         }
-        Ok(sent)
+        let reservation = self.paid.then(|| {
+            broca_session_loop::spend_limit::Reservation::without_hold("warm-example".into())
+        });
+        Ok((sent, reservation))
     }
 
     async fn warm_quota(
@@ -277,8 +281,16 @@ async fn first_resumed_wait_warms_the_recorded_base(cipher: Cipher) {
             "open-tool-wait"
         });
         let recorded = history.recorded_sha256.clone().unwrap();
-        let executor = Arc::new(Warming::default());
+        let executor = Arc::new(Warming {
+            paid: true,
+            ..Default::default()
+        });
         let mut actor = reopened(&side, history, cipher, Arc::clone(&executor)).await;
+        let export = Arc::new(broca_store::SqliteStore::open_in_memory().unwrap());
+        let billing = crate::store_billing::StoreBilling {
+            index: export.clone(),
+        };
+        actor.billing = Some(billing.clone());
         let mut media = Some(actor.run_media().await);
         let (driver, mut warming) = actor
             .keep_warm_for(None, StoreRunMode::Resume, &mut media)
@@ -291,7 +303,7 @@ async fn first_resumed_wait_warms_the_recorded_base(cipher: Cipher) {
         );
         finish_media(&mut actor).await;
         let run = RunId("r1".into());
-        let warm = driver.warm_run(&run);
+        let warm = driver.warm_run(&run, None);
         tokio::pin!(warm);
         let kept = tokio::select! {
             tick = &mut warm => panic!("warm ended before recording: {}", matches!(tick, WarmTick::Sent)),
@@ -302,6 +314,24 @@ async fn first_resumed_wait_warms_the_recorded_base(cipher: Cipher) {
         };
         actor.record_kept_warm(kept).await;
         assert!(matches!(warm.await, WarmTick::Sent));
+        let early = export.read_export_page(None, 1000).unwrap().facts;
+        assert_eq!(early.len(), 1, "no partial bill for the unfinished run");
+        let refresh = early[0].segment.as_session().unwrap();
+        assert!(refresh.warm);
+        assert_eq!(refresh.admission_id.as_deref(), Some("warm-example"));
+        billing
+            .insert(&actor.session, &bind(), &actor.parts, "r1")
+            .await
+            .unwrap();
+        let after = export.read_export_page(None, 1000).unwrap().facts;
+        assert_eq!(
+            after
+                .iter()
+                .filter(|row| row.segment.as_session().is_some_and(|s| s.warm))
+                .count(),
+            1
+        );
+        assert_eq!(after[0], early[0]);
         assert_eq!(store_warm.step_id, 2);
         assert_eq!(super::hex(&store_warm.request_body_sha256), recorded);
         assert_eq!(
@@ -347,7 +377,7 @@ async fn resumed_warm_waits_for_the_media_fold(cipher: Cipher) {
         .unwrap();
     warming.refresh(actor.session.operations.run.as_ref().unwrap(), &actor.parts);
     let run = RunId("r1".into());
-    let warm = driver.warm_run(&run);
+    let warm = driver.warm_run(&run, None);
     tokio::pin!(warm);
     assert!(futures::poll!(&mut warm).is_pending());
     assert!(
@@ -378,7 +408,7 @@ async fn mismatched_recorded_digest_never_warms(cipher: Cipher) {
         .unwrap();
     warming.refresh(actor.session.operations.run.as_ref().unwrap(), &actor.parts);
     finish_media(&mut actor).await;
-    let tick = driver.warm_run(&RunId("r1".into())).await;
+    let tick = driver.warm_run(&RunId("r1".into()), None).await;
     let WarmTick::Stop { reason, detail } = tick else {
         panic!("a digest mismatch must stop")
     };
@@ -423,7 +453,7 @@ async fn a_warm_held_back_in_a_tool_wait_is_skipped_without_a_report(cipher: Cip
         finish_media(&mut actor).await;
         let logs = broca_test_support::LogCapture::new();
         let run = RunId("r1".into());
-        let tick = logs.scope_future(driver.warm_run(&run)).await;
+        let tick = logs.scope_future(driver.warm_run(&run, None)).await;
         assert_eq!(executor.warm_configs.lock().unwrap().len(), 1);
         match tick {
             WarmTick::Skipped => assert!(!expired),

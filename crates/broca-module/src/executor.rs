@@ -353,7 +353,7 @@ pub trait RunExecutor: Send + Sync + 'static {
     /// session's records must match their recorded body digest before sending.
     /// Provider errors after sending mean a request may have been sent; other errors mean
     /// none was sent. The default executor cannot warm.
-    async fn warm(&self, _job: WarmJob) -> Result<broca_core::WarmSent, WarmError> {
+    async fn warm(&self, _job: WarmJob) -> WarmResult {
         Err(WarmError::Unsupported(
             "this runner cannot warm a prompt cache".into(),
         ))
@@ -648,9 +648,22 @@ impl WarmBase {
     }
 }
 
+/// Keep the spending reservation with the answer until the session records the refresh.
+pub type WarmResult = Result<
+    (
+        broca_core::WarmSent,
+        Option<broca_session_loop::spend_limit::Reservation>,
+    ),
+    WarmError,
+>;
+
 /// One cache warm the coordinator asks the executor to send.
 pub struct WarmJob {
     pub session: BindIdentity,
+    /// Used for spending limits, never sent to the model provider.
+    pub scope: Option<broca_protocol::SessionScope>,
+    /// The most recent measured size of the cached input, if the provider reported it.
+    pub prefix_tokens: Option<u64>,
     /// The config the request was sent with: the provider is built from it.
     pub config: broca_records::record::RunConfig,
     pub base: WarmBase,

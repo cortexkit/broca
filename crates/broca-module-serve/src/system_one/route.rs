@@ -28,10 +28,14 @@ pub(super) fn spawn_request(
             let answered = match service {
                 Some(service) => tokio::spawn(async move {
                     let principal = bind.principal.as_ref();
+                    let project_id =
+                        bind.stamped_project.as_ref().and_then(|stamp| stamp.project_id.as_deref());
                     if extractor {
-                        service.answer_extractor(&body, principal, &bind.scope).await
+                        service
+                            .answer_extractor_in_project(&body, principal, &bind.scope, project_id)
+                            .await
                     } else {
-                        service.answer(&body, principal, &bind.scope).await
+                        service.answer_in_project(&body, principal, &bind.scope, project_id).await
                     }
                 }).await,
                 None => {

@@ -510,10 +510,11 @@ pub(super) fn unbillable_error(message: &str) -> ItemError {
 pub(crate) fn sign_in_refusal(reason: super::ToolSignIn) -> Refusal {
     match reason {
         super::ToolSignIn::Ineligible(reason) => unbillable_refusal(&reason),
-        super::ToolSignIn::Unavailable(reason) => Refusal::new(
+        super::ToolSignIn::Unavailable(reason) => cortexkit_llm_tools::errors::refusal(
             errors::PROVIDER_ERROR,
             super::ToolSignIn::retry_message(&reason),
-        ),
+        )
+        .expect("the contract classifies provider_error"),
     }
 }
 
@@ -731,8 +732,8 @@ pub(super) fn paid_answer(reply: ProviderReply, pin: &ModelPin) -> Result<PaidAn
     })
 }
 
-/// Serve one `classify.run`. `admitted_at_ms`, when given, is when the call was first admitted:
-/// a new batch's retention runs from it instead of from now.
+/// Serve one `classify.run` from inside this process.
+#[cfg(test)]
 pub(crate) async fn run(
     service: &Arc<SystemOne>,
     params: &str,
@@ -744,6 +745,7 @@ pub(crate) async fn run(
         params,
         scope,
         admitted_at_ms,
+        None,
         None,
         None,
         &mut false,
@@ -856,7 +858,10 @@ pub(super) fn replay_tool(
 /// retain their identity digest and live-catalog admission, including their original bytes.
 /// `dispatched` turns true before this call starts its first provider attempt (before it even
 /// waits for a provider slot), so a refusal returned while it is still false provably spent
-/// nothing.
+/// nothing. `admitted_at_ms`, when given, is when the call was first admitted: a new batch's
+/// retention runs from it instead of from now. `project_id` is the one the daemon stamped on the
+/// caller's route.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn run_inner(
     service: &Arc<SystemOne>,
     params: &str,
@@ -864,6 +869,7 @@ pub(super) async fn run_inner(
     admitted_at_ms: Option<i64>,
     tool: Option<(&str, &ToolAdmission)>,
     images: Option<&super::images::PreparedImages>,
+    project_id: Option<&str>,
     dispatched: &mut bool,
 ) -> Result<Box<RawValue>, Refusal> {
     let flush = Arc::clone(service);
@@ -1048,6 +1054,7 @@ pub(super) async fn run_inner(
         stored: false,
         local: true,
     };
+    let mut spend_hold = None;
     // Everything after the in-process claim runs in `serve_claimed`, so that every way the
     // call can end normally once the store row may exist (a reply, a scope or reuse refusal,
     // a failed outcome or usage-export write, a failed outbox flush) passes through the
@@ -1069,17 +1076,22 @@ pub(super) async fn run_inner(
         replacement,
         blocked,
         images,
+        project_id,
+        &mut spend_hold,
         dispatched,
     )
     .await;
+    if let Some(spend_hold) = spend_hold {
+        spend_hold.release().await;
+    }
     hold.release().await;
     answer
 }
 
 /// The part of one `classify.run` that runs while this call holds the batch: the store claim,
-/// each item's provider call and outcome write, and the reply. `run` releases `hold` after
-/// it, whatever it returns.
-// The arguments are the request as `run` already checked it; a struct for one call site
+/// each item's provider call and outcome write, and the reply. `run_inner` releases `hold` and
+/// `spend_hold` after it, whatever it returns.
+// The arguments are the request as `run_inner` already checked it; a struct for one call site
 // would only rename them.
 #[allow(clippy::too_many_arguments)]
 async fn serve_claimed(
@@ -1099,6 +1111,8 @@ async fn serve_claimed(
     replacement: bool,
     blocked: bool,
     prepared: Option<&super::images::PreparedImages>,
+    project_id: Option<&str>,
+    spend_hold: &mut Option<super::budget::SpendHold>,
     dispatched: &mut bool,
 ) -> Result<Box<RawValue>, Refusal> {
     let is_tool = tool_frozen.is_some();
@@ -1276,7 +1290,7 @@ async fn serve_claimed(
     // A model tool sends only with a sign-in billed per token. The check runs once the batch
     // is held and only when an item still needs a provider call, so a stored outcome is never
     // refused for a sign-in it no longer needs; the gated credential checks each attempt again.
-    let provider = if is_tool && slots.iter().any(Option::is_none) {
+    let mut provider = if is_tool && slots.iter().any(Option::is_none) {
         if replacement
             && (frozen.input_rate_nanos.is_none_or(|rate| rate < 0)
                 || frozen.output_rate_nanos.is_some_and(|rate| rate > 0))
@@ -1299,6 +1313,44 @@ async fn serve_claimed(
     } else {
         pin.provider.clone()
     };
+    let costs: Vec<u64> = slots
+        .iter()
+        .zip(&estimates)
+        .filter(|(slot, estimate)| {
+            slot.is_none() && !ceiling.is_some_and(|limit| crosses_ceiling(spent, estimate, limit))
+        })
+        .map(|(_, estimate)| estimate.cost_nanos)
+        .collect();
+    let free = frozen.input_rate_nanos == Some(0) && frozen.output_rate_nanos == Some(0);
+    if !costs.is_empty() && !free {
+        let spending = super::budget::Spending {
+            scope,
+            project_id,
+            credential: provider.credential(),
+            estimate_nanos: super::budget::estimate(
+                frozen.input_rate_nanos,
+                costs,
+                ceiling.map(|limit| limit.saturating_sub(spent)),
+            ),
+        };
+        match service.authorize_spending(spending).await {
+            Ok(authorized) => {
+                *spend_hold = authorized.hold;
+                if let Some(credential) = authorized.credential {
+                    provider = provider.with_credential(credential).ok_or_else(|| {
+                        internal_refusal("the adapter cannot bind a checked credential")
+                    })?;
+                }
+            }
+            Err(refusal) => {
+                if fresh {
+                    discard_fresh(service, &request.batch_id).await;
+                    hold.stored = false;
+                }
+                return Err(refusal);
+            }
+        }
+    }
     if replace {
         service
             .relist(

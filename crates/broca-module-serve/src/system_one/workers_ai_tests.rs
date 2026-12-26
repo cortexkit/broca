@@ -241,7 +241,7 @@ pub(super) const VAULTED_ROW: &str = "apikey:cloudflare-workers-ai:resolved";
 
 /// The stand-in Cloudflare server listens on the loopback, so the test credential's record
 /// lists it, as a real record lists the provider's own host.
-fn loopback_hosts() -> broca_provider::credential_hosts::CredentialHosts {
+pub(super) fn loopback_hosts() -> broca_provider::credential_hosts::CredentialHosts {
     broca_provider::credential_hosts::CredentialHosts::from_record(Some(&[
         "127.0.0.1".to_owned(),
         "localhost".to_owned(),

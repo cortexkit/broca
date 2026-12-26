@@ -316,7 +316,10 @@ async fn execute(rig: &Rig, batch_id: &str, admission: ToolAdmission) -> Result<
         .clone()
         .execute_tool(
             params(batch_id),
-            scope(),
+            ToolScope {
+                batch: &scope(),
+                project_id: None,
+            },
             format!("digest-{batch_id}"),
             admission,
             None,

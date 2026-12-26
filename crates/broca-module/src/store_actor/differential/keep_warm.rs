@@ -73,7 +73,7 @@ impl RunExecutor for Loops {
         Some(WARM_AFTER_MS)
     }
 
-    async fn warm(&self, job: WarmJob) -> Result<broca_core::WarmSent, WarmError> {
+    async fn warm(&self, job: WarmJob) -> crate::executor::WarmResult {
         let crate::executor::WarmBase::InFlight(sent) = job.base else {
             panic!("a warm while the run waits re-sends the bytes its transport sent");
         };
@@ -142,7 +142,7 @@ impl RunExecutor for Loops {
             .await
             .map_err(|e| WarmError::Provider(Box::new(e)))?;
         }
-        Ok(sent)
+        Ok((sent, None))
     }
 }
 

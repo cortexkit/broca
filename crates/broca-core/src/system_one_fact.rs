@@ -25,6 +25,10 @@ pub struct SystemOneFact (legacy_overrides = false) {
     pub agent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
+    /// A batch can have its own spending reservation. Keep its id on outbox replay even when
+    /// the agent's turn above has a different reservation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flow_id: Option<String>,
     charge_basis_group,

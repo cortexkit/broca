@@ -17,7 +17,7 @@ use super::extract;
 use super::observed::Outcome as ConsentOutcome;
 use super::private_content::PrivateContent;
 use super::spend::Spend;
-use crate::system_one::{PreparedImages, ToolAdmission, ToolRoute};
+use crate::system_one::{PreparedImages, ToolAdmission, ToolRoute, ToolScope};
 
 /// The private-content answer for a route with no cerebellum or Basal behind it, which is what
 /// a test that drives this route directly gets: the scope counts as marked and its sources are
@@ -1121,6 +1121,12 @@ impl LlmTools {
                 }
             }
         }
+        // An approved call keeps the project it was admitted under; a caller that asks for it
+        // again later may be in another one.
+        let project_id = match &held {
+            Some(row) => row.project_id.clone(),
+            None => stamped_project_id.map(str::to_owned),
+        };
         let receiver = {
             let mut flights = self.flights.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(flight) = flights.get(&admission.batch_id) {
@@ -1140,7 +1146,9 @@ impl LlmTools {
                 tokio::spawn(async move {
                     let worker = service.clone();
                     let answer = tokio::spawn(async move {
-                        worker.dispatch(admission, pricing, held, images).await
+                        worker
+                            .dispatch(admission, pricing, held, images, project_id)
+                            .await
                     })
                     .await
                     .unwrap_or_else(|_| {
@@ -1170,6 +1178,7 @@ impl LlmTools {
         pricing: Pricing,
         held: Option<HeldCall>,
         images: Arc<PreparedImages>,
+        project_id: Option<String>,
     ) -> Answer {
         let admitted_at = held.as_ref().map(|row| row.admitted_at_ms);
         let batch_id = admission.batch_id;
@@ -1188,6 +1197,10 @@ impl LlmTools {
                 .await
                 .and_then(|reply| convert(&reply)),
             Pricing::Pinned(pricing) => {
+                let scope = ToolScope {
+                    batch: &admission.scope,
+                    project_id: project_id.as_deref(),
+                };
                 if extract::is_key(&batch_id) {
                     let extractor = self
                         .system
@@ -1196,7 +1209,7 @@ impl LlmTools {
                     extractor
                         .execute_tool(
                             &admission.params,
-                            &admission.scope,
+                            scope,
                             &admission.args_digest,
                             &pricing,
                             admitted_at,
@@ -1209,7 +1222,7 @@ impl LlmTools {
                         .clone()
                         .execute_tool(
                             admission.params,
-                            admission.scope,
+                            scope,
                             admission.args_digest,
                             pricing,
                             admitted_at,

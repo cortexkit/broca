@@ -437,7 +437,7 @@ checksum = "dc0b364ead1874514c8c2855ab558056ebfeb775653e7ae45ff72f28f8f3166c"
 
 [[package]]
 name = "broca-bench"
-version = "0.4.288"
+version = "0.4.290"
 dependencies = [
  "broca-protocol",
  "broca-replay",
@@ -450,7 +450,7 @@ dependencies = [
 
 [[package]]
 name = "broca-catalog"
-version = "0.4.288"
+version = "0.4.290"
 dependencies = [
  "base64 0.22.1",
  "broca-catalog",
@@ -473,7 +473,7 @@ dependencies = [
 
 [[package]]
 name = "broca-ck"
-version = "0.4.288"
+version = "0.4.290"
 dependencies = [
  "broca-protocol",
  "serde",
@@ -484,7 +484,7 @@ dependencies = [
 
 [[package]]
 name = "broca-core"
-version = "0.4.288"
+version = "0.4.290"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -513,7 +513,7 @@ dependencies = [
 
 [[package]]
 name = "broca-diagnostics"
-version = "0.4.288"
+version = "0.4.290"
 dependencies = [
  "serde",
  "tokio",
@@ -521,7 +521,7 @@ dependencies = [
 
 [[package]]
 name = "broca-fetch-plan"
-version = "0.4.288"
+version = "0.4.290"
 dependencies = [
  "async-trait",
  "broca-protocol",
@@ -542,7 +542,7 @@ dependencies = [
 
 [[package]]
 name = "broca-heap-profile"
-version = "0.4.288"
+version = "0.4.290"
 dependencies = [
  "broca-owner-only",
  "serde",
@@ -551,11 +551,11 @@ dependencies = [
 
 [[package]]
 name = "broca-memory-relief"
-version = "0.4.288"
+version = "0.4.290"
 
 [[package]]
 name = "broca-module"
-version = "0.4.288"
+version = "0.4.290"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -598,7 +598,7 @@ dependencies = [
 
 [[package]]
 name = "broca-module-serve"
-version = "0.4.288"
+version = "0.4.290"
 dependencies = [
  "async-nats",
  "async-trait",
@@ -683,7 +683,7 @@ dependencies = [
 
 [[package]]
 name = "broca-neutral"
-version = "0.4.288"
+version = "0.4.290"
 dependencies = [
  "base64 0.22.1",
  "broca-protocol",
@@ -701,7 +701,7 @@ dependencies = [
 
 [[package]]
 name = "broca-owner-only"
-version = "0.4.288"
+version = "0.4.290"
 dependencies = [
  "subc-os",
  "windows-sys 0.61.2",
@@ -709,7 +709,7 @@ dependencies = [
 
 [[package]]
 name = "broca-protocol"
-version = "0.4.288"
+version = "0.4.290"
 dependencies = [
  "cortexkit-anthropic-policy",
  "cortexkit-bus-naming",
@@ -729,7 +729,7 @@ dependencies = [
 
 [[package]]
 name = "broca-provider"
-version = "0.4.288"
+version = "0.4.290"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -776,7 +776,7 @@ dependencies = [
 
 [[package]]
 name = "broca-records"
-version = "0.4.288"
+version = "0.4.290"
 dependencies = [
  "broca-owner-only",
  "broca-protocol",
@@ -789,7 +789,7 @@ dependencies = [
 
 [[package]]
 name = "broca-replay"
-version = "0.4.288"
+version = "0.4.290"
 dependencies = [
  "broca-protocol",
  "rustix",
@@ -801,7 +801,7 @@ dependencies = [
 
 [[package]]
 name = "broca-session-loop"
-version = "0.4.288"
+version = "0.4.290"
 dependencies = [
  "async-trait",
  "broca-core",
@@ -827,7 +827,7 @@ dependencies = [
 
 [[package]]
 name = "broca-session-store"
-version = "0.4.288"
+version = "0.4.290"
 dependencies = [
  "broca-memory-relief",
  "broca-owner-only",
@@ -851,7 +851,7 @@ dependencies = [
 
 [[package]]
 name = "broca-store"
-version = "0.4.288"
+version = "0.4.290"
 dependencies = [
  "async-trait",
  "broca-core",
@@ -874,7 +874,7 @@ dependencies = [
 
 [[package]]
 name = "broca-store-contention-tests"
-version = "0.4.288"
+version = "0.4.290"
 dependencies = [
  "broca-core",
  "broca-protocol",
@@ -885,7 +885,7 @@ dependencies = [
 
 [[package]]
 name = "broca-subc"
-version = "0.4.288"
+version = "0.4.290"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -923,7 +923,7 @@ dependencies = [
 
 [[package]]
 name = "broca-test-support"
-version = "0.4.288"
+version = "0.4.290"
 dependencies = [
  "broca-core",
  "broca-owner-only",
@@ -943,7 +943,7 @@ dependencies = [
 
 [[package]]
 name = "broca-wire"
-version = "0.4.288"
+version = "0.4.290"
 dependencies = [
  "broca-core",
  "broca-protocol",
@@ -1090,7 +1090,7 @@ dependencies = [
 
 [[package]]
 name = "ck-import"
-version = "0.4.288"
+version = "0.4.290"
 dependencies = [
  "broca-core",
  "broca-module",
@@ -1110,7 +1110,7 @@ dependencies = [
 
 [[package]]
 name = "ck-session-import"
-version = "0.4.288"
+version = "0.4.290"
 dependencies = [
  "base64 0.22.1",
  "broca-module-serve",

@@ -23,6 +23,7 @@
 //! - Each running batch call raises broca's busy gauge, so a drain waits for it within the
 //!   existing grace, and never longer.
 
+mod budget;
 mod clairic;
 mod classify;
 mod extract;
@@ -436,6 +437,8 @@ pub struct SystemOne {
     /// Asked right before each provider request. `None` sends without asking.
     catalog_trust: Option<Arc<CatalogTrustReader>>,
     send_list: Option<Arc<crate::catalog_trust::SendList>>,
+    /// Asked before paid work that routing didn't admit. `None` sends without asking.
+    spend_budget: Option<Arc<dyn broca_session_loop::spend_limit::BudgetOwner>>,
     /// Tests only: when set, the next store release made from a hold's `Drop` (the fallback
     /// for a panicked or dropped call) waits until the sender side is dropped. A test holds
     /// it shut to prove that a call which ends normally never leaves its release to that
@@ -452,6 +455,13 @@ pub struct SystemOne {
     fact_scans: AtomicUsize,
     #[cfg(test)]
     routing_journal_writes: AtomicUsize,
+}
+
+/// The batch identifies the caller for replay. The project on the service's route stamp
+/// also identifies whose spending limits apply, but is not part of the batch key.
+pub(crate) struct ToolScope<'a> {
+    pub(crate) batch: &'a broca_store::system_one::BatchScope,
+    pub(crate) project_id: Option<&'a str>,
 }
 
 /// Pricing accepted before private-content admission, with the list needed to check it again
@@ -500,6 +510,7 @@ impl SystemOne {
             admitted_at_ms,
             images::PreparedImages::default(),
             routed::consumer_for(None),
+            None,
         )
         .await
     }
@@ -545,6 +556,7 @@ impl SystemOne {
             tool_billing: None,
             catalog_trust: None,
             send_list: None,
+            spend_budget: None,
             #[cfg(test)]
             fallback_release_gate: Mutex::new(None),
             #[cfg(test)]
@@ -820,6 +832,7 @@ impl SystemOne {
         service.tool_billing = self.tool_billing.clone();
         service.catalog_trust = self.catalog_trust.clone();
         service.send_list = self.send_list.clone();
+        service.spend_budget = self.spend_budget.clone();
         service.image_resolver = self.image_resolver.clone();
         service.routing = self.routing.clone();
         self.fork_tool_extractor(&mut service);
@@ -874,7 +887,7 @@ impl SystemOne {
     pub(crate) async fn execute_tool(
         self: Arc<Self>,
         params: String,
-        scope: broca_store::system_one::BatchScope,
+        scope: ToolScope<'_>,
         args_digest: String,
         admission: ToolAdmission,
         admitted_at_ms: Option<i64>,
@@ -895,10 +908,11 @@ impl SystemOne {
             classify::run_inner(
                 &self,
                 &params,
-                &scope,
+                scope.batch,
                 admitted_at_ms,
                 Some((&args_digest, &admission)),
                 Some(&images),
+                scope.project_id,
                 &mut dispatched,
             )
             .await
@@ -1115,6 +1129,17 @@ impl SystemOne {
         principal: Option<&broca_protocol::BindPrincipal>,
         send: &broca_protocol::SendScope,
     ) -> Result<Box<RawValue>, Vec<u8>> {
+        self.answer_in_project(body, principal, send, None).await
+    }
+
+    /// [`Self::answer`] for a caller whose route the daemon stamped with `project_id`.
+    pub async fn answer_in_project(
+        self: Arc<Self>,
+        body: &[u8],
+        principal: Option<&broca_protocol::BindPrincipal>,
+        send: &broca_protocol::SendScope,
+        project_id: Option<&str>,
+    ) -> Result<Box<RawValue>, Vec<u8>> {
         #[derive(serde::Deserialize)]
         struct Envelope<'a> {
             method: String,
@@ -1172,6 +1197,7 @@ impl SystemOne {
                     None,
                     images,
                     routed::consumer_for(principal),
+                    project_id.map(str::to_owned),
                 )
                 .await
             }
@@ -1189,6 +1215,7 @@ impl SystemOne {
         admitted_at_ms: Option<i64>,
         images: images::PreparedImages,
         consumer: String,
+        project_id: Option<String>,
     ) -> Result<Box<RawValue>, Vec<u8>> {
         self.spawn_batch_task(move |service| async move {
             if service.role == STORE_ROLE {
@@ -1206,23 +1233,18 @@ impl SystemOne {
                     return Ok(reply);
                 }
             }
-            if images.0.is_empty() {
-                classify::run(&service, &params, &scope, admitted_at_ms)
-                    .await
-                    .map_err(|error| refusal_body(&error))
-            } else {
-                classify::run_inner(
-                    &service,
-                    &params,
-                    &scope,
-                    admitted_at_ms,
-                    None,
-                    Some(&images),
-                    &mut false,
-                )
-                .await
-                .map_err(|error| refusal_body(&error))
-            }
+            classify::run_inner(
+                &service,
+                &params,
+                &scope,
+                admitted_at_ms,
+                None,
+                Some(&images).filter(|images| !images.0.is_empty()),
+                project_id.as_deref(),
+                &mut false,
+            )
+            .await
+            .map_err(|error| refusal_body(&error))
         })
         .await
     }
@@ -1362,6 +1384,9 @@ mod tool_billing_tests;
 mod list_check_tests;
 
 #[cfg(test)]
+mod budget_tests;
+
+#[cfg(test)]
 mod tool_admission_tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicI64};
@@ -1429,7 +1454,10 @@ mod tool_admission_tests {
             .clone()
             .execute_tool(
                 params,
-                scope,
+                ToolScope {
+                    batch: &scope,
+                    project_id: None,
+                },
                 "digest".into(),
                 admission,
                 Some(1000),

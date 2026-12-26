@@ -529,9 +529,7 @@ enum Event {
     MediaBuilt(Result<MediaHistory, tokio::task::JoinError>),
     SummaryBuilt(apply_view::SummaryBuilt),
     /// A warm's task ended.
-    Warmed(
-        Result<Result<broca_core::WarmSent, crate::executor::WarmError>, tokio::task::JoinError>,
-    ),
+    Warmed(Result<crate::executor::WarmResult, tokio::task::JoinError>),
     /// The active run's keep-warm sent a warm, whose record the actor appends.
     KeptWarm(Box<keep_warm::WarmRecord>),
     /// The session's idle deadline passed with no run active and no warm being sent.

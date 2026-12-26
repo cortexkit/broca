@@ -394,9 +394,9 @@ fn every_refusal_construction_site_is_listed_with_its_spend() {
     ];
     let mut seen = vec![0usize; SITES.len()];
     for (file, source) in sources {
-        // Test modules sit after the first `#[cfg(test)]` at the start of a line.
-        let code = source.split("\n#[cfg(test)]").next().unwrap();
-        for (number, line) in code.lines().enumerate() {
+        // A test helper can precede production code. Scan the whole file so that adding one
+        // cannot hide later refusals from this check.
+        for (number, line) in source.lines().enumerate() {
             if !CONSTRUCTORS.iter().any(|pattern| line.contains(pattern)) {
                 continue;
             }

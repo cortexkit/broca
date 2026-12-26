@@ -96,17 +96,24 @@ impl BillingInput {
                     None
                 }
             }
-            Record::Warmed(warmed) if warmed.run_id == run_id => Some(BillingEvent::Warmed {
-                run_id: RunId(warmed.run_id.clone()),
-                step_id: StepId(warmed.step_id),
-                usage: warmed.usage,
-                sent_at_ms: warmed.sent_at_ms,
-                envelope: members(warmed.billing.as_ref())?
-                    .remove("envelope")
-                    .map(|envelope| decode(envelope, "a warm's billing envelope"))
-                    .transpose()?,
-                trigger: warmed.trigger.clone(),
-            }),
+            Record::Warmed(warmed) if warmed.run_id == run_id => {
+                let mut billing = members(warmed.billing.as_ref())?;
+                Some(BillingEvent::Warmed {
+                    run_id: RunId(warmed.run_id.clone()),
+                    admission_id: billing
+                        .remove("admission_id")
+                        .map(|id| decode(id, "a warm's spending request id"))
+                        .transpose()?,
+                    step_id: StepId(warmed.step_id),
+                    usage: warmed.usage,
+                    sent_at_ms: warmed.sent_at_ms,
+                    envelope: billing
+                        .remove("envelope")
+                        .map(|envelope| decode(envelope, "a warm's billing envelope"))
+                        .transpose()?,
+                    trigger: warmed.trigger.clone(),
+                })
+            }
             _ if !self.own => None,
             Record::Assistant(message) => {
                 self.assistant = Some(message.clone());

@@ -30,6 +30,7 @@ mod account_listing;
 mod account_persona;
 mod admission_list;
 mod cache_markers;
+mod extra_spend;
 use account_choice::{resume_asks_routing, resumed_choice, EpisodeAccountPreference};
 pub use account_listing::refresh_listing;
 use account_listing::{latest_listing, vault_login_is_missing};
@@ -52,6 +53,7 @@ mod send_start;
 mod session_transport;
 mod settled_run;
 mod sign_in_project;
+mod warm_budget;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EpisodeAuthContext {
@@ -4720,10 +4722,7 @@ impl RunExecutor for LiveLoopExecutor {
     /// credential read now exactly as a resume of the episode reads it, and sends one
     /// attempt. Nothing about the config is re-derived, so a recorded request renders to the
     /// bytes its step sent or the warm is refused.
-    async fn warm(
-        &self,
-        job: broca_module::WarmJob,
-    ) -> Result<broca_core::WarmSent, broca_module::WarmError> {
+    async fn warm(&self, job: broca_module::WarmJob) -> broca_module::executor::WarmResult {
         use broca_module::WarmError;
         let config = &job.config;
         let provider_id = config.model.provider_module_id.as_str();
@@ -4740,19 +4739,7 @@ impl RunExecutor for LiveLoopExecutor {
         // The credential the episode froze is read again exactly as a resume reads it: no
         // account is chosen afresh, and the frozen decision is carried unchanged.
         let resolution = self
-            .decide_auth_with_account(
-                provider_id,
-                selection.map(|selection| selection.credential_id.as_str()),
-                selection.and_then(|selection| selection.auth_method.as_deref()),
-                selection.and_then(|selection| selection.resolved_credential_id.as_deref()),
-                false,
-                None,
-                None,
-                &AccountChoice::NotApplicable,
-                selection.and_then(|selection| selection.account_decision.as_ref()),
-                false,
-                false,
-            )
+            .auth_for_extra_request(config)
             .await
             .map_err(|error| WarmError::Unavailable(error.to_string()))?;
         if let Some(pause) = resolution.pause {
@@ -4761,6 +4748,7 @@ impl RunExecutor for LiveLoopExecutor {
                 pause.message
             )));
         }
+        let family = frozen.family_id;
         let provider = broca_catalog::live::provider_for_recorded_config_with_quota_observer(
             provider_id,
             &config.model.model_id,
@@ -4779,8 +4767,15 @@ impl RunExecutor for LiveLoopExecutor {
             ),
         )
         .map_err(WarmError::Unavailable)?;
-        broca_module::executor::send_warm_with_hook(provider.as_ref(), job.base, job.attempt_hook)
-            .await
+        let reservation =
+            warm_budget::reserve(self.spend_budget.as_ref(), &job, family, &resolution).await?;
+        let sent = broca_module::executor::send_warm_with_hook(
+            provider.as_ref(),
+            job.base,
+            job.attempt_hook,
+        )
+        .await?;
+        Ok((sent, reservation))
     }
 
     /// Runs a session kept in the session store: the same admission decisions as

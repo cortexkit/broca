@@ -73,7 +73,18 @@ pub trait BudgetOwner: Send + Sync {
         question: Question,
         deadline: Instant,
     ) -> BudgetReply;
-    /// Asks for a step whose price nobody knows, added to the run's hold without an estimate.
+    /// A batch has no session. Its caller supplies the agent and project from the daemon's route.
+    async fn batch_verdict(&self, _request: VerdictRequest, _deadline: Instant) -> BudgetReply {
+        BudgetReply::Unavailable
+    }
+    async fn batch_unpriced_verdict(
+        &self,
+        _request: UnpricedVerdictRequest,
+        _deadline: Instant,
+    ) -> Option<BudgetReply> {
+        None
+    }
+    /// Asks for a request whose price nobody knows, optionally added to an existing hold.
     /// `None` means that the owner doesn't declare that it takes such a question, and then
     /// nothing was asked.
     async fn unpriced_verdict(
@@ -727,7 +738,37 @@ fn detail(verdict: Verdict) -> Option<SpendLimitReached> {
     }
 }
 
-pub(crate) fn estimate(rates: &CostSchedule, usage: Usage) -> u64 {
+mod reservation;
+pub use reservation::Reservation;
+
+/// The output tokens to expect for a first step or a side question. Routing can lower the
+/// requested maximum. Only the provider knows whether the renderer actually sends that cap.
+pub fn output_estimate<P: broca_core::Provider + ?Sized>(
+    provider: &P,
+    opts: &broca_protocol::CallOptions,
+) -> u64 {
+    let requested = opts.generation.max_output_tokens.unwrap_or(4096).min(4096);
+    provider
+        .output_limits()
+        .map_or(requested, |limit| requested.min(u64::from(limit.max)))
+}
+
+/// The service level to price, also for runs recorded before the applied level was stored.
+pub fn accelerated_tier(render: &serde_json::Value) -> Option<&str> {
+    if let Some(level) = broca_protocol::frozen_applied_service_tier(render) {
+        return (level != "standard").then_some(level);
+    }
+    if render.get("wire_mode").and_then(serde_json::Value::as_str) == Some("ultrafast") {
+        return Some("ultrafast");
+    }
+    match broca_protocol::frozen_service_tier(render) {
+        tier @ ("fast" | "ultrafast") => Some(tier),
+        _ => None,
+    }
+}
+
+/// Prices estimated usage in nanodollars, rounding up and respecting the budget wire maximum.
+pub fn estimate(rates: &CostSchedule, usage: Usage) -> u64 {
     let input = usage.input_tokens.unwrap_or(0);
     let reads = usage.cached_input_tokens.unwrap_or(0);
     let writes = usage.cache_write_tokens.unwrap_or(0);

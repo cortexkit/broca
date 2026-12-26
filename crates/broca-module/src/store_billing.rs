@@ -46,6 +46,38 @@ impl StoreBilling {
         .map_err(|error| format!("the usage export refused the facts: {error}"))
     }
 
+    /// A tool wait can outlast the refresh's spending hold. Price the refresh from the same
+    /// durable records as the final bill, but don't publish any part of the unfinished turn.
+    pub(crate) async fn insert_warm<B: SessionBackend>(
+        &self,
+        session: &Session<B>,
+        bind: &BindIdentity,
+        parts: &dyn Parts,
+        run_id: &str,
+        request_id: String,
+    ) -> Result<(), String> {
+        let records =
+            broca_session_loop::billing::run_records(session, run_id, bind, parts).await?;
+        let index = Arc::clone(&self.index);
+        let run_id = RunId(run_id.to_owned());
+        spawn_blocking(JobKind::StoreWrite, move || {
+            let segments = broca_core::billing::compute_segments_for_run(
+                &records,
+                &run_id,
+                index.source_instance_id(),
+            );
+            let refresh = segments
+                .iter()
+                .find(|segment| {
+                    segment.warm && segment.admission_id.as_deref() == Some(request_id.as_str())
+                })
+                .ok_or_else(|| "the recorded refresh has no matching usage fact".to_string())?;
+            index.emit_warm(refresh).map_err(|error| error.to_string())
+        })
+        .await
+        .map_err(|error| format!("the refresh export task failed: {error}"))?
+    }
+
     /// Inserts the spend facts of `run_id`, read from `session`. Returns once the insert has
     /// committed; the caller then records the run billed.
     pub async fn insert<B: SessionBackend>(

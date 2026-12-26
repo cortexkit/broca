@@ -57,7 +57,7 @@ async fn send_manual(
     actor: &mut StoreActor<&'static MemoryBackend>,
 ) -> (
     tokio::sync::oneshot::Receiver<crate::actor::WarmOutcome>,
-    Result<Result<broca_core::WarmSent, WarmError>, tokio::task::JoinError>,
+    Result<crate::executor::WarmResult, tokio::task::JoinError>,
 ) {
     let (reply, result) = tokio::sync::oneshot::channel();
     actor.warm(None, reply, false).await;
@@ -168,8 +168,13 @@ async fn a_manual_warm_is_exported_as_its_own_fact(cipher: Cipher) {
     let before = export.read_export_page(None, 1000).unwrap().facts;
     assert!(!before.is_empty(), "the prior run already exported spend");
     actor.billing = Some(billing);
+    let (result, mut sent) = send_manual(&mut actor).await;
+    sent.as_mut().unwrap().as_mut().unwrap().1 = Some(
+        broca_session_loop::spend_limit::Reservation::without_hold("warm-manual".into()),
+    );
+    actor.finish_warm(sent).await;
     assert!(matches!(
-        manual(&mut actor).await,
+        result.await.unwrap(),
         crate::actor::WarmOutcome::Warmed(_)
     ));
     let after = export.read_export_page(None, 1000).unwrap().facts;
@@ -183,6 +188,9 @@ async fn a_manual_warm_is_exported_as_its_own_fact(cipher: Cipher) {
         &before,
         "existing spend keeps its fact IDs and bytes"
     );
+    let refresh = after.last().unwrap().segment.as_session().unwrap();
+    assert!(refresh.warm);
+    assert_eq!(refresh.admission_id.as_deref(), Some("warm-manual"));
     assert!(holds_the_warm(&export));
     side.registry.stop_and_seal().await;
 }

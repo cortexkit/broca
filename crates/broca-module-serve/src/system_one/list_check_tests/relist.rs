@@ -314,7 +314,10 @@ async fn named_classifier_and_extraction_tool_refuse_a_stale_row_in_passing() {
     let tool_refused = extractor
         .execute_tool(
             &params,
-            &scope,
+            ToolScope {
+                batch: &scope,
+                project_id: None,
+            },
             "digest",
             &admission,
             None,

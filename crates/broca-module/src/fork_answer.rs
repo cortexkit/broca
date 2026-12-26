@@ -1286,9 +1286,11 @@ impl ForkManager {
                 }
             })
         };
+        let reservation = Arc::default();
         let job = ForkCallJob {
             head: head.clone(),
             head_scope,
+            reservation: Arc::clone(&reservation),
             fork_id: fork_id.clone(),
             ask_id: request.ask_id.clone(),
             attempt,
@@ -1437,6 +1439,7 @@ impl ForkManager {
                 )
             }
         }
+        drop(reservation);
         // A caller revoked while its ask was in flight gets no answer, though it is stored.
         self.check_caller(&mut fork, head, caller).await?;
         reply

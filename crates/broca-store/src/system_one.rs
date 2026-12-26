@@ -903,6 +903,7 @@ impl SystemOneStore {
                 account_ref: context.account_ref.clone(),
                 agent_id,
                 run_id,
+                admission_id: None,
                 flow_id,
                 // The spending tracker values new usage, so new facts carry no charge basis.
                 charge_basis: None,

@@ -592,12 +592,15 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
             &charge_basis_log,
         )),
     );
-    executor_impl = executor_impl.with_spend_budget(Arc::new(spend_budget::Client::new(
-        plan_conn.clone(),
-        broca_protocol::BindIdentity::new(&state_root, "broca", "budget"),
-        scope_describer.clone(),
-        listing_cache.clone(),
-    )));
+    // Sessions and System One's own batches ask the spending service over one connection.
+    let spend_budget: Arc<dyn broca_session_loop::spend_limit::BudgetOwner> =
+        Arc::new(spend_budget::Client::new(
+            plan_conn.clone(),
+            broca_protocol::BindIdentity::new(&state_root, "broca", "budget"),
+            scope_describer.clone(),
+            listing_cache.clone(),
+        ));
+    executor_impl = executor_impl.with_spend_budget(Arc::clone(&spend_budget));
     startup.finished("plan_consumer_and_executor");
     let mut vault_gauge = broca_module_serve::serve::VaultGauge::not_in_use();
     let mut classifier_router = None;
@@ -1000,7 +1003,8 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
         let service = service.with_image_resolver(cerebellum.clone());
         let service = service
             .with_export(run_index.as_ref().unwrap().clone())
-            .with_clairic(clairic);
+            .with_clairic(clairic)
+            .with_spend_budget(spend_budget);
         // Model tools may send only with a sign-in the vault lists as billed per token. Attached
         // after `with_clairic`, which this rebuilds, and before the tool forks are made, so
         // every fork inherits it. Without a vault the tools present no credential to check.

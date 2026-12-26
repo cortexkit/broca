@@ -907,6 +907,20 @@ impl ExportIndex for SqliteStore {
         self.emit_export_run(records, run_id)
     }
 
+    fn emit_warm(&self, segment: &SpendSegment) -> Result<(), ExportError> {
+        if !segment.warm {
+            return Err(storage(
+                "only a refresh can be published before the turn ends",
+            ));
+        }
+        let mut conn = crate::lock_connection(&self.export.conn).map_err(storage)?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        insert_segment(&tx, segment)?;
+        self.export.commit_facts(tx)
+    }
+
     fn emit_run_with_attempts(
         &self,
         records: &[BillingRecord],

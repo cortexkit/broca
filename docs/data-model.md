@@ -215,9 +215,14 @@ full storage triple.
 
 **The id of the spending hold.** The spending service matches a run's cost to the hold placed for
 it. The hold carries the id that routing admitted the run under. That is the run id, except for a
-run that asked routing a second time before it started. Then every fact of the run, attempts,
-segments and keep-warm facts, has `admission_id` with that id. It never changes when the run moves
-to another account. Every other fact omits it, and it isn't part of `fact_id`.
+run that asked routing a second time before it started. In that case the run's segments and
+attempts carry the second id as `admission_id`. It doesn't change when the run moves to another
+account. A cache refresh checked separately has its own `admission_id` (`warm-` and 32 hexadecimal
+digits), even if no hold was needed. Refreshes recorded before 0.4.290 follow the run's rule.
+`admission_id` isn't part of `fact_id`.
+
+A `system_one` fact names the caller's run, if any, not the batch's spending request. The reader
+accepts an optional `admission_id` for that request. The writer still omits it.
 
 **Attempt facts** (`kind: "model_attempt"`): one per provider attempt of a run, failed and
 cut-off attempts included. Fields: `fact_id`, `run_id`, optional `agent_id` and `agent_run_id`,

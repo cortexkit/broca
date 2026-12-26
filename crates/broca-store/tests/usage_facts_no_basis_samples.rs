@@ -272,6 +272,7 @@ fn capture(dir: &Path) -> BTreeMap<&'static str, Vec<u8>> {
                 BillingRecord {
                     seq: 340,
                     event: BillingEvent::Warmed {
+                        admission_id: None,
                         run_id: warmed.clone(),
                         step_id: StepId(1),
                         usage: Usage {

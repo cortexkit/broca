@@ -5,7 +5,7 @@ use cortexkit_role_extractor::errors::RefusalDetail;
 use serde_json::{json, Value};
 
 use super::*;
-use crate::system_one::{images::PreparedImages, GaugeGuard, ToolAdmission, ToolSignIn};
+use crate::system_one::{images::PreparedImages, GaugeGuard, ToolAdmission, ToolScope, ToolSignIn};
 
 const TOOL_STORE_ROLE: &str = "llm.extract";
 
@@ -140,7 +140,7 @@ impl Extractor {
     pub(crate) async fn execute_tool(
         &self,
         params: &str,
-        scope: &BatchScope,
+        scope: ToolScope<'_>,
         args_digest: &str,
         admission: &ToolAdmission,
         admitted_at: Option<i64>,
@@ -157,9 +157,15 @@ impl Extractor {
         gauge.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let _lowered = GaugeGuard(gauge);
         let _slot = self.service.call_slots.acquire().await;
-        self.run_inner(params, scope, &SendScope::Internal, Some(&mut tool))
-            .await
-            .map_err(|refusal| tool.spend.mark_undeclared(item_field(refusal)))
+        self.run_inner(
+            params,
+            scope.batch,
+            &SendScope::Internal,
+            scope.project_id,
+            Some(&mut tool),
+        )
+        .await
+        .map_err(|refusal| tool.spend.mark_undeclared(item_field(refusal)))
     }
 
     pub(super) async fn record_tool(

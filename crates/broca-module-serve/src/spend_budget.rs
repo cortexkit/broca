@@ -34,6 +34,8 @@ pub(crate) struct Client {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Owner {
     module: String,
+    /// It takes a question without an estimate that places a new hold.
+    accepts_unpriced: bool,
     /// It takes a question without an estimate that adds to a hold.
     extends_unpriced: bool,
 }
@@ -247,14 +249,13 @@ fn owner(entries: &[CatalogEntry]) -> Result<Owner, Unanswered> {
     }
     // The contract lets a spender leave the estimate out under the first name, and name a hold
     // in such a question only under the second as well.
-    let extends_unpriced = [
-        wire::BUDGET_UNPRICED_CAPABILITY,
-        wire::BUDGET_UNPRICED_EXTEND_CAPABILITY,
-    ]
-    .iter()
-    .all(|name| broca_subc::catalog_entry_provides(owner, name));
+    let accepts_unpriced =
+        broca_subc::catalog_entry_provides(owner, wire::BUDGET_UNPRICED_CAPABILITY);
+    let extends_unpriced = accepts_unpriced
+        && broca_subc::catalog_entry_provides(owner, wire::BUDGET_UNPRICED_EXTEND_CAPABILITY);
     Ok(Owner {
         module: owner.module_id.clone(),
+        accepts_unpriced,
         extends_unpriced,
     })
 }
@@ -406,29 +407,39 @@ impl BudgetOwner for Client {
         .await
     }
 
+    async fn batch_verdict(&self, request: VerdictRequest, deadline: Instant) -> BudgetReply {
+        bounded_verdict(
+            async {
+                let owner = self.owner().await?;
+                self.call(&owner.module, wire::VERDICT, request, decode_verdict_reply)
+                    .await
+            },
+            Question::Dispatch,
+            &OUTAGE,
+            deadline,
+        )
+        .await
+    }
+
+    async fn batch_unpriced_verdict(
+        &self,
+        request: UnpricedVerdictRequest,
+        deadline: Instant,
+    ) -> Option<BudgetReply> {
+        self.unpriced(None, request, Question::Dispatch, deadline)
+            .await
+    }
+
     async fn unpriced_verdict(
         &self,
         session: &BindIdentity,
         scope: Option<&SessionScope>,
-        mut request: UnpricedVerdictRequest,
+        request: UnpricedVerdictRequest,
         question: Question,
         deadline: Instant,
     ) -> Option<BudgetReply> {
-        let owner = tokio::time::timeout_at(deadline, self.owner())
+        self.unpriced(Some((session, scope)), request, question, deadline)
             .await
-            .unwrap_or_else(|_| Err(unavailable("no module roster in time")));
-        if owner.as_ref().is_ok_and(|owner| !owner.extends_unpriced) {
-            return None;
-        }
-        let ask = async {
-            let owner = owner?;
-            let about = self.attribute(session, scope, deadline).await;
-            request.agent_id = about.agent_id;
-            request.project_id = about.project_id;
-            self.call(&owner.module, wire::VERDICT, request, decode_verdict_reply)
-                .await
-        };
-        Some(bounded_verdict(ask, question, &OUTAGE, deadline).await)
     }
 
     fn verdict_timed_out(&self) {
@@ -468,6 +479,36 @@ impl BudgetOwner for Client {
     }
 }
 
+impl Client {
+    async fn unpriced(
+        &self,
+        session: Option<(&BindIdentity, Option<&SessionScope>)>,
+        mut request: UnpricedVerdictRequest,
+        question: Question,
+        deadline: Instant,
+    ) -> Option<BudgetReply> {
+        let owner = tokio::time::timeout_at(deadline, self.owner())
+            .await
+            .unwrap_or_else(|_| Err(unavailable("no module roster in time")));
+        if owner.as_ref().is_ok_and(|owner| {
+            !owner.accepts_unpriced || (request.hold_id.is_some() && !owner.extends_unpriced)
+        }) {
+            return None;
+        }
+        let ask = async {
+            let owner = owner?;
+            if let Some((session, scope)) = session {
+                let about = self.attribute(session, scope, deadline).await;
+                request.agent_id = about.agent_id;
+                request.project_id = about.project_id;
+            }
+            self.call(&owner.module, wire::VERDICT, request, decode_verdict_reply)
+                .await
+        };
+        Some(bounded_verdict(ask, question, &OUTAGE, deadline).await)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -495,8 +536,7 @@ mod tests {
         assert!(matches!(owner(&[stopped, running]), Ok(owner) if owner.module == "ready"));
     }
 
-    /// The estimate may be left out only for an owner that declares both names the contract asks
-    /// for: a question without an estimate, and one that names a hold.
+    /// Placing an unpriced hold needs one capability. Extending one needs both.
     #[test]
     fn only_an_owner_that_declares_it_is_asked_without_an_estimate() {
         for (declared, extends) in [
@@ -518,6 +558,10 @@ mod tests {
             let Ok(owner) = owner(&[entry]) else {
                 panic!("a running owner is found")
             };
+            assert_eq!(
+                owner.accepts_unpriced,
+                declared.contains(&"budget-unpriced/v1")
+            );
             assert_eq!(owner.extends_unpriced, extends, "{declared:?}");
         }
     }

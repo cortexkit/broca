@@ -11,7 +11,22 @@ cipher_tests!(idle_open_recovery_never_reinserts_older_runs);
 struct Inserts(Mutex<Vec<String>>);
 
 impl ExportIndex for Inserts {
-    fn emit_run(&self, _: &[BillingRecord], run: &RunId) -> Result<(), ExportError> {
+    fn emit_run(&self, records: &[BillingRecord], run: &RunId) -> Result<(), ExportError> {
+        if records
+            .iter()
+            .any(|row| matches!(row.event, broca_core::billing::BillingEvent::Warmed { .. }))
+        {
+            let segments = broca_core::billing::compute_segments_for_run(
+                records,
+                run,
+                self.source_instance_id(),
+            );
+            let refresh = segments
+                .iter()
+                .find(|row| row.warm)
+                .expect("a refresh was recorded");
+            assert_eq!(refresh.admission_id.as_deref(), Some("warm-recovered"));
+        }
         self.0.lock().unwrap().push(run.0.clone());
         Ok(())
     }
@@ -61,6 +76,9 @@ async fn late_warm(actor: &mut StoreActor<LocalBackend>, run: &str) {
     actor
         .record_kept_warm(crate::store_actor::keep_warm::WarmRecord {
             record: Record::Warmed(record),
+            reservation: Some(broca_session_loop::spend_limit::Reservation::without_hold(
+                "warm-recovered".into(),
+            )),
             finished_at_ms: sent.sent_at_ms,
             request_body_bytes: sent.request_body_bytes,
             request_facts: Default::default(),

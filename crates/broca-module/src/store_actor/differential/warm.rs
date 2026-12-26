@@ -164,7 +164,7 @@ impl RunExecutor for Loops {
         self.store.execute_on_store(job, out).await
     }
 
-    async fn warm(&self, job: WarmJob) -> Result<broca_core::WarmSent, WarmError> {
+    async fn warm(&self, job: WarmJob) -> crate::executor::WarmResult {
         let frozen: FrozenRenderConfig =
             serde_json::from_value(job.config.frozen_render_config.clone())
                 .map_err(|error| WarmError::Unsupported(error.to_string()))?;
@@ -180,7 +180,9 @@ impl RunExecutor for Loops {
             gate.0.notify_one();
             gate.1.notified().await;
         }
-        crate::executor::send_warm(&probe, job.base).await
+        crate::executor::send_warm(&probe, job.base)
+            .await
+            .map(|sent| (sent, None))
     }
 }
 

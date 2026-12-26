@@ -22,6 +22,9 @@ pub struct ForkCallJob {
     pub head: BindIdentity,
     /// The head's frozen scope, read from its ownership records, for account admission.
     pub head_scope: Option<SessionScope>,
+    /// The executor puts a direct spending reservation here. The manager keeps it until the
+    /// attempt's end and usage have been written, even when the caller has stopped listening.
+    pub reservation: Arc<std::sync::OnceLock<broca_session_loop::spend_limit::Reservation>>,
     /// The fork's id, as `session.fork_prepare` returned it.
     pub fork_id: String,
     /// The ask's id, as the caller sent it (1 to 256 Unicode scalar values).

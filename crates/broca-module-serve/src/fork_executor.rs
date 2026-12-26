@@ -135,7 +135,9 @@ impl LiveLoopExecutor {
         // Keep all post-admission failures inside this boundary so even a render or vault
         // failure releases the fork's admission before returning to its manager.
         let mut retired = None;
-        let outcome = self.send_fork(&job, list, &mut retired).await;
+        let outcome = self
+            .send_fork(&job, list, &mut retired, admitted_account.is_some())
+            .await;
         if let (Some(routing), Some((account, credential))) = (routing, &admitted_account) {
             // A provider's statement that the admitted model is retired is reported under the
             // fork's own admission, before that admission is released.
@@ -194,6 +196,7 @@ impl LiveLoopExecutor {
         job: &broca_module::executor::ForkCallJob,
         list: Option<Arc<broca_module_serve::catalog_trust::ForkListCheck>>,
         retired: &mut Option<Box<broca_protocol::ModelAttempt>>,
+        routed_admission: bool,
     ) -> broca_module::executor::ForkCallOutcome {
         use broca_module::executor::{ForkCallOutcome, ForkCallRefusal};
         let config = &job.base.config;
@@ -218,22 +221,7 @@ impl LiveLoopExecutor {
             );
         }
         let selection = config.auth_selection.as_ref();
-        let resolution = match self
-            .decide_auth_with_account(
-                provider_id,
-                selection.map(|selection| selection.credential_id.as_str()),
-                selection.and_then(|selection| selection.auth_method.as_deref()),
-                selection.and_then(|selection| selection.resolved_credential_id.as_deref()),
-                false,
-                None,
-                None,
-                &AccountChoice::NotApplicable,
-                selection.and_then(|selection| selection.account_decision.as_ref()),
-                false,
-                false,
-            )
-            .await
-        {
+        let resolution = match self.auth_for_extra_request(config).await {
             Ok(resolution) => resolution,
             Err(error) => {
                 return ForkCallOutcome::ModelFailed {
@@ -292,8 +280,115 @@ impl LiveLoopExecutor {
                 "the frozen base no longer renders to its recorded digest".into(),
             ));
         }
+        let reservation = match (routed_admission, &self.spend_budget, &resolution.selection) {
+            (false, Some(owner), Some(selection)) if owner.needs_check(selection) => {
+                let Some(id) = selection.resolved_credential_id.as_deref() else {
+                    return ForkCallOutcome::Refused(ForkCallRefusal::BaseUnavailable(
+                        "no resolved account for this side question".into(),
+                    ));
+                };
+                let bytes = match provider.try_render_request(&job.request) {
+                    Ok(bytes) => bytes.len() as u64,
+                    Err(error) => {
+                        return ForkCallOutcome::Refused(ForkCallRefusal::BaseUnavailable(
+                            error.message,
+                        ))
+                    }
+                };
+                let estimate =
+                    fork_spend_estimate(owner.as_ref(), provider.as_ref(), job, bytes / 4);
+                match extra_spend::reserve(
+                    owner,
+                    &job.head,
+                    job.head_scope.as_ref(),
+                    job.run_id.clone(),
+                    id,
+                    estimate,
+                )
+                .await
+                {
+                    Ok(reservation) => Some(reservation),
+                    Err(extra_spend::Blocked::Limit) => {
+                        return ForkCallOutcome::Refused(ForkCallRefusal::AccountHeld {
+                            routing_code: Some(
+                                broca_protocol::spend_budget::SPEND_LIMIT_REACHED.into(),
+                            ),
+                            mismatch: None,
+                        })
+                    }
+                    // A side question follows the same outage rule as a normal model step.
+                    Err(extra_spend::Blocked::Unavailable) => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some(reservation) = reservation {
+            if job.reservation.set(reservation).is_err() {
+                return ForkCallOutcome::Refused(ForkCallRefusal::BaseUnavailable(
+                    "the side question already has a spending reservation".into(),
+                ));
+            }
+        }
         fork_step_noting(provider.as_ref(), job, list.as_deref(), retired).await
     }
+}
+
+fn fork_spend_estimate(
+    owner: &dyn broca_session_loop::spend_limit::BudgetOwner,
+    provider: &dyn broca_core::Provider,
+    job: &broca_module::executor::ForkCallJob,
+    input: u64,
+) -> Option<u64> {
+    let config = &job.base.config;
+    let catalog_provider = config.billed_provider();
+    let (model, render) = match &job.base.route {
+        Some(route) => (
+            &route.model.model_id,
+            config
+                .frozen_render_config
+                .get("refusal_fallback")?
+                .get("frozen")?,
+        ),
+        None => (&config.model.model_id, &config.frozen_render_config),
+    };
+    let rates = if broca_session_loop::spend_limit::accelerated_tier(render).is_some() {
+        owner.accelerated_rates(catalog_provider, model, render, input)?
+    } else {
+        owner.rates(catalog_provider, model)?
+    };
+    let output = broca_session_loop::spend_limit::output_estimate(provider, &job.request);
+    // A partial price isn't an estimate of the whole call. Check the same context band that the
+    // estimator uses so a missing input or output rate is treated as unknown, not as free.
+    let band = rates
+        .tiers
+        .iter()
+        .rev()
+        .find(|tier| input >= tier.min_context);
+    let known = |rate: Option<f64>| rate.is_some_and(|rate| rate.is_finite() && rate >= 0.0);
+    if (input > 0 && !known(band.map_or(rates.input, |tier| tier.input)))
+        || (output > 0 && !known(band.map_or(rates.output, |tier| tier.output)))
+    {
+        return None;
+    }
+    let estimate = broca_session_loop::spend_limit::estimate(
+        &rates,
+        broca_protocol::Usage {
+            input_tokens: Some(input),
+            output_tokens: Some(output),
+            ..Default::default()
+        },
+    );
+    // Unknown rates were handled above. A genuine zero needs no reservation, but a paid
+    // cache write or separately priced reasoning must not become a zero-cost lookup.
+    let other_charges = [
+        band.map_or(rates.cache_read, |tier| tier.cache_read),
+        band.map_or(rates.cache_write, |tier| tier.cache_write),
+        rates.reasoning,
+        rates.input_audio,
+        rates.output_audio,
+    ];
+    (estimate > 0 || !other_charges.into_iter().flatten().any(|rate| rate != 0.0))
+        .then_some(estimate)
 }
 
 fn fork_list_refusal(

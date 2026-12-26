@@ -30,6 +30,7 @@ use crate::CacheDeclaration;
 /// A warm's record on its way to the actor, and where the actor answers once it is durable.
 pub(super) struct WarmRecord {
     pub(super) record: Record,
+    pub(super) reservation: Option<broca_session_loop::spend_limit::Reservation>,
     pub(super) finished_at_ms: u64,
     pub(super) request_body_bytes: Option<u64>,
     pub(super) request_facts: crate::step_events::WarmRequestFacts,
@@ -251,14 +252,18 @@ impl KeepWarmDriver<Admission> for StoreWarmer {
             .failed_warm_cost(&self.config()?, reservation, envelope, ttl_ms)
     }
 
-    async fn warm(&self, _admission: &Admission, run_id: &RunId) -> WarmTick {
-        self.warm_run(run_id).await
+    async fn warm(&self, admission: &Admission, run_id: &RunId) -> WarmTick {
+        self.warm_run(run_id, admission.send.scope.as_ref()).await
     }
 }
 
 impl StoreWarmer {
     /// One warm of run `run_id`'s cache.
-    pub(super) async fn warm_run(&self, run_id: &RunId) -> WarmTick {
+    pub(super) async fn warm_run(
+        &self,
+        run_id: &RunId,
+        scope: Option<&broca_protocol::SessionScope>,
+    ) -> WarmTick {
         let Some(_permit) = self.slot.acquire() else {
             return WarmTick::Skipped;
         };
@@ -348,12 +353,14 @@ impl StoreWarmer {
         }
         let job = WarmJob {
             session: self.session.clone(),
+            scope: scope.cloned(),
+            prefix_tokens: self.clock.read().and_then(|reading| reading.prefix_tokens),
             config: job_config,
             base,
             attempt_hook: None,
         };
         let request_facts = job.request_facts();
-        let sent = match self.executor.warm(job).await {
+        let (sent, reservation) = match self.executor.warm(job).await {
             Ok(sent) => sent,
             Err(crate::executor::WarmError::Provider(error))
                 if error.provider_code.as_deref()
@@ -402,6 +409,7 @@ impl StoreWarmer {
             .records
             .send(WarmRecord {
                 record: Record::Warmed(record),
+                reservation,
                 finished_at_ms,
                 request_body_bytes: sent.request_body_bytes,
                 request_facts,
@@ -546,6 +554,24 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> su
     /// Appends the record of a warm the active run's keep-warm sent, durable before the driver
     /// hears of it.
     pub(super) async fn record_kept_warm(&mut self, mut kept: WarmRecord) {
+        use broca_session_loop::writer::Writer as _;
+        let active = match (&kept.record, &kept.reservation, &self.billing) {
+            (Record::Warmed(warm), Some(reservation), Some(billing))
+                if self
+                    .session
+                    .operations()
+                    .run
+                    .as_ref()
+                    .is_some_and(|run| run.run_id == warm.run_id && run.finished.is_none()) =>
+            {
+                Some((
+                    billing.clone(),
+                    warm.run_id.clone(),
+                    reservation.request_id.clone(),
+                ))
+            }
+            _ => None,
+        };
         let result = async {
             if let Record::Warmed(warmed) = &mut kept.record {
                 let id = broca_core::attempt_id::mint_attempt_id()
@@ -553,6 +579,12 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> su
                 let id = id.as_str().to_owned();
                 warmed.attempt_id = Some(id.clone());
                 let mut facts = serde_json::Map::new();
+                if let Some(reservation) = &kept.reservation {
+                    facts.insert(
+                        "admission_id".into(),
+                        serde_json::json!(reservation.request_id),
+                    );
+                }
                 facts.insert(
                     "finished_at_ms".into(),
                     serde_json::json!(kept.finished_at_ms),
@@ -581,6 +613,14 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> su
                 "a keep-warm on the new storage was sent but not recorded",
             )
         }
+        let result = match (result, active) {
+            (Ok(()), Some((billing, run_id, request_id))) => {
+                billing
+                    .insert_warm(&self.session, &self.key, &self.parts, &run_id, request_id)
+                    .await
+            }
+            (result, _) => result,
+        };
         let _ = kept.durable.send(result);
     }
 
@@ -607,7 +647,6 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> su
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::executor::WarmError;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// An executor that prices warms and counts the warms it is asked to send, answering each.
@@ -631,24 +670,27 @@ mod tests {
             })
         }
 
-        async fn warm(&self, job: WarmJob) -> Result<broca_core::WarmSent, WarmError> {
+        async fn warm(&self, job: WarmJob) -> crate::executor::WarmResult {
             self.warms.fetch_add(1, Ordering::SeqCst);
             let WarmBase::InFlight(sent) = job.base else {
                 panic!("a store run's keep-warm re-sends only bytes its transport sent");
             };
             self.sent.lock().unwrap().push(sent.bytes().to_vec());
-            Ok(broca_core::WarmSent {
-                request_body_bytes: None,
-                warm_body_sha256: sent.sha256.clone(),
-                sent_at_ms: crate::actor::epoch_ms(),
-                usage: broca_protocol::Usage {
-                    cached_input_tokens: Some(100),
-                    ..Default::default()
+            Ok((
+                broca_core::WarmSent {
+                    request_body_bytes: None,
+                    warm_body_sha256: sent.sha256.clone(),
+                    sent_at_ms: crate::actor::epoch_ms(),
+                    usage: broca_protocol::Usage {
+                        cached_input_tokens: Some(100),
+                        ..Default::default()
+                    },
+                    served_account_ref: None,
+                    ratelimit_headers: Vec::new(),
+                    http_status: 200,
                 },
-                served_account_ref: None,
-                ratelimit_headers: Vec::new(),
-                http_status: 200,
-            })
+                None,
+            ))
         }
     }
 
@@ -744,7 +786,7 @@ mod tests {
     async fn a_run_that_sent_nothing_yet_warms_nothing() {
         let executor = Arc::new(Counting::default());
         let (warmer, mut warming) = driver(&executor);
-        let tick = warmer.warm_run(&RunId("r1".into())).await;
+        let tick = warmer.warm_run(&RunId("r1".into()), None).await;
         let WarmTick::Stop { reason, detail } = tick else {
             panic!("the warm stops");
         };
@@ -774,7 +816,7 @@ mod tests {
             None,
         );
         let run_id = RunId("r1".into());
-        let warm = warmer.warm_run(&run_id);
+        let warm = warmer.warm_run(&run_id, None);
         tokio::pin!(warm);
         // The record is queued before the driver waits for it to be durable.
         let kept = tokio::select! {
@@ -833,7 +875,7 @@ mod tests {
             broca_core::refusal_fallback::StepRoute::Fallback,
         );
         let run_id = RunId("r1".into());
-        let warm = warmer.warm_run(&run_id);
+        let warm = warmer.warm_run(&run_id, None);
         tokio::pin!(warm);
         let kept = tokio::select! {
             _ = &mut warm => panic!("the warm waits for its record"),

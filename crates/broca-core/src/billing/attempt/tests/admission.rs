@@ -31,6 +31,7 @@ fn run(admission_id: Option<&str>) -> (Vec<BillingRecord>, Vec<AttemptEvidence>)
         auth_selection: selection("second", admission_id),
     };
     let warmed = BillingEvent::Warmed {
+        admission_id: None,
         run_id: RunId("run".into()),
         step_id: StepId(2),
         usage: usage(4, 1),
@@ -87,6 +88,34 @@ fn every_fact_of_a_run_with_a_second_admission_names_it() {
     for (fact, recorded) in facts(Some(SECOND)).iter().zip(RECORDED.lines()) {
         assert_eq!(fact.replacen(&named, r#""run_id":"run","#, 1), recorded);
         assert_ne!(fact, recorded);
+    }
+}
+
+#[test]
+fn the_refresh_has_its_own_reservation_even_on_a_second_admission() {
+    let samples = std::env::var_os("BROCA_WARM_SPEND_SAMPLES").map(std::path::PathBuf::from);
+    let id = std::env::var("BROCA_WARM_SPEND_REQUEST_ID").unwrap_or_else(|_| "warm-example".into());
+    let (mut records, attempts) = run(Some(SECOND));
+    for record in &mut records {
+        if let BillingEvent::Warmed { admission_id, .. } = &mut record.event {
+            *admission_id = Some(id.clone());
+        }
+        if let BillingEvent::AuthRefrozen { auth_selection, .. } = &mut record.event {
+            *auth_selection = selection("anthropic", Some(SECOND));
+        }
+    }
+    let facts = compute_attempt_facts(&records, &RunId("run".into()), &attempts, "instance-a");
+    assert_eq!(facts.segments.iter().filter(|s| s.warm).count(), 1);
+    for segment in facts.segments {
+        let expected = if segment.warm { id.as_str() } else { SECOND };
+        assert_eq!(segment.admission_id.as_deref(), Some(expected));
+        if let Some(dir) = samples.as_ref().filter(|_| segment.warm) {
+            std::fs::write(
+                dir.join("warm-fact.json"),
+                serde_json::to_vec(&segment).unwrap(),
+            )
+            .unwrap();
+        }
     }
 }
 

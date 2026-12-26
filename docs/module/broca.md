@@ -240,7 +240,10 @@ outage does not suspend saved approvals. The direct `permissions.revoke` operati
 - The vault's grants don't protect against a program running as your own user account. Such a
   program can read files your account can read. Protect your account, the service, the vault and
   the installed programs together.
-- Session runs have no dollar cap. One-off model calls can carry a dollar limit.
+- A spending limit is not a guaranteed cap. The Spending Tracker checks estimated costs. The
+  provider can charge more than the estimate. If the tracker does not answer in time, a model
+  request can still go out. For a hard cap, use the provider's spending controls if available.
+  A program can also set its own dollar limit on a one-off model call.
 - Two environment variables change where data goes. They are unset in a normal install, and
   anyone who can change the module's environment can set them:
   - `BROCA_PROVIDER_BASE_URL` is a test setting. It sends the session runner's model requests to

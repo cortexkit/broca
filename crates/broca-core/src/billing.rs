@@ -828,6 +828,7 @@ fn compute_segments_matching(
             }
             BillingEvent::Warmed {
                 run_id,
+                admission_id: warm_admission,
                 step_id,
                 usage,
                 sent_at_ms,
@@ -867,7 +868,8 @@ fn compute_segments_matching(
                                 .unwrap_or(*sent_at_ms),
                             envelope.as_deref().map(|e| e.outcome),
                         );
-                        segment.admission_id = admission_id.clone();
+                        segment.admission_id =
+                            warm_admission.clone().or_else(|| admission_id.clone());
                         segment.agent_id = scope.as_ref().and_then(|scope| scope.agent_id.clone());
                         segment.agent_run_id =
                             scope.as_ref().and_then(|scope| scope.run_id.clone());
@@ -1077,6 +1079,7 @@ mod tests {
             3,
             BillingEvent::Warmed {
                 run_id: RunId("billed".into()),
+                admission_id: None,
                 step_id: StepId(1),
                 usage: usage(4, 1),
                 sent_at_ms: 150,

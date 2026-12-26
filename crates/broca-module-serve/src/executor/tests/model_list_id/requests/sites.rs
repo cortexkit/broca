@@ -650,6 +650,8 @@ async fn warm(case: Arc<Case>, journaled: bool) -> Seen {
     let result = executor
         .warm(broca_module::WarmJob {
             session: job.head,
+            scope: job.head_scope,
+            prefix_tokens: Some(100),
             config: job.base.config.clone(),
             base: broca_module::executor::WarmBase::Recorded(job.base),
             attempt_hook: journaled.then(|| journal.clone() as Arc<dyn AttemptHook>),

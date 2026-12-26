@@ -149,19 +149,7 @@ fn step_usage<P: Provider>(
     })
 }
 
-/// The output tokens to expect of a run that has answered nothing yet.
-pub(super) fn output_estimate<P: Provider>(provider: &P, opts: &CallOptions) -> u64 {
-    // Routing can lower the requested maximum. Only the provider knows whether the
-    // selected renderer actually sends that cap, especially on an older resumed run.
-    let requested = opts
-        .generation
-        .max_output_tokens
-        .unwrap_or(4_096)
-        .min(4_096);
-    provider
-        .output_limits()
-        .map_or(requested, |limit| requested.min(u64::from(limit.max)))
-}
+pub(super) use crate::spend_limit::output_estimate;
 
 /// The model a request goes to and the render it is priced by.
 #[derive(Clone, Copy)]
@@ -209,7 +197,7 @@ impl<'a> Priced<'a> {
     }
 
     fn tier(&self) -> Option<&'a str> {
-        accelerated_tier(self.render)
+        crate::spend_limit::accelerated_tier(self.render)
     }
 
     fn accelerated_rates(&self, budget: &RunBudget, context: u64) -> Option<CostSchedule> {
@@ -319,19 +307,6 @@ fn catalog_provider(admission: &Admission) -> &str {
         .served_provider
         .as_deref()
         .unwrap_or(&admission.model.provider_module_id)
-}
-
-fn accelerated_tier(render: &Value) -> Option<&str> {
-    if let Some(level) = broca_protocol::frozen_applied_service_tier(render) {
-        return (level != "standard").then_some(level);
-    }
-    if render.get("wire_mode").and_then(Value::as_str) == Some("ultrafast") {
-        return Some("ultrafast");
-    }
-    match broca_protocol::frozen_service_tier(render) {
-        tier @ ("fast" | "ultrafast") => Some(tier),
-        _ => None,
-    }
 }
 
 fn unavailable(provider: &str, model: &str, tier: &str) -> Box<ProviderError> {

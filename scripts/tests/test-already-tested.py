@@ -525,10 +525,11 @@ class ReleaseGateAndCiStatusTests(unittest.TestCase):
                 {"name": "Native release suites (x64)", "status": "completed", "conclusion": "success"},
                 {"name": "Native release suites (arm64)", "status": "completed", "conclusion": "success"},
             ],
+            # GitHub lists a skipped matrix job once, under its unfilled name.
             202: [
                 {"name": PRECHECK_JOB_NAME, "status": "completed", "conclusion": "success"},
-                {"name": "Native release suites (x64)", "status": "completed", "conclusion": "skipped"},
-                {"name": "Native release suites (arm64)", "status": "completed", "conclusion": "skipped"},
+                {"name": "Native release suites (${{ matrix.arch }})", "status": "completed",
+                 "conclusion": "skipped"},
             ],
         }
 
@@ -550,7 +551,10 @@ class ReleaseGateAndCiStatusTests(unittest.TestCase):
 
         # Partial skip in master run (x64 ran, arm64 skipped): not an all-lanes precheck skip.
         jobs = self.base_jobs()
-        jobs[202][1]["conclusion"] = "success"
+        jobs[202][1:] = [
+            {"name": "Native release suites (x64)", "status": "completed", "conclusion": "success"},
+            {"name": "Native release suites (arm64)", "status": "completed", "conclusion": "skipped"},
+        ]
         result = self.run_gate(self.base_runs(), jobs)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("Native release suites (arm64) not concluded success", result.stderr)
@@ -560,17 +564,25 @@ class ReleaseGateAndCiStatusTests(unittest.TestCase):
             jobs = self.base_jobs()
             jobs[202][0]["conclusion"] = pre_conclusion
             result = self.run_gate(self.base_runs(), jobs)
-            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
 
         # Precheck job missing from master run: no evidence the skip came from precheck.
         jobs = self.base_jobs()
         del jobs[202][0]
         result = self.run_gate(self.base_runs(), jobs)
-        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
 
-        # Required job missing from master run is refused (exit 2, cannot compare).
+        # Only the precheck ran and the run shows no other job: nothing says what was skipped.
         jobs = self.base_jobs()
-        del jobs[202][2]
+        del jobs[202][1]
+        result = self.run_gate(self.base_runs(), jobs)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+
+        # A run that tested only one of the required jobs is refused (exit 2, cannot compare).
+        jobs = self.base_jobs()
+        jobs[202][1:] = [
+            {"name": "Native release suites (x64)", "status": "completed", "conclusion": "success"},
+        ]
         result = self.run_gate(self.base_runs(), jobs)
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
 

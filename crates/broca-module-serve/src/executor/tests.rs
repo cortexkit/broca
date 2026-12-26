@@ -41,6 +41,17 @@ mod model_list_levels;
 mod move_models;
 mod recorded_tier_reader;
 mod route_limits_rollback;
+mod warm_budget_tests;
+
+/// A pre-selection recording has no credential of its own. Leave just one choice for Anthropic.
+fn only_paid_anthropic(executor: &LiveLoopExecutor) {
+    let listing = listed_credentials([("apikey:anthropic", "apikey:anthropic")]);
+    let mut listing = (*listing.get().unwrap().0).clone();
+    listing
+        .credentials
+        .retain(|row| row.id == "apikey:anthropic");
+    executor.vault.as_ref().unwrap().listing.store(listing);
+}
 include!("../workers_ai_chat_tests.rs");
 include!("../store_run_tests.rs");
 #[path = "../account_reuse_tests.rs"]
@@ -96,6 +107,8 @@ mod signed_out {
     }
 }
 include!("../fork_executor_tests.rs");
+#[path = "../fork_spend_tests.rs"]
+mod fork_spend_tests;
 include!("../model_retired_run_tests.rs");
 include!("../llm_complete_session_tests.rs");
 

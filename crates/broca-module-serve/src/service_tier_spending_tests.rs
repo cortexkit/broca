@@ -252,6 +252,8 @@ async fn a_warm_sends_nothing_once_the_level_is_gone() {
         let job = fast_fork_job(&root, &server.url, false);
         let warmed = executor.warm(broca_module::WarmJob {
             session: job.head,
+            scope: job.head_scope,
+            prefix_tokens: Some(100),
             config: job.base.config.clone(),
             base: broca_module::executor::WarmBase::Recorded(job.base),
             attempt_hook: None,

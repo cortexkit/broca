@@ -443,6 +443,8 @@ async fn a_warm_is_not_sent_once_its_list_is_withdrawn() {
             let job = frozen_job(&root, &server.url);
             executor.warm(broca_module::WarmJob {
                 session: job.head,
+                scope: job.head_scope,
+                prefix_tokens: Some(100),
                 config: job.base.config.clone(),
                 base: broca_module::executor::WarmBase::Recorded(job.base),
                 attempt_hook: journaled.then(|| journal.clone() as Arc<dyn AttemptHook>),

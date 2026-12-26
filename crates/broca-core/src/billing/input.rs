@@ -83,6 +83,7 @@ pub enum BillingEvent {
     /// A keep-warm request re-sent step `step_id` of `run_id`.
     Warmed {
         run_id: RunId,
+        admission_id: Option<String>,
         step_id: StepId,
         usage: Usage,
         sent_at_ms: u64,

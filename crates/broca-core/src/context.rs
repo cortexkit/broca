@@ -189,6 +189,14 @@ pub trait ExportIndex: Send + Sync {
         run_id: &RunId,
     ) -> Result<(), ExportError>;
 
+    /// Publish one complete cache refresh, never the unfinished turn that owns it. The final
+    /// run insert will also see the refresh and must keep the same immutable fact.
+    fn emit_warm(&self, _segment: &crate::SpendSegment) -> Result<(), ExportError> {
+        Err(ExportError::Storage(
+            "export index cannot publish a refresh separately".into(),
+        ))
+    }
+
     /// [`Self::emit_run`], with a usage fact for each of the run's model attempts in `attempts`
     /// (its attempt records in seq order), and the run's segments marked as counted in them
     /// ([`crate::SpendSegment::usage_in_attempts`]). An index that writes no attempt facts

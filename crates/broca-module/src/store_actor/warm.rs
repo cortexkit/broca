@@ -23,6 +23,13 @@ use super::{unserved, StoreActor};
 use crate::actor::WarmOutcome;
 use crate::executor::{WarmBase, WarmError, WarmJob};
 
+/// A refresh is billed to its run but must not consume the run's own spending reservation.
+fn billing(
+    reservation: Option<&broca_session_loop::spend_limit::Reservation>,
+) -> Option<broca_protocol::json::Json> {
+    reservation.map(|r| serde_json::json!({"admission_id": r.request_id}).into())
+}
+
 /// A warm whose request the executor is sending: what records it, and its caller.
 pub(super) struct PendingStoreWarm {
     pub(super) idle_auto: bool,
@@ -36,7 +43,7 @@ pub(super) struct PendingStoreWarm {
     /// The cache lifetime the session's requests ask for, which the warm's record keeps.
     requested_ttl_ms: Option<u64>,
     request_facts: crate::step_events::WarmRequestFacts,
-    pub(super) task: tokio::task::JoinHandle<Result<broca_core::WarmSent, WarmError>>,
+    pub(super) task: tokio::task::JoinHandle<crate::executor::WarmResult>,
 }
 
 /// What a warm's completion needs, decided before it is sent.
@@ -217,6 +224,15 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> St
             )))
         };
         let config = run_config(run, start, &self.parts).map_err(error)?;
+        let scope = start
+            .scope
+            .clone()
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|_| Box::new(WarmOutcome::Error("the run's scope is unreadable".into())))?;
+        let prefix_tokens = run
+            .last_step_usage
+            .and_then(broca_core::cache_warm::prefix_tokens);
         let rebuild = || Box::pin(self.recorded_warm_classified());
         let early_request =
             if broca_core::provider_errors::legacy_anthropic_echo(&config.frozen_render_config) {
@@ -313,6 +329,8 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> St
             requested_ttl_ms,
             job: WarmJob {
                 session: self.key.clone(),
+                scope,
+                prefix_tokens,
                 config: request.config.clone(),
                 base: WarmBase::RecordedMedia {
                     request: Box::new(request),
@@ -328,7 +346,7 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> St
     /// or bill it, while it could still be sending after the session's lease was released.
     pub(super) async fn finish_pending_warm(&mut self) {
         enum Next {
-            Warmed(Result<Result<broca_core::WarmSent, WarmError>, tokio::task::JoinError>),
+            Warmed(Result<crate::executor::WarmResult, tokio::task::JoinError>),
             MediaBuilt(Result<super::MediaHistory, tokio::task::JoinError>),
         }
         while let Some(pending) = self.warm.as_mut() {
@@ -350,7 +368,7 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> St
     /// operations fold dates the cache from it.
     pub(super) async fn finish_warm(
         &mut self,
-        result: Result<Result<broca_core::WarmSent, WarmError>, tokio::task::JoinError>,
+        result: Result<crate::executor::WarmResult, tokio::task::JoinError>,
     ) {
         let Some(pending) = self.warm.take() else {
             return;
@@ -360,7 +378,7 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> St
                 "the warm task ended without a result: {error}"
             )))
         });
-        let sent = match result {
+        let (sent, reservation) = match result {
             Ok(sent) => sent,
             Err(error) => {
                 if pending.idle_auto {
@@ -399,6 +417,7 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> St
             let (durable, written) = oneshot::channel();
             self.record_kept_warm(super::keep_warm::WarmRecord {
                 record,
+                reservation,
                 finished_at_ms: (self.now_ms)(),
                 request_body_bytes: sent.request_body_bytes,
                 request_facts: pending.request_facts,
@@ -464,7 +483,7 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> St
                 ttl_ms: Some(pending.ttl_ms),
                 expires_at_ms: Some(expires_at_ms),
                 attempt_id: None,
-                billing: None,
+                billing: billing(reservation.as_ref()),
                 ratelimit_headers: ((!headers.is_empty())
                     .then(|| serde_json::to_value(&headers).expect("headers serialize")))
                 .map(Into::into),
