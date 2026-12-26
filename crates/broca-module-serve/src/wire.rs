@@ -567,7 +567,7 @@ mod tests {
             pool: None,
             credential_id: None,
             method: "api-key".into(),
-            account: Some("astro".into()),
+            account: Some("acct1".into()),
         });
 
         let request = params
@@ -579,7 +579,7 @@ mod tests {
                 pool: None,
                 credential_id: None,
                 method: "api-key".into(),
-                account: Some("astro".into()),
+                account: Some("acct1".into()),
             })
         );
     }

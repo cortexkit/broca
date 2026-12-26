@@ -387,7 +387,7 @@ fn caller_auth_account_rides_through_to_credential_id() {
         pool: None,
         credential_id: None,
         method: "apikey".into(),
-        account: Some("astro".into()),
+        account: Some("acct1".into()),
     };
     let (pinned, account) =
         caller_auth_for_episode(Some(&auth), episode_auth_context(true, false)).unwrap();
@@ -400,7 +400,7 @@ fn caller_auth_account_rides_through_to_credential_id() {
         &methods,
         FALLBACK_METHOD,
     );
-    assert_eq!(selected.to_id_string(), "apikey:openai:astro");
+    assert_eq!(selected.to_id_string(), "apikey:openai:acct1");
 }
 
 #[test]
@@ -429,7 +429,7 @@ fn caller_auth_pin_is_honoured_for_a_new_episode_with_session_history() {
         pool: None,
         credential_id: None,
         method: "apikey".into(),
-        account: Some("astro".into()),
+        account: Some("acct1".into()),
     };
     let context = episode_auth_context(true, true);
     assert_eq!(context, EpisodeAuthContext::NewEpisode);
@@ -443,7 +443,7 @@ fn caller_auth_pin_is_honoured_for_a_new_episode_with_session_history() {
         &methods,
         FALLBACK_METHOD,
     );
-    assert_eq!(selected.to_id_string(), "apikey:openai:astro");
+    assert_eq!(selected.to_id_string(), "apikey:openai:acct1");
 }
 
 #[test]

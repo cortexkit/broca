@@ -394,7 +394,7 @@ mod tests {
     #[test]
     fn an_unknown_principal_decodes_and_is_kept_verbatim() {
         for bytes in [
-            r#"{"kind":"operator","id":"ufuk"}"#,
+            r#"{"kind":"operator","id":"person"}"#,
             r#"{"kind":"direct","since":3}"#,
             r#"{"kind":"reserved"}"#,
             r#""reserved:broca""#,

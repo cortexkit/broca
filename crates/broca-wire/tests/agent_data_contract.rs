@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
-const SESSION_REFS: &str = include_str!("fixtures/llm-runner-v1/session-ref.json");
+const SESSION_REFS: &str = include_str!("fixtures/llm-runner-v1/session-ref-v1.json");
 
 fn vectors(name: &str) -> Value {
     serde_json::from_str(vectors::file(name).expect("published vector file")).unwrap()
@@ -15,7 +15,7 @@ fn vectors(name: &str) -> Value {
 fn session_ref_fixture_bytes_are_pinned() {
     assert_eq!(
         format!("{:x}", Sha256::digest(SESSION_REFS.as_bytes())),
-        "4bc23abb3e5e82db7f02472244c196e97a38a4bea5c37c25e737f4601b32af0c"
+        "276aeacef268f691be6e162a47a119e9c34ed98220177b37fb013172d0dd3d40"
     );
 }
 

@@ -53,7 +53,7 @@ fn moved_request_types_round_trip_without_shape_drift() {
             "finalize_at_tool_calls": 30,
             "finalize_text": "answer now"
         },
-        "auth": {"method": "apikey", "account": "astro"},
+        "auth": {"method": "apikey", "account": "acct1"},
         "one_shot": true,
         "append_episode": false
     }));

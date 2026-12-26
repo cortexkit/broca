@@ -496,8 +496,8 @@ mod tests {
     #[test]
     fn run_awaits_account_labels_never_fall_back_to_a_vault_id() {
         assert_eq!(
-            account_label(&serde_json::json!({"credential_id":"oauth:anthropic:ufuk2"})).as_deref(),
-            Some("ufuk2")
+            account_label(&serde_json::json!({"credential_id":"oauth:anthropic:acct2"})).as_deref(),
+            Some("acct2")
         );
         assert_eq!(
             account_label(&serde_json::json!({"credential_id":"oauth:anthropic"})),

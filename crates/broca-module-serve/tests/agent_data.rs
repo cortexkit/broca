@@ -1428,7 +1428,7 @@ async fn session_ref_vectors_are_resolved_by_the_serve_participant() {
         );
     }
     let cases = [
-        json!({"harness":"broca","project_root":"/Users/ufukaltinok/.local/share/cortexkit/alfonso/worktrees/c0c39eea197fcc68/pool-952","session":"alfonso:bg_de298dcca128a1e1","sessionRef":"cc8f376395c1f915b357326b6741ddcb"}),
+        json!({"harness":"broca","project_root":"/Users/person/.local/share/cortexkit/alfonso/worktrees/0123456789abcdef/pool-1","session":"alfonso:bg_0123456789abcdef","sessionRef":"b4eece0a3d62913d58fed9c51e0b953f"}),
     ];
     for case in cases {
         let session = BindIdentity::new(

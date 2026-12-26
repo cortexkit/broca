@@ -1,15 +1,15 @@
 {
-  "description": "session_ref: the first 16 bytes (32 lowercase hex characters) of SHA-256 over the RFC 8785 (JCS) bytes of {\"harness\",\"project_root\",\"session\"} exactly as the bind carried them. project_root is NOT normalised: no realpath, no trailing-slash removal.",
+  "description": "session_ref_v1: the legacy folder-based reference, only for migrating stored refs. Ended rows keep v1 refs; live sessions are re-keyed once. Fields are not normalised.",
   "cases": [
     {
       "name": "plain",
       "bind": {
-        "project_root": "/Users/ufukaltinok/Work/Projects/CortexKit/broca",
-        "harness": "alfonso",
-        "session": "bg_0123456789abcdef"
+        "project_root": "/tmp/project-a",
+        "harness": "harness-a",
+        "session": "session-0123456789abcdef"
       },
-      "jcs": "{\"harness\":\"alfonso\",\"project_root\":\"/Users/ufukaltinok/Work/Projects/CortexKit/broca\",\"session\":\"bg_0123456789abcdef\"}",
-      "session_ref": "0ed3e544820e70a2988faa4522cb7717"
+      "jcs": "{\"harness\":\"harness-a\",\"project_root\":\"/tmp/project-a\",\"session\":\"session-0123456789abcdef\"}",
+      "session_ref": "3d3ea0c5340537f94b1cac5c1bbc4f09"
     },
     {
       "name": "trailing slash is part of the bytes",
