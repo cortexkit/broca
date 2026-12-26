@@ -1102,7 +1102,7 @@ impl<B: SessionBackend> broca_session_loop::Writer for RunAppends<'_, B> {
             self.session.next_seq(),
         );
         if !records.is_empty() {
-            let barrier = barrier || broca_session_loop::writer::ends_run(&records);
+            let barrier = barrier || broca_session_loop::writer::must_be_durable(&records);
             self.session.record_tool_outcome_watermarks(&mut records)?;
             broca_session_loop::Writer::append(self, &records, barrier).await?;
         }

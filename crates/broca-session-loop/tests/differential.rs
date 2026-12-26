@@ -2883,7 +2883,7 @@ impl Writer for Recording<'_, '_> {
             self.session.next_seq(),
         );
         if !records.is_empty() {
-            let barrier = barrier || broca_session_loop::writer::ends_run(&records);
+            let barrier = barrier || broca_session_loop::writer::must_be_durable(&records);
             self.append(&records, barrier).await?;
         }
         Ok(records)

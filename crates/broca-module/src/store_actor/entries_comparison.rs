@@ -3337,9 +3337,9 @@ mod tag_map_tests;
 mod tag_read_tests;
 
 mod chat_starts;
-mod live_replies;
 #[cfg(feature = "test-clock")]
 mod earlier_parts;
+mod live_replies;
 #[cfg(feature = "test-clock")]
 pub(super) use earlier_parts::on_a_large_stack;
 

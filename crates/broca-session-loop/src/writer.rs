@@ -15,7 +15,7 @@ use broca_session_store::backend::SessionBackend;
 use broca_session_store::fold::conversation::Conversation;
 use broca_session_store::fold::operations::Operations;
 use broca_session_store::idindex::IdKind;
-use broca_session_store::record::Record;
+use broca_session_store::record::{Placement, Record};
 use broca_session_store::session::{
     is_cut_boundary, is_floor_anchor, MediaError, NewInputMedia, Session, SessionError,
 };
@@ -132,9 +132,8 @@ pub trait Writer {
     /// it. A writer shared with other appenders (the session actor appends steers and queued
     /// sends during a run) calls `build` and appends its batch with nothing in between, so the
     /// batch can't miss a record another appender added. `build` also gets the seq the batch's
-    /// first record will take, so a record in it can name another. An empty batch appends nothing. A
-    /// batch that ends or pauses the run is appended with a barrier whatever `barrier` says: a
-    /// run's end is durable before anyone learns of it.
+    /// first record will take, so a record in it can name another. An empty batch appends nothing.
+    /// Some batches are appended with a barrier whatever `barrier` says (see [`must_be_durable`]).
     async fn append_with(
         &mut self,
         build: &mut (dyn for<'s> FnMut(&'s Conversation, &'s Operations, u64) -> Vec<Record>
@@ -809,7 +808,7 @@ impl<B: SessionBackend> Writer for Session<B> {
     ) -> Result<Vec<Record>, SessionError> {
         let mut records = build(&self.conversation, &self.operations, self.next_seq());
         if !records.is_empty() {
-            let barrier = barrier || ends_run(&records);
+            let barrier = barrier || must_be_durable(&records);
             self.record_tool_outcome_watermarks(&mut records)?;
             Session::append(self, &records, barrier).await?;
         }
@@ -1039,11 +1038,19 @@ pub async fn whole_conversation<W: Writer>(writer: &W) -> Result<Conversation, S
     Ok(conversation)
 }
 
-/// Whether `records` end or pause the run, so their batch must be durable when appended.
-pub fn ends_run(records: &[Record]) -> bool {
-    records
-        .iter()
-        .any(|record| matches!(record, Record::RunEnd(_) | Record::Pause(_)))
+/// Whether the batch `records` must be durable when appended, whatever its writer asked: it ends
+/// or pauses the run, or it places a message that waited into the running turn. Listeners hear of
+/// a record only once it is durable. Without this they would hear of a person's message only when
+/// the step ends, after the words of the reply to it.
+pub fn must_be_durable(records: &[Record]) -> bool {
+    records.iter().any(|record| match record {
+        Record::RunEnd(_) | Record::Pause(_) => true,
+        Record::Input(input) => matches!(
+            input.placement,
+            Placement::Steer | Placement::Delivered | Placement::DeliveredTurnSystem
+        ),
+        _ => false,
+    })
 }
 
 pub struct SigningConfig {

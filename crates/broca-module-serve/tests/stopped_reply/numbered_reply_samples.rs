@@ -291,6 +291,25 @@ fn assert_subscription(sub: &Subscription, expected: &TextParts, only_number: &P
     );
 }
 
+/// A listener hears of a message that joined the running turn before the first words of the reply
+/// to it, so an app never shows the reply above the message.
+fn assert_told_before_its_reply(sub: &Subscription, message: &str, reply: &str) {
+    let position = |kind: &str, event: Option<&str>, mid: &str| {
+        sub.frames().position(|frame| {
+            frame["kind"] == kind
+                && frame["event"]["mid"] == mid
+                && event.is_none_or(|event| frame["event"]["type"] == event)
+        })
+    };
+    let told = position("control", Some("message_finished"), message).unwrap();
+    let words = position("display", None, reply).unwrap();
+    assert!(
+        told < words,
+        "{}: told at {told}, words at {words}",
+        sub.name
+    );
+}
+
 #[tokio::test]
 async fn numbered_reply_samples() {
     let mut rig = Rig::start(SET).await;
@@ -352,8 +371,16 @@ async fn numbered_reply_samples() {
     assert_eq!(texts[1].1, "", "{read}");
     assert_eq!(texts[2].1, LAST, "{read}");
     let expected = texts.iter().cloned().collect();
+    let joined = read["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["message"]["role"] == "user")
+        .nth(1)
+        .unwrap();
     for sub in [ordered, plain, late] {
         assert_subscription(&sub, &expected, &texts[1].0);
+        assert_told_before_its_reply(&sub, joined["mid"].as_str().unwrap(), &texts[2].0 .0);
         sub.save(&mut samples);
     }
     let ((first_mid, _), _) = &texts[0];
