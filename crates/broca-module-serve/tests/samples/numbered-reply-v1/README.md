@@ -26,6 +26,7 @@ position when a listener reconnects; the example digests are placeholders, not r
 | `SHA256SUMS` | Checksums for the captured JSON and JSON Lines files. |
 
 In each `.frames.jsonl` file, one line is one frame body, in the order that listener received it.
+How the words are cut into pieces and where display frames stand between the control frames can vary from run to run.
 The recordings end at the turn's `run_finished` event, not at a subscription disconnect.
 
 To record again from the repository root on Linux:
@@ -36,4 +37,6 @@ CARGO_INCREMENTAL=0 BROCA_RECORD_NUMBERED_REPLY=1 \
   --test stopped_reply -E 'test(=numbered_reply_samples::numbered_reply_samples)'
 ```
 
-Without `BROCA_RECORD_NUMBERED_REPLY`, the test compares the recording with these files byte for byte.
+Without `BROCA_RECORD_NUMBERED_REPLY`, the test compares requests and replies byte for byte. It
+compares the control frames in order without their stream sequence numbers, and each display
+part's announcement and joined text in the order the parts first appeared.

@@ -3,7 +3,7 @@ use super::{
     tool_arg_delta_event, tool_block, FinishReason, FrameType, Record, Rig, Value,
 };
 use crate::delivery_rig::normalize_snapshot_bytes;
-use serde_json::json;
+use serde_json::{json, value::RawValue};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -24,7 +24,22 @@ const LAST: &str = "Done.";
 const CLOCK: u64 = 1_800_000_000_000;
 
 type Samples = BTreeMap<String, Vec<u8>>;
-type TextParts = BTreeMap<(String, usize), String>;
+type PartKey = (String, usize);
+type TextParts = BTreeMap<PartKey, String>;
+
+fn delta_part(event: &Value) -> PartKey {
+    (
+        event["mid"].as_str().unwrap().to_owned(),
+        event["part"].as_str().unwrap().parse().unwrap(),
+    )
+}
+
+fn announced_part(event: &Value) -> PartKey {
+    (
+        event["mid"].as_str().unwrap().to_owned(),
+        usize::try_from(event["order"].as_u64().unwrap()).unwrap(),
+    )
+}
 
 struct Subscription {
     name: &'static str,
@@ -55,7 +70,12 @@ impl Subscription {
         }
     }
 
-    async fn until(&mut self, rig: &mut Rig, kind: &str, predicate: impl Fn(&Value) -> bool) {
+    async fn until(
+        &mut self,
+        rig: &mut Rig,
+        kind: &str,
+        mut predicate: impl FnMut(&Value) -> bool,
+    ) {
         tokio::time::timeout(broca_test_support::EVENT_HANG_GUARD, async {
             loop {
                 let frame = rig.reply_to(self.corr).await;
@@ -76,6 +96,16 @@ impl Subscription {
                 String::from_utf8_lossy(&self.bytes)
             )
         });
+    }
+
+    async fn until_text_ends_with(&mut self, rig: &mut Rig, suffix: &str) {
+        let mut parts = TextParts::new();
+        self.until(rig, "text_delta", |event| {
+            let words = parts.entry(delta_part(event)).or_default();
+            words.push_str(event["delta"].as_str().unwrap());
+            words.ends_with(suffix)
+        })
+        .await;
     }
 
     fn frames(&self) -> impl Iterator<Item = Value> + '_ {
@@ -167,7 +197,7 @@ fn script_turn(rig: &Rig) -> tokio::sync::oneshot::Sender<()> {
     release
 }
 
-fn read_texts(read: &Value) -> Vec<((String, usize), String)> {
+fn read_texts(read: &Value) -> Vec<(PartKey, String)> {
     let mut parts = Vec::new();
     for row in read["messages"].as_array().unwrap() {
         let message = &row["message"];
@@ -187,7 +217,7 @@ fn read_texts(read: &Value) -> Vec<((String, usize), String)> {
     parts
 }
 
-fn assert_subscription(sub: &Subscription, expected: &TextParts, only_number: &(String, usize)) {
+fn assert_subscription(sub: &Subscription, expected: &TextParts, only_number: &PartKey) {
     let mut parts = TextParts::new();
     let mut announcements = BTreeSet::new();
     let mut saw_text = false;
@@ -211,19 +241,15 @@ fn assert_subscription(sub: &Subscription, expected: &TextParts, only_number: &(
                 announcements.clear();
             }
             Some("block_started") if event["kind"] == "text" => {
-                let mid = event["mid"].as_str().unwrap().to_owned();
-                let order = usize::try_from(event["order"].as_u64().unwrap()).unwrap();
                 assert!(sub.ordered, "plain subscriber got an announcement: {frame}");
                 assert!(
-                    announcements.insert((mid, order)),
+                    announcements.insert(announced_part(event)),
                     "duplicate announcement: {frame}"
                 );
             }
             Some("text_delta") => {
                 saw_text = true;
-                let mid = event["mid"].as_str().unwrap().to_owned();
-                let part = event["part"].as_str().unwrap().parse().unwrap();
-                let key = (mid, part);
+                let key = delta_part(event);
                 assert_ne!(
                     &key, only_number,
                     "{} got a delta for the number-only block: {frame}",
@@ -289,16 +315,11 @@ async fn numbered_reply_samples() {
     )
     .await;
     let run_id = sent["run_id"].as_str().unwrap();
-    ordered
-        .until(&mut rig, "text_delta", |e| {
-            e["delta"] == " doesn't exist yet, see"
-        })
-        .await;
+    ordered.until_text_ends_with(&mut rig, PREFIX).await;
 
     let mut late = Subscription::open(&mut rig, &mut samples, "late", 10).await;
     late.until(&mut rig, "display_reset", |_| true).await;
-    late.until(&mut rig, "text_delta", |e| e["delta"] == PREFIX)
-        .await;
+    late.until_text_ends_with(&mut rig, PREFIX).await;
     release.send(()).unwrap();
 
     ordered
@@ -350,6 +371,124 @@ async fn numbered_reply_samples() {
     compare_or_record(samples, run_id, head["incarnation"].as_str().unwrap());
 }
 
+fn control_without_seq(line: &str) -> String {
+    let fields: BTreeMap<&str, &RawValue> = serde_json::from_str(line).unwrap();
+    let seq = fields["seq"].get();
+    let at = seq.as_ptr() as usize - line.as_ptr() as usize;
+    let before = line[..at].strip_suffix(r#""seq":"#).unwrap();
+    let after = &line[at + seq.len()..];
+    // Drop just the envelope field and its comma, without reserializing the control frame.
+    if let Some(before) = before.strip_suffix(',') {
+        [before, after].concat()
+    } else {
+        assert_eq!(before, "{");
+        [before, after.strip_prefix(',').unwrap()].concat()
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct DisplayPart {
+    key: PartKey,
+    announcement: Option<Value>,
+    delta_fields: Option<Value>,
+    joined: String,
+}
+
+fn subscription_contents(body: &str) -> (Vec<String>, Vec<DisplayPart>) {
+    let mut controls = Vec::new();
+    let mut parts: Vec<DisplayPart> = Vec::new();
+    for line in body.lines() {
+        let frame: Value = serde_json::from_str(line).unwrap();
+        match frame["kind"].as_str() {
+            Some("control") => {
+                controls.push(control_without_seq(line));
+                continue;
+            }
+            Some("display") => {}
+            _ => panic!("unexpected subscription frame: {line}"),
+        }
+        let mut event = frame["event"].clone();
+        let (key, announcement) = match event["type"].as_str() {
+            Some("block_started") => (announced_part(&event), true),
+            Some("text_delta" | "tool_input_delta") => (delta_part(&event), false),
+            Some("display_reset") => continue,
+            _ => panic!("unexpected display frame: {line}"),
+        };
+        let index = parts.iter().position(|part| part.key == key);
+        let part = match index {
+            Some(index) => &mut parts[index],
+            None => {
+                parts.push(DisplayPart {
+                    key,
+                    ..DisplayPart::default()
+                });
+                parts.last_mut().unwrap()
+            }
+        };
+        if announcement {
+            assert!(
+                part.delta_fields.is_none(),
+                "announcement followed a delta: {line}"
+            );
+            assert!(
+                part.announcement.replace(event).is_none(),
+                "duplicate announcement: {line}"
+            );
+        } else {
+            let delta = event.as_object_mut().unwrap().remove("delta").unwrap();
+            assert_eq!(
+                part.delta_fields.get_or_insert_with(|| event.clone()),
+                &event,
+                "delta fields changed: {line}"
+            );
+            part.joined.push_str(delta.as_str().unwrap());
+        }
+    }
+    (controls, parts)
+}
+
+fn compare_sample(name: &str, body: &str, saved: &str) {
+    if name.ends_with(".frames.jsonl") {
+        let (controls, parts) = subscription_contents(body);
+        let (saved_controls, saved_parts) = subscription_contents(saved);
+        assert_eq!(controls, saved_controls, "{name}: control frames");
+        assert_eq!(parts, saved_parts, "{name}: display parts");
+    } else {
+        assert_eq!(body, saved, "{name}");
+    }
+}
+
+#[test]
+fn stream_comparison_ignores_framing_but_keeps_control_bytes_and_part_order() {
+    let start = r#"{"kind":"control","unit":{"type":"run_started","seq":10},"seq":1}"#;
+    let end = r#"{"kind":"control","unit":{"type":"run_finished"},"seq":8}"#;
+    let announced = r#"{"kind":"display","event":{"type":"block_started","mid":"m","order":0,"kind":"text"},"seq":2}"#;
+    let empty = r#"{"kind":"display","event":{"type":"block_started","mid":"m","order":1,"kind":"text"},"seq":7}"#;
+    let delta = |text, seq| {
+        json!({"kind":"display","event":{
+        "type":"text_delta","mid":"m","part":"0","delta":text
+    },"seq":seq})
+    };
+    let prefix = delta("The", 3);
+    let tail = delta(" entry", 4);
+    let full = delta("The entry", 6);
+    let split = format!("{announced}\n{prefix}\n{start}\n{tail}\n{empty}\n{end}\n");
+    let joined = format!("{start}\n{announced}\n{full}\n{empty}\n{end}\n")
+        .replace(r#""seq":1}"#, r#""seq":4}"#);
+    assert_ne!(split, joined);
+    compare_sample("example.frames.jsonl", &joined, &split);
+
+    let (controls, parts) = subscription_contents(&split);
+    let changed = split.replace(r#""seq":10"#, r#""seq":11"#);
+    assert_ne!(subscription_contents(&changed).0, controls);
+    let spaced = split.replace(r#""type":"run_started"#, r#""type": "run_started"#);
+    assert_ne!(subscription_contents(&spaced).0, controls);
+    let reordered = format!("{empty}\n{announced}\n{prefix}\n{start}\n{tail}\n{end}\n");
+    assert_ne!(subscription_contents(&reordered).1, parts);
+    let changed = split.replace(" entry", " record");
+    assert_ne!(subscription_contents(&changed).1, parts);
+}
+
 fn compare_or_record(samples: Samples, run_id: &str, incarnation: &str) {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/samples")
@@ -358,14 +497,16 @@ fn compare_or_record(samples: Samples, run_id: &str, incarnation: &str) {
     if recording {
         fs::create_dir_all(&dir).unwrap();
     }
-    let keep = |name: &str, body: &str| {
+    let keep = |name: &str, body: String| {
         let path = dir.join(name);
         if recording {
-            fs::write(&path, body).unwrap();
+            fs::write(&path, &body).unwrap();
+            body
         } else {
             let saved =
                 fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-            assert_eq!(body, saved, "{name}");
+            compare_sample(name, &body, &saved);
+            saved
         }
     };
 
@@ -394,8 +535,9 @@ fn compare_or_record(samples: Samples, run_id: &str, incarnation: &str) {
         } else {
             body.to_owned()
         };
-        writeln!(sums, "{:x}  {name}", Sha256::digest(body.as_bytes())).unwrap();
-        keep(&name, &body);
+        // The manifest checks the on-disk frames, not a new stream's packet boundaries.
+        let pinned = keep(&name, body);
+        writeln!(sums, "{:x}  {name}", Sha256::digest(pinned.as_bytes())).unwrap();
     }
-    keep("SHA256SUMS", &sums);
+    keep("SHA256SUMS", sums);
 }
