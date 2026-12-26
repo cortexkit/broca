@@ -195,6 +195,7 @@ async fn a_failed_frozen_save_pins_one_feed_but_not_its_later_chat() {
     seed(&side, &[freeze()]).await;
     side.registry.actor_for(&side.key).await.unwrap();
     side.idle().await;
+    let live = keep_writer_open(&side).await;
     let rig = Intake::new(&side).await;
     let later = BindIdentity::new(&side.key.project_root, &side.key.harness, "later-chat");
     side.send_to(&later).await;
@@ -233,6 +234,7 @@ async fn a_failed_frozen_save_pins_one_feed_but_not_its_later_chat() {
         Err(std::io::Error::other("synthetic WAL sync failure"))
     });
     rig.tick().await;
+    drop(live);
     assert!(failed.load(Ordering::SeqCst));
     assert_unacked(&rig);
     assert_replay_receipts(&rig, &[None, Some(Disposition::Delivered)]);

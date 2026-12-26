@@ -242,9 +242,11 @@ async fn closed_confirmed_through(side: &Side) -> u64 {
 async fn failed_frozen_result_sync_pins_both_events_until_writer_reopen_confirms_one() {
     let original = parked().await;
     let frozen = frozen_from(&original).await;
+    let live = keep_writer_open(&frozen).await;
     let rig = Intake::new(&frozen).await;
     fail_sync_and_the_next_open(&frozen);
     rig.tick().await;
+    drop(live);
     assert_replay_receipts(&rig, &[None, None]);
     assert_unacked(&rig);
     assert_saved_winner(&frozen).await;
@@ -406,6 +408,7 @@ async fn failed_cancel_terminal_sync_requires_writer_confirmation_for_noop() {
 
     let original = parked().await;
     let frozen = frozen_from(&original).await;
+    let live = keep_writer_open(&frozen).await;
     let rig = Intake::new(&frozen).await;
     rig.feed.entries.lock().unwrap().truncate(1);
     // Let the cancel request sync. Fail the next barrier, which appends the held terminal.
@@ -424,6 +427,7 @@ async fn failed_cancel_terminal_sync_requires_writer_confirmation_for_noop() {
             .unwrap(),
         CancelOutcome::Ack
     );
+    drop(live);
     frozen.idle().await;
     let records = ledger(&frozen).await;
     let seq = records

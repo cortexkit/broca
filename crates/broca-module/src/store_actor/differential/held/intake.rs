@@ -17,6 +17,20 @@ use tokio_util::sync::CancellationToken;
 #[path = "intake/harness_freeze.rs"]
 mod harness_freeze;
 
+/// Keep the writer open through the operation under test. Registering a call in SQLite can
+/// take longer than the idle interval. Reopening would read the chat from storage and add a
+/// log sync before the one a test meant to fail.
+async fn keep_writer_open(side: &Side) -> tokio::sync::mpsc::Receiver<crate::fanout::Delivery> {
+    let (sink, live) = tokio::sync::mpsc::channel(64);
+    let attached = side
+        .registry
+        .route_subscribe_live(&side.key, sink)
+        .await
+        .unwrap();
+    assert_eq!(attached, crate::actor::SubscribeOutcome::Attached);
+    live
+}
+
 pub(super) struct Feed {
     pub(super) entries: Mutex<Vec<LateEntry>>,
     acks: Mutex<Vec<Cursor>>,
@@ -789,6 +803,7 @@ async fn open_session_held_calls_are_read_from_its_actor() {
     .await;
     side.send().await;
     side.idle().await;
+    let _live = keep_writer_open(&side).await;
     let rig = Intake::new(&side).await;
     assert!(
         side.registry.open_handle(&side.key).is_some(),
@@ -1070,6 +1085,7 @@ async fn new_storage_ended_run_does_not_deliver_into_later_run(cipher: Cipher) {
         .unwrap();
     assert!(matches!(outcome, SendOutcome::Active { .. }), "{outcome:?}");
     side.idle().await;
+    let _live = keep_writer_open(&side).await;
     assert!(side.registry.open_handle(&side.key).is_some());
     let loads = || {
         runtime
