@@ -707,9 +707,115 @@ async fn a_handed_back_call_closes_even_when_its_final_frame_beats_the_yield_ans
     .unwrap();
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_refused_notice_gets_another_chance_without_another_message() {
+    retry_refused_steer(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_message_during_a_refused_yield_is_not_lost() {
+    retry_refused_steer(true).await;
+}
+
+async fn retry_refused_steer(during: bool) {
+    let (wire, mut provider) = wire();
+    let rig = Rig::new(true, true, true, true);
+    let plane = SubcToolPlane::with_connection(wire, "provider")
+        .with_provider_held_support(rig.clone(), rig.clone());
+    let ctx = ctx();
+    let call = call("call");
+    plane
+        .batch_started(
+            &ctx,
+            std::slice::from_ref(&call),
+            &manifest_with_yield(Some("tool-result/v1"), true, true),
+        )
+        .await
+        .unwrap();
+    plane
+        .register_dispatch_group(&ctx, &[registration(&call, "lineage:1", false)])
+        .await
+        .unwrap();
+    let (steers, seen) = tokio::sync::watch::channel(SteerYieldState::default());
+    let guard = ToolOpenGuard::new(None, None).with_steer_yields(Some(SteerYields(seen)));
+    let mut dispatch = Box::pin(plane.dispatch_guarded(
+        &ctx,
+        &call,
+        Some(DispatchKey {
+            call_key: "lineage:1",
+            held_recorder: Some(rig.as_ref()),
+        }),
+        &guard,
+    ));
+    assert!(futures::poll!(&mut dispatch).is_pending());
+    let original = provider.try_frame().expect("tool dispatched");
+    let check = |frame: &subc_protocol::Frame, reason: &str| {
+        assert_eq!(frame.header.ty, FrameType::Request);
+        assert_eq!(frame.header.channel, original.header.channel);
+        assert_eq!(frame.header.epoch, original.header.epoch);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&frame.body).unwrap(),
+            json!({"name":"tool.yield","arguments":{"call_key":"lineage:1","reason":reason}})
+        );
+    };
+    let refused = br#"{"answer":"not_yieldable","reason":"not_waiting"}"#;
+    steers.send_modify(|s| s.record(SteerYield::UrgentNotice));
+    assert!(futures::poll!(&mut dispatch).is_pending());
+    let first = provider.try_frame().expect("first hand-back");
+    check(&first, "urgent_notice");
+    if during {
+        steers.send_modify(|s| s.record(SteerYield::PersonMessage));
+        assert!(futures::poll!(&mut dispatch).is_pending());
+        assert!(provider.try_frame().is_none(), "do not overlap requests");
+    }
+    assert!(provider.reply(&first, refused.to_vec()));
+    assert!(futures::poll!(&mut dispatch).is_pending());
+    if !during {
+        tokio::time::advance(Duration::from_millis(1999)).await;
+        assert!(futures::poll!(&mut dispatch).is_pending());
+        assert!(provider.try_frame().is_none(), "no immediate polling");
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(futures::poll!(&mut dispatch).is_pending());
+    }
+    let second = provider.try_frame().expect("retry a temporary refusal");
+    check(
+        &second,
+        if during {
+            "person_message"
+        } else {
+            "urgent_notice"
+        },
+    );
+    assert!(provider.reply(&second, refused.to_vec()));
+    assert!(futures::poll!(&mut dispatch).is_pending());
+    let capture = broca_test_support::LogCapture::new();
+    capture.in_scope(|| steers.send_modify(|s| s.record(SteerYield::PersonMessage)));
+    assert!(capture
+        .events()
+        .iter()
+        .all(|e| e.message() != "tool yield skipped"));
+    assert!(futures::poll!(&mut dispatch).is_pending());
+    let third = provider.try_frame().expect("later person message asks now");
+    check(&third, "person_message");
+    assert!(provider.reply(&third, br#"{"answer":"accepted"}"#.to_vec()));
+    assert!(futures::poll!(&mut dispatch).is_pending());
+    steers.send_modify(|s| s.record(SteerYield::UrgentNotice));
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert!(futures::poll!(&mut dispatch).is_pending());
+    assert!(provider.try_frame().is_none(), "stop after acceptance");
+    let interim = json!({"content":[{"type":"text","text":"running"}],
+        "held":{"reason":"running","yielded":true}});
+    assert!(provider.reply(&original, serde_json::to_vec(&interim).unwrap()));
+    assert!(matches!(dispatch.await, DispatchResult::Yielded { .. }));
+    assert!(
+        provider.try_frame().is_none(),
+        "no second dispatch or cancel"
+    );
+}
+
 /// A provider that can't hand a call back at the first moment is asked again, or one call would
-/// hold a restart up for its whole drain. A person's refused hand-back is not repeated, but the
-/// restart that follows asks for itself and gets a held call, not an interim result.
+/// hold a restart up for its whole drain. A restart takes over from a refused steer and
+/// gets a held call, not an interim result, even when the steer retry is due.
 #[tokio::test(start_paused = true)]
 async fn a_restart_asks_again_until_the_call_can_be_handed_back() {
     for steered_first in [false, true] {
@@ -762,9 +868,13 @@ async fn a_restart_asks_again_until_the_call_can_be_handed_back() {
                     assert_eq!(reason(&asked), "person_message");
                     assert!(provider.reply(&asked, refusal.to_vec()));
                     assert!(futures::poll!(&mut dispatch).is_pending());
-                    tokio::time::advance(Duration::from_secs(6)).await;
+                    tokio::time::advance(Duration::from_secs(2)).await;
                     assert!(futures::poll!(&mut dispatch).is_pending());
-                    assert!(provider.try_frame().is_none(), "a steer asks once");
+                    let retry = provider.try_frame().expect("repeat the refused steer");
+                    assert_eq!(reason(&retry), "person_message");
+                    assert!(provider.reply(&retry, refusal.to_vec()));
+                    assert!(futures::poll!(&mut dispatch).is_pending());
+                    tokio::time::advance(Duration::from_secs(2)).await;
                 }
                 stop.cancel();
                 for _ in 0..3 {

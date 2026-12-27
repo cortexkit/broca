@@ -456,23 +456,25 @@ impl DispatchSignals {
     /// Resolves with the reason for a hand-back request after the `seen`-th, or
     /// waits indefinitely if there can be no further requests.
     pub async fn steer_yield_after(&self, seen: u64) -> SteerYield {
-        self.live_steer_yield_after(seen, None).await
+        self.live_steer_yield_after(seen, None).await.1
     }
 
+    /// Return the count with its reason. Reading the count again after the
+    /// provider answers could skip a message that arrived during the request.
     pub async fn live_steer_yield_after(
         &self,
         seen: u64,
         waiter: Option<&LiveYieldWait>,
-    ) -> SteerYield {
+    ) -> (u64, SteerYield) {
         let Some(SteerYields(steers)) = &self.steer_yields else {
             return std::future::pending().await;
         };
         let mut steers = steers.clone();
         if let Ok(state) = steers.wait_for(|state| state.count() > seen).await {
             if let Some(waiter) = waiter {
-                waiter.requested(Some(state.count()));
+                waiter.requested(state.count());
             }
-            return state.reason;
+            return (state.count(), state.reason);
         }
         std::future::pending().await
     }

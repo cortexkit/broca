@@ -120,16 +120,26 @@ impl LiveYieldWaiters {
 pub struct LiveYieldWait(Arc<Mutex<Waiter>>);
 
 impl LiveYieldWait {
-    pub fn requested(&self, steer_count: Option<u64>) {
+    pub fn requested(&self, steer_count: u64) {
+        let mut waiter = self.0.lock().unwrap();
+        if waiter
+            .pending
+            .is_some_and(|(count, _)| count == steer_count)
+        {
+            waiter.pending = None;
+        }
+    }
+
+    /// Further messages no longer trigger a request. Until the answer is
+    /// known, a later message may still be needed after a temporary refusal.
+    pub fn stop_asking(&self) {
         let mut waiter = self.0.lock().unwrap();
         waiter.log.blocked = Some("yield_already_requested");
-        if let Some((count, reason)) = waiter.pending.take() {
-            if Some(count) != steer_count {
-                waiter
-                    .log
-                    .call
-                    .skipped("live_yield", reason.as_str(), "yield_already_requested");
-            }
+        if let Some((_, reason)) = waiter.pending.take() {
+            waiter
+                .log
+                .call
+                .skipped("live_yield", reason.as_str(), "yield_already_requested");
         }
     }
 }

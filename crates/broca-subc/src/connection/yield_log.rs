@@ -10,34 +10,45 @@ use tokio::time::Instant;
 use super::{decode_error_body, ConnError, ConnResult, RouteHandle, SubcConnection, YieldWatch};
 
 /// How long to wait before asking a provider again that could not hand a call back for a restart.
-const ASK_AGAIN: Duration = Duration::from_secs(5);
+const RESTART_RETRY: Duration = Duration::from_secs(5);
+const STEER_RETRY: Duration = Duration::from_secs(2);
 
 impl SubcConnection {
     /// Ask a running call's provider to hand it back once a restart or a steer needs it. Asking
     /// while the routes are still open lets even a short call hand back and finish by a late
     /// result after the restart; a normal result still settles the call.
     ///
-    /// `not_yieldable` speaks for this moment only, and one call that stays holds a restart up
-    /// for its whole drain. So a restart asks again until the provider agrees or the call ends.
-    /// A refused steer is not repeated, but the call is still asked when a restart comes.
+    /// A provider can answer `not_yieldable` before it starts waiting for a command.
+    /// Only that explicit refusal lets us ask again. The original call stays in flight.
     pub(super) async fn ask_to_yield(
         &self,
         route: &RouteHandle,
         signals: &DispatchSignals,
         yielding: &mut YieldWatch<'_>,
     ) {
-        let mut steer = match yielding.steers_seen {
-            Some(seen) => tokio::select! {
-                _ = signals.restart_yield_requested() => None,
-                cause = signals.live_steer_yield_after(seen, yielding.waiter) => Some(cause),
-            },
-            None => {
-                signals.restart_yield_requested().await;
-                None
-            }
-        };
-        let mut refused = false;
+        let mut seen = yielding.steers_seen.unwrap_or(u64::MAX);
+        let mut steer = None;
+        let mut restarting = false;
         loop {
+            let repeated = if restarting {
+                tokio::time::sleep(RESTART_RETRY).await;
+                true
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = signals.restart_yield_requested() => {
+                        restarting = true;
+                        steer = None;
+                        false
+                    }
+                    (count, reason) = signals.live_steer_yield_after(seen, yielding.waiter) => {
+                        seen = count;
+                        steer = Some(reason);
+                        false
+                    }
+                    _ = tokio::time::sleep(STEER_RETRY), if steer.is_some() => true,
+                }
+            };
             let reason = steer.map_or("runner_restart", |cause| cause.as_str());
             // Noted before asking, not on the answer: the provider's yielded final frame and its
             // answer to this request are separate frames, and the final frame may arrive first,
@@ -53,10 +64,10 @@ impl SubcConnection {
                 }
             }
             if let (None, Some(waiter)) = (steer, yielding.waiter) {
-                waiter.requested(None);
+                waiter.stop_asking();
             }
             let mut log = YieldReplyLog::new(yielding.log, "live_yield", reason);
-            log.repeated = refused;
+            log.repeated = repeated;
             let answer = self
                 .yield_call_noted(route, yielding.call_key, reason, || log.enqueued())
                 .await;
@@ -71,13 +82,10 @@ impl SubcConnection {
                 "tool yield requested"
             );
             if !matches!(answer, Ok(YieldAnswer::NotYieldable { .. })) {
+                if let Some(waiter) = yielding.waiter {
+                    waiter.stop_asking();
+                }
                 return;
-            }
-            if steer.take().is_some() {
-                signals.restart_yield_requested().await;
-            } else {
-                refused = true;
-                tokio::time::sleep(ASK_AGAIN).await;
             }
         }
     }

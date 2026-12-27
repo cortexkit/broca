@@ -3075,6 +3075,12 @@ descriptor change.
 
 ### Provider-held calls
 
+When a person sends a message or an urgent notice arrives, an eligible running call can
+hand back control without cancelling the work. If the provider answers `not_yieldable`,
+the runner asks again after two seconds or when another such message arrives, whichever
+comes first. It sends only one hand-back request at a time. An accepted, unknown or
+unanswered request is not repeated. The original tool call is never sent again.
+
 At graceful stop begin, a running call may be handed back through `tool.yield` on its original
 route, with `reason: "runner_restart"`. Admission freezes `yield_tools` in each provider's
 declarations only when its catalog snapshot declares `call-yield/v1` and its tool catalog
