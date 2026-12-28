@@ -3116,6 +3116,11 @@ sending it. For providers that declare `late_results`, plain keys (`<lineage_id>
 call's ToolIntent>`) go only on a consumer-identity connection with held replies enabled.
 A provider that declares `call_key` without `late_results` also gets the plain key, without
 registering with the intake. Approved calls keep their deferred key and exact argument bytes.
+For a scoped call, the expected answer names the owner, reference and epoch of the tool
+route, not necessarily the epoch at the start of the run. If that route reopens at a later
+epoch before the call leaves, broca syncs the new epoch for that call and its withdrawal
+before sending. Calls already sent keep their own epochs.
+
 Dispatch uses the run's frozen plan manifest and recorded transport overrides, never a live
 catalog. An accepted held reply first syncs a `ToolHeld` record, then waits in its slot beside the
 step's other calls. Its result is taken as soon as it arrives, also while those still run (see

@@ -194,7 +194,16 @@ impl SubcToolPlane {
         }
         let deadline = self.reply_deadline(ctx, default, call);
         let outcome = match self
-            .send_call(ctx, module, &route, call, deadline, key, &guard.signals())
+            .send_call(
+                ctx,
+                module,
+                &route,
+                stamp.as_ref(),
+                call,
+                deadline,
+                key,
+                &guard.signals(),
+            )
             .await
         {
             SendAttempt::NotSent { reason } => return DispatchResult::NotSent { reason },

@@ -1020,6 +1020,45 @@ fn insert_calls(transaction: &Connection, calls: &[LateResultRegistration]) -> R
     Ok(())
 }
 
+/// A compare-and-swap on both copies. Never recreate a pruned key, take over another
+/// chat's registration, or move a withdrawal that has already started.
+fn advance_unsent(
+    transaction: &Connection,
+    original: &LateResultRegistration,
+    epoch: u64,
+) -> Result<(), String> {
+    let mut updated = original.clone();
+    let scope = updated.scope.as_mut().ok_or("unsent call has no scope")?;
+    if epoch <= scope.scope_epoch {
+        return Err("unsent call needs a later epoch".into());
+    }
+    scope.scope_epoch = epoch;
+    let before = serde_json::to_string(original).map_err(|error| error.to_string())?;
+    let after = serde_json::to_string(&updated).map_err(|error| error.to_string())?;
+    for sql in [
+        "UPDATE registrations SET registration=?4 WHERE module=?1 AND call_key=?2
+         AND registration=?3 AND state='registered'",
+        "UPDATE held_withdrawals SET registration=?4 WHERE module=?1 AND call_key=?2
+         AND registration=?3 AND state='watching' AND attempts=0",
+    ] {
+        let changed = transaction
+            .execute(
+                sql,
+                params![
+                    canonical_module(&original.module),
+                    original.call_key,
+                    before,
+                    after
+                ],
+            )
+            .map_err(|error| error.to_string())?;
+        if changed != 1 {
+            return Err("the unsent call's registration changed".into());
+        }
+    }
+    Ok(())
+}
+
 fn delete_calls(transaction: &Connection, calls: &[(String, String)]) -> Result<(), String> {
     for (module, call_key) in calls {
         transaction
@@ -1055,6 +1094,16 @@ impl LateResultsIntake for LateResultsStore {
         self.held_history
             .store(true, std::sync::atomic::Ordering::Release);
         Ok(())
+    }
+
+    async fn advance_unsent(
+        &self,
+        original: &LateResultRegistration,
+        epoch: u64,
+    ) -> Result<(), String> {
+        self.shared
+            .commit(Change::AdvanceUnsent(Box::new(original.clone()), epoch))
+            .await
     }
 
     async fn prune(&self, calls: &[(String, String)]) -> Result<(), String> {

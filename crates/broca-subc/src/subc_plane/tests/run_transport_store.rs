@@ -15,20 +15,20 @@ use broca_session_store::record::RunStart;
 static AFT_SESSION_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct Holding;
-struct LiveScope;
+struct LiveScope(u64);
 #[async_trait]
 impl ScopeDescriber for LiveScope {
     async fn describe(&self, owner: &Principal, scope_ref: &str) -> Result<DescribedScope, String> {
         Ok(DescribedScope {
             status: ScopeStatus::Live,
-            scope_epoch: Some(1),
+            scope_epoch: Some(self.0),
             owner_synced: true,
             owner_configured: true,
             stamp: Some(
                 ScopeStamp::new(
                     owner.clone(),
                     scope_ref,
-                    1,
+                    self.0,
                     subc_protocol::scope::ScopeKind::Head,
                 )
                 .with_owner_authorized(true),
@@ -304,7 +304,7 @@ async fn session_with_catalog(
     } else {
         plane
     };
-    plane.set_scope_describer(Arc::new(LiveScope));
+    plane.set_scope_describer(Arc::new(LiveScope(1)));
     let executor = Arc::new(Executor {
         plane,
         provider: broca_core::provider::StubProvider::new(steps),
@@ -340,6 +340,146 @@ async fn session_with_catalog(
         wire,
         provider,
     }
+}
+
+fn restored_ctx() -> BatchCtx {
+    let mut ctx = ctx();
+    ctx.scope = Some(SessionScope {
+        owner: broca_protocol::BindPrincipal::Reserved {
+            module_id: "prefrontal".into(),
+        },
+        agent_id_frozen: false,
+        scope_ref: "restored-chat".into(),
+        scope_epoch: 1,
+        flow_id: None,
+        sender: None,
+        agent_id: None,
+        run_id: None,
+    });
+    ctx
+}
+
+#[tokio::test]
+async fn late_registration_keeps_the_tool_routes_epoch_after_a_restore() {
+    let (wire, mut provider) = wire();
+    let rig = Rig::new(true, true, true, true);
+    let plane = SubcToolPlane::with_connection(wire, "provider")
+        .with_provider_held_support(rig.clone(), rig.clone());
+    plane.set_scope_describer(Arc::new(LiveScope(3)));
+    let ctx = restored_ctx();
+    let call = call("restored");
+    plane
+        .batch_started(
+            &ctx,
+            std::slice::from_ref(&call),
+            &manifest_declaring(true, true),
+        )
+        .await
+        .unwrap();
+    let (_, stamp) = plane.batch_route(&ctx, "provider").unwrap();
+    assert_eq!(stamp.scope_epoch, 3);
+    plane
+        .register_dispatch_group(&ctx, &[registration(&call, "lineage:1", false)])
+        .await
+        .unwrap();
+    let mut dispatch = Box::pin(plane.dispatch_keyed(
+        &ctx,
+        &call,
+        DispatchKey {
+            call_key: "lineage:1",
+            held_recorder: Some(rig.as_ref()),
+        },
+    ));
+    assert!(futures::poll!(&mut dispatch).is_pending());
+    let sent =
+        broca_test_support::wait_for("restored tool request", provider.next_request(), || {
+            "no dispatch".into()
+        })
+        .await;
+    let request: serde_json::Value = serde_json::from_slice(&sent.body).unwrap();
+    assert_eq!(request["call_key"], "lineage:1");
+    assert_eq!(ctx.scope.as_ref().unwrap().scope_epoch, 1);
+    let mut expected = ctx.scope.clone().unwrap();
+    expected.scope_epoch = stamp.scope_epoch;
+    assert_eq!(
+        rig.groups.lock().unwrap()[0][0].scope.as_ref(),
+        Some(&expected)
+    );
+    assert!(provider.reply(&sent, br#"{"content":[]}"#.to_vec()));
+    completed(dispatch.await);
+    assert!(provider.try_frame().is_none());
+}
+
+/// Both keys are durable before the first send. Reopening the route before the second
+/// must not change the first call's expected answer or its withdrawal watch.
+#[tokio::test]
+async fn only_the_unsent_call_follows_a_new_tool_epoch() {
+    use broca_module::late_results_store::LateResultsStore;
+    let path = broca_test_support::scratch_root().join("reopened-tool-epoch/late-results.db");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let store = Arc::new(LateResultsStore::open(&path).unwrap());
+    let (wire, mut provider) = wire();
+    let rig = Rig::new(true, true, true, true);
+    let plane = SubcToolPlane::with_connection(wire, "provider")
+        .with_provider_held_support(store.clone(), rig.clone());
+    plane.set_scope_describer(Arc::new(LiveScope(3)));
+    let ctx = restored_ctx();
+    let calls = [call("first"), call("second")];
+    plane
+        .batch_started(&ctx, &calls, &manifest_declaring(true, true))
+        .await
+        .unwrap();
+    plane
+        .register_dispatch_group(
+            &ctx,
+            &[
+                registration(&calls[0], "lineage:1", false),
+                registration(&calls[1], "lineage:2", false),
+            ],
+        )
+        .await
+        .unwrap();
+    let check = |db: &LateResultsStore, key: &str, epoch| {
+        let row = db.registration("provider", key).unwrap().unwrap().call;
+        let watch = db.withdrawal_call("provider", key).unwrap().unwrap();
+        assert_eq!(row, watch);
+        let mut expected = ctx.scope.clone().unwrap();
+        expected.scope_epoch = epoch;
+        assert_eq!(row.scope, Some(expected), "{key}");
+    };
+    check(&store, "lineage:2", 3);
+    for (i, key, epoch) in [(0, "lineage:1", 3), (1, "lineage:2", 5)] {
+        if i == 1 {
+            let (handle, _) = plane.batch_route(&ctx, "provider").unwrap();
+            plane.forget_route(&ctx, "provider", handle);
+            plane.set_scope_describer(Arc::new(LiveScope(epoch)));
+        }
+        let mut dispatch = Box::pin(plane.dispatch_keyed(
+            &ctx,
+            &calls[i],
+            DispatchKey {
+                call_key: key,
+                held_recorder: Some(rig.as_ref()),
+            },
+        ));
+        let frame = tokio::select! {
+            outcome = &mut dispatch => panic!("no dispatch: {outcome:?}"),
+            frame = broca_test_support::wait_for("tool request", provider.next_request(), || "no dispatch".into()) => frame,
+        };
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&frame.body).unwrap()["call_key"],
+            key
+        );
+        check(&store, key, epoch);
+        assert!(provider.reply(&frame, br#"{"content":[]}"#.to_vec()));
+        completed(dispatch.await);
+    }
+    assert!(provider.try_frame().is_none());
+    drop(plane);
+    drop(store);
+    let reopened = LateResultsStore::open(&path).unwrap();
+    check(&reopened, "lineage:1", 3);
+    check(&reopened, "lineage:2", 5);
 }
 
 async fn starts(executor: &Executor, count: usize) {

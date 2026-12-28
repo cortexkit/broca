@@ -74,6 +74,16 @@ pub struct LateResultRegistration {
 pub trait LateResultsIntake: Send + Sync {
     async fn register_group(&self, calls: &[LateResultRegistration]) -> Result<(), String>;
 
+    /// A call that has not left the runner may have to follow its scope after the group
+    /// was registered. Sync the new epoch for this key alone, including its withdrawal.
+    async fn advance_unsent(
+        &self,
+        _original: &LateResultRegistration,
+        _epoch: u64,
+    ) -> Result<(), String> {
+        Err("cannot update the scope of an unsent call".into())
+    }
+
     /// Forget registrations whose calls are settled for good: called once the batch commit
     /// barrier that wrote their terminals is synced. Each pair is `(module, call_key)`. A late
     /// entry for a forgotten key is then a no-op that is acked, which is safe because nothing of

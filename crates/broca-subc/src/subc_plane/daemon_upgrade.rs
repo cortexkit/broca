@@ -187,6 +187,7 @@ impl SubcToolPlane {
                     ctx,
                     module,
                     &fresh,
+                    composed_under.as_ref(),
                     call,
                     reply_deadline,
                     key,

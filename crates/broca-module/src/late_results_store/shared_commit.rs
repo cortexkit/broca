@@ -14,13 +14,14 @@ use broca_core::tool_plane::LateResultRegistration;
 use rusqlite::{Connection, TransactionBehavior};
 use tokio::sync::oneshot;
 
-use super::{delete_calls, delete_spent_calls, insert_calls, mark_registered};
+use super::{advance_unsent, delete_calls, delete_spent_calls, insert_calls, mark_registered};
 
 /// `(module, call_key)` of each call.
 type Calls = Vec<(String, String)>;
 
 pub(super) enum Change {
     Register(Vec<LateResultRegistration>),
+    AdvanceUnsent(Box<LateResultRegistration>, u64),
     Forget(Calls),
     ForgetSpent(Calls),
 }
@@ -115,6 +116,7 @@ impl SharedCommits {
             let own = transaction.savepoint().map_err(|error| error.to_string())?;
             let result = match &waiting.change {
                 Change::Register(calls) => insert_calls(&own, calls),
+                Change::AdvanceUnsent(call, epoch) => advance_unsent(&own, call, *epoch),
                 Change::Forget(calls) => delete_calls(&own, calls),
                 Change::ForgetSpent(calls) => delete_spent_calls(&own, calls).map(|_| ()),
             };
@@ -188,6 +190,42 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         broca_owner_only::create_dir_all(&root).unwrap();
         LateResultsStore::open(&root.join("late-results.db")).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_changed_watch_rolls_back_the_unsent_calls_epoch() {
+        let store = store("unsent-watch");
+        let mut first = call("lineage:1", "restored");
+        first.scope = Some(
+            serde_json::from_value(serde_json::json!({
+                "owner": {"kind":"reserved", "module_id":"prefrontal"}, "ref":"ref", "scope_epoch":3
+            }))
+            .unwrap(),
+        );
+        store
+            .register_group(std::slice::from_ref(&first))
+            .await
+            .unwrap();
+        let mut other = first.clone();
+        other.scope.as_mut().unwrap().scope_ref = "other".into();
+        assert!(store.advance_unsent(&other, 4).await.is_err());
+        assert!(store.advance_unsent(&first, 2).await.is_err());
+        store
+            .record_withdrawal(&first, "pending", 1, &serde_json::json!({}))
+            .unwrap();
+        assert!(store.advance_unsent(&first, 4).await.is_err());
+        assert_eq!(
+            store
+                .registration("provider", "lineage:1")
+                .unwrap()
+                .unwrap()
+                .call,
+            first
+        );
+        assert_eq!(
+            store.withdrawal_call("provider", "lineage:1").unwrap(),
+            Some(first)
+        );
     }
 
     /// While a commit runs, the turns that want to write go on with other work, and what gathered

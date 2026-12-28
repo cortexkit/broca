@@ -26,7 +26,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use broca_core::{
     tool_plane::{
-        scope_has_ended, BatchCtx, DispatchResult, ToolOpenGuard, ToolPlane, ToolPlaneError,
+        scope_has_ended, BatchCtx, DispatchResult, LateResultRegistration, ToolOpenGuard,
+        ToolPlane, ToolPlaneError,
     },
     ToolManifest, UncutResult,
 };
@@ -60,6 +61,7 @@ use crate::route_close::{CloseTarget, RouteCloser};
 
 mod daemon_upgrade;
 mod held_release;
+mod late_registration;
 pub use held_release::release_held_call;
 pub use scope_reading::current_stamp;
 mod run_transport;
@@ -772,7 +774,7 @@ impl SendAttempt {
     }
 }
 
-type RegisteredKeys = HashMap<BatchRouteKey, HashMap<ToolCallId, (String, String)>>;
+type RegisteredKeys = HashMap<BatchRouteKey, HashMap<ToolCallId, LateResultRegistration>>;
 
 /// The real subc tool plane. A caller can hint a tool's target module, otherwise the
 /// plane resolves a catalog-unique provider and finally falls back to the configured
@@ -1323,6 +1325,7 @@ impl SubcToolPlane {
         ctx: &BatchCtx,
         module: &str,
         route: &RouteHandle,
+        stamp: Option<&ScopeStamp>,
         call: &ToolCall,
         deadline: Duration,
         key: Option<broca_core::tool_plane::DispatchKey<'_>>,
@@ -1385,23 +1388,13 @@ impl SubcToolPlane {
                 blocked: yield_blocked,
             }),
         };
-        if self.held_reply_declared()
-            && late_results
-            && sent_key.is_some_and(|key| {
-                self.registered_keys
-                    .lock()
-                    .unwrap()
-                    .get(&Self::batch_route_key(ctx))
-                    .and_then(|keys| keys.get(&call.tool_call_id))
-                    .is_none_or(|(registered_module, registered_key)| {
-                        !broca_protocol::same_module(registered_module, module)
-                            || registered_key != key
-                    })
-            })
-        {
-            return SendAttempt::NotSent {
-                reason: "late_results_registration_missing".into(),
-            };
+        if let Some(key) = sent_key.filter(|_| self.held_reply_declared() && late_results) {
+            if let Err(reason) = self
+                .confirm_registration(ctx, module, &call.tool_call_id, key, stamp)
+                .await
+            {
+                return SendAttempt::NotSent { reason };
+            }
         }
         if let Some(mut args) = args {
             let original = ToolOpenGuard::from(&args.signals);
@@ -2026,6 +2019,7 @@ impl SubcToolPlane {
                 ctx,
                 module_id,
                 &fresh,
+                composed_under.as_ref(),
                 call,
                 reply_deadline,
                 key,
@@ -2109,9 +2103,9 @@ impl SubcToolPlane {
                             .unwrap()
                             .get(&Self::batch_route_key(ctx))
                             .and_then(|keys| keys.get(&call.tool_call_id))
-                            .is_some_and(|(registered_module, registered_key)| {
-                                broca_protocol::same_module(registered_module, module_id)
-                                    && registered_key == key.call_key
+                            .is_some_and(|registered| {
+                                broca_protocol::same_module(&registered.module, module_id)
+                                    && registered.call_key == key.call_key
                             })
                     });
                     // The person's steer had this call handed back (llm-runner `call_yield`): a
@@ -2222,9 +2216,9 @@ impl SubcToolPlane {
                         .unwrap()
                         .get(&Self::batch_route_key(ctx))
                         .and_then(|keys| keys.get(&call.tool_call_id))
-                        .is_some_and(|(module, registered_key)| {
-                            broca_protocol::same_module(module, module_id)
-                                && registered_key == key.call_key
+                        .is_some_and(|registered| {
+                            broca_protocol::same_module(&registered.module, module_id)
+                                && registered.call_key == key.call_key
                         });
                     if registered {
                         self.inline_keys
@@ -3823,6 +3817,9 @@ impl SubcToolPlane {
                     sent: false,
                 };
             }
+            // A sibling may have reopened the route while this call waited for credit.
+            // From the first send onwards even a retry must stay at the actual epoch.
+            composed_under = current;
         }
 
         // A signal before writer enqueue returns typed NotSent below. Once the
@@ -3856,6 +3853,7 @@ impl SubcToolPlane {
                 ctx,
                 &module_id,
                 &route_handle,
+                composed_under.as_ref(),
                 call,
                 reply_deadline,
                 key,
@@ -3987,6 +3985,7 @@ impl SubcToolPlane {
                 ctx,
                 &module_id,
                 &fresh_handle,
+                None,
                 call,
                 reply_deadline,
                 key,
@@ -4081,6 +4080,7 @@ impl SubcToolPlane {
                 ctx,
                 module_id,
                 &fresh_handle,
+                None,
                 call,
                 reply_deadline,
                 key,
@@ -4187,7 +4187,12 @@ impl SubcToolPlane {
             .lock()
             .unwrap()
             .get(&Self::batch_route_key(ctx))
-            .map(|calls| calls.values().cloned().collect())
+            .map(|calls| {
+                calls
+                    .values()
+                    .map(|call| (call.module.clone(), call.call_key.clone()))
+                    .collect()
+            })
             .unwrap_or_default();
         let (inline, held): (Vec<_>, Vec<_>) = {
             let keys = self
@@ -4432,15 +4437,23 @@ impl ToolPlane for SubcToolPlane {
                     "dispatch call key has no lineage".into(),
                 ));
             };
-            registrations.push(broca_core::tool_plane::LateResultRegistration {
+            // The provider records the stamp of the route that carries this call. After a
+            // restore the batch may already have followed its scope past the run's epoch.
+            let mut scope = ctx.scope.clone();
+            if let Some(scope) = &mut scope {
+                if let Some((_, stamp)) = self.batch_route(ctx, &module) {
+                    scope.scope_epoch = stamp.scope_epoch;
+                }
+            }
+            registrations.push(LateResultRegistration {
                 lineage: lineage.into(),
                 call_key: call.call_key.clone(),
                 module: module.clone(),
                 bind: ctx.bind.clone(),
-                scope: ctx.scope.clone(),
+                scope,
                 routed: routed_from.is_some(),
             });
-            keys.push((call.tool_call_id.clone(), (module, call.call_key.clone())));
+            keys.push(call.tool_call_id.clone());
         }
         if !registrations.is_empty() {
             support
@@ -4453,7 +4466,7 @@ impl ToolPlane for SubcToolPlane {
                 .unwrap()
                 .entry(Self::batch_route_key(ctx))
                 .or_default()
-                .extend(keys);
+                .extend(keys.into_iter().zip(registrations));
         }
         Ok(())
     }

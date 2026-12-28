@@ -445,6 +445,25 @@ impl Rig {
         }
     }
 
+    async fn restart(self) -> Self {
+        let root = self.root.clone();
+        drop(self);
+        let runtime = session_store(&root).await;
+        let store = Arc::new(LateResultsStore::open(&root.join("late-results.db")).unwrap());
+        let feed = Arc::new(ScriptedFeed::default());
+        let delivery = Arc::new(RecordedDelivery::default());
+        let intake = LateResultsIntake::new(store.clone(), "broca", delivery.clone(), feed.clone());
+        intake.set_session_store(Arc::clone(&runtime));
+        Self {
+            root,
+            runtime,
+            store,
+            intake,
+            feed,
+            delivery,
+        }
+    }
+
     /// Every record `bind`'s session holds, oldest first.
     async fn records(&self, bind: &BindIdentity) -> Vec<Record> {
         rig_records(&self.runtime, bind).await
@@ -502,26 +521,7 @@ async fn inline_duplicate_before_held(name: &str, restart: bool) {
     )
     .await;
     rig.seed(&bind, &inline_then_held_records()).await;
-    let rig = if restart {
-        let root = rig.root.clone();
-        drop(rig);
-        let runtime = session_store(&root).await;
-        let store = Arc::new(LateResultsStore::open(&root.join("late-results.db")).unwrap());
-        let feed = Arc::new(ScriptedFeed::default());
-        let delivery = Arc::new(RecordedDelivery::default());
-        let intake = LateResultsIntake::new(store.clone(), "broca", delivery.clone(), feed.clone());
-        intake.set_session_store(Arc::clone(&runtime));
-        Rig {
-            root,
-            runtime,
-            store,
-            intake,
-            feed,
-            delivery,
-        }
-    } else {
-        rig
-    };
+    let rig = if restart { rig.restart().await } else { rig };
     let _puller = rig.puller("basal");
     let duplicate = entry(kinds::RESULT, "lineage:4", "inline-duplicate");
     rig.feed.fail_ack_once();
@@ -1354,6 +1354,53 @@ async fn an_entry_with_no_registration_is_acked_as_a_no_op() {
     rig.intake.tick("tools").await.unwrap();
     assert_eq!(rig.feed.acks(), vec![cursor(1)]);
     assert!(rig.delivery.delivered.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_restored_chats_held_answer_uses_the_dispatch_epoch_after_restart() {
+    use broca_core::tool_plane::LateResultsIntake as _;
+    let key = "lineage:4";
+    let bind = session("restored");
+    let mut registered = registration(key, "tools", &bind);
+    let scope = json!({"owner": {"kind":"reserved", "module_id":"broca"},
+                       "ref":"ref", "scope_epoch":1});
+    registered.scope = Some(serde_json::from_value(scope.clone()).unwrap());
+    let rig = Rig::new("restored-epoch", None, vec![registered.clone()]).await;
+    rig.store.advance_unsent(&registered, 3).await.unwrap();
+    let mut records = held_records(key, "tools");
+    let Record::RunStart(start) = &mut records[0] else {
+        panic!("expected a run")
+    };
+    start.scope = Some(scope);
+    rig.seed(&bind, &records).await;
+    let rig = rig.restart().await;
+    let _puller = rig.puller("tools");
+    let mut terminal = entry(kinds::RESULT, key, "answer");
+    terminal.scope_epoch = 3;
+    let call = rig.store.registration("tools", key).unwrap().unwrap().call;
+    assert!(scope_matches(&call, &terminal));
+    for bad in ["run epoch", "future epoch", "owner", "ref"] {
+        let mut other = terminal.clone();
+        match bad {
+            "run epoch" => other.scope_epoch = 1,
+            "future epoch" => other.scope_epoch = 4,
+            "owner" => other.owner = "reserved:elsewhere".into(),
+            "ref" => other.scope_ref = "elsewhere".into(),
+            _ => unreachable!(),
+        }
+        assert!(!scope_matches(&call, &other), "{bad}");
+    }
+    rig.feed.fail_ack_once();
+    for _ in 0..2 {
+        rig.feed
+            .replies(vec![reply(vec![terminal.clone()], 1, false)]);
+        rig.intake.tick("tools").await.unwrap();
+    }
+    assert_eq!(
+        *rig.delivery.delivered.lock().unwrap(),
+        vec![(key.into(), "answer".into())]
+    );
+    assert_eq!(rig.feed.acks(), vec![cursor(1)]);
 }
 
 #[tokio::test]
