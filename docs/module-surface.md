@@ -536,6 +536,8 @@ Provider handoffs that do not start a round are visible on reply entries, not in
 A run-starting send's own model wins over that recorded selection. Its tier is its explicit
 `service_tier`, otherwise the latest recorded selection's default, otherwise standard. A send's
 own model or tier applies only to its run and does not change the recorded next-run choice.
+A queued send that named no model takes the selection that holds when its run starts, with its
+variant and default tier, whatever was selected when it was accepted.
 Broca has no separate host model picker or host-switch path. Joining sends retain the running
 run's model and fixed tier. Sessions with no plan selection keep the legacy joining-only
 model omission rule. Unsupported plan models (including unavailable provider sign-in)

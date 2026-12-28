@@ -1547,6 +1547,7 @@ mod pauses;
 mod photo_sends;
 mod plan_notes;
 mod plan_reads;
+mod queued_model;
 mod refresh;
 mod restart_cut;
 #[cfg(feature = "test-clock")]

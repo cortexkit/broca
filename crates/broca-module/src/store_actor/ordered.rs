@@ -30,7 +30,7 @@ use cortexkit_role_llm_runner::errors;
 use tokio::sync::oneshot;
 
 use super::{
-    retry_of_queued, service_tier, warn_refusal, Start, StoreActor, READ_PLAN_RETRY,
+    retry_of_queued, service_tier, session_model, warn_refusal, Start, StoreActor, READ_PLAN_RETRY,
     READ_RUN_FAILED, READ_SEND_FAILED, SAVE_SEND_FAILED,
 };
 use crate::actor::pre_user::SentWords;
@@ -848,11 +848,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         }
         let expired = order.expired_at(now_ms());
         let idle_tier = if !expired && order.starts_runs() && request.service_tier.is_none() {
-            Some(send_phase!(
+            let level = send_phase!(
                 phases,
                 FrozenSettings,
                 self.fresh_service_tier(&request, manifest.as_deref())
-            )?)
+            )?;
+            // The default tier belongs to the model the session chooses at the start of the run.
+            (!session_model::leaves_model(&request)).then_some(level)
         } else {
             None
         };

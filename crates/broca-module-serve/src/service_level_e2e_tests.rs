@@ -670,8 +670,10 @@ async fn xai_offers_no_level_and_keeps_its_older_priority_bytes() {
 }
 
 /// While a Spot run waits for its reply, a send that names Standard can't join it, and one that
-/// names nothing joins it at Spot. A queued turn takes the saved plan's Flex when it is accepted.
-/// It keeps that choice when the plan changes, and goes to the model id Flex has when it starts.
+/// names nothing joins it at Spot. Two messages wait for their own turns while the saved plan's
+/// Flex gives way to Standard. The one that leaves its level to the plan goes out at Standard,
+/// because it takes the choice that holds when its turn starts. The one that names Flex keeps it,
+/// and goes to the model id that Flex has by then.
 #[tokio::test]
 async fn sends_during_a_spot_run_join_it_or_keep_their_own_level() {
     if !run_catalog_drift_child(
@@ -687,7 +689,7 @@ async fn sends_during_a_spot_run_join_it_or_keep_their_own_level() {
     list_rows(&listing, vec![row], "fixture");
     let vault = CapturingVaultDaemon::start(&root).await;
     let release = Arc::new(tokio::sync::Notify::new());
-    let http = tier_http_fixture(vec![None, None, None], false, Some(release.clone())).await;
+    let http = tier_http_fixture(vec![None; 4], false, Some(release.clone())).await;
     let mut rig = AliasTierRig::start_on(&root, listing, vault, http, None, true).await;
 
     let mut first = send_at(FIREWORKS, DEEPSEEK, "running", Some("spot"));
@@ -728,20 +730,20 @@ async fn sends_during_a_spot_run_join_it_or_keep_their_own_level() {
         subc_protocol::FrameType::Response,
         "{joined:?}"
     );
-    let queued = rig
-        .serve
-        .call(
-            "session.send",
-            json!({"send_id":"queued", "prompt":"next",
-        "delivery":"queue"}),
-        )
-        .await;
-    assert_eq!(
-        tier_reply(&queued)["result"]["state"],
-        "pending",
-        "{queued:?}"
-    );
-    let queued = tier_run(&queued);
+    let mut queued = Vec::new();
+    for named in [None, Some("flex")] {
+        let mut send = json!({"send_id":format!("queued-{}", queued.len()), "prompt":"next",
+            "delivery":"queue"});
+        if let Some(level) = named {
+            send["service_tier"] = json!(level);
+        }
+        let sent = rig.serve.call("session.send", send).await;
+        assert_eq!(tier_reply(&sent)["result"]["state"], "pending", "{sent:?}");
+        queued.push(tier_run(&sent));
+    }
+    let [open, flex] = &queued[..] else {
+        unreachable!("two messages were sent");
+    };
     // Nothing is being written now: the running send waits for its reply.
     keep_state("spot-running-flex-queued", &root);
 
@@ -765,7 +767,8 @@ async fn sends_during_a_spot_run_join_it_or_keep_their_own_level() {
     }));
     release.notify_one();
     selection_completed(&mut rig.serve, &running).await;
-    selection_completed(&mut rig.serve, &queued).await;
+    selection_completed(&mut rig.serve, open).await;
+    selection_completed(&mut rig.serve, flex).await;
 
     let models: Vec<Value> = rig
         .http
@@ -775,11 +778,17 @@ async fn sends_during_a_spot_run_join_it_or_keep_their_own_level() {
         .iter()
         .map(|request| serde_json::from_slice::<Value>(&request.body).unwrap()["model"].clone())
         .collect();
-    assert_eq!(models, [SPOT_ID, SPOT_ID, "flex-moved"]);
-    assert_eq!(rig.attempted_levels().await, ["spot", "spot", "flex"]);
-    let frozen = rig.config(&queued).await.frozen_render_config;
-    assert_eq!(frozen["service_tier_requested"], "flex", "{frozen}");
-    assert_eq!(frozen["wire_model_id"], "flex-moved", "{frozen}");
+    assert_eq!(models, [SPOT_ID, SPOT_ID, DEEPSEEK, "flex-moved"]);
+    assert_eq!(
+        rig.attempted_levels().await,
+        ["spot", "spot", "standard", "flex"]
+    );
+    for (run, asked, id) in [(open, None, DEEPSEEK), (flex, Some("flex"), "flex-moved")] {
+        let frozen = rig.config(run).await.frozen_render_config;
+        let requested = broca_protocol::frozen_requested_service_tier(&frozen);
+        assert_eq!(requested, asked, "{frozen}");
+        assert_eq!(frozen["wire_model_id"], id, "{frozen}");
+    }
     rig.close(&root).await;
 }
 

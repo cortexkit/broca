@@ -16,8 +16,8 @@ use tokio::sync::{mpsc, oneshot, Notify};
 
 use super::super::reads_tests::Recording;
 use super::super::tests::{
-    bind, deployment, executor, idle, plan_manifest, send_as, send_planned, send_with, text_step,
-    triple, untooled, Commands, Hold, LoopExecutor, ADDR,
+    bind, deployment, executor, idle, plan_manifest, send_as, send_planned, send_with, status,
+    text_step, triple, untooled, Commands, Hold, LoopExecutor, ADDR,
 };
 use super::super::StoreActor;
 use crate::actor::{CancelOutcome, LineageCmd, SendKey, SendOutcome, SessionRefreshOutcome};
@@ -330,7 +330,156 @@ async fn accepted_tiers_survive_plan_refresh_and_actor_restart() {
 }
 
 #[tokio::test]
-async fn mixed_order_checks_idle_tier_on_the_queued_model_not_the_plan_model() {
+async fn repeating_an_inherited_send_after_a_new_selection_keeps_the_same_receipt() {
+    let (backend, session, parts) = create().await;
+    let gate = Arc::new(Notify::new());
+    let first = TierExecutor::new(Some(gate.clone()));
+    let (commands, actor) = serve(session, &first, &parts);
+    let outcome = send_planned(
+        &commands,
+        "r1",
+        request("first", None),
+        "first-plan",
+        Some(tier_plan("first-plan", "m", "flex")),
+    )
+    .await;
+    assert!(matches!(outcome, SendOutcome::Active { .. }), "{outcome:?}");
+    first.wait_at_provider().await;
+    let follow = |text| {
+        let mut req = request(text, None);
+        req.model = broca_protocol::ModelHandle::new("", "");
+        req.inherit_frozen.insert(InheritedParam::Model);
+        req
+    };
+    let modes = ["steer", "idle_start"];
+    let plain = |text| send_with(&commands, "q1", follow(text), SendKey::SendId("q1".into()));
+    let first_receipt = plain("again").await;
+    let second_receipt = ordered(&commands, "q2", follow("also"), &modes).await;
+    assert!(matches!(first_receipt, SendOutcome::Pending { .. }));
+    assert!(matches!(second_receipt, SendOutcome::Pending { .. }));
+    let newer = refresh(&commands, tier_plan("new-plan", "m2", "spot")).await;
+    assert!(matches!(newer, SessionRefreshOutcome::Accepted { .. }));
+    let before = backend.log_state();
+    assert_eq!(plain("again").await, first_receipt);
+    assert_eq!(
+        ordered(&commands, "q2", follow("also"), &modes).await,
+        second_receipt
+    );
+    assert_eq!(
+        plain("changed").await,
+        SendOutcome::SendIdReuse { differing: "input" }
+    );
+    assert_eq!(
+        ordered(&commands, "q2", follow("changed"), &modes).await,
+        SendOutcome::SendIdReuse { differing: "input" }
+    );
+    let named = send_with(
+        &commands,
+        "q1",
+        request("again", None),
+        SendKey::SendId("q1".into()),
+    )
+    .await;
+    assert!(
+        matches!(named, SendOutcome::SendIdReuse { differing: "model" }),
+        "{named:?}"
+    );
+    assert_eq!(backend.log_state(), before);
+    actor.abort();
+    let _ = actor.await;
+    drop(commands);
+    gate.notify_one();
+    let next = TierExecutor::new(None);
+    let (commands, actor) = serve(load(backend).await, &next, &parts);
+    end_cut_run(&commands, "r1").await;
+    idle(&commands).await;
+    drop(commands);
+    let session = actor.await.unwrap();
+    // The second message can join the first message's turn. A run count alone
+    // cannot show whether it joined, disappeared or was delivered twice.
+    let mut deliveries = Vec::new();
+    let mut starts = Vec::new();
+    for (_, record) in session.open_log_records().await.unwrap() {
+        match record {
+            Record::Delivery(d) => deliveries.push((d.submission_id, d.run_id, d.mode)),
+            Record::RunStart(s) => {
+                let admission = broca_session_loop::run::admission_of_start(&s, &parts).unwrap();
+                starts.push((s.run_id, admission.model.model_id));
+            }
+            Record::Retraction(r) => panic!("a message never ran: {r:?}"),
+            _ => {}
+        }
+    }
+    assert_eq!(deliveries, [("sub-q2".into(), "q1".into(), "steer".into())]);
+    assert_eq!(
+        starts,
+        [("r1".into(), "m".into()), ("q1".into(), "m2".into())]
+    );
+    assert_eq!(
+        *next.started.lock().unwrap(),
+        [("q1".into(), Some("spot".into()))]
+    );
+}
+
+/// A waiting message that left its model to the session also left it the tier: both are the ones
+/// that the person chose last, not the ones of the time when it was accepted.
+#[tokio::test]
+async fn a_queued_send_without_a_model_takes_the_tier_chosen_meanwhile() {
+    let (_, session, parts) = create().await;
+    let gate = Arc::new(Notify::new());
+    let executor = TierExecutor::new(Some(gate.clone()));
+    let (commands, actor) = serve(session, &executor, &parts);
+    let outcome = send_planned(
+        &commands,
+        "r1",
+        request("first", None),
+        "plan",
+        Some(tier_plan("plan", "m", "spot")),
+    )
+    .await;
+    assert!(matches!(outcome, SendOutcome::Active { .. }), "{outcome:?}");
+    executor.wait_at_provider().await;
+    let mut left = request("later", None);
+    left.inherit_frozen.insert(InheritedParam::Model);
+    let mixed = ordered(
+        &commands,
+        "q1",
+        left.clone(),
+        &["tool_result", "idle_start"],
+    )
+    .await;
+    assert!(matches!(mixed, SendOutcome::Pending { .. }), "{mixed:?}");
+    let plain = send_with(&commands, "q2", left, SendKey::Minted).await;
+    assert!(matches!(plain, SendOutcome::Pending { .. }), "{plain:?}");
+    let refreshed = refresh(&commands, tier_plan("next", "m2", "flex")).await;
+    assert!(
+        matches!(refreshed, SessionRefreshOutcome::Accepted { .. }),
+        "{refreshed:?}"
+    );
+    broca_test_support::wait_until("the waiting sends have run", || async {
+        gate.notify_one();
+        match status(&commands).await {
+            crate::actor::LineageStatus::Idle => Ok(()),
+            other => Err(format!("{other:?}")),
+        }
+    })
+    .await;
+    assert_eq!(
+        *executor.started.lock().unwrap(),
+        [
+            ("r1".into(), Some("spot".into())),
+            ("q1".into(), Some("flex".into())),
+            ("q2".into(), Some("flex".into())),
+        ]
+    );
+    drop(commands);
+    actor.await.unwrap();
+}
+
+/// The tier of a send that can start a run is checked on the model that the run will be on: the
+/// one that the send names, or else the session's choice, never the running turn's.
+#[tokio::test]
+async fn mixed_order_checks_idle_tier_on_the_model_of_its_own_turn() {
     let (backend, session, parts) = create().await;
     let gate = Arc::new(Notify::new());
     let executor = TierExecutor::new(Some(gate.clone()));
@@ -348,16 +497,10 @@ async fn mixed_order_checks_idle_tier_on_the_queued_model_not_the_plan_model() {
     assert!(matches!(outcome, SendOutcome::Active { .. }), "{outcome:?}");
     executor.wait_at_provider().await;
 
-    let mut inherited = request("join or start a run", None);
-    inherited.inherit_frozen.insert(InheritedParam::Model);
+    let mut named = request("join or start a run", None);
+    named.model.model_id = "spot-only".into();
     let before = backend.log_state();
-    let refused = ordered(
-        &commands,
-        "mixed",
-        inherited.clone(),
-        &["tool_result", "idle_start"],
-    )
-    .await;
+    let refused = ordered(&commands, "named", named, &["tool_result", "idle_start"]).await;
     assert!(
         matches!(
             refused,
@@ -369,6 +512,21 @@ async fn mixed_order_checks_idle_tier_on_the_queued_model_not_the_plan_model() {
         "{refused:?}"
     );
     assert_eq!(backend.log_state(), before);
+    let mut inherited = request("join or start a run", None);
+    inherited.model.model_id = "spot-only".into();
+    inherited.inherit_frozen.insert(InheritedParam::Model);
+    let mixed = ordered(
+        &commands,
+        "mixed",
+        inherited.clone(),
+        &["tool_result", "idle_start"],
+    )
+    .await;
+    assert!(matches!(mixed, SendOutcome::Pending { .. }), "{mixed:?}");
+    {
+        let checked = executor.checked.lock().unwrap();
+        assert_eq!(checked.last().unwrap().model.model_id, "flex-model");
+    }
     let checks = executor.checked.lock().unwrap().len();
     let join_only = ordered(&commands, "join", inherited, &["tool_result"]).await;
     assert!(

@@ -447,7 +447,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 return SendOutcome::Error(SAVE_SEND_FAILED.into());
             }
         };
-        if request.service_tier.is_none() {
+        // A send that left its model to the session takes the default tier with it, at its turn.
+        if request.service_tier.is_none() && !session_model::leaves_model(&request) {
             if let Err(error) = queue::freeze_queued_tier(&mut queued, selected_tier) {
                 warn_refusal(
                     &self.key,

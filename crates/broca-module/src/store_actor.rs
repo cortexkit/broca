@@ -2115,21 +2115,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 // model, as does an ordered send joining one paused here; every ordered send while
                 // a run is running keeps that run's model.
                 let joins = order.as_ref().is_some_and(ordered::joins_a_run);
-                if !(steering && joins_run)
-                    && request
-                        .inherit_frozen
-                        .contains(&broca_protocol::request::InheritedParam::Model)
-                {
-                    // A session's first send runs on the plan it fetched; a later one on the
-                    // session's choice.
-                    let selection = if self.session.operations().owner.needs_admission() {
-                        Ok(manifest
-                            .as_deref()
-                            .and_then(broca_core::head::manifest_selection))
-                    } else {
-                        broca_session_loop::plan::selection(self.session.operations(), &self.parts)
-                    };
-                    let selection = match selection {
+                let mut takes_choice = false;
+                if !(steering && joins_run) && session_model::leaves_model(&request) {
+                    let selection = match self.session_choice(manifest.as_deref()) {
                         Ok(selection) => selection,
                         Err(error) => {
                             let _ = reply.send(SendOutcome::Transient(error));
@@ -2149,23 +2137,16 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     match selection.filter(|_| {
                         order.is_none() || (self.run.is_none() && !(joins && joins_run))
                     }) {
+                        // The request goes on saying that it left its model to the session: a send
+                        // that has to wait takes the choice that holds when its turn comes.
                         Some(selection) => {
-                            request
-                                .inherit_frozen
-                                .remove(&broca_protocol::request::InheritedParam::Model);
-                            request.model = broca_protocol::ModelHandle::new(
-                                &selection.provider,
-                                &selection.model,
-                            );
-                            request.variant = selection.variant.clone();
+                            takes_choice = true;
+                            session_model::take(&mut request, &selection);
                         }
-                        // The model stays left to the session, as recorded by
-                        // `record_frozen_model`.
                         None => {
                             match send_phase!(phases, FrozenSettings, self.latest_admission()) {
                                 Ok(Some(latest)) => {
-                                    request.model = latest.model;
-                                    request.variant = latest.variant;
+                                    session_model::fill(&mut request, latest.model, latest.variant);
                                 }
                                 Ok(None) => {
                                     let _ = reply.send(SendOutcome::Error(
@@ -2189,12 +2170,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 // run's frozen model and variant. Before any run there is no model to inherit,
                 // so the check is skipped and admission refuses the send for its missing model.
                 if let Some(plan) = &model_check {
-                    let checked = if request
-                        .inherit_frozen
-                        .contains(&broca_protocol::request::InheritedParam::Model)
-                    {
+                    let checked = if !takes_choice && session_model::leaves_model(&request) {
                         match send_phase!(phases, FrozenSettings, self.latest_admission()) {
-                            Ok(latest) => latest.map(|latest| (latest.model, latest.variant)),
+                            Ok(latest) => latest.map(|latest| {
+                                let effort = session_model::effort_beside(&request, latest.variant);
+                                (latest.model, effort)
+                            }),
                             Err(error) => {
                                 let _ = reply.send(SendOutcome::Transient(error));
                                 return false;
@@ -4167,8 +4148,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     Ok(class) => {
                         start.session_class = class;
                         let started = std::time::Instant::now();
-                        let result = match self.resolve_queued_tier(&mut start, drained.frozen_tier)
-                        {
+                        let result = match self.take_session_model(&mut start).and_then(|()| {
+                            self.resolve_queued_tier(&mut start, drained.frozen_tier)
+                        }) {
                             Ok(()) => {
                                 self.freeze_plan(&mut start, mailbox.as_deref_mut(), phases)
                                     .await
@@ -4265,8 +4247,14 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 .transpose()
                 .map_err(|error| format!("the queued send's {name}: {error}"))
         };
-        let frozen_tier = queue::has_frozen_tier(&send);
+        let mut frozen_tier = queue::has_frozen_tier(&send);
         let mut request = queue::request_of_for_idle(&send, &self.parts)?;
+        if session_model::leaves_model(&request) {
+            // Older versions saved the previous model's default. Only an explicit level
+            // follows the message to a different model.
+            request.service_tier_level = queue::service_tier_level(&send)?;
+            frozen_tier = request.service_tier_level.is_some();
+        }
         request.principal = principal("principal")?;
         // The send's marks, as its queued record kept them.
         let message_marks: Option<broca_protocol::MessageMarks> = send
@@ -4745,6 +4733,12 @@ fn retry_of_queued(
         Err(error) => return SendOutcome::Error(error),
     };
     let same_send = identity.is_some() && stored == identity;
+    // Both sends left the choice to the chat. The model and effort filled in at
+    // acceptance can change between attempts without changing the message.
+    if session_model::leaves_model(&queued) && session_model::leaves_model(&request) {
+        request.model.clone_from(&queued.model);
+        request.variant.clone_from(&queued.variant);
+    }
     if same_send && request.route_decision_id.is_none() {
         request
             .route_decision_id
@@ -4877,6 +4871,7 @@ mod send_list;
 mod send_preview;
 mod sent_before;
 mod service_tier;
+mod session_model;
 mod shutdown;
 #[cfg(test)]
 pub(crate) use shutdown::withdraw_stopped_display;

@@ -7,7 +7,7 @@ use broca_session_loop::writer::Writer as _;
 use broca_session_store::backend::SessionBackend;
 use cortexkit_role_llm_runner::service_tier::{ServiceTier, TierProblem};
 
-use super::StoreActor;
+use super::{session_model, StoreActor};
 use crate::actor::SendOutcome;
 
 impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
@@ -46,6 +46,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     }
 
     /// Pick the logical level of a fresh turn, keeping an explicit Standard distinct from omission.
+    /// The level is checked on the model that the turn would run on now, which can be another than
+    /// `request` holds when that left its model to the session.
     pub(super) fn fresh_service_tier(
         &self,
         request: &SubmissionRequest,
@@ -75,11 +77,27 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 .and_then(|model| model.service_tier),
         };
         let selected = selected.map(|tier| tier.as_str().to_owned());
-        if selected == request.service_tier_level {
+        let choice = if session_model::leaves_model(request) {
+            self.session_choice(manifest).map_err(|error| {
+                super::warn_refusal(
+                    &self.key,
+                    operations.run.as_ref().map(|run| run.run_id.as_str()),
+                    "read the session's model for its service tier",
+                    error,
+                );
+                SendOutcome::Transient(super::READ_PLAN_RETRY.into())
+            })?
+        } else {
+            None
+        };
+        if choice.is_none() && selected == request.service_tier_level {
             self.check_selected_tier(request)?;
         } else {
             let mut effective = request.clone();
             effective.service_tier_level.clone_from(&selected);
+            if let Some(choice) = &choice {
+                session_model::take(&mut effective, choice);
+            }
             self.check_selected_tier(&effective)?;
         }
         Ok(selected)
@@ -105,7 +123,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             // Standard by omission.
             return self.check_selected_tier(&start.request);
         }
-        // Only a legacy send without a recorded choice looks up today's plan default.
+        // A send without a recorded choice looks up the default that holds now: one that left its
+        // model to the session, or one from before the choice was recorded.
         if start.request.service_tier_level.is_none() && start.request.service_tier.is_none() {
             start.request.service_tier_level =
                 self.fresh_service_tier(&start.request, start.manifest.as_deref())?;

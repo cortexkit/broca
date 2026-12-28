@@ -828,6 +828,67 @@ async fn concurrent_identical_refreshes_fetch_and_write_once() {
 }
 
 #[tokio::test]
+async fn a_follow_up_that_cannot_join_the_reply_takes_the_new_chat_model() {
+    for choose_first in [true, false] {
+        let mut rig = Rig::start(if choose_first {
+            "pick-before"
+        } else {
+            "pick-after"
+        })
+        .await;
+        rig.bind_as(
+            7,
+            Some(Principal::Reserved {
+                module_id: "owner".into(),
+            }),
+        )
+        .await;
+        rig.registry()
+            .set_plan_admitter(Arc::new(Admitter::default()));
+        rig.script
+            .push(&[Step::Text("old reply"), Step::Text("new reply")]);
+        rig.script.hold_model(true);
+        let first = send(&mut rig, "first", Some(plan(&[], "first system")), "fake").await;
+        assert_eq!(first.header.ty, FrameType::Response, "{first:?}");
+        rig.wait_entered().await;
+        let mut next = plan(&[], "system for the selected model");
+        next["model"] = json!({"provider":"fake","model":"tiered"});
+        next["system_text_items"][0]["params"]["model"] = json!({"provider":"fake","id":"tiered"});
+        let message =
+            json!({"send_id":"follow", "prompt":"and this", "delivery":["steer", "idle_start"]});
+        for change in [choose_first, !choose_first] {
+            if change {
+                let accepted = refresh(&mut rig, &next, "immediately", 1).await;
+                assert_eq!(result(&accepted)["run_in_progress"], true);
+            } else {
+                let queued = call(&mut rig, "session.send", message.clone()).await;
+                assert_eq!(result(&queued)["state"], "pending");
+            }
+        }
+        let repeated = call(&mut rig, "session.send", message.clone()).await;
+        assert_eq!(result(&repeated)["state"], "pending");
+        rig.script.hold_model(false);
+        rig.wait_idle().await;
+        let status = call(&mut rig, "send.status", json!({"send_id":"follow"})).await;
+        let state = result(&status);
+        assert_eq!(state["state"], "finished", "{state}");
+        assert_eq!(state["delivered"]["as"], "turn", "{state}");
+        assert_eq!(state["delivered"]["ref"], state["run_id"]);
+        let runs = rig.admissions().await;
+        assert_eq!(
+            runs.iter()
+                .map(|run| run.model.model_id.as_str())
+                .collect::<Vec<_>>(),
+            ["fake", "tiered"]
+        );
+        let repeated = call(&mut rig, "session.send", message).await;
+        assert_eq!(result(&repeated)["state"], "finished");
+        assert_eq!(rig.script.prompts.lock().unwrap().len(), 2);
+        rig.finish().await;
+    }
+}
+
+#[tokio::test]
 async fn pending_model_mismatch_writes_nothing_keeps_pending_and_allows_both_recoveries() {
     for supersede in [false, true] {
         let (mut rig, _, initial) = ready(if supersede {
