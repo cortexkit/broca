@@ -550,6 +550,27 @@ fn broca_process_stamp(rig: &Rig) -> Result<(u32, u64), String> {
     ))
 }
 
+/// A Linux supervisor can launch a program through a numbered file descriptor. The process
+/// list must show the executable's name after registration, not that descriptor number.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn linux_process_list_names_the_registered_runner() {
+    let Some(rig) = Rig::start("process-name", true, Some(42_000_000), 0, false).await else {
+        return;
+    };
+    let _route = rig.open(true, false).await;
+    let (pid, birth) = broca_process_stamp(&rig).expect("the service supervises the runner");
+    let process = subc_os::Process::open(pid)
+        .unwrap()
+        .expect("runner is live");
+    assert_eq!(subc_os::parent_pid(pid), rig.daemon.id());
+    let exe = std::fs::read_link(format!("/proc/{pid}/exe")).unwrap();
+    let name = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap();
+    assert_eq!(process.observe().unwrap().start_time, birth);
+    assert_eq!(exe.file_name().unwrap(), "ckdev-broca");
+    assert_eq!(name.trim_end(), "ckdev-broca");
+}
+
 async fn kill_broca(rig: &Rig) {
     let (pid, birth) = broca_process_stamp(rig).expect("the rig daemon supervises a live broca");
     let process = subc_os::Process::open(pid).unwrap().expect("broca is live");

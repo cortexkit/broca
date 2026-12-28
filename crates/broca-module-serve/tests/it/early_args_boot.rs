@@ -113,6 +113,51 @@ fn fast_probes_remain_side_effect_free() {
     }
 }
 
+/// The service can start the module through an open file. Linux takes the last component
+/// of that path as the process name, even though argv[0] is the executable's real name.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_descriptor_launch_shows_the_program_name_in_the_process_list() {
+    use std::io::Read;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::process::{Command, Stdio};
+
+    let scratch = Scratch::new("descriptor");
+    let binary = broca_test_support::ckdev_binary(env!("CARGO_BIN_EXE_ck-broca"), &scratch.root);
+    // Install both descriptors only in the child. An ordinary shell invocation without a
+    // registration socket is not a service launch and must not rename itself.
+    let (_service, module) = UnixStream::pair().unwrap();
+    let mut child = broca_test_support::retry_executable_file_busy(|| {
+        Command::new("/bin/bash")
+            .args([
+                "-c",
+                r#"exec 8<"$1" 9<&0; exec -a "$1" /proc/self/fd/8 --version"#,
+                "launch",
+            ])
+            .arg(&binary)
+            .stdin(OwnedFd::from(module.try_clone()?))
+            .env_clear()
+            .env("SUBC_REGISTRATION_FD", "9")
+            .env("XDG_DATA_HOME", scratch.root.join("data"))
+            .env("XDG_CONFIG_HOME", scratch.root.join("config"))
+            .env("BROCA_STATE_ROOT", scratch.root.join("state"))
+            .stdout(Stdio::piped())
+            .spawn()
+    })
+    .unwrap();
+    // The program prints its version after taking the service connection, which restores
+    // its name. Read that name after stdout closes but before wait removes the process entry.
+    let mut version = String::new();
+    let output = child.stdout.take().unwrap().read_to_string(&mut version);
+    let name = std::fs::read_to_string(format!("/proc/{}/comm", child.id()));
+    assert!(child.wait().unwrap().success());
+    output.unwrap();
+    assert_eq!(version, format!("ck-broca {}\n", env!("CARGO_PKG_VERSION")));
+    assert_eq!(name.unwrap().trim_end(), "ckdev-broca");
+    scratch.assert_untouched();
+}
+
 /// A probe on a machine whose state root already exists leaves its feature floor as it was: only
 /// a daemon start raises the usage facts name, never `--known-features` or another probe.
 #[test]
