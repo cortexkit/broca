@@ -12,14 +12,17 @@ use super::{decode_error_body, ConnError, ConnResult, RouteHandle, SubcConnectio
 /// How long to wait before asking a provider again that could not hand a call back for a restart.
 const RESTART_RETRY: Duration = Duration::from_secs(5);
 const STEER_RETRY: Duration = Duration::from_secs(2);
+const REGISTRATION_RETRY: Duration = Duration::from_millis(100);
+const REGISTRATION_RETRIES: u8 = 3;
 
 impl SubcConnection {
     /// Ask a running call's provider to hand it back once a restart or a steer needs it. Asking
     /// while the routes are still open lets even a short call hand back and finish by a late
     /// result after the restart; a normal result still settles the call.
     ///
-    /// A provider can answer `not_yieldable` before it starts waiting for a command.
-    /// Only that explicit refusal lets us ask again. The original call stays in flight.
+    /// The provider can start its two handlers in either order. An explicit `unknown_call`
+    /// can therefore mean that it hasn't registered the original call yet. Recheck only
+    /// on the live route; a final frame ends this future, including any pending retry.
     pub(super) async fn ask_to_yield(
         &self,
         route: &RouteHandle,
@@ -29,9 +32,11 @@ impl SubcConnection {
         let mut seen = yielding.steers_seen.unwrap_or(u64::MAX);
         let mut steer = None;
         let mut restarting = false;
+        let mut registration_retries = 0;
+        let mut retry = STEER_RETRY;
         loop {
             let repeated = if restarting {
-                tokio::time::sleep(RESTART_RETRY).await;
+                tokio::time::sleep(retry).await;
                 true
             } else {
                 tokio::select! {
@@ -46,7 +51,7 @@ impl SubcConnection {
                         steer = Some(reason);
                         false
                     }
-                    _ = tokio::time::sleep(STEER_RETRY), if steer.is_some() => true,
+                    _ = tokio::time::sleep(retry), if steer.is_some() => true,
                 }
             };
             let reason = steer.map_or("runner_restart", |cause| cause.as_str());
@@ -81,11 +86,26 @@ impl SubcConnection {
                 ?answer,
                 "tool yield requested"
             );
-            if !matches!(answer, Ok(YieldAnswer::NotYieldable { .. })) {
-                if let Some(waiter) = yielding.waiter {
-                    waiter.stop_asking();
+            match answer {
+                Ok(YieldAnswer::NotYieldable { .. }) => {
+                    retry = if restarting {
+                        RESTART_RETRY
+                    } else {
+                        STEER_RETRY
+                    };
                 }
-                return;
+                Ok(YieldAnswer::UnknownCall) if registration_retries < REGISTRATION_RETRIES => {
+                    registration_retries += 1;
+                    retry = REGISTRATION_RETRY;
+                }
+                // A later message or restart can still ask, but stop polling for a missing key.
+                Ok(YieldAnswer::UnknownCall) if !restarting => steer = None,
+                _ => {
+                    if let Some(waiter) = yielding.waiter {
+                        waiter.stop_asking();
+                    }
+                    return;
+                }
             }
         }
     }

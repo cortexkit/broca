@@ -3078,10 +3078,12 @@ When a person sends a message or an urgent notice arrives, an eligible running c
 hand back control without cancelling the work. If the message arrives while the model is
 still answering, each eligible call in that answer is asked to hand back as soon as it
 starts. A message already included in the model request does not trigger a hand-back.
-If the provider answers `not_yieldable`,
-the runner asks again after two seconds or when another such message arrives, whichever
-comes first. It sends only one hand-back request at a time. An accepted, unknown or
-unanswered request is not repeated. The original tool call is never sent again.
+If the provider answers `not_yieldable`, the runner asks again after two seconds or
+when another such message arrives, whichever comes first. If the provider answers
+`unknown_call`, it may not have registered the call yet. While the original call is
+open, the runner can ask again at 100 ms intervals up to three times. A later message
+or restart can still ask for control. Only one hand-back request is pending at a time.
+An accepted or unanswered request is not repeated. The original tool call is never sent again.
 
 At graceful stop begin, a running call may be handed back through `tool.yield` on its original
 route, with `reason: "runner_restart"`. Admission freezes `yield_tools` in each provider's

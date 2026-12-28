@@ -738,6 +738,122 @@ async fn a_refused_notice_gets_another_chance_without_another_message() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_live_yield_can_reach_the_provider_before_it_registers_the_call() {
+    registration_race(Registration::AfterFirstLookup).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unknown_live_call_is_not_polled_indefinitely() {
+    registration_race(Registration::Never).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_final_reply_crossing_an_unknown_live_yield_settles_the_call() {
+    registration_race(Registration::AlreadyFinished).await;
+}
+
+#[derive(Clone, Copy)]
+enum Registration {
+    AfterFirstLookup,
+    Never,
+    AlreadyFinished,
+}
+
+async fn registration_race(registration_time: Registration) {
+    let (wire, mut provider) = wire();
+    let rig = Rig::new(true, true, true, true);
+    let plane = SubcToolPlane::with_connection(wire, "provider")
+        .with_provider_held_support(rig.clone(), rig.clone());
+    let ctx = ctx();
+    let call = call("call");
+    plane
+        .batch_started(
+            &ctx,
+            std::slice::from_ref(&call),
+            &manifest_with_yield(Some("tool-result/v1"), true, true),
+        )
+        .await
+        .unwrap();
+    plane
+        .register_dispatch_group(&ctx, &[registration(&call, "lineage:1", false)])
+        .await
+        .unwrap();
+    let (steers, seen) = tokio::sync::watch::channel(SteerYieldState::default());
+    let guard = ToolOpenGuard::new(None, None)
+        .with_steer_yields(Some(SteerYields(seen)))
+        .at_step_start();
+    steers.send_modify(|s| s.record(SteerYield::PersonMessage));
+    let mut dispatch = Box::pin(plane.dispatch_guarded(
+        &ctx,
+        &call,
+        Some(DispatchKey {
+            call_key: "lineage:1",
+            held_recorder: Some(rig.as_ref()),
+        }),
+        &guard,
+    ));
+    assert!(futures::poll!(&mut dispatch).is_pending());
+    let original = provider.try_frame().expect("tool dispatched");
+    let body: serde_json::Value = serde_json::from_slice(&original.body).unwrap();
+    assert_eq!(body["call_key"], "lineage:1");
+    let mut asking = provider.try_frame().expect("first hand-back");
+    let check = |frame: &subc_protocol::Frame| {
+        assert_eq!(frame.header.ty, FrameType::Request);
+        assert_eq!(frame.header.channel, original.header.channel);
+        assert_eq!(frame.header.epoch, original.header.epoch);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&frame.body).unwrap(),
+            json!({"name":"tool.yield","arguments":{"call_key":"lineage:1","reason":"person_message"}})
+        );
+    };
+    check(&asking);
+    let unknown = br#"{"answer":"unknown_call"}"#;
+    let repeats = match registration_time {
+        Registration::AfterFirstLookup => 1,
+        Registration::Never => 3,
+        Registration::AlreadyFinished => 0,
+    };
+    for _ in 0..repeats {
+        assert!(provider.reply(&asking, unknown.to_vec()));
+        assert!(futures::poll!(&mut dispatch).is_pending());
+        tokio::time::advance(Duration::from_millis(99)).await;
+        assert!(futures::poll!(&mut dispatch).is_pending());
+        assert!(provider.try_frame().is_none());
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(futures::poll!(&mut dispatch).is_pending());
+        asking = provider
+            .try_frame()
+            .expect("the provider may have registered the original call by now");
+        check(&asking);
+    }
+    if matches!(registration_time, Registration::AfterFirstLookup) {
+        assert!(provider.reply(&asking, br#"{"answer":"accepted"}"#.to_vec()));
+        assert!(futures::poll!(&mut dispatch).is_pending());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(futures::poll!(&mut dispatch).is_pending());
+        assert!(provider.try_frame().is_none());
+        let interim = json!({"content":[{"type":"text","text":"running"}],"held":{"reason":"running","yielded":true}});
+        assert!(provider.reply(&original, serde_json::to_vec(&interim).unwrap()));
+        assert!(matches!(dispatch.await, DispatchResult::Yielded { .. }));
+    } else {
+        assert!(provider.reply(&asking, unknown.to_vec()));
+        assert!(futures::poll!(&mut dispatch).is_pending());
+        if matches!(registration_time, Registration::Never) {
+            tokio::time::advance(Duration::from_secs(6)).await;
+            assert!(futures::poll!(&mut dispatch).is_pending());
+            assert!(provider.try_frame().is_none());
+        }
+        assert!(provider.reply(&original, br#"{"content":[]}"#.to_vec()));
+        assert!(matches!(dispatch.await, DispatchResult::Completed(_)));
+    }
+    tokio::time::advance(Duration::from_secs(6)).await;
+    assert!(
+        provider.try_frame().is_none(),
+        "no more requests or cancellation"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_message_during_a_refused_yield_is_not_lost() {
     retry_refused_steer(true).await;
 }
