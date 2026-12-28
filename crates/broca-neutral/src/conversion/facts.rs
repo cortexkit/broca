@@ -6,6 +6,7 @@ use broca_protocol::content::{ContentBlock, Message, Role as StoredRole};
 use broca_protocol::ids::ToolCallId;
 use broca_protocol::json::Json;
 use broca_protocol::request::ModelHandle;
+use broca_protocol::turn_end_stamp::{self, TurnEndStamp};
 use broca_session_store::imported_display::{check_own_send, Member};
 use broca_session_store::record::{
     CallDisplayFact, CallFacts, EntryFacts, Notice, ReasoningSummary, RichUi, RideNotice,
@@ -74,6 +75,15 @@ pub(super) fn encode(
     }
     let created_at_ms = take(&mut display, ordinal, "created_at")?;
     let reply_method = take::<String>(&mut display, ordinal, "reply_method")?.map(Into::into);
+    // `null` is an answer here: the reply's plan had no word.
+    let turn_end_word = take::<TurnEndStamp>(&mut display, ordinal, "turn_end_word")?
+        .map(|stamp| turn_end_stamp::stored(&stamp).into());
+    if turn_end_word.is_some() && message.role != StoredRole::Assistant {
+        return Err(unsupported(
+            ordinal,
+            "turn_end_word on a non-assistant message",
+        ));
+    }
     let rich_ui = display
         .remove("rich_ui")
         .map(|value| {
@@ -237,6 +247,7 @@ pub(super) fn encode(
         send_id,
         kept_notice,
         reply_method,
+        turn_end_word,
         imported_display,
         changed_by,
     };
@@ -430,6 +441,9 @@ pub(super) fn decode(
         served.insert("changed_by".into(), json!(stored.changed_by));
     }
     add(served, "reply_method", stored.reply_method.as_deref());
+    if rows[at].message.role == StoredRole::Assistant {
+        add(served, "turn_end_word", stored.reply().turn_end_word);
+    }
     add(served, "reply_model", reply_model(rows[at].message, stored));
     add(
         served,

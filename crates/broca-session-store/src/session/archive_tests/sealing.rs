@@ -129,7 +129,11 @@ fn a_sealed_archive_gives_back_its_source_rows(cipher: Cipher) {
     block_on(async {
         let backend = MemoryBackend::default();
         let mut session = try_create(&backend, cipher, START).await.unwrap();
-        let (one, two) = (rich("one", 901), rich("two", 901 + ROWS));
+        let (mut one, mut two) = (rich("one", 901), rich("two", 901 + ROWS));
+        // Keep a reply with a word, one explicitly without and one that predates the stamp.
+        one.facts(1).turn_end_word = Some("sent".into());
+        two.facts(1).turn_end_word = Some("".into());
+        assert!(two.facts(3).turn_end_word.is_none());
         let mut written = Vec::new();
         for imports in [&[&one][..], &[&one, &two]] {
             let prepared = prepare(&mut session, imports).await;

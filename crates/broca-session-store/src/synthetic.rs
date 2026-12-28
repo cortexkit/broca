@@ -338,6 +338,7 @@ impl Writer {
             reasoning_summaries: Vec::new(),
             rich_ui: None,
             reply_method: None,
+            turn_end_word: None,
             imported_display: None,
             changed_by: Vec::new(),
             runner_tag_base: Some(self.ordinal * 2),

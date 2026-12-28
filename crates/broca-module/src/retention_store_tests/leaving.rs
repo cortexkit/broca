@@ -114,6 +114,7 @@ pub(super) fn user_message(ordinal: u64, tag_base: u64) -> [Record; 2] {
             reply_method: None,
             imported_display: None,
             changed_by: Vec::new(),
+            turn_end_word: None,
             runner_tag_base: None,
             legacy_view_seq: None,
             notices: Vec::new(),

@@ -200,6 +200,13 @@ fn facts(dice: &mut Dice, message: &mut NeutralMessage, odd: bool) {
     maybe("send_id", json!("send"));
     maybe("client_message_id", json!("client"));
     maybe("reply_method", json!("say"));
+    let word = match ordinal % 2 {
+        0 => json!("sent"),
+        _ => Value::Null,
+    };
+    if message.entry.role == Role::Assistant {
+        maybe("turn_end_word", word);
+    }
     maybe("delivered_as", json!({"mode": "steer"}));
     maybe(
         "run",

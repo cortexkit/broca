@@ -135,6 +135,7 @@ fn legacy_entry_facts() -> EntryFacts {
         send_id: Some("sample-send".into()),
         kept_notice: None,
         reply_method: Some("say".into()),
+        turn_end_word: None,
         imported_display: None,
         changed_by: Vec::new(),
     }

@@ -491,6 +491,12 @@ message! {
         /// existed. A reader that predates it shows the message without them.
         #[serde(skip_serializing_if = "Vec::is_empty")]
         29 rep changed_by: String,
+        /// For an assistant message: the end-of-turn word of the plan it was written under, in the
+        /// stored form of `broca_protocol::turn_end_stamp`, which tells a plan without a word from
+        /// a word that isn't known. Imported messages may carry what their source recorded. A
+        /// reader that predates the field shows the message without it.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        30 opt turn_end_word: Interned<str>,
     }
 }
 
@@ -507,6 +513,17 @@ impl EntryFacts {
         self.reply_method
             .as_deref()
             .and_then(broca_protocol::reply_method::from_name)
+    }
+
+    /// What the plan that the message was written under said about replies, as far as it is known.
+    pub fn reply(&self) -> broca_protocol::turn_end_stamp::PlanReply {
+        let mut reply = broca_protocol::turn_end_stamp::PlanReply::default();
+        reply.reply_method = self.reply_method();
+        reply.turn_end_word = self
+            .turn_end_word
+            .as_deref()
+            .and_then(broca_protocol::turn_end_stamp::from_stored);
+        reply
     }
 }
 

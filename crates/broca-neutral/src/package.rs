@@ -17,6 +17,8 @@
 //!
 //! - `§N§` numbers, and that a message's numbers are unknown. The other runner counts its own, and
 //!   the move's list translates them.
+//! - The word of its plan that a reply could end with (`turn_end_word`), for now: runners in use
+//!   refuse a package with a fact that they don't know.
 //! - `usage` and `generated_under` of a reply, and the template of a notice. They are about
 //!   requests that the source sent.
 //! - The sender of a note that a runner wrote itself. No read serves it. The note stays marked as
@@ -62,8 +64,23 @@ const NUMBERED: [&str; 7] = [
     "reasoning_summaries",
 ];
 
+/// The fact that says which word of its plan a reply could end with.
+const TURN_END_WORD: &str = "turn_end_word";
+
+/// Whether a package made here says it. A runner that doesn't know a fact refuses the whole
+/// package, so this stays off until every runner that a chat can move to reads the fact.
+const CARRIES_TURN_END_WORD: bool = false;
+
 /// A page of messages as package entries.
 pub fn to_package(messages: &[NeutralMessage]) -> Result<Vec<package::Entry>, ConvertError> {
+    to_package_with(messages, CARRIES_TURN_END_WORD)
+}
+
+/// [`to_package`], with the fact [`TURN_END_WORD`] or without it.
+pub(crate) fn to_package_with(
+    messages: &[NeutralMessage],
+    carries_turn_end_word: bool,
+) -> Result<Vec<package::Entry>, ConvertError> {
     // Where the results of a message's calls stand, by the call's id and in their order.
     let mut slots = HashMap::<(u64, String), Vec<package::ResultSlot>>::new();
     for message in messages.iter().rev() {
@@ -77,7 +94,10 @@ pub fn to_package(messages: &[NeutralMessage]) -> Result<Vec<package::Entry>, Co
     }
     let mut entries = Vec::with_capacity(messages.len());
     for message in messages {
-        let facts = facts_to(message)?;
+        let mut facts = facts_to(message)?;
+        if !carries_turn_end_word {
+            facts.remove(TURN_END_WORD);
+        }
         let numbers = numbers_of(message);
         let parts = message
             .entry
@@ -113,7 +133,6 @@ pub fn to_package(messages: &[NeutralMessage]) -> Result<Vec<package::Entry>, Co
         entry.at_ms = at.filter(|at| *at > 0);
         let run = message.facts.get("run").and_then(|run| run.get("run_id"));
         entry.run = run.and_then(Value::as_str).map(str::to_owned);
-        let mut facts = facts;
         if facts.is_empty() && message.listed {
             // Without any fact the message would count as never listed.
             facts.insert("written_at".into(), json!(message.entry.written_at));
@@ -267,7 +286,11 @@ fn facts_to(message: &NeutralMessage) -> Result<Map<String, Value>, ConvertError
     let mut facts = message.facts.clone();
     facts.remove("part_keys");
     // The contract's type leaves out what says nothing, and refuses it.
-    facts.retain(|_, fact| *fact != json!([]) && *fact != json!(false) && !fact.is_null());
+    facts.retain(|name, fact| {
+        // Here `null` does say something: the reply's plan had no word.
+        let says_nothing = fact.is_null() && name != TURN_END_WORD;
+        *fact != json!([]) && *fact != json!(false) && !says_nothing
+    });
     let times = facts.get_mut("tool_times").and_then(Value::as_array_mut);
     for time in times.into_iter().flatten() {
         if let Some(time) = time.as_object_mut() {

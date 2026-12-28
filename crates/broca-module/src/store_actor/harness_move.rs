@@ -57,6 +57,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .map_err(|error| unavailable("the session's owner could not be read", error))
             .and_then(|ownership| check_caller(&ownership, &caller));
         let answer = match (allowed, request) {
+            (Err(MoveRefusal::NotPermitted), MoveRequest::Abort(request))
+                if self.empty()
+                    && self.session.operations().imported_ids.is_none()
+                    && self.session.operations().harness_freeze.is_none() =>
+            {
+                self.abort_empty_destination(&caller, &request).await
+            }
             (Err(refusal), _) => Err(refusal),
             (Ok(()), MoveRequest::Freeze(request)) => {
                 self.freeze_for_move(request).await.map(MoveAnswer::Freeze)
@@ -81,6 +88,42 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         if thawed {
             self.go_on_after_thaw().await;
         }
+    }
+
+    /// A refused import can leave the destination open but without a first sender.
+    /// The coordinator cancels on its own route, possibly after the staged scope
+    /// has gone. The address reservation identifies it for this no-op only.
+    async fn abort_empty_destination(
+        &self,
+        caller: &MoveCaller,
+        request: &AbortRequest,
+    ) -> Result<MoveAnswer, MoveRefusal> {
+        use broca_protocol::SendScope;
+
+        let reservation = self
+            .scope_reservation()
+            .await
+            .map_err(|error| unavailable("the destination reservation could not be read", error))?
+            .ok_or(MoveRefusal::NotPermitted)?;
+        if caller.principal.as_ref() != Some(&reservation.owner) {
+            return Err(MoveRefusal::NotPermitted);
+        }
+        match &caller.scope {
+            SendScope::Unstamped => {}
+            SendScope::Stamped(bind)
+                if bind.scope.owner == reservation.owner
+                    && bind.scope.scope_ref == reservation.scope_ref
+                    && bind.scope.run_id.is_none()
+                    && bind.scope.flow_id.is_none() => {}
+            _ => return Err(MoveRefusal::NotPermitted),
+        }
+        check_names(&request.move_id, &request.request_key)?;
+        if self.session.poisoned() {
+            return Err(MoveRefusal::Unavailable(
+                "the session is closing after a failed write; try again".into(),
+            ));
+        }
+        Ok(MoveAnswer::Aborted)
     }
 
     pub(super) async fn freeze_for_move(

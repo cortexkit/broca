@@ -93,18 +93,18 @@ cortexkit-doctor = "=0.7.4"
 cortexkit-doctor-conformance = "=0.7.4"
 cortexkit-windows-program-info = "=0.1.1"
 cortexkit-log-manifest = "=0.3.5"
-cortexkit-role-harness = "=0.1.0"
-cortexkit-role-tool-provider = "=0.15.43"
+cortexkit-role-harness = "=0.1.1"
+cortexkit-role-tool-provider = "=0.15.45"
 cortexkit-llm-tools = "=0.4.0"
-cortexkit-role-tool-provider-conformance = "=0.15.48"
+cortexkit-role-tool-provider-conformance = "=0.15.50"
 cortexkit-role-budget = "0.1.11"
-cortexkit-role-llm-runner = "0.10.78"
+cortexkit-role-llm-runner = "0.10.85"
 # Recorded v1 requests must keep the exact tag-rendering bytes of their original contract.
 cortexkit-role-llm-runner-v1 = { package = "cortexkit-role-llm-runner", version = "0.7.48" }
 cortexkit-bus-naming = "0.5.33"
 cortexkit-bus-trait = "=0.3.1"
 cortexkit-bus-nats = "=0.5.10"
-cortexkit-role-llm-runner-conformance = "=0.19.83"
+cortexkit-role-llm-runner-conformance = "=0.19.90"
 cortexkit-usage-steps = "=0.2.13"
 # Draft 2020-12 validation of structured-output values. Default features are off so the
 # validator has no HTTP or file retriever: a schema can never make broca fetch anything.

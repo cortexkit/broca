@@ -218,6 +218,16 @@ fn decode(bytes: &[u8], request: &ImportRequest) -> Result<Package, ImportRefusa
     let mut decoder = Decoder::new(bytes).map_err(refused)?;
     let mut entries = Vec::new();
     while let Some(entry) = decoder.next_entry().map_err(refused)? {
+        // Model Runner and Third-Party Harnesses must both read turn_end_word in a session
+        // log before either writes it. Refuse the line as before rather than lose the word.
+        if entry
+            .entry
+            .facts
+            .as_ref()
+            .is_some_and(|facts| facts.turn_end_word.is_some())
+        {
+            return Err(invalid_package("malformed_line").with_line(decoder.lines_read()));
+        }
         entries.push(entry);
     }
     let header = decoder.header().clone();

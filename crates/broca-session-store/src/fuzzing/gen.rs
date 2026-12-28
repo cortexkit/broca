@@ -738,6 +738,7 @@ mod records {
         named_speaker,
         kept_notice,
         changed_by,
+        turn_end_word,
     } runtime { imported_display });
     crate::fuzzing::gen::fields!(RideNotice {
         part,

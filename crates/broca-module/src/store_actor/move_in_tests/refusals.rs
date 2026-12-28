@@ -32,6 +32,37 @@ async fn answers(packed: Packed, request: ImportRequest, parts: Told) -> [StoreO
     [first, second]
 }
 
+/// A move must neither discard `turn_end_word` nor be the first to write it into a session log.
+#[tokio::test]
+async fn the_reader_alone_does_not_import_a_closing_word() {
+    let reply = json!({
+        "source_entry": 2, "source_mid": "answer", "role": "assistant", "at_ms": 6,
+        "parts": [{"kind": "text", "id": "p", "text": "Done."}],
+        "facts": {"written_at": 6, "reply_method": "say"},
+    });
+    for word in [None, Some(json!("sent")), Some(Value::Null)] {
+        let mut answer = reply.clone();
+        if let Some(word) = &word {
+            answer["facts"]["turn_end_word"] = word.clone();
+        }
+        let entries = [text(1, "question"), serde_json::from_value(answer).unwrap()];
+        let packed = Packed::of(&entries, &BTreeMap::new(), header(false));
+        let request = packed.request();
+        for outcome in answers(packed, request, Told::default()).await {
+            if word.is_none() {
+                assert!(matches!(outcome, StoreOutcome::MovedIn(_)), "{outcome:?}");
+            } else {
+                let error = refusal(outcome);
+                assert_eq!(error.code, "harness_move_package_invalid");
+                assert_eq!(
+                    error.detail.unwrap(),
+                    json!({"reason": "malformed_line", "line": 3})
+                );
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_page_that_isnt_what_it_says_is_read_again_and_then_refused() {
     for (fault, refused) in [

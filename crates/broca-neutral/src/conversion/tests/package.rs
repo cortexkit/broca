@@ -16,7 +16,7 @@ use super::generated::{chat, with_forms, Dice};
 use super::left_out::leaving_out;
 use super::*;
 use crate::normalize::normalize_for;
-use crate::package::{from_package, to_package};
+use crate::package::{from_package, to_package, to_package_with};
 use crate::{
     restore, restore_source, Fetch, ResultCut, ResultForm, ResultItem, Signature, SignatureForm,
     Unstored,
@@ -114,6 +114,7 @@ fn expected(message: &NeutralMessage) -> NeutralMessage {
         }
     }
     message.facts.retain(|_, fact| *fact != json!([]));
+    message.facts.remove("turn_end_word");
     if let Some(Value::Array(times)) = message.facts.get_mut("tool_times") {
         for time in times {
             time.as_object_mut().unwrap().remove("reason");
@@ -676,4 +677,63 @@ fn what_only_a_part_says_becomes_a_fact() {
     let expected = json!([{"tool_call_id": "a", "started_at": 5},
         {"tool_call_id": "b", "unanswered": "denied"}]);
     assert_eq!(message.facts["tool_times"], expected);
+}
+
+/// Runners in use refuse a package with a fact they don't know, so none made here says which word
+/// a reply could end with. One that does say it is read, and a plan without a word stays apart from
+/// a word that nobody recorded.
+#[test]
+fn the_end_of_turn_word_is_read_from_a_package_and_not_written_yet() {
+    let words = [Some(json!("sent")), Some(Value::Null), None];
+    let page: Vec<_> = (1..)
+        .zip(&words)
+        .map(|(ordinal, word)| {
+            // A move carries no part numbers. With one text per message, the destination
+            // counts from one again and should reconstruct these exact entries.
+            let part = text("0", "Done.").with_tag(ordinal);
+            let mut reply = row(ordinal, ordinal - 1, Role::Assistant, vec![part]);
+            let written_at = reply.entry.written_at;
+            set(
+                &mut reply,
+                json!({"written_at": written_at, "part_keys": ["0"], "tool_calls": []}),
+            );
+            if let Some(word) = word {
+                set(&mut reply, json!({"turn_end_word": word}));
+            }
+            reply
+        })
+        .collect();
+    let said = |messages: &[NeutralMessage]| -> Vec<Option<Value>> {
+        let facts = messages.iter().map(|message| &message.facts);
+        facts
+            .map(|facts| facts.get("turn_end_word").cloned())
+            .collect()
+    };
+
+    let told = from_package(travel(to_package_with(&page, true).unwrap()), &files).unwrap();
+    assert_eq!(said(&told), words);
+    let rows = encode_page(told).unwrap();
+    let stored: Vec<_> = rows
+        .iter()
+        .map(|row| row.facts.reply().turn_end_word.map(|stamp| json!(stamp)))
+        .collect();
+    assert_eq!(stored, words);
+    assert_reads_closed(&rows, &page);
+    assert_eq!(said(&decode_page(&rows).unwrap()), words);
+
+    for entry in to_package(&page).unwrap() {
+        assert_eq!(json!(entry.facts).get("turn_end_word"), None);
+    }
+    assert_eq!(said(&there_and_back(&page)), [None, None, None]);
+}
+
+#[test]
+fn a_user_message_never_has_a_closing_word() {
+    for word in [json!("sent"), Value::Null] {
+        let mut user = row(1, 0, Role::User, vec![text("0", "sent")]);
+        set(&mut user, json!({"written_at": 1}));
+        assert!(encode_page(vec![user.clone()]).is_ok());
+        set(&mut user, json!({"turn_end_word": word}));
+        assert!(encode_page(vec![user]).is_err());
+    }
 }

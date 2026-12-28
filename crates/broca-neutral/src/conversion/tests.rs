@@ -194,6 +194,7 @@ fn full_reply() -> NeutralMessage {
             "model_fallback": {"requested": "one", "answered": "two"},
             "delivered_as": {"mode": "steer"},
             "reply_method": "say",
+            "turn_end_word": null,
             "notices": [
                 {"part": 2, "call_key": "k-1", "call_carrier": "elsewhere", "send_id": "s-1",
                  "sender": "example-module", "text": "a reminder", "delivered_as": "tool_result"},

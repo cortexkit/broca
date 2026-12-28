@@ -1344,6 +1344,7 @@ pub fn with_facts_and_messages(
                     ),
                     marks: facts.send.marks.map(Into::into),
                     changed_by,
+                    turn_end_word: None,
                     reasoning_summaries: message.map(reasoning_summaries).unwrap_or_default(),
                     rich_ui: stamped.map(Into::into),
                     reply_method: if matches!(record, Record::Assistant(_)) {
@@ -2645,6 +2646,7 @@ mod lifetime_tag_high_tests {
                     reply_method: None,
                     imported_display: None,
                     changed_by: Vec::new(),
+                    turn_end_word: None,
                     runner_tag_base: None,
                     legacy_view_seq: None,
                     notices: Vec::new(),

@@ -131,6 +131,7 @@ pub const FORK_ANSWER_SERVED: bool = true;
 pub const REPLY_METHOD_SERVED: bool = true;
 
 pub mod reply_method;
+pub mod turn_end_stamp;
 
 /// Whether admission accepts new plans with per-tool-item routing.
 pub const TOOL_ROUTES_SERVED: bool = true;

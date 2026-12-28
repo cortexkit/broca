@@ -92,6 +92,7 @@ fn facts(ordinal: u64) -> Record {
         reply_method: None,
         imported_display: None,
         changed_by: Vec::new(),
+        turn_end_word: None,
         runner_tag_base: None,
         legacy_view_seq: None,
         ordinal,

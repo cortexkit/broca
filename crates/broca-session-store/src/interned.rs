@@ -219,6 +219,7 @@ impl Interner {
         intern_opt(&mut self.text, &mut facts.delivery_tool_call_id);
         intern_opt(&mut self.text, &mut facts.sender);
         intern_opt(&mut self.text, &mut facts.reply_method);
+        intern_opt(&mut self.text, &mut facts.turn_end_word);
         intern_opt(&mut self.rich_ui, &mut facts.rich_ui);
     }
 

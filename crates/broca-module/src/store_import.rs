@@ -1185,6 +1185,7 @@ pub(crate) fn seed_with_source_map(
             rich_ui: None,
             imported_display: None,
             changed_by: Vec::new(),
+            turn_end_word: None,
             reply_method: if message.message.role == Role::Assistant {
                 message
                     .mid

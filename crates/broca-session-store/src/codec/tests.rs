@@ -142,7 +142,7 @@ fn reply_method_can_be_skipped_by_an_older_entry_facts_reader() {
     };
     let old_bytes = before.encode();
     let mut entry = crate::record::EntryFacts::decode(&old_bytes).unwrap();
-    assert_eq!(entry.reply_method(), None);
+    assert_eq!(entry.reply().reply_method, None);
     assert_eq!(entry.encode(), old_bytes);
     entry.reply_method = Some("say".into());
     let stamped = entry.encode();
@@ -154,9 +154,44 @@ fn reply_method_can_be_skipped_by_an_older_entry_facts_reader() {
     assert_eq!(
         crate::record::EntryFacts::decode(&stamped)
             .unwrap()
-            .reply_method(),
+            .reply()
+            .reply_method,
         Some(broca_protocol::reply_method::ReplyMethod::Say)
     );
+}
+
+/// A plan without an end-of-turn word, one with a word, and a word that nobody knows are three
+/// answers in the stored bytes, and a build from before the field reads past each of them.
+#[test]
+fn a_reply_keeps_three_answers_about_its_end_of_turn_word() {
+    use broca_protocol::turn_end_stamp::{stored, TurnEndStamp};
+    let before = EntryFactsWithoutReplyMethod {
+        ordinal: 2,
+        tag_base: 0,
+        native: true,
+        render_tags: false,
+        clean_reply: false,
+        mid: "m1".into(),
+    };
+    let mut entry = crate::record::EntryFacts::decode(&before.encode()).unwrap();
+    let mut seen = Vec::new();
+    for stamp in [
+        None,
+        Some(TurnEndStamp::NoWord),
+        Some(TurnEndStamp::Word("sent".into())),
+    ] {
+        entry.turn_end_word = stamp.as_ref().map(|stamp| stored(stamp).into());
+        let bytes = entry.encode();
+        let read = crate::record::EntryFacts::decode(&bytes).unwrap();
+        assert_eq!(read.reply().turn_end_word, stamp);
+        assert_eq!(
+            EntryFactsWithoutReplyMethod::decode(&bytes).unwrap(),
+            before
+        );
+        assert!(!seen.contains(&bytes), "{stamp:?} is stored as another one");
+        seen.push(bytes);
+    }
+    assert_eq!(seen[0], before.encode());
 }
 
 #[test]

@@ -208,6 +208,7 @@ pub(crate) fn facts(ordinal: u64) -> Record {
         reasoning_summaries: Vec::new(),
         rich_ui: None,
         reply_method: None,
+        turn_end_word: None,
         imported_display: None,
         changed_by: Vec::new(),
         notices: Vec::new(),

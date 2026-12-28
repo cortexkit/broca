@@ -990,6 +990,7 @@ pub(crate) fn facts(ordinal: u64, mid: String) -> Record {
         reply_method: None,
         imported_display: None,
         changed_by: Vec::new(),
+        turn_end_word: None,
         notices: Vec::new(),
         runner_tag_base: None,
         legacy_view_seq: None,
