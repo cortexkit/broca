@@ -429,19 +429,33 @@ async fn missing_frozen_yield_facts_never_send_yield() {
 
 /// The person's steer asks a waiting call to hand back once, and the held reply answering it
 /// closes the call with its interim content: the call is never held, so nothing pauses the run.
-/// A steer the run took before the call was sent asks nothing. The batch's end keeps the call's
+/// A steer already included in the model request asks nothing. The batch's end keeps the call's
 /// registration, since its provider still owes the terminal that becomes the notice.
 #[tokio::test]
 async fn a_person_steer_hands_the_call_back_once_and_its_interim_content_closes_it() {
-    assert_steer_hands_back_once(SteerYield::PersonMessage, "person_message").await;
+    assert_steer_hands_back_once(SteerYield::PersonMessage, "person_message", false).await;
 }
 
 #[tokio::test]
 async fn an_urgent_notice_hands_the_call_back_once_and_its_interim_content_closes_it() {
-    assert_steer_hands_back_once(SteerYield::UrgentNotice, "urgent_notice").await;
+    assert_steer_hands_back_once(SteerYield::UrgentNotice, "urgent_notice", false).await;
 }
 
-async fn assert_steer_hands_back_once(reason: SteerYield, wire_reason: &str) {
+#[tokio::test]
+async fn a_person_message_during_the_model_reply_hands_back_the_command_it_starts() {
+    assert_steer_hands_back_once(SteerYield::PersonMessage, "person_message", true).await;
+}
+
+#[tokio::test]
+async fn an_urgent_notice_before_dispatch_hands_back_the_next_call_of_this_step() {
+    assert_steer_hands_back_once(SteerYield::UrgentNotice, "urgent_notice", true).await;
+}
+
+async fn assert_steer_hands_back_once(
+    reason: SteerYield,
+    wire_reason: &str,
+    before_dispatch: bool,
+) {
     tokio::time::timeout(broca_test_support::EVENT_HANG_GUARD, async {
         let (wire, mut provider) = wire();
         let rig = Rig::new(true, true, true, true);
@@ -463,7 +477,12 @@ async fn assert_steer_hands_back_once(reason: SteerYield, wire_reason: &str) {
             .unwrap();
         let (steers, seen) = tokio::sync::watch::channel(SteerYieldState::default());
         steers.send_modify(|state| state.record(reason));
-        let guard = ToolOpenGuard::new(None, None).with_steer_yields(Some(SteerYields(seen)));
+        let guard = ToolOpenGuard::new(None, None)
+            .with_steer_yields(Some(SteerYields(seen)))
+            .at_step_start();
+        if before_dispatch {
+            steers.send_modify(|state| state.record(reason));
+        }
         let mut dispatch = Box::pin(plane.dispatch_guarded(
             &ctx,
             &call,
@@ -477,13 +496,19 @@ async fn assert_steer_hands_back_once(reason: SteerYield, wire_reason: &str) {
         assert!(futures::poll!(&mut dispatch).is_pending());
         let original = provider.next_request().await;
         assert!(futures::poll!(&mut dispatch).is_pending());
-        assert!(
-            provider.try_frame().is_none(),
-            "a steer taken before the call was sent hands nothing back"
-        );
-        steers.send_modify(|state| state.record(reason));
-        assert!(futures::poll!(&mut dispatch).is_pending());
-        let yielding = provider.next_request().await;
+        let yielding = if before_dispatch {
+            provider
+                .try_frame()
+                .expect("a waiting steer must not need a second message")
+        } else {
+            assert!(
+                provider.try_frame().is_none(),
+                "the model already saw the first steer"
+            );
+            steers.send_modify(|state| state.record(reason));
+            assert!(futures::poll!(&mut dispatch).is_pending());
+            provider.next_request().await
+        };
         assert_eq!(
             (yielding.header.channel, yielding.header.epoch),
             (original.header.channel, original.header.epoch)

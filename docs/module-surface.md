@@ -1351,8 +1351,7 @@ With `notice_yield`, the scope owner may mark its own or another module's plan s
 Only a marked, attested sender may send `yield: true`, and only with `"steer"` or a
 delivery list beginning with `"steer"`. Notice and speaker marks keep their usual
 rules. After the steer is durable, eligible waiting calls are asked to hand back
-with reason `urgent_notice`, using the same mechanism as `call_yield`. No call is
-asked twice, and if no call is waiting the send follows its ordinary delivery.
+with reason `urgent_notice`, using the same mechanism and retry rules as `call_yield`.
 
 In `session.baseline`, top-level composition and absence facts describe the frozen prefix.
 After a refresh applies, `effective.composition_digest` copies the applied manifest's composition
@@ -3076,7 +3075,10 @@ descriptor change.
 ### Provider-held calls
 
 When a person sends a message or an urgent notice arrives, an eligible running call can
-hand back control without cancelling the work. If the provider answers `not_yieldable`,
+hand back control without cancelling the work. If the message arrives while the model is
+still answering, each eligible call in that answer is asked to hand back as soon as it
+starts. A message already included in the model request does not trigger a hand-back.
+If the provider answers `not_yieldable`,
 the runner asks again after two seconds or when another such message arrives, whichever
 comes first. It sends only one hand-back request at a time. An accepted, unknown or
 unanswered request is not repeated. The original tool call is never sent again.

@@ -412,7 +412,6 @@ impl DispatchSignals {
     }
 
     /// The hand-back requests the run has taken so far, or `None` when it takes none.
-    /// A call reads this as it is sent, then waits in [`Self::steer_yield_after`] for a later one.
     pub fn steer_yields_seen(&self) -> Option<u64> {
         self.steer_yields
             .as_ref()
@@ -425,7 +424,7 @@ impl DispatchSignals {
         self
     }
 
-    /// Capture the count at the transport's enqueue boundary, also for the live yield watch.
+    /// Capture the count at the transport's enqueue boundary.
     pub fn observe_dispatch(&self) -> Option<u64> {
         self.observe_dispatch_with(None).0
     }
@@ -446,11 +445,18 @@ impl DispatchSignals {
         (Some(seen), log.map(|log| state.live_waiters.register(log)))
     }
 
+    /// Both live and held calls must answer a message that arrived while the model
+    /// was still writing the call. Only steers taken by the step have been seen.
+    /// A caller without a step boundary watches from dispatch instead.
+    pub fn yield_baseline(&self, at_dispatch: u64) -> u64 {
+        self.release_baseline.unwrap_or(at_dispatch)
+    }
+
     /// Recheck after the hold is durable, including steers during preparation and route open.
     pub fn steer_since_dispatch(&self) -> Option<SteerYield> {
         let seen = self.dispatched_at.as_ref()?.get()?;
         let state = self.steer_yields.as_ref()?.0.borrow();
-        (state.count() > self.release_baseline.unwrap_or(*seen)).then_some(state.reason)
+        (state.count() > self.yield_baseline(*seen)).then_some(state.reason)
     }
 
     /// Resolves with the reason for a hand-back request after the `seen`-th, or
@@ -644,7 +650,7 @@ pub enum HeldReleaseDelivery {
     Accepted,
 }
 
-/// Each call waits for a later request than the ones seen at dispatch.
+/// Each call watches for steers the step has not taken.
 #[derive(Clone, Debug)]
 pub struct SteerYields(pub tokio::sync::watch::Receiver<SteerYieldState>);
 
@@ -709,8 +715,8 @@ impl ToolOpenGuard {
         self
     }
 
-    /// Freeze the held-release baseline when the step takes its pending steers. Unlike the
-    /// live yield watch, this includes steers before dispatch even if the route must reopen.
+    /// Freeze the hand-back baseline when the step takes its pending steers.
+    /// Every call of this step keeps it, even if its route must reopen.
     pub fn at_step_start(mut self) -> Self {
         self.release_baseline = self
             .steer_yields

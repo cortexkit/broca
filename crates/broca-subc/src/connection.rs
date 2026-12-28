@@ -1616,11 +1616,10 @@ impl SubcConnection {
         if signals.interrupted() {
             return Err(ApprovedSetupError::Interrupted);
         }
-        // A steer that sees the call already sent must not be mistaken for a pre-dispatch steer.
-        let (steers_seen, yield_waiter) = signals.observe_dispatch_with(log);
+        let (at_dispatch, yield_waiter) = signals.observe_dispatch_with(log);
         permit.send(frame);
         Ok(ApprovedEnqueue {
-            steers_seen,
+            steers_seen: at_dispatch.map(|count| signals.yield_baseline(count)),
             yield_waiter,
         })
     }
