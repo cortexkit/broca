@@ -256,6 +256,136 @@ fn anthropic_merges_the_format_into_output_config_and_marks_the_submit_tool_stri
 }
 
 #[test]
+fn claude_numeric_constraints_are_checked_locally_in_both_answer_modes() {
+    use broca_protocol::structured_output::{result, validation};
+
+    for (keyword, limit, valid, invalid) in [
+        ("minimum", 0, 0, -1),
+        ("maximum", 8, 8, 9),
+        ("exclusiveMinimum", 0, 1, 0),
+        ("exclusiveMaximum", 8, 7, 8),
+        ("multipleOf", 2, 4, 3),
+    ] {
+        let schema = json!({
+            "type":"object", "additionalProperties":false, "required":["flags"],
+            "properties":{"flags":{"type":"array","items":{
+                "type":"object", "additionalProperties":false, "required":["line"],
+                "properties":{"line":{"type":"integer", (keyword):limit}}
+            }}}
+        });
+        for mode in [Mode::FinalText, Mode::SubmitTool] {
+            let (frozen, decision) = with_structured_output(
+                anthropic_frozen_config("claude-opus-5-6"),
+                "anthropic",
+                mode,
+                schema.clone(),
+            );
+            let sent = body(&AnthropicMessages, &frozen, &opts(false));
+            assert!(sent.pointer("/output_config/format").is_none(), "{keyword}");
+            assert_eq!(decision.enforcement, "best_effort");
+            assert_eq!(decision.reason.as_deref(), Some("schema_outside_subset"));
+            assert_eq!(decision.schema(), schema);
+            if mode == Mode::FinalText {
+                let mut blocks = Vec::new();
+                strings(&sent["system"], &mut blocks);
+                assert!(blocks
+                    .iter()
+                    .any(|text| text.contains(&decision.schema_jcs)));
+            } else {
+                let submit = tool_named(&sent["tools"], "submit_result", &["name"]);
+                assert!(submit.get("strict").is_none());
+                assert_eq!(submit["input_schema"], schema);
+            }
+            for (line, expected) in [(valid, validation::PASSED), (invalid, validation::FAILED)] {
+                let value = json!({"flags":[{"line":line}]});
+                let checked = if mode == Mode::FinalText {
+                    result(&decision, true, None, Some(&value.to_string()), vec![])
+                } else {
+                    result(&decision, true, Some(&value), None, vec![])
+                };
+                assert_eq!(checked.validation, expected, "{keyword}: {line}");
+                if expected == validation::FAILED {
+                    assert!(checked.errors.unwrap()[0].starts_with("#/flags/0/line:"));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn claude_numeric_limits_in_definitions_are_not_ordinary_property_names() {
+    let frozen = anthropic_frozen_config("claude-opus-5-6");
+    for definitions in ["$defs", "definitions"] {
+        let mut schema = json!({
+            "type":"object", "additionalProperties":false, "required":["minimum"],
+            "properties":{"minimum":{"$ref":format!("#/{definitions}/price")}},
+            (definitions): {"price":{"type":"number"}},
+            "examples":[{"minimum":0}]
+        });
+        let (_, plain) =
+            with_structured_output(frozen.clone(), "anthropic", Mode::FinalText, schema.clone());
+        assert_eq!(plain.delivery, SchemaDelivery::Strict);
+        if definitions == "definitions" {
+            // A legacy definition without a numeric limit keeps its previous delivery mode.
+            let mut other = schema.clone();
+            other[definitions]["price"] = json!({"type":"string","maxLength":20});
+            let (_, prior) =
+                with_structured_output(frozen.clone(), "anthropic", Mode::FinalText, other);
+            assert_eq!(prior.delivery, SchemaDelivery::Strict);
+        }
+        schema[definitions]["price"]["minimum"] = json!(0.5);
+        let (_, bounded) =
+            with_structured_output(frozen.clone(), "anthropic", Mode::FinalText, schema);
+        assert_eq!(
+            bounded.delivery,
+            SchemaDelivery::Unconstrained,
+            "{definitions}"
+        );
+    }
+}
+
+#[test]
+fn claude_numeric_limits_do_not_change_ordinary_tools_other_profiles_or_saved_requests() {
+    let schema = json!({
+        "type":"object", "additionalProperties":false, "required":["line"],
+        "properties":{"line":{"type":"integer", "minimum":0}}
+    });
+    let mut options = opts(true);
+    Arc::make_mut(&mut options.tools)[0].input_schema = schema.clone().into();
+    let frozen = anthropic_frozen_config("claude-opus-5-6");
+    let plain = body(&AnthropicMessages, &frozen, &options);
+    let tool = tool_named(&plain["tools"], "lookup_city", &["name"]);
+    assert_eq!(tool["input_schema"], schema);
+    let (fresh, _) =
+        with_structured_output(frozen.clone(), "anthropic", Mode::FinalText, schema.clone());
+    assert_eq!(
+        body(&AnthropicMessages, &fresh, &options)["tools"],
+        plain["tools"]
+    );
+    let (_, openai) = with_structured_output(
+        openai_responses_frozen_config("gpt-6-luna"),
+        "openai",
+        Mode::FinalText,
+        schema.clone(),
+    );
+    assert_eq!(openai.delivery, SchemaDelivery::Strict);
+
+    // Older runs froze strict delivery even for a bounded number. Resume must honor that decision.
+    let (mut original, _) = with_structured_output(frozen, "anthropic", Mode::FinalText, closed());
+    original.structured_output.as_mut().unwrap().schema_jcs = schema.to_string();
+    let resumed: FrozenRenderConfig =
+        serde_json::from_value(serde_json::to_value(&original).unwrap()).unwrap();
+    assert_eq!(
+        body(&AnthropicMessages, &resumed, &options)["output_config"]["format"]["schema"],
+        schema
+    );
+    assert_eq!(
+        AnthropicMessages.render(&resumed, &options),
+        AnthropicMessages.render(&original, &options)
+    );
+}
+
+#[test]
 fn xai_responses_enforces_the_xai_subset_in_both_modes() {
     let mut xai = openai_responses_frozen_config("grok-4.5");
     xai.base_url = Some("https://api.x.ai/v1".into());

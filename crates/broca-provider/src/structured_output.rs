@@ -534,10 +534,11 @@ pub fn fits_profile(profile: Profile, schema: &Value) -> bool {
         let Some(members) = subschema.as_object() else {
             continue;
         };
-        if members
-            .keys()
-            .any(|key| NEVER.contains(&key.as_str()) || outside.contains(&key.as_str()))
-        {
+        if members.iter().any(|(key, value)| {
+            NEVER.contains(&key.as_str())
+                || outside.contains(&key.as_str())
+                || (profile == Profile::AnthropicSo && anthropic_numeric_limit(key, value))
+        }) {
             ok = false;
         }
         let closed_objects = matches!(
@@ -577,6 +578,26 @@ pub fn fits_profile(profile: Profile, schema: &Value) -> bool {
         ok = false;
     }
     ok
+}
+
+/// Claude also accepts `definitions`, which the draft 2020-12 walk does not visit.
+/// Apply only the numeric check there, leaving other profile rules alone.
+fn anthropic_numeric_limit(keyword: &str, value: &Value) -> bool {
+    if keyword != "definitions" {
+        return matches!(
+            keyword,
+            "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" | "multipleOf"
+        );
+    }
+    let mut schemas = Vec::new();
+    for definition in value.as_object().into_iter().flat_map(Map::values) {
+        collect_subschemas(definition, false, &mut schemas);
+    }
+    schemas
+        .into_iter()
+        .filter_map(|(schema, _)| schema.as_object())
+        .flatten()
+        .any(|(key, value)| anthropic_numeric_limit(key, value))
 }
 
 fn is_object_schema(members: &Map<String, Value>) -> bool {
