@@ -224,14 +224,14 @@ class PreparePath(unittest.TestCase):
         cwd = os.getcwd()
         self.addCleanup(os.chdir, cwd)
 
-    def path_after_prepare(self, env):
-        with patch.dict(os.environ, env, clear=True):
-            LANE.prepare()
-            return os.environ["PATH"].split(os.pathsep)
-
     def test_cargo_home_comes_first_by_default(self):
-        parts = self.path_after_prepare({"PATH": "/usr/bin"})
-        self.assertEqual(parts, [str(Path.home() / ".cargo/bin"), "/usr/bin"])
+        # A build server's HOME can differ from its login directory. Check both cases
+        # with the same environment as the code that chooses the Cargo directory.
+        for home in ({}, {"HOME": "/example/build home"}):
+            with self.subTest(home=home), patch.dict(os.environ, {"PATH": "/usr/bin", **home}, clear=True):
+                expected = str(Path.home() / ".cargo/bin")
+                LANE.prepare()
+                self.assertEqual(os.environ["PATH"].split(os.pathsep), [expected, "/usr/bin"])
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

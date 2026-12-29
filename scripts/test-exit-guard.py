@@ -123,6 +123,8 @@ class WorkflowSourcedGateTests(unittest.TestCase):
             with self.subTest(marker=marker or "unmarked"):
                 result = subprocess.run(
                     [BASH, "-c", f"source scripts/rust-test-gate.sh\nrun_phase probe true\n{marker}"],
+                    # This probe models the workflow step, not a local run of the Rust suites.
+                    env=dict(os.environ, GITHUB_ACTIONS="true"),
                     cwd=ROOT, capture_output=True, text=True,
                 )
                 self.assertEqual(result.returncode, expected, result.stdout + result.stderr)

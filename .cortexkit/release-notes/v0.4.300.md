@@ -1,0 +1,2 @@
+- Model Runner now supports Intel Macs as well as Macs with Apple silicon.
+- During an update, Model Runner retries a tool call only when it can confirm that the call did not start. If the result is uncertain, it reports that instead of risking a second call.
