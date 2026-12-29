@@ -38,6 +38,11 @@ jobs:
           - platform: darwin-arm64
             runner: macos-latest
             target: aarch64-apple-darwin
+            symbols: mac-release-pack
+          - platform: darwin-x64
+            runner: macos-latest
+            target: x86_64-apple-darwin
+            symbols: mac-release-pack-x64
           - platform: linux-x64
             runner: ubuntu-latest
             target: x86_64-unknown-linux-gnu
@@ -98,15 +103,15 @@ jobs:
           printf '%s\n' "$RUNNER_TEMP/$zig" "$RUNNER_TEMP/$zigbuild" >> "$GITHUB_PATH"
       - name: Check standalone binaries and build without dev features
         run: bash scripts/release/build-binaries.sh
-      # The same programs with their debug symbols, unsigned. scripts/stage-release.sh takes them to
-      # put a release on our own Macs without a build of its own.
+      # Keep the Apple silicon artifact name used by scripts/stage-release.sh.
+      # The Intel build must not overwrite those programs or their debug symbols.
       - name: Save the macOS debug symbols and strip the programs
         if: runner.os == 'macOS'
         run: bash scripts/lib/mac-pack.sh "target/$TARGET/release" target/mac-release.tar.xz
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: runner.os == 'macOS'
         with:
-          name: mac-release-pack
+          name: ${{ matrix.symbols }}
           path: target/mac-release.tar.xz
           compression-level: 0
           if-no-files-found: error
@@ -145,7 +150,7 @@ jobs:
         id: macos_app
         if: runner.os == 'macOS'
         # Build and check must use the same bundle layout and permission text.
-        uses: &macos_module_app cortexkit/commons/.github/actions/macos-module-app@5a820206fed9f3e3822a08bcc8823418b3e9558b
+        uses: &macos_module_app cortexkit/commons/.github/actions/macos-module-app@7496e7d39c2d47b0b9532eefeb94333fb994ec15
         with:
           module-id: broca
           program: target/${{ matrix.target }}/release/ck-broca
@@ -262,11 +267,19 @@ jobs:
             dist/*.zip.sha256
           if-no-files-found: error
 
-  # The packages are built on a newer macOS than the oldest one that Model Runner promises.
+  # Both packages are signed on Apple silicon. Start each on its native processor.
   starts-on-macos-15:
-    name: The macOS package starts on macOS 15
+    name: Start ${{ matrix.platform }} on macOS 15
     needs: build
-    runs-on: macos-15
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: darwin-arm64
+            runner: macos-15
+          - platform: darwin-x64
+            runner: macos-15-intel
     timeout-minutes: 15
     permissions:
       contents: read
@@ -278,8 +291,9 @@ jobs:
       - name: Download the package
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 -B scripts/download-ci-artifact.py release-darwin-arm64 "$RUNNER_TEMP/package"
+        run: python3 -B scripts/download-ci-artifact.py "release-${{ matrix.platform }}" "$RUNNER_TEMP/package"
       - name: Start both programs
         env:
           VERSION: ${{ inputs.version }}
-        run: bash scripts/release/start-macos-package.sh "$RUNNER_TEMP/package" "$VERSION"
+          PLATFORM: ${{ matrix.platform }}
+        run: bash scripts/release/start-macos-package.sh "$RUNNER_TEMP/package" "$VERSION" "$PLATFORM"

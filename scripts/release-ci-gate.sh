@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Public release requires a landed commit with green push CI and native Windows jobs.
+# Require the landed commit's push checks, including native tests on both Mac and Windows processors.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source scripts/lib/exit-guard.sh
@@ -12,12 +12,17 @@ if ! git merge-base --is-ancestor "$sha" refs/remotes/origin/master; then
     exit 2
 fi
 windows='Windows native release suites'
+mac='Oldest macOS'
 GH_REPO=cortexkit/broca bash scripts/ci-status.sh "$sha" --event push \
     --require-job "$windows" 'Native release suites (x64)' \
     --require-job "$windows" 'Native release suites (arm64)' \
-    --only CI "$windows" || {
+    --require-job "$mac" 'macOS 15 (libraries)' \
+    --require-job "$mac" 'macOS 15 (real service)' \
+    --require-job "$mac" 'macOS 15 Intel (libraries)' \
+    --require-job "$mac" 'macOS 15 Intel (real service)' \
+    --only CI "$windows" "$mac" || {
     status=$?
-    echo "release: $sha requires passing push runs of CI and $windows" >&2
+    echo "release: $sha requires passing push runs of CI, $windows and $mac" >&2
     exit "$status"
 }
 BROCA_EXIT_GUARD_FINISHED=1

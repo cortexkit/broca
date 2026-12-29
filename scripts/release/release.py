@@ -19,18 +19,22 @@ import zipfile
 VERSION = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 FORMAT_NAME = re.compile(r"[a-z0-9._-]{1,64}")
 NOTICES = "THIRD-PARTY-NOTICES.md"
+MAC_PLATFORMS = ("darwin-arm64", "darwin-x64")
+PLATFORMS = (*MAC_PLATFORMS, "linux-x64", "linux-arm64", "windows-x64", "windows-arm64")
+APP_CONTENTS = "Model Runner.app/Contents"
+APP_EXECUTABLE = f"{APP_CONTENTS}/MacOS/ck-broca"
 # Each release ZIP and the path of its executable inside it.
 ARCHIVES = {
-    f"{binary}-{platform}.zip": binary + (".exe" if platform.startswith("windows-") else "")
+    f"{binary}-{platform}.zip": (
+        APP_EXECUTABLE if binary == "ck-broca" and platform in MAC_PLATFORMS
+        else binary + (".exe" if platform.startswith("windows-") else "")
+    )
     for binary in ("ck-broca", "broca-session")
-    for platform in ("darwin-arm64", "linux-x64", "linux-arm64", "windows-x64", "windows-arm64")
+    for platform in PLATFORMS
 }
-MACOS_APP_ARCHIVE = "ck-broca-darwin-arm64.zip"
-APP_CONTENTS = "Model Runner.app/Contents"
-ARCHIVES[MACOS_APP_ARCHIVE] = f"{APP_CONTENTS}/MacOS/ck-broca"
 # The signed and stapled bundle produced by the pinned macos-module-app action.
 APP_MEMBERS = {
-    ARCHIVES[MACOS_APP_ARCHIVE],
+    APP_EXECUTABLE,
     f"{APP_CONTENTS}/Info.plist",
     f"{APP_CONTENTS}/Resources/{NOTICES}",
     f"{APP_CONTENTS}/Resources/CortexKit.icns",
@@ -191,7 +195,7 @@ def check_archive(archive):
     """Require the released app bundle on macOS, or the two root files of a plain program."""
     if archive.name not in ARCHIVES:
         raise ValueError(f"not a release archive: {archive.name}")
-    is_app = archive.name == MACOS_APP_ARCHIVE
+    is_app = ARCHIVES[archive.name] == APP_EXECUTABLE
     expected = sorted(APP_MEMBERS if is_app else {ARCHIVES[archive.name], NOTICES})
     with zipfile.ZipFile(archive) as bundle:
         entries = bundle.infolist()
@@ -215,7 +219,7 @@ def check_archive(archive):
 
 
 def folder_names():
-    """The build machine's folders as a program could name them, on any of the five platforms."""
+    """The build machine's folders as a program could name them on any supported platform."""
     home = Path.home()
     cargo_home = os.environ.get("CARGO_HOME") or str(home / ".cargo")
     # aws-lc's C code on Windows uses the short forms of `runneradmin` and `.cargo`.
@@ -341,7 +345,7 @@ def check_build_run(commit, run):
 
 
 def packages(directory):
-    """One digest for the ten packages of a build, to tell the tested files from any others."""
+    """One digest for the full set of packages, to tell the tested files from any others."""
     lines = []
     for name in sorted(ARCHIVES):
         check_sidecar(directory / name)

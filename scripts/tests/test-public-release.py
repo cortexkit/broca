@@ -31,6 +31,7 @@ DOCS_URL = 'https://docs.cortexkit.io/broca/'
 EARLIER_RELEASE = {'tag_name': 'v1.2.2', 'draft': False, 'prerelease': False}
 TARGETS = {
     'darwin-arm64': 'aarch64-apple-darwin',
+    'darwin-x64': 'x86_64-apple-darwin',
     'linux-x64': 'x86_64-unknown-linux-gnu',
     'linux-arm64': 'aarch64-unknown-linux-gnu',
     'windows-x64': 'x86_64-pc-windows-msvc',
@@ -38,6 +39,7 @@ TARGETS = {
 }
 TARGET_RUSTFLAGS = {
     'darwin-arm64': 'CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS',
+    'darwin-x64': 'CARGO_TARGET_X86_64_APPLE_DARWIN_RUSTFLAGS',
     'linux-x64': 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS',
     'linux-arm64': 'CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS',
     'windows-x64': 'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS',
@@ -73,6 +75,8 @@ NOTICES_ACTION = ('cortexkit/commons/.github/actions/third-party-notices'
                   '@2821cae466d14a7bd470215ab79b33406ec1bfd3')
 APP_ACTION = 'cortexkit/commons/.github/actions/macos-module-app'
 APP_ARCHIVE = 'ck-broca-darwin-arm64.zip'
+INTEL_APP = 'ck-broca-darwin-x64.zip'
+APP_ARCHIVES = (APP_ARCHIVE, INTEL_APP)
 APP_EXECUTABLE = 'Model Runner.app/Contents/MacOS/ck-broca'
 APP_NOTICES = 'Model Runner.app/Contents/Resources/THIRD-PARTY-NOTICES.md'
 APP_TICKET = 'Model Runner.app/Contents/CodeResources'
@@ -193,24 +197,35 @@ class Workflow(unittest.TestCase):
         matrix = build['strategy']['matrix']
         self.assertEqual(set(matrix), {'include'})
         self.assertCountEqual([(row['platform'], row['target']) for row in matrix['include']], TARGETS.items())
+        self.assertCountEqual([(row['platform'], row['runner'], row['symbols'])
+                               for row in matrix['include'] if row['platform'].startswith('darwin-')],
+                              [('darwin-arm64', 'macos-latest', 'mac-release-pack'),
+                               ('darwin-x64', 'macos-latest', 'mac-release-pack-x64')])
 
     def test_a_release_needs_its_package_to_start_on_the_oldest_macos(self):
         job = self.workflow(Path(RELEASE_BUILD).name)['jobs']['starts-on-macos-15']
-        self.assertEqual((job['needs'], job['runs-on']), ('build', 'macos-15'))
+        self.assertEqual((job['needs'], job['runs-on']), ('build', '${{ matrix.runner }}'))
+        self.assertEqual(job['strategy']['matrix'], {'include': [
+            {'platform': 'darwin-arm64', 'runner': 'macos-15'},
+            {'platform': 'darwin-x64', 'runner': 'macos-15-intel'},
+        ]})
         self.assertNotIn('if', job)
         self.assertNotIn('continue-on-error', job)
         download, start = job['steps'][-2:]
-        self.assertIn('download-ci-artifact.py release-darwin-arm64 "$RUNNER_TEMP/package"', download['run'])
+        self.assertIn('download-ci-artifact.py "release-${{ matrix.platform }}" "$RUNNER_TEMP/package"', download['run'])
         self.assertEqual(start['run'],
-                         'bash scripts/release/start-macos-package.sh "$RUNNER_TEMP/package" "$VERSION"')
-        self.assertEqual(start['env'], {'VERSION': '${{ inputs.version }}'})
+                         'bash scripts/release/start-macos-package.sh "$RUNNER_TEMP/package" "$VERSION" "$PLATFORM"')
+        self.assertEqual(start['env'], {'VERSION': '${{ inputs.version }}', 'PLATFORM': '${{ matrix.platform }}'})
+        for step in (download, start):
+            self.assertNotIn('if', step)
+            self.assertNotIn('continue-on-error', step)
 
     def test_macos_programs_are_stripped_before_they_are_signed_and_their_symbols_kept(self):
         steps = self.workflow(Path(RELEASE_BUILD).name)['jobs']['build']['steps']
         runs = [step.get('run', '') for step in steps]
         built = runs.index('bash scripts/release/build-binaries.sh')
         packed = runs.index('bash scripts/lib/mac-pack.sh "target/$TARGET/release" target/mac-release.tar.xz')
-        kept, = [i for i, step in enumerate(steps) if step.get('with', {}).get('name') == 'mac-release-pack']
+        kept, = [i for i, step in enumerate(steps) if step.get('with', {}).get('name') == '${{ matrix.symbols }}']
         signed = [i for i, step in enumerate(steps) if 'macos-module-app' in step.get('uses', '')][0]
         self.assertEqual(sorted([built, packed, kept, signed]), [built, packed, kept, signed])
         for i in (packed, kept):
@@ -480,6 +495,7 @@ class ReleaseSteps(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         for name in ('scripts/release/github-assets.sh', 'scripts/release/macos-sign-notarize.sh',
+                     'scripts/release/start-macos-package.sh',
                      'scripts/release/wait-workflow.sh', 'scripts/release/release.py',
                      'scripts/nonshipping-markers.sh', 'scripts/release/build-binaries.sh', 'scripts/release/check-glibc-floor.sh',
                      'scripts/lib/exit-guard.sh'):
@@ -576,7 +592,7 @@ elif args[:2] == ['release', 'create']:
 elif args[:2] == ['release', 'view']:
     print(42)
 elif args[:2] == ['release', 'upload']:
-    assert len([arg for arg in args if arg.startswith('assets/')]) == 23
+    assert len([arg for arg in args if arg.startswith('assets/')]) == 27
 elif args == ['api', 'repos/cortexkit/broca/releases/42']:
     assets = json.loads(pathlib.Path('fixture-inventory.json').read_text())
     if os.getenv('REPLACE_ASSET'):
@@ -661,7 +677,7 @@ with open(os.environ['CALLS'], 'a') as log:
         for binary in ('ck-broca', 'broca-session'):
             for platform in platforms:
                 name = f'{binary}-{platform}.zip'
-                entries = app_entries() if name == APP_ARCHIVE else [
+                entries = app_entries() if name in APP_ARCHIVES else [
                     (executable_name(binary, platform), f'fixture bytes for {name}'),
                     (NOTICES, f'Fixture notices for {binary}.\n'),
                 ]
@@ -879,13 +895,13 @@ elif args[:4] != ['fetch', '--quiet', '--no-tags', 'origin']:
     sys.exit(f'unexpected git call: {args}')
 ''')
 
-    def test_all_23_assets_are_downloaded_before_publish(self):
+    def test_all_27_assets_are_downloaded_before_publish(self):
         self.prepare_assets()
         run = self.run_step('github-assets', 'verify')
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         calls = self.events('gh')
         self.assertEqual(calls[0][:2], ['release', 'upload'])
-        self.assertEqual(len([call for call in calls if call[:2] == ['api', '-H']]), 23)
+        self.assertEqual(len([call for call in calls if call[:2] == ['api', '-H']]), 27)
         self.assertNotIn('PATCH', [arg for call in calls for arg in call])
         self.stub_publish_git()
         run = self.run_step('github-assets', 'publish')
@@ -900,11 +916,19 @@ elif args[:4] != ['fetch', '--quiet', '--no-tags', 'origin']:
         self.assertIn('wrong release asset set', run.stderr)
         self.assertEqual(self.events('gh'), [])
 
-    def test_intel_macos_assets_refuse_before_upload(self):
-        self.prepare_assets((*TARGETS, 'darwin-x64'))
+    def test_missing_intel_macos_assets_refuse_before_upload(self):
+        self.prepare_assets([platform for platform in TARGETS if platform != 'darwin-x64'])
         run = self.run_step('github-assets', 'verify')
         self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
-        self.assertIn("unexpected ['broca-session-darwin-x64.zip'", run.stderr)
+        self.assertIn("missing ['broca-session-darwin-x64.zip'", run.stderr)
+        self.assertIn(INTEL_APP, run.stderr)
+        self.assertEqual(self.events('gh'), [])
+
+    def test_unexpected_macos_assets_refuse_before_upload(self):
+        self.prepare_assets((*TARGETS, 'darwin-x86'))
+        run = self.run_step('github-assets', 'verify')
+        self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn("unexpected ['broca-session-darwin-x86.zip'", run.stderr)
         self.assertEqual(self.events('gh'), [])
 
     def test_archive_without_exactly_its_executable_and_notices_refuses_before_upload(self):
@@ -921,6 +945,8 @@ elif args[:4] != ['fetch', '--quiet', '--no-tags', 'origin']:
                 (windows, [('ck-broca.exe', 'binary'), notices, ('vcruntime140.dll', 'extra')], 'must contain exactly'),
                 (APP_ARCHIVE, [executable, notices], 'must contain exactly'),
                 (APP_ARCHIVE, [entry for entry in app_entries() if entry[0] != APP_TICKET], 'must contain exactly'),
+                (INTEL_APP, [executable, notices], 'must contain exactly'),
+                (INTEL_APP, [entry for entry in app_entries() if entry[0] != APP_TICKET], 'must contain exactly'),
                 (linux, [executable, (NOTICES, '')], f"has empty files: ['{NOTICES}']"),
                 (linux, [('ck-broca', ''), notices], "has empty files: ['ck-broca']")):
             with self.subTest(name=name, entries=entries):
@@ -969,7 +995,7 @@ elif args[:4] != ['fetch', '--quiet', '--no-tags', 'origin']:
             paths = [f'{binary}-{platform}.zip' for binary in BINARIES]
             for binary, path in zip(BINARIES, paths):
                 # Only the program is searched, not its notices.
-                entries = app_entries(renamed.decode('ascii'), '/fixture/home') if path == APP_ARCHIVE else [
+                entries = app_entries(renamed.decode('ascii'), '/fixture/home') if path in APP_ARCHIVES else [
                     (executable_name(binary, platform), renamed), (NOTICES, '/fixture/home'),
                 ]
                 self.write_archive(self.root / path, entries)
@@ -1009,14 +1035,14 @@ elif args[:4] != ['fetch', '--quiet', '--no-tags', 'origin']:
 
     def test_a_program_that_does_not_name_its_commit_is_refused(self):
         commit = 'c' * 40
-        for path in ('ck-broca-windows-x64.zip', APP_ARCHIVE):
+        for path in ('ck-broca-windows-x64.zip', *APP_ARCHIVES):
             for contents, notices, named, status in (
                     (f'binary {commit}', 'notices', commit, 0),
                     ('binary', commit, commit, 2),
                     (f'binary {commit}', 'notices', 'd' * 40, 2),
                     (f'binary {commit}', 'notices', commit[:12], 2)):
                 with self.subTest(path=path, contents=contents, named=named):
-                    entries = app_entries(contents, notices) if path == APP_ARCHIVE else [
+                    entries = app_entries(contents, notices) if path in APP_ARCHIVES else [
                         ('ck-broca.exe', contents), (NOTICES, notices),
                     ]
                     self.write_archive(self.root / path, entries)
@@ -1074,7 +1100,7 @@ print(hashlib.sha256(pathlib.Path(args[0]).read_bytes()).hexdigest() + '  ' + ar
     def test_linux_and_windows_zips_hold_each_executable_with_its_own_notices(self):
         self.prepare_notices()
         for platform in TARGETS:
-            if platform == 'darwin-arm64':
+            if platform.startswith('darwin-'):
                 continue
             with self.package_case(platform):
                 run = self.prepare_package_step(platform)()
@@ -1312,6 +1338,10 @@ print(hashlib.sha256(pathlib.Path(args[0]).read_bytes()).hexdigest() + '  ' + ar
         self.assertEqual(self.events('security'), [])
 
     def prepare_macos(self):
+        self.stub('lipo', '''
+assert args == ['-archs', 'source/broca-session']
+print(os.getenv('HELPER_ARCH', 'arm64'))
+''')
         self.stub('security', '''
 if args[0] == 'create-keychain':
     pathlib.Path(args[-1]).touch()
@@ -1338,7 +1368,8 @@ else:
         self.stub('xcrun', '''
 assert args[:2] == ['notarytool', 'submit']
 archive = pathlib.Path(args[2])
-assert archive.name == 'broca-session-darwin-arm64.zip'
+platform = 'darwin-x64' if os.getenv('HELPER_ARCH') == 'x86_64' else 'darwin-arm64'
+assert archive.name == f'broca-session-{platform}.zip'
 assert archive.is_file() and not archive.with_suffix('.zip.sha256').exists()
 assert pathlib.Path(args[args.index('--key') + 1]).read_text() == 'secret fixture key'
 # Apple must see the final contents: nothing may be added after notarization.
@@ -1565,37 +1596,111 @@ with open(os.environ['CALLS'], 'a') as log:
                 self.assertIn(error, run.stderr)
                 self.assertIn(str(executable), run.stderr)
 
+    def test_mac_startup_needs_native_hardware_and_both_matching_executables(self):
+        self.stub('uname', "assert args == ['-m']\nprint(os.environ['CPU'])\n")
+        self.stub('sysctl', "assert args == ['-in', 'sysctl.proc_translated']\nprint(os.getenv('TRANSLATED', ''))\n")
+        self.stub('sw_vers', "print('macOS 15')\n")
+        self.stub('codesign', "assert '--check-notarization' in args and '--test-requirement==notarized' in args\n")
+        self.stub('lipo', '''
+assert args[0] == '-archs'
+print('arm64' if pathlib.Path(args[1]).name == os.getenv('WRONG') else os.environ['CPU'])
+''')
+        self.stub('otool', r'''
+assert args[0] == '-L'
+print(args[1] + ':')
+if os.getenv('EMPTY'):
+    sys.exit(0)
+print('\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1.0.0)')
+print('\t/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation (compatibility version 1.0.0, current version 1.0.0)')
+if pathlib.Path(args[1]).name == os.getenv('EXTERNAL'):
+    print('\t/usr/local/opt/openssl/lib/libssl.dylib (compatibility version 3.0.0, current version 3.0.0)')
+if os.getenv('OTOOL_FAIL'):
+    sys.exit(2)
+''')
+        self.stub('ditto', r'''
+assert args[:2] == ['-x', '-k']
+binary = pathlib.Path(args[2]).name.removesuffix('-' + os.environ['PLATFORM'] + '.zip')
+assert binary in ('ck-broca', 'broca-session')
+target = pathlib.Path(args[3])
+if binary == 'ck-broca':
+    target /= 'Model Runner.app/Contents/MacOS'
+    target.mkdir(parents=True)
+program = target / binary
+program.write_text('#!/bin/sh\ncase "$1" in\n--version) echo "' + binary + ' 1.2.3";;\n--manifest) echo "{}";;\nesac\n')
+program.chmod(0o755)
+''')
+        def start(platform, cpu, **environment):
+            return self.run_step('start-macos-package', 'packages', VERSION, platform,
+                                 PLATFORM=platform, CPU=cpu, **environment)
+
+        for platform, cpu in [('darwin-arm64', 'arm64'), ('darwin-x64', 'x86_64')]:
+            with self.subTest(platform=platform):
+                result = start(platform, cpu)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                for program in BINARIES:
+                    self.assertIn(f'{program} {VERSION} starts', result.stdout)
+                self.assertIn('ck-broca describes itself', result.stdout)
+        for program in BINARIES:
+            result = start('darwin-x64', 'x86_64', WRONG=program)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(f'{program} in darwin-x64', result.stderr)
+            result = start('darwin-x64', 'x86_64', EXTERNAL=program)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('Unexpected library:', result.stderr)
+        for error in ('EMPTY', 'OTOOL_FAIL'):
+            self.assertNotEqual(start('darwin-arm64', 'arm64', **{error: '1'}).returncode, 0)
+        for result in (start('darwin-x64', 'arm64'), start('darwin-x64', 'x86_64', TRANSLATED='1')):
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('needs a native x86_64 Mac', result.stderr)
+
     def test_macos_notarizes_the_standalone_helper_before_writing_its_checksum(self):
+        self.check_notarized_helper('darwin-arm64', 'arm64')
+
+    def test_macos_notarizes_the_intel_helper_before_writing_its_checksum(self):
+        self.check_notarized_helper('darwin-x64', 'x86_64')
+
+    def check_notarized_helper(self, platform, arch):
         credentials = self.prepare_macos()
         signing_env = self.prepare_signing_step(credentials)
         # The app action has already put its ZIP and its checksum in dist. Neither may change.
         (self.root / 'dist').mkdir()
-        app_zip = self.root / 'dist' / APP_ARCHIVE
+        app_zip = self.root / 'dist' / f'ck-broca-{platform}.zip'
         self.write_archive(app_zip, app_entries())
         app_checksum = app_zip.with_suffix('.zip.sha256')
         original = app_zip.read_bytes(), app_checksum.read_bytes()
-        run = self.run_step('macos-sign-notarize', 'session', 'source', 'dist', 'darwin-arm64', VERSION,
-                            f'target/notices/broca-session/{NOTICES}', **signing_env)
+        run = self.run_step('macos-sign-notarize', 'session', 'source', 'dist', platform, VERSION,
+                            f'target/notices/broca-session/{NOTICES}', HELPER_ARCH=arch, **signing_env)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertEqual(len(self.events('xcrun')), 1)
         self.assertEqual([args[0] for args in self.events('codesign')],
                          ['--force', '--verify', '--display'])
         self.assertEqual([args[-1] for args in self.events('codesign')], ['source/broca-session'] * 3)
-        archive = self.root / 'dist' / 'broca-session-darwin-arm64.zip'
+        archive = self.root / 'dist' / f'broca-session-{platform}.zip'
         self.assertEqual(archive.with_suffix('.zip.sha256').read_text(),
                          f'{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n')
-        self.assert_packaged(archive, 'broca-session', 'darwin-arm64')
+        self.assert_packaged(archive, 'broca-session', platform)
         self.assertEqual((app_zip.read_bytes(), app_checksum.read_bytes()), original)
         run = self.run_step('macos-sign-notarize', 'cleanup', CREDENTIALS_DIR=signing_env['CREDENTIALS_DIR'])
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assert_signing_cleanup()
 
-    def test_macos_refuses_intel_target_without_touching_a_keychain(self):
+    def test_macos_refuses_a_mislabeled_helper_before_signing(self):
+        signing_env = self.prepare_signing_step(self.prepare_macos())
+        for platform, arch in [('darwin-x64', 'arm64'), ('darwin-arm64', 'x86_64'), ('darwin-x64', 'arm64 x86_64')]:
+            run = self.run_step('macos-sign-notarize', 'session', 'source', 'dist', platform, VERSION,
+                                f'target/notices/broca-session/{NOTICES}', HELPER_ARCH=arch, **signing_env)
+            self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertIn(f'broca-session does not match {platform}', run.stderr)
+        self.assertEqual(self.events('codesign'), [])
+        self.assertEqual(self.events('xcrun'), [])
+        self.assertEqual(list((self.root / 'dist').iterdir()), [])
+
+    def test_macos_refuses_unknown_target_without_touching_a_keychain(self):
         self.prepare_macos()
-        run = self.run_step('macos-sign-notarize', 'session', 'source', 'dist', 'darwin-x64', VERSION,
+        run = self.run_step('macos-sign-notarize', 'session', 'source', 'dist', 'darwin-x86', VERSION,
                             f'target/notices/broca-session/{NOTICES}')
         self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
-        self.assertIn('invalid macOS release platform: darwin-x64', run.stderr)
+        self.assertIn('invalid macOS release platform: darwin-x86', run.stderr)
         self.assertEqual(self.events('security'), [])
         self.assertEqual(self.events('codesign'), [])
 

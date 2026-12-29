@@ -537,10 +537,15 @@ class ReleaseGateAndCiStatusTests(unittest.TestCase):
             self.run_row(102, "CI"),
             self.run_row(201, self.WINDOWS),
             self.run_row(202, self.WINDOWS),
+            self.run_row(401, 'Oldest macOS'),
+            self.run_row(402, 'Oldest macOS'),
         ]
 
     def base_jobs(self):
         return {
+            401: macos_jobs(),
+            402: [job_record(PRECHECK_JOB_NAME),
+                  job_record('${{ matrix.os_name }} (${{ matrix.part }})', conclusion='skipped')],
             201: [
                 {"name": "Native release suites (x64)", "status": "completed", "conclusion": "success"},
                 {"name": "Native release suites (arm64)", "status": "completed", "conclusion": "success"},
@@ -556,7 +561,25 @@ class ReleaseGateAndCiStatusTests(unittest.TestCase):
     def test_release_gate_passes_train_pass_plus_master_precheck_skip(self):
         result = self.run_gate(self.base_runs(), self.base_jobs())
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("ci-status: OK (4 run(s) success)", result.stdout)
+        self.assertIn("ci-status: OK (6 run(s) success)", result.stdout)
+
+    def test_release_needs_real_mac_tests_for_both_processors(self):
+        for index, job in enumerate(macos_jobs()[1:], start=1):
+            for conclusion in ('skipped', 'missing', 'failure'):
+                with self.subTest(lane=job['name'], conclusion=conclusion):
+                    jobs = self.base_jobs()
+                    if conclusion == 'missing':
+                        del jobs[401][index]
+                    else:
+                        jobs[401][index]['conclusion'] = conclusion
+                    result = self.run_gate(self.base_runs(), jobs)
+                    self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertIn(job['name'], result.stderr)
+        jobs = self.base_jobs()
+        jobs[401] = jobs[402]
+        result = self.run_gate(self.base_runs(), jobs)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('passed in none', result.stderr)
 
     def test_release_gate_still_refuses_unproven_partial_or_only_skipped_jobs(self):
         # Only skipped jobs anywhere: no run actually passed the native jobs.

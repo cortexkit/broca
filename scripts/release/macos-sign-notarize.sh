@@ -85,7 +85,11 @@ package_session() {
     local source_dir=${1:?missing source directory} dist_dir=${2:?missing output directory}
     local platform=${3:?missing platform} version=${4:?missing version} notices=${5:?missing third-party notices}
     local binary=broca-session executable archive details
-    [[ $platform == darwin-arm64 ]] || fail "invalid macOS release platform: $platform"
+    case "$platform" in
+        darwin-arm64) local arch=arm64 ;;
+        darwin-x64) local arch=x86_64 ;;
+        *) fail "invalid macOS release platform: $platform" ;;
+    esac
     [[ -s $notices ]] || fail "missing or empty third-party notices: $notices"
     : "${CREDENTIALS_DIR:?missing signing credentials directory}" "${SIGNING_IDENTITY:?missing signing identity}"
     : "${APP_STORE_CONNECT_API_KEY_ID:?missing key id}" "${APP_STORE_CONNECT_API_ISSUER_ID:?missing issuer id}"
@@ -94,6 +98,7 @@ package_session() {
     executable="$source_dir/$binary"
     archive="$binary-$platform.zip"
     [[ ! -e $dist_dir/$archive ]] || fail "archive already exists: $archive"
+    [[ $(lipo -archs "$executable") == "$arch" ]] || fail "$binary does not match $platform"
     codesign --force --options runtime --timestamp --keychain "$CREDENTIALS_DIR/developer-id.keychain-db" \
         --sign "$SIGNING_IDENTITY" "$executable"
     # -R takes a file path unless the requirement text starts with "=".
@@ -121,6 +126,6 @@ case ${1:-} in
     prepare) trap 'broca_exit_guard rollback_prepare' EXIT; prepare ;;
     session) shift; trap 'broca_exit_guard :' EXIT; package_session "$@" ;;
     cleanup) trap 'broca_exit_guard :' EXIT; cleanup "${CREDENTIALS_DIR:?missing signing credentials directory}" ;;
-    *) fail 'usage: macos-sign-notarize.sh prepare | session SOURCE_DIR DIST_DIR darwin-arm64 VERSION NOTICES | cleanup' ;;
+    *) fail 'usage: macos-sign-notarize.sh prepare | session SOURCE_DIR DIST_DIR PLATFORM VERSION NOTICES | cleanup' ;;
 esac
 BROCA_EXIT_GUARD_FINISHED=1

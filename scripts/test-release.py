@@ -54,7 +54,7 @@ class Release(unittest.TestCase):
         self.packages.mkdir()
         self.packages.joinpath('build-run.txt').write_text('77\n')
         for binary in ('ck-broca', 'broca-session'):
-            for platform in ('darwin-arm64', 'linux-x64', 'linux-arm64', 'windows-x64', 'windows-arm64'):
+            for platform in ('darwin-arm64', 'darwin-x64', 'linux-x64', 'linux-arm64', 'windows-x64', 'windows-arm64'):
                 package = self.packages / f'{binary}-{platform}.zip'
                 package.write_bytes(package.name.encode())
                 digest = hashlib.sha256(package.read_bytes()).hexdigest()
@@ -78,6 +78,7 @@ elif args[:2] == ['run', 'list']:
     run = {'name': 'CI', 'databaseId': 1, 'headSha': os.environ['EXPECT_SHA'],
            'status': 'completed', 'conclusion': os.environ.get('CI_CONCLUSION', 'success'), 'event': 'push'}
     runs = [run, dict(run, event='schedule', conclusion='failure'),
+            dict(run, name='Oldest macOS', databaseId=4, conclusion='success'),
             dict(run, name='Unrelated workflow', databaseId=3, conclusion='failure')]
     if not os.getenv('WINDOWS_MISSING'):
         runs.append(dict(run, name='Windows native release suites', databaseId=2,
@@ -87,6 +88,12 @@ elif args[:2] == ['run', 'list']:
     print(json.dumps(runs))
 elif args[:2] == ['run', 'view']:
     assert os.environ['GH_REPO'] == 'cortexkit/broca'
+    if args[2:] == ['4', '--json', 'jobs']:
+        print(json.dumps({'jobs': [
+            {'name': f'{system} ({suite})', 'status': 'completed', 'conclusion': 'success'}
+            for system in ['macOS 15', 'macOS 15 Intel'] for suite in ['libraries', 'real service']
+        ]}))
+        sys.exit(0)
     assert args[2:] == ['2', '--json', 'jobs'], args
     jobs = [{'name': f'Native release suites ({arch})', 'status': 'completed', 'conclusion': 'success'}
             for arch in ['x64', 'arm64'] if arch != os.getenv('WINDOWS_MISSING_JOB')]
@@ -311,6 +318,7 @@ with open(os.environ['EVENTS'], 'a') as log:
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertIn('dry run passed', run.stdout)
         self.assertIn(['run', 'view', '2', '--json', 'jobs'], self.commands('gh'))
+        self.assertIn(['run', 'view', '4', '--json', 'jobs'], self.commands('gh'))
 
     def test_bad_core_checksum_refuses_before_cargo(self):
         self.assert_refused(self.release(BAD_CORE='1'), 'checksum mismatch')

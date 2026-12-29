@@ -56,12 +56,12 @@ commit. So that nothing is tested twice, each of them first runs the job
 3. On native macOS or Linux with Git, an authenticated upstream `gh` that can read
    drafts and dispatch Actions, Python 3.11+, curl, Rust and cargo-nextest, check out
    clean `master` at the same commit as `origin/master`. Both the workspace version
-   and the existing remote `vX.Y.Z` tag must identify that commit. Push CI and the
-   push-triggered `Windows native release suites` workflow must have passed on that
-   exact commit, including both native jobs (`x64` and `arm64`). Passing them on a
+   and the existing remote `vX.Y.Z` tag must identify that commit. `CI`, `Windows native
+   release suites` and `Oldest macOS` must have passed on a push of that exact commit,
+   including both Windows jobs and all four Mac jobs. Passing them on a
    `train/...` push run satisfies this when the later `master` push run skips them
    for that proven pass (see [Push checks on trains and master](#push-checks-on-trains-and-master)).
-4. Start a [rehearsal](#rehearsal) of that commit, put its ten packages and their checksums
+4. Start a [rehearsal](#rehearsal) of that commit, put its twelve packages and their checksums
    in a folder, and write the run's number to `build-run.txt` beside them. Install and test
    **those files**. They are what gets published: the release builds nothing.
 5. Run `scripts/release.sh X.Y.Z FOLDER --dry-run`, then `scripts/release.sh X.Y.Z FOLDER`
@@ -137,15 +137,16 @@ no draft and publishes nothing to GitHub Releases.
 
 ## What is published
 
-For each of `darwin-arm64`, `linux-x64`, `linux-arm64`, `windows-x64`, and
+For each of `darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64`, `windows-x64`, and
 `windows-arm64`, the release has `ck-broca-<os>-<arch>.zip` and
 `broca-session-<os>-<arch>.zip`. Each archive has a sibling `.zip.sha256` in
-`shasum -a 256` format. Except for `ck-broca-darwin-arm64.zip`, each archive has
+`shasum -a 256` format. Except for the two Mac app bundles, each archive has
 two files at its root: the executable (`.exe` on Windows) and `THIRD-PARTY-NOTICES.md`.
 The notices start with Model Runner's own license and list the third-party licenses
 for that program.
 
-`ck-broca-darwin-arm64.zip` contains only `Model Runner.app`. The executable is
+Both `ck-broca-darwin-arm64.zip` (Apple silicon) and `ck-broca-darwin-x64.zip`
+(Intel) contain only `Model Runner.app`. The executable is
 at `Model Runner.app/Contents/MacOS/ck-broca` and the notices are at
 `Model Runner.app/Contents/Resources/THIRD-PARTY-NOTICES.md`. The app also contains
 its `Info.plist`, icon, signature and notarization ticket. The bundle lets macOS
@@ -165,7 +166,7 @@ Model Runner's page for the public documentation site
 `module-broca.md.sha256` in the same `shasum -a 256` format as the archives. The build
 runs each Windows executable with `--version` and checks that it reports the expected
 release version, just as on other platforms. Separately, both the local preflight and
-the release workflow require successful native Windows jobs on the tagged commit.
+the release workflow require successful native Windows and Mac jobs on the tagged commit.
 The manifest records `windows.status == "complete"` and
 `windows.native_suite_passed == true`.
 
@@ -182,12 +183,11 @@ folder, and the message says which program, which name and how often. The same s
 refuses a program that holds test-only code, by the markers in
 `scripts/nonshipping-markers.sh`.
 
-On macOS the build also saves `ck-broca`'s debug symbols, in the artifact
-`mac-release-pack` beside the unsigned programs. It isn't published. To put a release
-on one of our own Macs, `scripts/stage-release.sh --from-github <run>` takes the
-programs from there and signs them, so that no Mac here has to build. After the build,
-the finished package has to start on macOS 15, the oldest version Model Runner
-supports.
+The macOS build keeps `ck-broca`'s debug symbols beside the unsigned programs in
+`mac-release-pack` (Apple silicon) and `mac-release-pack-x64` (Intel). Neither
+artifact is published. Both signed packages are built on Apple silicon. The
+startup check runs each package on its own processor on macOS 15, the oldest
+version Model Runner supports. The library and service tests also run on both.
 
 The workflow first verifies the commit, tag, manifest and module page, and that
 `build_run` is a successful rehearsal of the same commit. The `draft` job
@@ -209,7 +209,7 @@ heading is left out), never a list of commits; the first public release has no
 `What's new` section. `verify-assets` downloads the packages of that rehearsal and
 refuses them unless their digest is the one given as `packages`, so nothing but the tested
 files can go out. It adds the manifest, the module page and the page's checksum, uploads the
-complete asset set (23 files) to that draft, downloads each asset from GitHub Releases
+complete asset set (27 files) to that draft, downloads each asset from GitHub Releases
 by ID, and compares the bytes and checksums against the uploaded files. Before the
 upload and after the download it also checks the exact ZIP members: the app bundle
 for macOS `ck-broca`, or the executable and notices for a plain program. The `publish`
@@ -249,8 +249,9 @@ checksum-verified, not platform-signed by this lane.
 
 ### Check a finished macOS ZIP by hand
 
-On an Apple silicon Mac, put the ZIP and sidecar together. From that directory,
-with `scripts/release/release.py` available from the release checkout, run:
+Put the ZIP and sidecar together. On an Intel Mac, use `ck-broca-darwin-x64.zip`
+in the first line below. From that directory, with `scripts/release/release.py`
+available from the release checkout, run:
 
 ```bash
 archive=ck-broca-darwin-arm64.zip
