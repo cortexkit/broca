@@ -22,6 +22,7 @@ mod release_tool_capture_tests;
 #[cfg(feature = "test-attachments")]
 mod tool_capture_tests;
 mod tool_result_cut;
+mod tool_retry_tests;
 
 #[derive(Clone)]
 struct RouteOpenGate {
@@ -1895,9 +1896,11 @@ async fn a_resend_after_module_reloading_carries_the_first_attempts_pin() {
     let conn = ScriptedToolPlaneConnection::new(
         vec![vec![catalog_entry("plexus", &["read"])]; 3],
         vec![
-            Err(ConnError::Rejected(crate::connection::decode_error_body(
-                br#"{"code":"module_reloading","message":"draining endpoint"}"#,
-            ))),
+            Err(ConnError::Rejected(
+                crate::connection::daemon_tool_refusal_for_test(
+                    br#"{"code":"module_reloading","message":"draining endpoint"}"#,
+                ),
+            )),
             successful_tool_reply("served after the restart"),
         ],
     );
@@ -2483,9 +2486,11 @@ async fn module_reloading_mid_dispatch_is_one_transparent_retry() {
     let conn = ScriptedToolPlaneConnection::new(
         vec![Vec::new(), Vec::new(), Vec::new()],
         vec![
-            Err(ConnError::Rejected(crate::connection::decode_error_body(
-                br#"{"code":"module_reloading","message":"draining endpoint"}"#,
-            ))),
+            Err(ConnError::Rejected(
+                crate::connection::daemon_tool_refusal_for_test(
+                    br#"{"code":"module_reloading","message":"draining endpoint"}"#,
+                ),
+            )),
             successful_tool_reply("served after the restart"),
         ],
     );
@@ -2527,10 +2532,14 @@ async fn module_reloading_mid_dispatch_is_one_transparent_retry() {
 #[tokio::test]
 async fn oversized_reloading_refusal_remains_an_undelivered_call() {
     let refusal = |message: &str| {
-        Err(ConnError::Rejected(crate::connection::decode_error_body(
-            &serde_json::to_vec(&serde_json::json!({"code":"module_reloading", "message":message}))
+        Err(ConnError::Rejected(
+            crate::connection::daemon_tool_refusal_for_test(
+                &serde_json::to_vec(
+                    &serde_json::json!({"code":"module_reloading", "message":message}),
+                )
                 .unwrap(),
-        )))
+            ),
+        ))
     };
     let conn = ScriptedToolPlaneConnection::new(
         vec![Vec::new(), Vec::new(), Vec::new()],
@@ -2680,9 +2689,11 @@ async fn a_reload_longer_than_the_default_patience_still_completes() {
     let conn = ScriptedToolPlaneConnection::new(
         vec![Vec::new(), Vec::new(), Vec::new()],
         vec![
-            Err(ConnError::Rejected(crate::connection::decode_error_body(
-                br#"{"code":"module_reloading","message":"draining endpoint"}"#,
-            ))),
+            Err(ConnError::Rejected(
+                crate::connection::daemon_tool_refusal_for_test(
+                    br#"{"code":"module_reloading","message":"draining endpoint"}"#,
+                ),
+            )),
             successful_tool_reply("served after a long drain"),
         ],
     );
@@ -3706,6 +3717,25 @@ async fn send_declared_reply_reaches_dispatch_deadline() {
 
 #[async_trait]
 impl ToolPlaneConnection for InProcessWireConnection {
+    fn upgrade_connection(&self) -> Option<&SubcConnection> {
+        Some(&self.conn)
+    }
+
+    async fn tool_call_approved(
+        &self,
+        route: &RouteHandle,
+        call: &ToolCall,
+        deadline: crate::connection::ToolReplyDeadline,
+        preset: Option<&str>,
+        args: &ApprovedArgs,
+        schema_pin: Option<&str>,
+    ) -> Result<serde_json::Value, crate::connection::ApprovedCallError> {
+        <SubcConnection as ToolPlaneConnection>::tool_call_approved(
+            &self.conn, route, call, deadline, preset, args, schema_pin,
+        )
+        .await
+    }
+
     async fn tool_call_staged(
         &self,
         route: &RouteHandle,
@@ -4793,9 +4823,11 @@ mod scope_carrier {
     #[tokio::test]
     async fn a_scoped_resend_keeps_the_calls_schema_pin() {
         let (conn, plane, _) = rig(vec![
-            Err(ConnError::Rejected(crate::connection::decode_error_body(
-                br#"{"code":"module_reloading","message":"draining endpoint"}"#,
-            ))),
+            Err(ConnError::Rejected(
+                crate::connection::daemon_tool_refusal_for_test(
+                    br#"{"code":"module_reloading","message":"draining endpoint"}"#,
+                ),
+            )),
             successful_tool_reply("sent once"),
         ]);
         let scoped = ctx("r-b1", "s", "r", Some(scope("head", 1)));

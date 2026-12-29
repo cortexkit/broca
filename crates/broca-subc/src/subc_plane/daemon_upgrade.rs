@@ -3,10 +3,6 @@
 use super::*;
 use crate::daemon_upgrade::Retry;
 
-pub(super) fn refused(outcome: &Result<serde_json::Value, ConnError>) -> bool {
-    matches!(outcome, Err(ConnError::Rejected(error)) if crate::daemon_upgrade::is_switch_refusal(error))
-}
-
 pub(super) fn unverified_scope() -> DispatchResult {
     DispatchResult::NotSent {
         reason: "daemon upgrade left the scope unverified".into(),
@@ -88,10 +84,16 @@ impl SubcToolPlane {
     ) -> DispatchResult {
         let mut upgrade = Retry::default();
         let scope = ctx.scope.as_ref();
-        let mut resend_turn = None;
-        while refused(&outcome.result) {
+        let _resend_turn;
+        if outcome
+            .result
+            .as_ref()
+            .err()
+            .and_then(|error| error.tool_non_delivery(module))
+            == Some(ToolNonDelivery::DaemonUpgrade)
+        {
             let route_key = Self::route_key(&ctx.bind, scope, module);
-            resend_turn.get_or_insert_with(|| self.begin_resend_turn(&route_key));
+            _resend_turn = self.begin_resend_turn(&route_key);
             drop(permit);
             self.forget_route(ctx, module, route);
             let lifecycle = self.capture_session_lifecycle_token(&ctx.bind);

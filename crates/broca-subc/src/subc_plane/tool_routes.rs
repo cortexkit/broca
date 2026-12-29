@@ -308,6 +308,7 @@ mod tests {
     #[derive(Default)]
     struct FedConnection {
         code: &'static str,
+        daemon_origin: bool,
         target: Option<&'static str>,
         attempts: AtomicUsize,
         catalog_fails: std::sync::atomic::AtomicBool,
@@ -405,14 +406,18 @@ mod tests {
                 "refused".into()
             };
             let error = json!({"code":self.code,"message":message,"detail":{"tool":"read","expected":"from-default","current":"on-target"}});
+            let body = if self.code == "fed_peer_away bare text" {
+                self.code.as_bytes().to_vec()
+            } else {
+                serde_json::to_vec(&error).unwrap()
+            };
+            let refusal = if self.daemon_origin {
+                crate::connection::daemon_tool_refusal_for_test(&body)
+            } else {
+                crate::connection::decode_error_body(&body)
+            };
             Err(crate::connection::ApprovedCallError::AfterPush(
-                ConnError::Rejected(crate::connection::decode_error_body(&if self.code
-                    == "fed_peer_away bare text"
-                {
-                    self.code.as_bytes().to_vec()
-                } else {
-                    serde_json::to_vec(&error).unwrap()
-                })),
+                ConnError::Rejected(refusal),
             ))
         }
 
@@ -496,21 +501,28 @@ mod tests {
     #[tokio::test]
     async fn tool_routes_actual_fed_dispatch_does_not_reopen_after_federation_errors() {
         let (fixture, tools, ctx) = routed_fixture();
-        for code in [
-            "fed_peer_away",
-            "fed_deadline",
-            "fed_future_code",
-            "tool_schema_changed",
-            "tool_major_changed",
-            "executor_error",
-            "outcome_unknown_root_reclaimed",
-            "fed_peer_away bare text",
-            "stale_route_epoch",
-            "module_reloading",
-            "stale handle before push",
+        for (code, daemon_origin) in [
+            ("fed_peer_away", false),
+            ("fed_deadline", false),
+            ("fed_future_code", false),
+            ("tool_schema_changed", false),
+            ("tool_major_changed", false),
+            ("executor_error", false),
+            ("outcome_unknown_root_reclaimed", true),
+            ("fed_peer_away bare text", false),
+            ("route_not_bound", false),
+            ("route_reclaimed", false),
+            ("stale_route_epoch", false),
+            ("module_reloading", false),
+            ("unknown_channel", false),
+            ("stale_route_epoch", true),
+            ("module_reloading", true),
+            ("unknown_channel", true),
+            ("stale handle before push", false),
         ] {
             let conn = Arc::new(FedConnection {
                 code,
+                daemon_origin,
                 attempts: AtomicUsize::new(0),
                 catalog_fails: false.into(),
                 ..Default::default()
@@ -528,13 +540,16 @@ mod tests {
             call.input = fixture["dispatch"]["arguments"].clone().into();
             let actual = plane.dispatch(&ctx, &call).await;
             match code {
-                "fed_peer_away"
-                | "stale_route_epoch"
-                | "module_reloading"
-                | "stale handle before push" => assert!(
+                "fed_peer_away" | "stale handle before push" => assert!(
                     matches!(actual, DispatchResult::NotSent { .. }),
                     "{actual:?}"
                 ),
+                "stale_route_epoch" | "module_reloading" | "unknown_channel" if daemon_origin => {
+                    assert!(
+                        matches!(actual, DispatchResult::NotSent { .. }),
+                        "{actual:?}"
+                    );
+                }
                 "fed_deadline"
                 | "fed_future_code"
                 | "fed_peer_away bare text"
@@ -761,6 +776,7 @@ mod tests {
         let (fixture, tools, ctx) = routed_fixture();
         let conn = Arc::new(FedConnection {
             code: subc_protocol::error_codes::MODULE_RELOADING,
+            daemon_origin: true,
             oversize_refusal: true,
             ..Default::default()
         });

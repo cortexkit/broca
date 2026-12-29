@@ -11,6 +11,20 @@ pub(crate) struct InProcessModuleEnd {
 }
 
 impl SubcConnection {
+    /// Drive the real ingress reader while observing egress through the in-process module end.
+    pub(crate) fn test_ingress(&self) -> tokio::io::DuplexStream {
+        let runtime = self.shared.current.lock().unwrap().runtime.clone();
+        let (reader, peer) = tokio::io::duplex(128 * 1024);
+        tokio::spawn(reader_task(
+            reader,
+            runtime.pending.clone(),
+            runtime.route_epochs.clone(),
+            runtime.write_tx.clone(),
+            None,
+        ));
+        peer
+    }
+
     pub(crate) fn replace_generation_for_test(&self, replacement: &Self) {
         let runtime = replacement.shared.current.lock().unwrap().runtime.clone();
         *self.shared.current.lock().unwrap() = GenerationState::new(runtime);
