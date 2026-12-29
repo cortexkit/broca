@@ -164,6 +164,9 @@ pub struct StoreRuntime {
     /// Whole objects read, as a medium's bytes are, in tests.
     #[cfg(all(test, feature = "test-clock"))]
     pub(crate) object_reads: Arc<std::sync::atomic::AtomicUsize>,
+    /// Ranges read from stored objects, including sealed history blocks, in tests.
+    #[cfg(all(test, feature = "test-clock"))]
+    pub(crate) object_range_reads: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
     held_reopen_projection: Option<(Arc<tokio::sync::Notify>, PathBuf)>,
     /// Where the chats of the sessions this runtime creates begin. No operation creates a
@@ -426,6 +429,8 @@ impl StoreRuntime {
             class_probes: Arc::default(),
             #[cfg(all(test, feature = "test-clock"))]
             object_reads: Arc::default(),
+            #[cfg(all(test, feature = "test-clock"))]
+            object_range_reads: Arc::default(),
             #[cfg(test)]
             held_reopen_projection: None,
             #[cfg(test)]
@@ -775,7 +780,8 @@ impl StoreRuntime {
                 Arc::clone(&self.checkpoint_frame_reads),
             )
             .with_head_reads_for_test(Arc::clone(&self.head_reads))
-            .with_object_reads_for_test(Arc::clone(&self.object_reads));
+            .with_object_reads_for_test(Arc::clone(&self.object_reads))
+            .with_range_reads_for_test(Arc::clone(&self.object_range_reads));
         backend
     }
 
@@ -1133,6 +1139,7 @@ impl StoreRuntime {
             self.refuse_left(&SessionAddr(broca_core::session_addr(key)))?;
         }
         let head = matches!(&request, StoreReadRequest::Head);
+        let upload_link = matches!(&request, StoreReadRequest::UploadLink(_));
         let status_poll = matches!(
             &request,
             StoreReadRequest::SendStatus { .. }
@@ -1160,7 +1167,7 @@ impl StoreRuntime {
         }
         let expiry_timing = Phase::Expiry.start();
         let expiry = registry
-            .check_expired_with_view(key, run, Some(class))
+            .check_expired_on(self, key, run, Some(class), !upload_link)
             .await?;
         drop(expiry_timing);
         let mut probed = expiry.view;
@@ -1255,7 +1262,9 @@ impl StoreRuntime {
             drop(view_timing);
             let needs_actor = match current {
                 Ok(Some(view)) => {
-                    let needs_actor = recovery_changes_reads(&view);
+                    // Acceptance and the stored media don't depend on recovering an interrupted
+                    // run or draining a queued send. A link read must not start either one.
+                    let needs_actor = !upload_link && recovery_changes_reads(&view);
                     if !needs_actor {
                         probed = Some(view);
                     }
@@ -1273,6 +1282,9 @@ impl StoreRuntime {
                 Err(error) => return Err(view_error(key, error).into()),
             };
             if needs_actor {
+                if upload_link {
+                    return Err(OpenError::NeedsRecovery.into());
+                }
                 // The background inventory is only a liveness aid. This session's actor
                 // must recover before any read can observe state that recovery would change.
                 let _actor = Phase::Actor.start();
@@ -1388,7 +1400,7 @@ impl StoreRuntime {
         {
             return Err(view_error(key, SessionError::Moved).into());
         }
-        if !request.is_authorization() && recovery_changes_reads(&view) {
+        if !upload_link && !request.is_authorization() && recovery_changes_reads(&view) {
             // The actor closed before answering. Refuse rather than serve a pre-recovery
             // snapshot; a later read will reopen it through the same barrier.
             return Err(view_error(key, SessionError::NeedsRecovery).into());

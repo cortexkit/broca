@@ -19,16 +19,16 @@
 //! **A run's view.** A run renders from the index as it stands, behind an `Arc` ([`RunMedia`]):
 //! the actor applies a run's append before it answers it, so a request holds every record its
 //! run wrote. The actor changes the index through `Arc::make_mut`, which copies it only if a
-//! render holds the old one at that moment. A render writes nothing back. Until the index is
-//! built, each of the run's model calls waits for it ([`LazyRenderer`]), and a cancel ends the
-//! wait.
+//! render holds the old one at that moment. A render changes neither the engine nor the log. It
+//! can note alternate object locations for the projection it read. Until the index is built,
+//! each of the run's model calls waits for it ([`LazyRenderer`]), and a cancel ends the wait.
 //!
 //! **Failure.** An event the index can't take breaks it for the rest of the actor's life,
 //! naming why. A request holding media is then refused by name before anything is sent, as it
 //! is when the session has no way to read its media objects. It is never sent without its media.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use broca_core::media_request::SessionMedia;
 use broca_core::media_store::{MediaBytes, MediaReadError};
@@ -41,8 +41,14 @@ use broca_session_store::fold::media::{limits_in, LimitsSource, MediaFeed, Media
 use broca_session_store::record::{MediaObject, PartRef, Record};
 use broca_session_store::session::{
     LoadedMedia, MediaError, MediaIndexSave, MediaObjects, Position, SavedIndex, Session,
-    SessionError, StoredMediaIndex,
+    SessionError, StoredMediaIndex, StoredRecords,
 };
+
+mod copies;
+mod reader;
+
+use copies::{CopyNotes, Fallback};
+use reader::ReadBackend;
 
 /// What renders read of the index, and the actor changes.
 #[derive(Default)]
@@ -56,6 +62,19 @@ struct Slot {
     /// Whether the index applied every record through `through`: not while it waits to be
     /// built, so a seal meanwhile saves none.
     current: bool,
+    location: Option<Arc<RecordLocation>>,
+    notes: Option<Arc<Mutex<CopyNotes>>>,
+}
+
+struct RecordLocation {
+    position: Position,
+    records: StoredRecords<ReadBackend>,
+}
+
+impl RecordLocation {
+    fn same_head_and_log(&self, position: Position) -> bool {
+        self.position.version == position.version && self.position.log == position.log
+    }
 }
 
 /// Where each medium's bytes are stored, by digest: the object the first record naming the
@@ -156,15 +175,22 @@ enum Phase {
 pub struct SessionIndex {
     slot: Arc<Mutex<Slot>>,
     objects: Objects,
-    /// What the engine reads bytes through: the session's media objects over a reader of its
-    /// own, or, without one, a source that refuses every read.
+    /// The engine's default byte source. Store renders override it with the projection they pin.
     bytes: Arc<dyn MediaBytes>,
+    reader: Option<MediaReader>,
+    location: Option<Arc<RecordLocation>>,
     /// Why no medium can be read, when the actor has no reader of its own.
     unreadable: Option<String>,
     phase: Phase,
     /// The session's next seq when the actor got it: records appended before the session feeds
     /// its media would be in no feed, so the index is then built from the records instead.
     next_at_start: u64,
+}
+
+#[derive(Clone)]
+struct MediaReader {
+    backend: ReadBackend,
+    objects: Arc<std::panic::AssertUnwindSafe<MediaObjects<ReadBackend>>>,
 }
 
 /// Why a run's media can't be read when the actor has no handle on the storage of its own.
@@ -193,11 +219,21 @@ impl SessionIndex {
         reader: Option<R>,
     ) -> Self {
         let objects = Objects::default();
-        let (bytes, unreadable): (Arc<dyn MediaBytes>, _) = match reader {
+        let reader = reader.map(|reader| {
+            let backend = ReadBackend::new(reader);
+            MediaReader {
+                objects: Arc::new(std::panic::AssertUnwindSafe(
+                    session.media_objects(backend.clone()),
+                )),
+                backend,
+            }
+        });
+        let (bytes, unreadable): (Arc<dyn MediaBytes>, _) = match &reader {
             Some(reader) => (
                 Arc::new(StoreMediaBytes {
                     objects: ObjectLookup::Live(Arc::clone(&objects)),
-                    reader: std::panic::AssertUnwindSafe(session.media_objects(reader)),
+                    reader: Arc::clone(&reader.objects),
+                    fallback: None,
                 }),
                 None,
             ),
@@ -210,9 +246,26 @@ impl SessionIndex {
             slot: Arc::default(),
             objects,
             bytes,
+            reader,
+            location: None,
             unreadable,
             phase: Phase::Unopened,
             next_at_start: session.next_seq(),
+        }
+    }
+
+    fn locate<B: SessionBackend>(&mut self, session: &Session<B>) {
+        let Some(reader) = &self.reader else { return };
+        let position = session.position();
+        if self
+            .location
+            .as_ref()
+            .is_none_or(|location| !location.same_head_and_log(position))
+        {
+            self.location = Some(Arc::new(RecordLocation {
+                position,
+                records: session.stored_records(reader.backend.clone()),
+            }));
         }
     }
 
@@ -237,7 +290,7 @@ impl SessionIndex {
     ) -> Result<Self, broca_session_store::session::SessionError> {
         let records = session.stored_records(reader());
         let mut index = Self::new(session, Some(reader()));
-        index.start_from(records.media_at(through).await?, through, parts);
+        index.start_from(session, records.media_at(through).await?, through, parts);
         if let Some(before) = index.start_build() {
             let history = records.media_history(before).await?;
             index.built(Ok(history), through, parts);
@@ -256,6 +309,9 @@ impl SessionIndex {
         parts: &dyn Parts,
     ) -> Self {
         let mut index = Self::new(session, Some(reader));
+        if history.start.is_some() {
+            index.locate(session);
+        }
         index.phase = Phase::Building { feeds: Vec::new() };
         index.built(Ok(history), last, parts);
         index
@@ -274,6 +330,7 @@ impl SessionIndex {
         let mut slot = self.slot();
         slot.index = None;
         slot.current = false;
+        slot.notes = slot.location.as_ref().map(|_| Arc::default());
         drop(slot);
         self.phase = Phase::Unbuilt {
             through,
@@ -294,16 +351,21 @@ impl SessionIndex {
     /// Pin the render state and object bindings only when the index covers this writer's tip.
     pub(crate) fn pin<B: SessionBackend>(&self, session: &Session<B>) -> Option<MediaSnapshot> {
         let through = session.next_seq().saturating_sub(1);
+        let position = session.position();
         let slot = self.slot();
-        if !slot.current || slot.through != through || slot.broken.is_some() {
+        if !slot.current
+            || slot.through != through
+            || slot.broken.is_some()
+            || !slot.location.as_ref()?.same_head_and_log(position)
+        {
             return None;
         }
         Some(MediaSnapshot {
-            position: session.position(),
-            through,
-            index: Arc::clone(slot.index.as_ref()?),
-            objects: Arc::clone(&locked(&self.objects)),
-            reader_index: OnceLock::new(),
+            position,
+            address: session.address().clone(),
+            session_id: session.head().session_id,
+            projection: Projection::pin(&slot, &self.objects)?,
+            reader: self.reader.as_ref()?.clone(),
         })
     }
 
@@ -324,6 +386,7 @@ impl SessionIndex {
             // A failed read of the saved index, or records appended before the session fed its
             // media: build from every record so far.
             _ => {
+                self.locate(session);
                 self.phase = Phase::Unbuilt {
                     through: last,
                     feeds: Vec::new(),
@@ -331,12 +394,18 @@ impl SessionIndex {
                 return;
             }
         };
-        self.start_from(loaded, last, parts);
+        self.start_from(session, loaded, last, parts);
     }
 
     /// Starts the index from `loaded`, whose feed ends at record `last`: from the saved index,
     /// or waiting for a build when no saved index carries it there.
-    fn start_from(&mut self, loaded: LoadedMedia, last: u64, parts: &dyn Parts) {
+    fn start_from<B: SessionBackend>(
+        &mut self,
+        session: &Session<B>,
+        loaded: LoadedMedia,
+        last: u64,
+        parts: &dyn Parts,
+    ) {
         let LoadedMedia {
             saved,
             through,
@@ -352,11 +421,17 @@ impl SessionIndex {
         };
         match start {
             Some(index) => {
-                self.slot().index = index.map(Arc::new);
+                if index.is_some() || feed.start.is_some() {
+                    self.locate(session);
+                }
                 self.phase = Phase::Current;
-                self.apply(feed, last, parts);
+                let mut slot = self.slot();
+                slot.index = index.map(Arc::new);
+                self.apply(&mut slot, feed, last, parts);
             }
             None => {
+                // A missing index can hide captures. Pin the place they will be read from.
+                self.locate(session);
                 self.phase = Phase::Unbuilt {
                     through,
                     feeds: vec![feed],
@@ -408,9 +483,12 @@ impl SessionIndex {
     pub fn absorb<B: SessionBackend>(&mut self, session: &mut Session<B>, parts: &dyn Parts) {
         let feed = session.take_media();
         let last = session.next_seq().saturating_sub(1);
+        if self.location.is_some() || feed.start.is_some() {
+            self.locate(session);
+        }
         match &mut self.phase {
             Phase::Unopened => {}
-            Phase::Current => self.apply(feed, last, parts),
+            Phase::Current => self.apply(&mut self.slot(), feed, last, parts),
             Phase::Unbuilt { feeds, .. } | Phase::Building { feeds } => {
                 if !feed.is_empty() {
                     feeds.push(feed);
@@ -421,7 +499,31 @@ impl SessionIndex {
 
     /// Applies `feed`, which the records through `last` handed over after those the index
     /// applied. A feed the index can't take breaks it.
-    fn apply(&mut self, feed: MediaFeed, last: u64, parts: &dyn Parts) {
+    fn apply(&self, slot: &mut Slot, feed: MediaFeed, last: u64, parts: &dyn Parts) {
+        if let Some(location) = self
+            .location
+            .as_ref()
+            .filter(|_| slot.index.is_some() || feed.start.is_some())
+        {
+            let cut = feed
+                .items
+                .iter()
+                .any(|item| matches!(item, MediaItem::Event(MediaEvent::Truncated { .. })));
+            if cut
+                || slot
+                    .location
+                    .as_ref()
+                    .is_none_or(|old| !Arc::ptr_eq(old, location))
+            {
+                slot.location = Some(location.clone());
+                slot.notes = Some(Arc::default());
+            } else if last > slot.through && feed.objects.is_empty() {
+                // These writes named no objects, so a complete walk needs no catch-up read.
+                if let Some(notes) = &slot.notes {
+                    locked(notes).advance_empty(slot.through, last);
+                }
+            }
+        }
         if !feed.objects.is_empty() {
             let mut objects = locked(&self.objects);
             let objects = Arc::make_mut(&mut objects);
@@ -431,13 +533,12 @@ impl SessionIndex {
                     .or_insert_with(|| object.clone());
             }
         }
-        let mut slot = self.slot();
         slot.through = last;
         slot.current = true;
         if slot.broken.is_some() {
             return;
         }
-        if let Err(reason) = self.apply_to(&mut slot, feed, parts) {
+        if let Err(reason) = self.apply_to(slot, feed, parts) {
             slot.broken = Some(reason);
         }
     }
@@ -537,14 +638,23 @@ impl SessionIndex {
         };
         match history {
             Ok(history) => {
-                self.slot().index = None;
-                self.apply(history, last, parts);
+                if history.start.is_none() && !feeds.iter().any(|feed| feed.start.is_some()) {
+                    self.location = None;
+                }
+                let mut slot = self.slot();
+                slot.index = None;
+                slot.location = None;
+                slot.notes = None;
+                self.apply(&mut slot, history, last, parts);
                 for feed in feeds {
-                    self.apply(feed, last, parts);
+                    self.apply(&mut slot, feed, last, parts);
                 }
             }
             Err(reason) => {
+                self.location = None;
                 let mut slot = self.slot();
+                slot.location = None;
+                slot.notes = None;
                 slot.through = last;
                 slot.current = true;
                 slot.broken.get_or_insert(reason);
@@ -595,6 +705,9 @@ impl SessionIndex {
             parts.push(("limits", index.profile().map_or(0, serde_heap_bytes)));
         }
         parts.push(("broken", slot.broken.heap_bytes()));
+        if let Some(notes) = &slot.notes {
+            parts.push(("render copy locations", locked(notes).held_bytes()));
+        }
         drop(slot);
         parts.push(("objects", locked(&self.objects).as_ref().heap_bytes()));
         let waiting = match &self.phase {
@@ -612,6 +725,8 @@ impl SessionIndex {
     pub fn for_run(&self) -> RunMedia {
         RunMedia {
             slot: Arc::clone(&self.slot),
+            objects: self.objects.clone(),
+            reader: self.reader.clone(),
             unreadable: self.unreadable.clone(),
         }
     }
@@ -666,6 +781,8 @@ fn limits_of(parts: &dyn Parts, part: &PartRef) -> Result<Option<MediaLimits>, S
 #[derive(Clone)]
 pub struct RunMedia {
     slot: Arc<Mutex<Slot>>,
+    objects: Objects,
+    reader: Option<MediaReader>,
     unreadable: Option<String>,
 }
 
@@ -673,28 +790,71 @@ pub struct RunMedia {
 /// if the live index later drops or rebinds a digest.
 pub(crate) struct MediaSnapshot {
     position: Position,
+    address: broca_session_store::backend::SessionAddr,
+    session_id: broca_session_store::codec::Id128,
+    projection: Projection,
+    reader: MediaReader,
+}
+
+struct Projection {
     through: u64,
     index: Arc<MediaIndex>,
     objects: Arc<ObjectMap>,
-    reader_index: OnceLock<MediaIndex>,
+    location: Arc<RecordLocation>,
+    notes: Arc<Mutex<CopyNotes>>,
+}
+
+impl Projection {
+    // Writers hold the slot while changing these fields and the object map. Clone the handles
+    // under that same lock, then release it before the renderer reads anything from storage.
+    fn pin(slot: &Slot, objects: &Objects) -> Option<Self> {
+        Some(Self {
+            through: slot.through,
+            index: slot.index.as_ref()?.clone(),
+            objects: locked(objects).clone(),
+            location: slot.location.as_ref()?.clone(),
+            notes: slot.notes.as_ref()?.clone(),
+        })
+    }
+
+    fn render(
+        &self,
+        reader: &MediaReader,
+        config: &serde_json::Value,
+        opts: &broca_protocol::request::CallOptions,
+        render_tags: bool,
+        provenance: Option<&mut broca_protocol::render_provenance::RenderProvenance>,
+    ) -> Result<Vec<u8>, Box<broca_protocol::ProviderError>> {
+        let source = StoreMediaBytes {
+            objects: ObjectLookup::Pinned(self.objects.clone()),
+            reader: reader.objects.clone(),
+            fallback: Some(std::panic::AssertUnwindSafe(Fallback::new(self))),
+        };
+        self.index
+            .render_with_media_source(config, opts, render_tags, provenance, Some(&source))
+    }
 }
 
 impl MediaSnapshot {
-    pub(crate) fn index_at<B: SessionBackend, R: SessionBackend + Send + Sync + 'static>(
+    pub(crate) fn matches_position<B: SessionBackend>(
         &self,
         session: &Session<B>,
         through: u64,
-        reader: impl FnOnce() -> R,
-    ) -> Option<&MediaIndex> {
-        if self.through != through || self.position != session.position() {
-            return None;
-        }
-        Some(self.reader_index.get_or_init(|| {
-            (*self.index).clone().with_store(StoreMediaBytes {
-                objects: ObjectLookup::Pinned(Arc::clone(&self.objects)),
-                reader: std::panic::AssertUnwindSafe(session.media_objects(reader())),
-            })
-        }))
+    ) -> bool {
+        self.projection.through == through
+            && self.position == session.position()
+            && &self.address == session.address()
+            && self.session_id == session.head().session_id
+    }
+
+    pub(crate) fn render(
+        &self,
+        config: &serde_json::Value,
+        opts: &broca_protocol::request::CallOptions,
+        render_tags: bool,
+    ) -> Result<Vec<u8>, Box<broca_protocol::ProviderError>> {
+        self.projection
+            .render(&self.reader, config, opts, render_tags, None)
     }
 }
 
@@ -706,6 +866,8 @@ impl RunMedia {
                 broken: Some(reason),
                 ..Slot::default()
             })),
+            objects: Objects::default(),
+            reader: None,
             unreadable: None,
         }
     }
@@ -719,14 +881,18 @@ impl RunMedia {
         render_tags: bool,
         provenance: Option<&mut broca_protocol::render_provenance::RenderProvenance>,
     ) -> Result<Vec<u8>, Box<broca_protocol::ProviderError>> {
-        let (index, broken) = {
+        let (projection, broken) = {
             let slot = locked(&self.slot);
-            (slot.index.clone(), slot.broken.clone())
+            (Projection::pin(&slot, &self.objects), slot.broken.clone())
         };
-        match (broken.or_else(|| self.unreadable.clone()), index) {
-            (None, Some(index)) => {
-                index.render_with_provenance(config, opts, render_tags, provenance)
-            }
+        match (broken.or_else(|| self.unreadable.clone()), projection) {
+            (None, Some(projection)) => projection.render(
+                self.reader.as_ref().expect("projection reader"),
+                config,
+                opts,
+                render_tags,
+                provenance,
+            ),
             // The session captured no media, so no medium the prompt names is one of its own. A
             // compaction view's inserted image renders from the bytes the request carries
             // (`CallOptions::view_media`); any other renders as its provenance marker.
@@ -744,7 +910,7 @@ impl RunMedia {
     }
 
     /// [`RunMedia::render`] as the provider's media renderer. Whether the render commits its
-    /// aging doesn't matter: a render writes nothing back.
+    /// aging doesn't matter: a render does not change the engine's aging state.
     pub fn renderer(&self) -> Arc<broca_core::provider::MediaRequestRenderer> {
         let media = self.clone();
         Arc::new(move |config, opts, tags, _commit, provenance| {
@@ -877,10 +1043,11 @@ impl MediaBytes for Unavailable {
 
 /// A session's media objects as a render reads them: by the object the session's records name
 /// for the digest, checked against the reference.
-struct StoreMediaBytes<R> {
+struct StoreMediaBytes<'a> {
     objects: ObjectLookup,
     /// Only reads: a read that panics leaves the storage handle as it found it.
-    reader: std::panic::AssertUnwindSafe<MediaObjects<R>>,
+    reader: Arc<std::panic::AssertUnwindSafe<MediaObjects<ReadBackend>>>,
+    fallback: Option<std::panic::AssertUnwindSafe<Fallback<'a>>>,
 }
 
 enum ObjectLookup {
@@ -888,13 +1055,13 @@ enum ObjectLookup {
     Pinned(Arc<ObjectMap>),
 }
 
-impl<R> std::fmt::Debug for StoreMediaBytes<R> {
+impl std::fmt::Debug for StoreMediaBytes<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("StoreMediaBytes")
     }
 }
 
-impl<R: SessionBackend + Send + Sync> MediaBytes for StoreMediaBytes<R> {
+impl MediaBytes for StoreMediaBytes<'_> {
     fn read_verified(&self, reference: &MediaRef) -> Result<Vec<u8>, MediaReadError> {
         use futures::FutureExt as _;
         let digest = || reference.sha256.clone();
@@ -906,22 +1073,53 @@ impl<R: SessionBackend + Send + Sync> MediaBytes for StoreMediaBytes<R> {
         .ok_or_else(|| MediaReadError::Missing(digest()))?;
         // A render runs inside a provider call and can't wait. The storage backends answer an
         // object read without waiting, so a read that would wait is refused rather than blocked.
-        let read = self
-            .reader
-            .read(&object, reference)
-            .now_or_never()
-            .ok_or_else(|| MediaReadError::Io {
-                digest: digest(),
-                source: std::io::Error::other("the media object read would have waited"),
-            })?;
-        read.map_err(|error| match error {
-            SessionError::Media(MediaError::Missing(_)) => MediaReadError::Missing(digest()),
-            SessionError::Media(MediaError::Corrupt(_)) => MediaReadError::Corrupt(digest()),
-            other => MediaReadError::Io {
-                digest: digest(),
-                source: std::io::Error::other(format!("{other:?}")),
-            },
-        })
+        let error = if self
+            .fallback
+            .as_ref()
+            .is_some_and(|fallback| object.seq > fallback.through())
+        {
+            // An import can name a copy that a later record stores. This pin cannot read it.
+            MediaReadError::Missing(digest())
+        } else {
+            match self
+                .reader
+                .read(&object, reference)
+                .now_or_never()
+                .unwrap_or_else(|| Err(waiting_for_object()))
+            {
+                Ok(bytes) => return Ok(bytes),
+                Err(SessionError::Media(MediaError::Missing(_))) => {
+                    MediaReadError::Missing(digest())
+                }
+                Err(SessionError::Media(MediaError::Corrupt(_))) => {
+                    MediaReadError::Corrupt(digest())
+                }
+                Err(other) => return Err(render_read_error(reference, other)),
+            }
+        };
+        if let Some(fallback) = &self.fallback {
+            if let Some(bytes) = fallback
+                .other_copy(self, &object, reference)
+                .map_err(|other| render_read_error(reference, other))?
+            {
+                return Ok(bytes);
+            }
+        }
+        Err(error)
+    }
+}
+
+fn waiting_for_object() -> SessionError {
+    use broca_session_store::backend::BackendError;
+    SessionError::Backend(BackendError::Io(std::io::Error::other(
+        "the media object read would have waited",
+    )))
+}
+
+fn render_read_error(reference: &MediaRef, error: SessionError) -> MediaReadError {
+    MediaReadError::Io {
+        digest: reference.sha256.clone(),
+        source: std::io::Error::other(format!("{error:?}")),
     }
 }
 
@@ -1074,6 +1272,21 @@ impl<B: SessionBackend> broca_session_loop::Writer for RunAppends<'_, B> {
         let appended = self
             .session
             .append_input_media(records, media, barrier)
+            .await;
+        self.took(appended)
+    }
+
+    async fn append_input_media_with_verified(
+        &mut self,
+        records: &[Record],
+        media: Vec<broca_session_store::session::NewInputMedia>,
+        verified: &std::collections::HashMap<String, MediaObject>,
+        barrier: bool,
+    ) -> Result<(u64, Vec<Record>), SessionError> {
+        self.refuse_late_start(records)?;
+        let appended = self
+            .session
+            .append_input_media_with_verified(records, media, verified, barrier)
             .await;
         self.took(appended)
     }

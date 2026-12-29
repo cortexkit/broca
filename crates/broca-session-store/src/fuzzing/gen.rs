@@ -1819,6 +1819,7 @@ mod stored {
         IdKind::CallKey,
         IdKind::RefreshGeneration,
         IdKind::PromoteRequestId,
+        IdKind::UploadTag,
     );
     crate::fuzzing::gen::fields!(Entry { hash, seq });
     crate::fuzzing::gen::fields!(DataPage { entries });

@@ -142,6 +142,8 @@ impl PendingMedia {
 pub struct HeldInputMedia {
     /// Bytes no record stores yet, by digest.
     bytes: HashMap<String, std::sync::Arc<Vec<u8>>>,
+    /// Only this open-log object may be reused for a digest restored through a link.
+    verified: HashMap<String, MediaObject>,
     /// Objects a record already stored, by digest.
     stored: HashMap<String, MediaObject>,
 }
@@ -150,6 +152,18 @@ impl HeldInputMedia {
     /// Holds `bytes`, the bytes `reference` names.
     pub fn hold(&mut self, reference: &MediaRef, bytes: std::sync::Arc<Vec<u8>>) {
         self.bytes.insert(reference.sha256.clone(), bytes);
+    }
+
+    /// Holds linked bytes together with the object just verified. That location restricts the
+    /// whole digest, even if a staged attachment of the same bytes is held later.
+    pub fn hold_verified(
+        &mut self,
+        reference: &MediaRef,
+        bytes: std::sync::Arc<Vec<u8>>,
+        object: MediaObject,
+    ) {
+        self.hold(reference, bytes);
+        self.verified.insert(reference.sha256.clone(), object);
     }
 
     /// Holds the media `record` stored, by where their objects are.
@@ -166,6 +180,7 @@ impl HeldInputMedia {
     /// Lets go of everything held.
     pub fn clear(&mut self) {
         self.bytes.clear();
+        self.verified.clear();
         self.stored.clear();
     }
 
@@ -252,11 +267,23 @@ impl HeldInputMedia {
             let first = writer.append(records, barrier).await?;
             return Ok((first, records.to_vec()));
         };
-        let appended = writer
-            .append_input_media(&prepared.records, prepared.media, barrier)
-            .await?;
+        let appended = if self.verified.is_empty() {
+            writer
+                .append_input_media(&prepared.records, prepared.media, barrier)
+                .await?
+        } else {
+            writer
+                .append_input_media_with_verified(
+                    &prepared.records,
+                    prepared.media,
+                    &self.verified,
+                    barrier,
+                )
+                .await?
+        };
         for sha256 in prepared.named {
             self.bytes.remove(&sha256);
+            self.verified.remove(&sha256);
             self.stored.remove(&sha256);
         }
         Ok(appended)

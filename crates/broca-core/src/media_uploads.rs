@@ -137,6 +137,44 @@ pub struct Uploads {
     root: PathBuf,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UploadMissKind {
+    /// There is no staged metadata, or this session's committed upload has expired.
+    Eligible,
+    /// The caller must do the same lookup as for an eligible miss, but cannot use its
+    /// success in place of the staging result.
+    LookupOnly,
+}
+
+/// Staging's answer and, only on a miss, the link tag for looking in the caller's chat.
+/// The upload lock has been released before this is returned.
+#[derive(Debug, PartialEq, Eq)]
+pub enum UploadStaging<T> {
+    Answer(Result<T, UploadError>),
+    Miss {
+        kind: UploadMissKind,
+        tag: Option<String>,
+        staging: Result<T, UploadError>,
+    },
+}
+
+struct StagingObservation<T> {
+    result: Result<T, UploadError>,
+    miss: Option<UploadMissKind>,
+}
+
+#[derive(Debug)]
+struct LoadFailure {
+    error: UploadError,
+    miss: Option<UploadMissKind>,
+}
+
+impl From<UploadError> for LoadFailure {
+    fn from(error: UploadError) -> Self {
+        Self { error, miss: None }
+    }
+}
+
 impl Uploads {
     pub fn append(
         &self,
@@ -146,7 +184,8 @@ impl Uploads {
         bytes: &[u8],
         now: u64,
     ) -> Result<wire::UploadAppendReply, UploadError> {
-        self.append_inner(identity, id, offset, bytes, now, true)
+        self.stage_append(identity, id, offset, bytes, now, true)
+            .result
     }
 
     /// Read a committed upload without changing staging, stores or WALs. Ownership,
@@ -157,15 +196,34 @@ impl Uploads {
         id: &str,
         now: u64,
     ) -> Result<(String, Vec<u8>), UploadError> {
-        let _lock = self.lock()?;
-        let meta = self.load(identity, id, now)?;
-        if !meta.committed {
-            return Err(UploadError::new("upload_not_committed", id));
-        }
-        let bytes = fs::read(self.data_path(id))?;
-        wire::verify_commit(meta.bytes, &meta.sha256, &bytes)
-            .map_err(|code| UploadError::new(code, id))?;
-        Ok((meta.mime, bytes))
+        self.stage_read_committed(identity, id, now).result
+    }
+
+    pub fn read_committed_with_link(
+        &self,
+        identity: &BindIdentity,
+        id: &str,
+        now: u64,
+    ) -> UploadStaging<(String, Vec<u8>)> {
+        self.with_link(id, self.stage_read_committed(identity, id, now))
+    }
+
+    fn stage_read_committed(
+        &self,
+        identity: &BindIdentity,
+        id: &str,
+        now: u64,
+    ) -> StagingObservation<(String, Vec<u8>)> {
+        self.observe(identity, id, now, |loaded| {
+            let meta = loaded?;
+            if !meta.committed {
+                return Err(UploadError::new("upload_not_committed", id));
+            }
+            let bytes = fs::read(self.data_path(id))?;
+            wire::verify_commit(meta.bytes, &meta.sha256, &bytes)
+                .map_err(|code| UploadError::new(code, id))?;
+            Ok((meta.mime, bytes))
+        })
     }
 
     /// Startup creates the lock and directories. Opening for a refused operation
@@ -204,7 +262,10 @@ impl Uploads {
     ) -> Result<(), UploadError> {
         let _lock = self.lock()?;
         for id in ids {
-            match self.load(identity, id, now) {
+            match self
+                .load(identity, id, now)
+                .map_err(|failure| failure.error)
+            {
                 Ok(meta) if meta.committed => {}
                 Ok(_) => continue,
                 Err(error) if matches!(error.code, "unknown_upload" | "upload_gone") => continue,
@@ -298,27 +359,81 @@ impl Uploads {
         broca_records::move_fence::sync_dir(&self.root.join("refs"))
     }
 
-    fn load(&self, identity: &BindIdentity, id: &str, now: u64) -> Result<Metadata, UploadError> {
-        let unknown = || UploadError::new("unknown_upload", id);
+    fn load(&self, identity: &BindIdentity, id: &str, now: u64) -> Result<Metadata, LoadFailure> {
+        let unknown = |kind| LoadFailure {
+            error: UploadError::new("unknown_upload", id),
+            miss: Some(kind),
+        };
         if !valid_id(id) {
-            return Err(unknown());
+            return Err(unknown(UploadMissKind::Eligible));
         }
         let bytes = match fs::read(self.metadata_path(id)) {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(unknown()),
-            Err(error) => return Err(error.into()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(unknown(UploadMissKind::Eligible));
+            }
+            Err(error) => return Err(UploadError::from(error).into()),
         };
-        let meta: Metadata = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+        let meta: Metadata = serde_json::from_slice(&bytes)
+            .map_err(|error| UploadError::from(io::Error::other(error)))?;
         if &meta.identity != identity {
-            return Err(unknown());
+            return Err(unknown(UploadMissKind::LookupOnly));
         }
-        if meta.gone || now >= meta.expires {
-            return Err(UploadError::new("upload_gone", id));
+        let expired = now >= meta.expires;
+        if meta.gone || expired {
+            return Err(LoadFailure {
+                error: UploadError::new("upload_gone", id),
+                miss: (expired && meta.committed).then_some(UploadMissKind::Eligible),
+            });
         }
-        if !self.data_path(id).try_exists()? {
-            return Err(UploadError::new("upload_gone", id));
+        if !self.data_path(id).try_exists().map_err(UploadError::from)? {
+            return Err(UploadError::new("upload_gone", id).into());
         }
         Ok(meta)
+    }
+
+    fn observe<T>(
+        &self,
+        identity: &BindIdentity,
+        id: &str,
+        now: u64,
+        operation: impl FnOnce(Result<Metadata, UploadError>) -> Result<T, UploadError>,
+    ) -> StagingObservation<T> {
+        let _lock = match self.lock() {
+            Ok(lock) => lock,
+            Err(error) => {
+                return StagingObservation {
+                    result: Err(error),
+                    miss: None,
+                };
+            }
+        };
+        // The metadata observation decides both the staging result and whether a link
+        // may be consulted. Cleanup must not change that decision after the lock is released.
+        let (loaded, miss) = match self.load(identity, id, now) {
+            Ok(meta) => (Ok(meta), None),
+            Err(failure) => (Err(failure.error), failure.miss),
+        };
+        StagingObservation {
+            result: operation(loaded),
+            miss,
+        }
+    }
+
+    fn with_link<T>(&self, id: &str, observed: StagingObservation<T>) -> UploadStaging<T> {
+        let Some(kind) = observed.miss else {
+            return UploadStaging::Answer(observed.result);
+        };
+        match link_tag(&self.root, id, |path| {
+            broca_owner_only::OpenOptions::new().read(true).open(path)
+        }) {
+            Ok(tag) => UploadStaging::Miss {
+                kind,
+                tag,
+                staging: observed.result,
+            },
+            Err(_) => UploadStaging::Answer(Err(UploadError::new("upload_store_failed", id))),
+        }
     }
 
     fn save(&self, id: &str, meta: &Metadata) -> Result<(), UploadError> {
@@ -427,10 +542,25 @@ impl Uploads {
         bytes: &[u8],
         now: u64,
     ) -> Result<wire::UploadAppendReply, UploadError> {
-        self.append_inner(identity, id, offset, bytes, now, false)
+        self.stage_append(identity, id, offset, bytes, now, false)
+            .result
     }
 
-    fn append_inner(
+    pub fn append_strict_with_link(
+        &self,
+        identity: &BindIdentity,
+        id: &str,
+        offset: u64,
+        bytes: &[u8],
+        now: u64,
+    ) -> UploadStaging<wire::UploadAppendReply> {
+        self.with_link(
+            id,
+            self.stage_append(identity, id, offset, bytes, now, false),
+        )
+    }
+
+    fn stage_append(
         &self,
         identity: &BindIdentity,
         id: &str,
@@ -438,10 +568,26 @@ impl Uploads {
         bytes: &[u8],
         now: u64,
         replay_identical: bool,
+    ) -> StagingObservation<wire::UploadAppendReply> {
+        if let Err(code) = wire::check_chunk_size(bytes.len()) {
+            return StagingObservation {
+                result: Err(UploadError::new(code, id)),
+                miss: None,
+            };
+        }
+        self.observe(identity, id, now, |loaded| {
+            self.append_loaded(id, offset, bytes, loaded?, replay_identical)
+        })
+    }
+
+    fn append_loaded(
+        &self,
+        id: &str,
+        offset: u64,
+        bytes: &[u8],
+        meta: Metadata,
+        replay_identical: bool,
     ) -> Result<wire::UploadAppendReply, UploadError> {
-        wire::check_chunk_size(bytes.len()).map_err(|code| UploadError::new(code, id))?;
-        let _lock = self.lock()?;
-        let meta = self.load(identity, id, now)?;
         if meta.committed {
             return Err(UploadError::invalid("upload_id", id));
         }
@@ -480,22 +626,41 @@ impl Uploads {
         id: &str,
         now: u64,
     ) -> Result<wire::UploadCommitReply, UploadError> {
-        let _lock = self.lock()?;
-        let mut meta = self.load(identity, id, now)?;
-        let bytes = fs::read(self.data_path(id))?;
-        wire::verify_commit(meta.bytes, &meta.sha256, &bytes)
-            .map_err(|code| UploadError::new(code, id))?;
-        if !meta.committed {
-            meta.committed = true;
-            meta.expires = now.saturating_add(RETENTION_SECONDS);
-            self.save(id, &meta)?;
-        }
-        Ok(wire::UploadCommitReply::new(
-            wire::states::COMMITTED,
-            meta.sha256,
-            meta.mime,
-            meta.bytes,
-        ))
+        self.stage_commit(identity, id, now).result
+    }
+
+    pub fn commit_with_link(
+        &self,
+        identity: &BindIdentity,
+        id: &str,
+        now: u64,
+    ) -> UploadStaging<wire::UploadCommitReply> {
+        self.with_link(id, self.stage_commit(identity, id, now))
+    }
+
+    fn stage_commit(
+        &self,
+        identity: &BindIdentity,
+        id: &str,
+        now: u64,
+    ) -> StagingObservation<wire::UploadCommitReply> {
+        self.observe(identity, id, now, |loaded| {
+            let mut meta = loaded?;
+            let bytes = fs::read(self.data_path(id))?;
+            wire::verify_commit(meta.bytes, &meta.sha256, &bytes)
+                .map_err(|code| UploadError::new(code, id))?;
+            if !meta.committed {
+                meta.committed = true;
+                meta.expires = now.saturating_add(RETENTION_SECONDS);
+                self.save(id, &meta)?;
+            }
+            Ok(wire::UploadCommitReply::new(
+                wire::states::COMMITTED,
+                meta.sha256,
+                meta.mime,
+                meta.bytes,
+            ))
+        })
     }
 
     pub fn status(
@@ -504,8 +669,25 @@ impl Uploads {
         id: &str,
         now: u64,
     ) -> Result<wire::UploadStatusReply, UploadError> {
-        let _lock = self.lock()?;
-        match self.load(identity, id, now) {
+        self.stage_status(identity, id, now).result
+    }
+
+    pub fn status_with_link(
+        &self,
+        identity: &BindIdentity,
+        id: &str,
+        now: u64,
+    ) -> UploadStaging<wire::UploadStatusReply> {
+        self.with_link(id, self.stage_status(identity, id, now))
+    }
+
+    fn stage_status(
+        &self,
+        identity: &BindIdentity,
+        id: &str,
+        now: u64,
+    ) -> StagingObservation<wire::UploadStatusReply> {
+        self.observe(identity, id, now, |loaded| match loaded {
             Ok(meta) => Ok(wire::UploadStatusReply::new(
                 if meta.committed {
                     wire::states::COMMITTED
@@ -518,8 +700,40 @@ impl Uploads {
                 Ok(wire::UploadStatusReply::new(wire::states::GONE, 0))
             }
             Err(error) => Err(error),
-        }
+        })
     }
+}
+
+fn link_tag(
+    root: &Path,
+    id: &str,
+    open: impl FnOnce(&Path) -> io::Result<File>,
+) -> io::Result<Option<String>> {
+    if !issued_id(id) {
+        return Ok(None);
+    }
+    let path = root.join("origin");
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut origin = [0; 16];
+    // Check the path itself: opening first can follow a symlink, including a dangling one.
+    if !meta.is_file() || broca_owner_only::is_reparse(&meta) || meta.len() != origin.len() as u64 {
+        return Err(io::Error::other("invalid upload namespace file"));
+    }
+    let mut file = open(&path)?;
+    file.read_exact(&mut origin)?;
+    if file.read(&mut [0])? != 0 {
+        return Err(io::Error::other("invalid upload namespace size"));
+    }
+
+    let mut digest = Sha256::new();
+    digest.update(b"broca/upload-link/v1");
+    digest.update(origin);
+    digest.update(id.as_bytes());
+    Ok(Some(format!("{:x}", digest.finalize())))
 }
 
 fn remove_if_present(path: &Path) -> io::Result<()> {
@@ -534,12 +748,14 @@ fn valid_id(id: &str) -> bool {
 }
 
 fn is_metadata_temp(name: &str) -> bool {
-    name.strip_suffix(".json.tmp").is_some_and(|id| {
-        id.len() == 64
-            && id
-                .bytes()
-                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
-    })
+    name.strip_suffix(".json.tmp").is_some_and(issued_id)
+}
+
+fn issued_id(id: &str) -> bool {
+    id.len() == 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
 }
 
 fn check_reservation(

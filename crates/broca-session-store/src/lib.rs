@@ -85,6 +85,7 @@ pub mod setup;
 /// crate's tests, and for other crates' tests behind the `synthetic` feature.
 #[cfg(any(test, feature = "synthetic"))]
 pub mod synthetic;
+mod upload_link;
 
 // The crate's tests count what each thread allocates, so the fuzzing checks can hold decoders to
 // allocations proportional to their input, and the memory budget tests can measure what a loaded

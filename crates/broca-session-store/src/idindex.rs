@@ -78,6 +78,8 @@ crate::values! {
         /// The `request_id` of a `session.promote` with the caller that sent it: see
         /// [`promote_request_key`].
         10 PromoteRequestId,
+        /// A local upload tag in a send's acceptance record.
+        11 UploadTag,
     }
 }
 
@@ -94,6 +96,7 @@ impl IdKind {
             IdKind::AppliedGeneration => 8,
             IdKind::AdoptSendId => 9,
             IdKind::PromoteRequestId => 10,
+            IdKind::UploadTag => 11,
         }
     }
 }
@@ -111,7 +114,7 @@ pub fn promote_request_key(caller: &str, request_id: &str) -> String {
 /// [`archived_call_entries`].
 ///
 /// Fields owned by other components (a steer's receipt, an event's body) are read only for
-/// the idempotency keys this list names, using their field names in the records.
+/// the idempotency keys and upload tags this list names, using their field names in the records.
 pub fn record_ids(record: &Record) -> Vec<(IdKind, String)> {
     let mut ids = Vec::new();
     let mut push = |kind: IdKind, id: Option<&str>| {
@@ -232,6 +235,11 @@ pub fn record_ids(record: &Record) -> Vec<(IdKind, String)> {
         | Record::TranscriptReverted(_)
         | Record::RecoveryCut(_) => {}
     }
+    crate::upload_link::with_entries(record, |entries| {
+        for entry in entries {
+            push(IdKind::UploadTag, crate::upload_link::entry_tag(entry));
+        }
+    });
     ids
 }
 
@@ -887,6 +895,13 @@ pub fn archived_call_entries(key: &[u8; 32], transcript: &[(u64, Record)]) -> Ve
 /// Whether `record` names `id` as a `kind`: what a lookup checks of every record it reads back,
 /// since two ids whose hashes collide are filed under the same key.
 pub fn names(record: &Record, kind: IdKind, id: &str) -> bool {
+    if kind == IdKind::UploadTag {
+        return crate::upload_link::with_entries(record, |entries| {
+            entries
+                .iter()
+                .any(|entry| crate::upload_link::entry_tag(entry) == Some(id))
+        });
+    }
     record_ids(record)
         .iter()
         .any(|(named_kind, named)| *named_kind == kind && named == id)

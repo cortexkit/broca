@@ -26,6 +26,9 @@ use sha2::{Digest as _, Sha256};
 
 use super::{RunAppends, SessionIndex};
 
+#[path = "tests/other_copies.rs"]
+mod other_copies;
+
 const ADDR: &str = "0123456789abcdef";
 
 pub(crate) fn addr() -> SessionAddr {
@@ -296,6 +299,68 @@ fn rendered(
 
 fn shows(body: &str, n: u32) -> bool {
     body.contains(&STANDARD.encode(bytes(n)))
+}
+
+#[tokio::test]
+async fn record_location_and_notes_start_with_the_first_capture() {
+    #[track_caller]
+    fn assert_text_only(index: &SessionIndex) {
+        assert!(index.location.is_none());
+        let slot = index.slot();
+        assert!(slot.index.is_none());
+        assert!(slot.location.is_none());
+        assert!(slot.notes.is_none());
+    }
+
+    let mut store = Store::new().await;
+    let unopened = SessionIndex::new(&store.session, Some(store.backend));
+    assert_text_only(&unopened);
+    assert_text_only(&store.index);
+    store.run("first", said("text first"), None).await;
+    assert_text_only(&store.index);
+    store.seal().await;
+    store.run("next", said("still text"), None).await;
+    assert_text_only(&store.index);
+    let through = store.session.next_seq() - 1;
+    let at = SessionIndex::as_of(&store.session, || store.backend, through, &store.parts)
+        .await
+        .unwrap();
+    assert_text_only(&at);
+    let history = store.session.media_history(through).await.unwrap();
+    let rebuilt = SessionIndex::from_history(
+        &store.session,
+        store.backend,
+        history,
+        through,
+        &store.parts,
+    );
+    // A whole-history replay supplies its final scalars even when it never captured media.
+    assert!(rebuilt
+        .index()
+        .unwrap()
+        .session()
+        .facts()
+        .captures
+        .is_empty());
+
+    let reads = store.backend.log_reads();
+    store
+        .run("photo", photo("first attachment", 1), Some(1))
+        .await;
+    assert_eq!(
+        store.backend.log_reads(),
+        reads,
+        "pinning the record location is not a read"
+    );
+    let pin = store
+        .index
+        .pin(&store.session)
+        .expect("first capture is pinnable");
+    assert!(pin.matches_position(&store.session, store.session.next_seq() - 1));
+    assert!(shows(&store.render().unwrap(), 1));
+    assert!(super::locked(store.index.slot().notes.as_ref().unwrap())
+        .walked_through()
+        .is_none());
 }
 
 /// A run's write is applied to the index before the run hears it went through, from what the

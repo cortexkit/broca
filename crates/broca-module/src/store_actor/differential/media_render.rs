@@ -29,6 +29,8 @@ use broca_session_store::keys::Cipher;
 
 mod exported;
 mod fork_media;
+mod link_outputs;
+mod linked_sends;
 
 cipher_tests!(
     a_photo_in_the_input_renders_alike,
@@ -341,6 +343,7 @@ struct RenderExecutor {
     /// The compaction provider the side's runs are offered, when its sessions are planned.
     compactor: Option<Arc<super::controls::Compactor>>,
     fork_sent: Option<Sent>,
+    hooks: Option<Arc<dyn broca_core::HookPlane>>,
 }
 
 /// The session store's renderer, installed as the module's executor installs it for a store run
@@ -364,15 +367,21 @@ fn install_store(
 impl RunExecutor for RenderExecutor {
     async fn media_profile(
         &self,
-        _request: &SubmissionRequest,
+        request: &SubmissionRequest,
     ) -> Result<Option<Box<broca_provider::media_profile::MediaProfile>>, RunError> {
-        Ok(Some(Box::new(image_profile())))
+        Ok(Some(Box::new(linked_sends::admission_profile(
+            &request.model.model_id,
+        ))))
     }
 
     fn compaction_plane(&self) -> Option<Arc<dyn broca_core::CompactionPlane>> {
         self.compactor
             .clone()
             .map(|compactor| compactor as Arc<dyn broca_core::CompactionPlane>)
+    }
+
+    fn hook_plane(&self) -> Option<Arc<dyn broca_core::HookPlane>> {
+        self.hooks.clone()
     }
 
     async fn execute_on_store(
@@ -526,7 +535,17 @@ async fn registry(
         sent: Arc::clone(sent),
         compactor: compactor.clone(),
         fork_sent: fork.map(|fork| fork.sent),
+        hooks: None,
     });
+    registry_with_executor(dir, executor, compactor, cipher).await
+}
+
+async fn registry_with_executor(
+    dir: &std::path::Path,
+    executor: Arc<dyn RunExecutor>,
+    compactor: Option<Arc<super::controls::Compactor>>,
+    cipher: Cipher,
+) -> LineageRegistry {
     let runtime = crate::store_open::StoreRuntime::open(
         dir,
         broca_session_store::keys::DeploymentKey::new(1, &[7; 32]).creating(cipher),

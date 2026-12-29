@@ -348,7 +348,13 @@ impl<B: SessionBackend> Session<B> {
         if !archive {
             super::store_features::reject_imported_displays(&records)?;
         }
-        self.store_input_media(&mut records, first, media).await?;
+        self.store_input_media(
+            &mut records,
+            first,
+            media,
+            &std::collections::HashMap::new(),
+        )
+        .await?;
         if archive {
             self.point_at_stored_media(&mut records);
         }

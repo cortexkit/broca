@@ -483,15 +483,15 @@ impl<B: SessionBackend + Send + Sync + 'static> HistoryPreview<'_, B> {
             .prompt
             .iter()
             .any(|message| !broca_session_store::session::message_media(message).is_empty());
-        if has_media {
-            if let Some(index) = self.readers.and_then(|reader| {
-                self.media_snapshot
-                    .as_ref()?
-                    .index_at(self.session, through, reader.as_ref())
-            }) {
+        if has_media && self.readers.is_some() {
+            if let Some(snapshot) = self
+                .media_snapshot
+                .as_ref()
+                .filter(|snapshot| snapshot.matches_position(self.session, through))
+            {
                 phases.media_renders += 1;
-                return index
-                    .render_with_provenance(&config, opts, render_tags, None)
+                return snapshot
+                    .render(&config, opts, render_tags)
                     .map_err(|error| error.message);
             }
         }

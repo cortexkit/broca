@@ -358,6 +358,8 @@ pub struct MemoryBackend {
     /// not. Tests only.
     object_reads: std::sync::atomic::AtomicUsize,
     object_read_trace: Mutex<Option<Vec<ObjectRead>>>,
+    #[cfg(test)]
+    object_range_fault: Mutex<Option<(String, Range<u64>, ObjectRangeFault)>>,
     /// How many object bytes those fetches returned. Tests only.
     object_bytes_read: std::sync::atomic::AtomicUsize,
     /// How many log reads (`read_log`) were served, but for those of only a log's checkpoint
@@ -374,6 +376,12 @@ pub struct MemoryBackend {
 pub struct ObjectRead {
     pub name: String,
     pub range: Option<Range<u64>>,
+}
+
+#[cfg(test)]
+pub(crate) enum ObjectRangeFault {
+    Failed,
+    Pending,
 }
 
 #[derive(Default, Clone)]
@@ -496,6 +504,28 @@ impl MemoryBackend {
                 range,
             });
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fault_object_range_once(
+        &self,
+        name: &str,
+        range: Range<u64>,
+        fault: ObjectRangeFault,
+    ) {
+        *self.object_range_fault.lock().unwrap() = Some((name.into(), range, fault));
+    }
+
+    #[cfg(test)]
+    fn take_object_range_fault(&self, name: &str, range: &Range<u64>) -> Option<ObjectRangeFault> {
+        let mut fault = self.object_range_fault.lock().unwrap();
+        if fault
+            .as_ref()
+            .is_some_and(|(object, expected, _)| object == name && expected == range)
+        {
+            return fault.take().map(|(_, _, fault)| fault);
+        }
+        None
     }
 
     /// How many object bytes the fetches so far returned. Tests only.
@@ -782,6 +812,14 @@ impl SessionBackend for MemoryBackend {
         range: Range<u64>,
     ) -> Result<Option<Vec<u8>>, BackendError> {
         self.note_object_read(name, Some(range.clone()));
+        #[cfg(test)]
+        match self.take_object_range_fault(name, &range) {
+            Some(ObjectRangeFault::Failed) => {
+                return Err(BackendError::Io(io::Error::other("object range fault")))
+            }
+            Some(ObjectRangeFault::Pending) => return std::future::pending().await,
+            None => {}
+        }
         let sessions = self.sessions.lock().unwrap();
         let Some(bytes) = sessions
             .get(s)

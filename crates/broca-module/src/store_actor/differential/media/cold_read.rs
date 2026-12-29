@@ -13,7 +13,7 @@ use crate::store_reads::media_timing::{self, Phase};
 const CIPHER: Cipher = Cipher::XChaCha20Poly1305;
 const PIECE: usize = 1024 * 1024;
 
-fn start() -> Record {
+pub(super) fn start() -> Record {
     Record::RunStart(Box::new(RunStart {
         imported_ids: None,
         render_identity: None,
@@ -49,7 +49,7 @@ fn start() -> Record {
     }))
 }
 
-fn input(ordinal: u64, content: Vec<ContentBlock>) -> [Record; 2] {
+pub(in super::super) fn input(ordinal: u64, content: Vec<ContentBlock>) -> [Record; 2] {
     let input = Record::Input(Input {
         media: Vec::new(),
         run_id: "seed".into(),

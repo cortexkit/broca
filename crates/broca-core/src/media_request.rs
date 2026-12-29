@@ -1138,6 +1138,15 @@ impl SessionMedia {
 
     /// Read and verify afresh. Exact metadata equality is required as well as a digest match.
     pub fn read(&self, reference: &MediaRef) -> Result<Vec<u8>, MediaReadError> {
+        self.read_with_source(reference, None)
+    }
+
+    /// Read from a render's pinned source without changing capture authorization or verification.
+    pub fn read_with_source(
+        &self,
+        reference: &MediaRef,
+        source: Option<&dyn MediaBytes>,
+    ) -> Result<Vec<u8>, MediaReadError> {
         if !self
             .refs
             .find(reference)
@@ -1145,9 +1154,8 @@ impl SessionMedia {
         {
             return Err(MediaReadError::Corrupt(reference.sha256.clone()));
         }
-        let bytes = self
-            .store
-            .as_ref()
+        let bytes = source
+            .or(self.store.as_deref())
             .expect("render session has a media store")
             .read_verified(reference)?;
         if crate::media_validation::validate_media(&bytes, &reference.mime).as_ref()
@@ -1156,5 +1164,12 @@ impl SessionMedia {
             return Err(MediaReadError::Corrupt(reference.sha256.clone()));
         }
         Ok(bytes)
+    }
+
+    /// Record numbers to check for other stored copies of a captured digest.
+    pub fn capture_records<'a>(&'a self, sha256: &'a str) -> impl Iterator<Item = u64> + 'a {
+        self.captures.iter().filter_map(move |capture| {
+            (self.refs.get(capture.reference).sha256 == sha256).then_some(capture.id.record)
+        })
     }
 }

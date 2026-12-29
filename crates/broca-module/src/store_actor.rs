@@ -850,7 +850,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     async fn append_own_batch_with_media(
         &mut self,
         records: &[Record],
-        staged: &[crate::person_media::StagedMedia],
+        staged: &[send_media::SendMedia],
     ) -> Result<Vec<Record>, SessionError> {
         if records
             .iter()
@@ -864,7 +864,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         }
         let mut media = broca_session_loop::HeldInputMedia::default();
         for item in staged {
-            media.hold(&item.reference, Arc::clone(&item.bytes));
+            item.hold(&mut media);
         }
         let (seq, appended) = media.append(&mut self.durable(), records, true).await?;
         if let Some(running) = self.run.as_mut() {
@@ -4522,55 +4522,6 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             Err(error) => SessionFlushPrefixOutcome::Error(error),
         }
     }
-    /// Stages the attachments named by a send's `content` into its last user message, then
-    /// checks every medium in the input against the media supported by the model: `frozen`'s
-    /// profile and model for a steer joining a running run, or the profile the executor quotes
-    /// for the send's model otherwise. Returns the staged bytes or the refusal returned to
-    /// the caller.
-    async fn stage_media(
-        &self,
-        request: &mut SubmissionRequest,
-        frozen: Option<(
-            Option<Box<broca_provider::media_profile::MediaProfile>>,
-            String,
-        )>,
-    ) -> Result<Vec<crate::person_media::StagedMedia>, SendOutcome> {
-        let staged = crate::person_media::stage(self.uploads.as_ref(), &self.key, request)
-            .map_err(|error| {
-                warn_refusal(
-                    &self.key,
-                    self.run.as_ref().map(|run| run.run_id.0.as_str()),
-                    "read the send's attachments",
-                    &error,
-                );
-                crate::person_media::outcome(error)
-            })?;
-        let (profile, model) = match frozen {
-            Some(frozen) => frozen,
-            None => {
-                let profile = if broca_provider::person_media::references(&request.input)
-                    .next()
-                    .is_some()
-                {
-                    self.executor
-                        .media_profile(request)
-                        .await
-                        .map_err(crate::person_media::outcome)?
-                } else {
-                    None
-                };
-                let model = format!(
-                    "{}/{}",
-                    request.model.provider_module_id, request.model.model_id
-                );
-                (profile, model)
-            }
-        };
-        crate::person_media::check(profile.as_deref(), &model, &request.input)
-            .map_err(crate::person_media::outcome)?;
-        Ok(staged)
-    }
-
     /// Cancels the active run `run_id`. The request is durable before the run is told, so a
     /// crash after the reply still leaves the run's cancel in its log.
     async fn cancel(
@@ -4868,6 +4819,7 @@ mod retries;
 mod run_start;
 mod scopes;
 mod send_list;
+mod send_media;
 mod send_preview;
 mod sent_before;
 mod service_tier;

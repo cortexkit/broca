@@ -344,6 +344,9 @@ pub enum SendOutcome {
     SessionMoved {
         holder: Option<String>,
     },
+    SessionArchived {
+        archive: String,
+    },
     RetentionInvalid(crate::retention::InvalidRetention),
     /// Refused for the send's storage policy, or because the session was released.
     RetentionRefused(crate::retention::policy::Refusal),

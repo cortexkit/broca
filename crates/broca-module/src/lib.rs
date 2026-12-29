@@ -102,6 +102,7 @@ pub mod store_tag_map;
 pub mod store_tag_read;
 mod store_timing;
 pub mod store_tool_calls;
+mod upload_links;
 mod uploads;
 
 pub use cache::{CacheDeclaration, CacheDeclarer};

@@ -38,7 +38,7 @@ use crate::store_status::{MediaReadGeneration, SettledRuns};
 
 pub(crate) mod media_index;
 #[cfg(test)]
-mod media_tests;
+pub(crate) mod media_tests;
 pub mod media_timing;
 pub mod turn;
 
@@ -121,6 +121,8 @@ pub enum StoreReadRequest {
         sha256: String,
         generation: MediaReadGeneration,
     },
+    /// An upload link and fresh bytes, from the current chat part only.
+    UploadLink(crate::upload_links::UploadTag),
     /// Where part number `tag` sits, for output references (see
     /// `store_output_refs::tag_location`).
     TagLocation(u64),
@@ -204,7 +206,7 @@ impl StoreReadRequest {
     /// Whether broca reads it for itself: it needs durable records like a caller's read, but
     /// no subscribe cursor comes with its answer, so it doesn't seed the subscriber projection.
     pub(crate) fn is_internal(&self) -> bool {
-        matches!(self, Self::HeldCalls { .. })
+        matches!(self, Self::HeldCalls { .. } | Self::UploadLink(_))
     }
 
     /// The read's name, as the memory report counts the closed-session views it loads.
@@ -224,6 +226,7 @@ impl StoreReadRequest {
             Self::Compaction { .. } => "compaction",
             Self::HistoryHead { .. } => "session.history",
             Self::Media { .. } => "session.media_read",
+            Self::UploadLink(_) => "upload_link",
             Self::TagLocation(_)
             | Self::WritingView { .. }
             | Self::RequestShowed { .. }
@@ -311,6 +314,7 @@ pub enum StoreReadReply {
     HistoryHead(Result<crate::store_entries::HistoryHead, ServeError>),
     /// `None` when no record of the session names the digest.
     Media(Result<Option<StoredMedia>, ServeError>),
+    UploadLink(Result<crate::upload_links::UploadResolution, SessionError>),
     TagLocation(Result<broca_core::TagLocation, ServeError>),
     WritingView(Result<Option<broca_core::compaction_provider::view::CompactionView>, ServeError>),
     RequestShowed(Result<bool, ServeError>),
@@ -625,6 +629,9 @@ async fn execute_with_actor<B: SessionBackend>(
             )
             .await,
         ),
+        StoreReadRequest::UploadLink(tag) => {
+            StoreReadReply::UploadLink(crate::upload_links::resolve(session, &tag.0).await)
+        }
         StoreReadRequest::TagLocation(tag) => StoreReadReply::TagLocation(
             crate::store_output_refs::tag_location(session, ctx.parts, ctx.store, *tag).await,
         ),

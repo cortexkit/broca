@@ -30,8 +30,8 @@ use cortexkit_role_llm_runner::errors;
 use tokio::sync::oneshot;
 
 use super::{
-    retry_of_queued, service_tier, session_model, warn_refusal, Start, StoreActor, READ_PLAN_RETRY,
-    READ_RUN_FAILED, READ_SEND_FAILED, SAVE_SEND_FAILED,
+    retry_of_queued, send_media, service_tier, session_model, warn_refusal, Start, StoreActor,
+    READ_PLAN_RETRY, READ_RUN_FAILED, READ_SEND_FAILED, SAVE_SEND_FAILED,
 };
 use crate::actor::pre_user::SentWords;
 use crate::actor::{SendOutcome, StringSender};
@@ -1114,7 +1114,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         &self,
         request: &mut SubmissionRequest,
         order: &DeliveryOrder,
-    ) -> Result<Vec<crate::person_media::StagedMedia>, SendOutcome> {
+    ) -> Result<Vec<send_media::SendMedia>, SendOutcome> {
         let running = match order.modes.contains(&DeliveryMode::Steer) {
             true => self.unfinished_run().and_then(|run| run.start.as_ref()),
             false => None,

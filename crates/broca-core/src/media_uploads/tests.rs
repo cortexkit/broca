@@ -1,5 +1,7 @@
 use super::*;
 
+mod link_staging;
+
 fn identity() -> BindIdentity {
     BindIdentity {
         project_root: "/project/a".into(),

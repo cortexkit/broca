@@ -120,6 +120,18 @@ impl MediaIndex {
         render_tags: bool,
         provenance: Option<&mut broca_protocol::render_provenance::RenderProvenance>,
     ) -> Result<Vec<u8>, Box<ProviderError>> {
+        self.render_with_media_source(config, opts, render_tags, provenance, None)
+    }
+
+    /// Render with a byte source pinned to the same projection as the capture state.
+    pub fn render_with_media_source(
+        &self,
+        config: &serde_json::Value,
+        opts: &CallOptions,
+        render_tags: bool,
+        provenance: Option<&mut broca_protocol::render_provenance::RenderProvenance>,
+        source: Option<&dyn broca_core::media_store::MediaBytes>,
+    ) -> Result<Vec<u8>, Box<ProviderError>> {
         let frozen = frozen(config)?;
         let family = family(&frozen)?;
         if super::references(&opts.prompt).is_empty() {
@@ -147,6 +159,7 @@ impl MediaIndex {
             &aging,
             &opts.view_media,
             &opts.media_fit,
+            source,
         )
         .map_err(prepare_refusal)?;
         super::render_prepared_with_provenance(

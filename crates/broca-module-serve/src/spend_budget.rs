@@ -653,6 +653,41 @@ mod tests {
     }
 
     #[test]
+    fn spend_limit_budget_reads_reservations_from_newer_owners() {
+        let check = |body: &[u8]| {
+            let raw: serde_json::Value = serde_json::from_slice(body).unwrap();
+            let mut expected = raw["result"].clone();
+            let fields = expected.as_object_mut().unwrap();
+            fields.remove("approval");
+            fields.remove("card_expires_at_ms");
+            fields.remove("later_member");
+            if let Some(limit) = fields.get_mut("limit") {
+                let limit = limit.as_object_mut().unwrap();
+                limit.remove("later_member");
+            }
+            let verdict = decode_verdict_reply(body)
+                .unwrap_or_else(|_| panic!("the spending verdict decodes"));
+            assert_eq!(serde_json::to_value(verdict).unwrap(), expected);
+        };
+        check(br#"{"result":{"decision":"refuse","later_member":1,"limit":{"scope":"overall","period":"day","limit_nanos":20,"spent_nanos":19,"held_nanos":17,"resets_at_ms":30,"later_member":1}}}"#);
+        if let Some(path) = std::env::var_os("BROCA_HELD_VERDICT_SAMPLES") {
+            let path = std::path::PathBuf::from(path);
+            for name in [
+                "refuse-allow",
+                "refuse-next",
+                "card-allow",
+                "card-next",
+                "card-linked",
+                "card-expiry",
+                "card-cleanup",
+                "card-still-open",
+            ] {
+                check(&std::fs::read(path.join(format!("{name}.reply.json"))).unwrap());
+            }
+        }
+    }
+
+    #[test]
     fn spend_limit_budget_typed_owner_refusal_is_unavailable_by_code() {
         let body = br#"{"code":"not_permitted","message":"reserved principal required"}"#;
         assert!(matches!(

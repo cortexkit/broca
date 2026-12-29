@@ -74,6 +74,7 @@ pub(super) struct OpenMap {
     batches: Vec<(u64, u64)>,
     /// Where the complete batches end.
     end: u64,
+    last_seq: Option<u64>,
 }
 
 /// The records a read asks for: those from seq `first` through seq `last`, but for ledger records
@@ -157,6 +158,18 @@ impl<B: SessionBackend> Place<'_, B> {
         &self,
         mut visit: impl FnMut(ReadBatch),
     ) -> Result<ReadLog, SessionError> {
+        self.visit_open_batches_to(None, |_, batch| {
+            visit(batch);
+            Ok(())
+        })
+        .await
+    }
+
+    async fn visit_open_batches_to(
+        &self,
+        through: Option<u64>,
+        mut visit: impl FnMut(&[u8], ReadBatch) -> Result<(), SessionError>,
+    ) -> Result<ReadLog, SessionError> {
         let open =
             self.head
                 .open_log
@@ -170,7 +183,13 @@ impl<B: SessionBackend> Place<'_, B> {
         let key = self.key.frame_key();
         let mut reader = LogReader::new(&bytes, &key, &bind, open.synced_len, chain_base);
         while let Some(batch) = reader.next_batch()? {
-            visit(batch);
+            let reached = through.is_some_and(|through| {
+                batch.records.last().is_some_and(|(seq, _)| *seq >= through)
+            });
+            visit(reader.checkpoint(), batch)?;
+            if reached {
+                return Ok(reader.finish());
+            }
         }
         match crate::damage::verdict(
             reader.finish(),
@@ -197,6 +216,78 @@ impl<B: SessionBackend> Place<'_, B> {
         last: u64,
     ) -> Result<Vec<(u64, Record)>, SessionError> {
         self.wanted(Want::between(first, last), None).await
+    }
+
+    /// Reads one record through a short-lived place whose open map stops at `through`.
+    pub(super) async fn bounded_record(
+        &self,
+        seq: u64,
+        through: u64,
+    ) -> Result<Option<Record>, SessionError> {
+        if seq > through {
+            return Ok(None);
+        }
+        if self.sealed_reach(seq) {
+            let mut sealed = self.sealed_between(Want::between(seq, seq)).await?;
+            if let Some(record) = sealed.remove(&seq) {
+                return Ok(Some(record));
+            }
+        }
+        let (map, records) = self
+            .open_records_to(Some(through), |_| Some(Want::between(seq, seq)))
+            .await?;
+        self.check_through(map.last_seq, through)?;
+        Ok(records.into_iter().next().map(|(_, record)| record))
+    }
+
+    /// Walks the pinned open log in range without holding its decoded records beyond a batch.
+    pub(super) async fn visit_open_records_to(
+        &self,
+        first: u64,
+        through: u64,
+        select: fn(u32) -> bool,
+        mut visit: impl FnMut(u64, Record),
+    ) -> Result<(), SessionError> {
+        let mapped = self
+            .kept
+            .and_then(|kept| kept.open.lock().expect("kept open log").clone());
+        let last = if let Some(map) = mapped {
+            map.visit(self, Want::between(first, through), Some(select), visit)
+                .await?;
+            map.last_seq
+        } else {
+            let read = self
+                .visit_open_batches_to(Some(through), |_, batch| {
+                    for (seq, record) in batch.records {
+                        if (first..=through).contains(&seq) && select(record.kind()) {
+                            visit(seq, record);
+                        }
+                    }
+                    Ok(())
+                })
+                .await?;
+            read.last_seq
+        };
+        self.check_through(last, through)
+    }
+
+    fn check_through(&self, last_open: Option<u64>, through: u64) -> Result<(), SessionError> {
+        let last = [
+            self.head.ledger_dir.as_ref(),
+            self.head.transcript_dir.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|dir| dir.last_seq)
+        .chain(last_open)
+        .max()
+        .unwrap_or(0);
+        if last < through {
+            return Err(SessionError::Fold(
+                "the pinned record history ends before its bound".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// The records `want` asks for, sealed or in the open log, in seq order. The open log's are
@@ -229,6 +320,14 @@ impl<B: SessionBackend> Place<'_, B> {
         &self,
         want: impl FnOnce(&Checkpoint) -> Option<Want>,
     ) -> Result<(Arc<OpenMap>, Vec<(u64, Record)>), SessionError> {
+        self.open_records_to(None, want).await
+    }
+
+    async fn open_records_to(
+        &self,
+        through: Option<u64>,
+        want: impl FnOnce(&Checkpoint) -> Option<Want>,
+    ) -> Result<(Arc<OpenMap>, Vec<(u64, Record)>), SessionError> {
         let kept = self
             .kept
             .and_then(|kept| kept.open.lock().expect("kept open log").clone());
@@ -239,7 +338,7 @@ impl<B: SessionBackend> Place<'_, B> {
             };
             return Ok((map, records));
         }
-        let (map, records) = self.scan_open(want).await?;
+        let (map, records) = self.scan_open(through, want).await?;
         let map = Arc::new(map);
         if let Some(kept) = self.kept {
             *kept.open.lock().expect("kept open log") = Some(Arc::clone(&map));
@@ -251,60 +350,36 @@ impl<B: SessionBackend> Place<'_, B> {
     /// maps where its batches lie, and keeps the records `want` asks for.
     async fn scan_open(
         &self,
+        through: Option<u64>,
         want: impl FnOnce(&Checkpoint) -> Option<Want>,
     ) -> Result<(OpenMap, Vec<(u64, Record)>), SessionError> {
-        let open =
-            self.head
-                .open_log
-                .clone()
-                .ok_or(SessionError::Backend(BackendError::Corrupt(
-                    "local head without a log",
-                )))?;
-        let end = self.backend.log_end(self.addr, self.log).await?;
-        let bytes = self.backend.read_log(self.addr, self.log, 0..end).await?;
-        let key = self.key.frame_key();
-        let bind = log_bind(&self.head.session_id, self.log);
-        let mut reader = LogReader::new(&bytes, &key, &bind, open.synced_len, chain_base);
         let mut want = Some(want);
         let mut wanted = None;
         let mut checkpoint = None;
         let mut batches = Vec::new();
         let mut records = Vec::new();
-        while let Some(batch) = reader.next_batch()? {
-            if checkpoint.is_none() {
-                let start = decode_checkpoint(self.head, reader.checkpoint())
-                    .map_err(SessionError::Checkpoint)?;
-                wanted = want.take().and_then(|want| want(&start));
-                checkpoint = Some(start);
-            }
-            if let Some((first, _)) = batch.records.first() {
-                batches.push((*first, batch.at));
-            }
-            if let Some(wanted) = wanted {
-                records.extend(
-                    batch
-                        .records
-                        .into_iter()
-                        .filter(|(seq, record)| wanted.holds(*seq, record.stream())),
-                );
-            }
-        }
-        let read = match crate::damage::verdict(
-            reader.finish(),
-            &bytes,
-            &key,
-            &bind,
-            open.synced_len,
-            chain_base,
-            None,
-        )? {
-            crate::damage::Verdict::Opens(read) => read,
-            _ => {
-                return Err(SessionError::Fold(
-                    "the open log no longer reads clean under its writer".into(),
-                ))
-            }
-        };
+        let read = self
+            .visit_open_batches_to(through, |body, batch| {
+                if checkpoint.is_none() {
+                    let start =
+                        decode_checkpoint(self.head, body).map_err(SessionError::Checkpoint)?;
+                    wanted = want.take().and_then(|want| want(&start));
+                    checkpoint = Some(start);
+                }
+                if let Some((first, _)) = batch.records.first() {
+                    batches.push((*first, batch.at));
+                }
+                if let Some(wanted) = wanted {
+                    records.extend(
+                        batch
+                            .records
+                            .into_iter()
+                            .filter(|(seq, record)| wanted.holds(*seq, record.stream())),
+                    );
+                }
+                Ok(())
+            })
+            .await?;
         let checkpoint = match checkpoint {
             Some(checkpoint) => checkpoint,
             // A log of only its checkpoint: no batch handed it on.
@@ -316,6 +391,7 @@ impl<B: SessionBackend> Place<'_, B> {
             checkpoint,
             batches,
             end: read.complete_through,
+            last_seq: read.last_seq,
         };
         Ok((map, records))
     }
@@ -468,6 +544,25 @@ impl<B: SessionBackend> Place<'_, B> {
         ledger_from: u64,
         project: fn(Record) -> Option<Record>,
     ) -> Result<BTreeMap<u64, Record>, SessionError> {
+        let mut records = BTreeMap::new();
+        self.visit_sealed_records(first, last, ledger_from, None, |seq, record| {
+            if let Some(record) = project(record) {
+                records.insert(seq, record);
+            }
+        })
+        .await?;
+        Ok(records)
+    }
+
+    /// Visits selected sealed records a block at a time, without yielding between blocks.
+    pub(super) async fn visit_sealed_records(
+        &self,
+        first: u64,
+        last: u64,
+        ledger_from: u64,
+        select: Option<fn(u32) -> bool>,
+        mut visit: impl FnMut(u64, Record),
+    ) -> Result<(), SessionError> {
         let key = self.key.frame_key();
         let pages = Pages {
             backend: self.backend,
@@ -476,7 +571,6 @@ impl<B: SessionBackend> Place<'_, B> {
             key: &key,
             fanout: crate::directory::FANOUT,
         };
-        let mut records = BTreeMap::new();
         let streams = [
             (&self.head.ledger_dir, first.max(ledger_from)),
             (&self.head.transcript_dir, first),
@@ -502,26 +596,48 @@ impl<B: SessionBackend> Place<'_, B> {
                     {
                         continue;
                     }
-                    for (seq, record) in read_block(
-                        self.backend,
-                        self.addr,
-                        &entry.object,
-                        &layout,
-                        position,
-                        &key,
-                    )
-                    .await?
-                    {
+                    let block = if let Some(select) = select {
+                        let (offset, len) =
+                            layout.block_span(position).map_err(SessionError::Segment)?;
+                        let sealed = self
+                            .backend
+                            .get_object_range(self.addr, &entry.object, offset..offset + len)
+                            .await?
+                            .ok_or_else(|| {
+                                SessionError::Fold(format!(
+                                    "sealed segment {} is missing",
+                                    entry.object
+                                ))
+                            })?;
+                        layout
+                            .selected_block(
+                                position,
+                                &sealed,
+                                &key,
+                                entry.object.as_bytes(),
+                                select,
+                            )
+                            .map_err(SessionError::Segment)?
+                    } else {
+                        read_block(
+                            self.backend,
+                            self.addr,
+                            &entry.object,
+                            &layout,
+                            position,
+                            &key,
+                        )
+                        .await?
+                    };
+                    for (seq, record) in block {
                         if (first..=last).contains(&seq) && entry.keeps(seq) {
-                            if let Some(record) = project(record) {
-                                records.insert(seq, record);
-                            }
+                            visit(seq, record);
                         }
                     }
                 }
             }
         }
-        Ok(records)
+        Ok(())
     }
 
     /// The checkpoint of the log holding `seq`, without fetching its records again if the
@@ -581,13 +697,26 @@ impl OpenMap {
         place: &Place<'_, B>,
         want: Want,
     ) -> Result<Vec<(u64, Record)>, SessionError> {
+        let mut records = Vec::new();
+        self.visit(place, want, None, |seq, record| records.push((seq, record)))
+            .await?;
+        Ok(records)
+    }
+
+    async fn visit<B: SessionBackend>(
+        &self,
+        place: &Place<'_, B>,
+        want: Want,
+        select: Option<fn(u32) -> bool>,
+        mut visit: impl FnMut(u64, Record),
+    ) -> Result<(), SessionError> {
         // The batches from the last one starting at or before `first` (the first batch when none
         // does) up to the last one starting at or before `last`.
         let to = self
             .batches
             .partition_point(|(first, _)| *first <= want.last);
         if want.first > want.last || to == 0 {
-            return Ok(Vec::new());
+            return Ok(());
         }
         let from = self
             .batches
@@ -601,7 +730,6 @@ impl OpenMap {
             .await?;
         let key = place.key.frame_key();
         let bind = log_bind(&place.head.session_id, place.log);
-        let mut records = Vec::new();
         let mut previous = None;
         read_frames(&bytes, start, &key, &bind, |at, header, body| {
             // Seqs grow frame by frame, as the whole read of the log checked.
@@ -615,12 +743,14 @@ impl OpenMap {
             if header.seq > want.last {
                 return Ok(false);
             }
-            if want.holds(header.seq, frame_stream(header.stream)) {
-                records.push((header.seq, decode_frame(at, header, &body)?));
+            if want.holds(header.seq, frame_stream(header.stream))
+                && select.is_none_or(|select| select(u32::from(header.kind)))
+            {
+                visit(header.seq, decode_frame(at, header, &body)?);
             }
             Ok(true)
         })?;
-        Ok(records)
+        Ok(())
     }
 }
 
@@ -855,13 +985,17 @@ impl<B: SessionBackend> Session<B> {
 
 impl<R: SessionBackend> StoredRecords<R> {
     pub(super) fn place(&self) -> Place<'_, R> {
+        self.uncached_place().keeping(&self.kept)
+    }
+
+    pub(super) fn uncached_place(&self) -> Place<'_, R> {
         Place {
             backend: &self.backend,
             addr: &self.addr,
             head: &self.head,
             key: &self.key,
             log: &self.log,
-            kept: Some(&self.kept),
+            kept: None,
         }
     }
 

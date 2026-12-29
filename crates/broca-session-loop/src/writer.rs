@@ -5,7 +5,10 @@
 //! the writer to append, and reads fold state back from it. A record is in the folds only once
 //! appended, so the loop and the actor always see one state.
 
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 
 mod refresh_commit;
 pub use refresh_commit::RidingRefresh;
@@ -15,7 +18,7 @@ use broca_session_store::backend::SessionBackend;
 use broca_session_store::fold::conversation::Conversation;
 use broca_session_store::fold::operations::Operations;
 use broca_session_store::idindex::IdKind;
-use broca_session_store::record::Record;
+use broca_session_store::record::{MediaObject, Record};
 use broca_session_store::session::{
     is_cut_boundary, is_floor_anchor, MediaError, NewInputMedia, Session, SessionError,
 };
@@ -106,6 +109,18 @@ pub trait Writer {
             let first = self.append(records, barrier).await?;
             return Ok((first, records.to_vec()));
         }
+        Err(SessionError::Media(MediaError::NoStore))
+    }
+
+    /// Like [`Writer::append_input_media`], with a restriction on which existing object may
+    /// be reused for each verified digest. Writers that cannot honor it refuse the append.
+    async fn append_input_media_with_verified(
+        &mut self,
+        _records: &[Record],
+        _media: Vec<NewInputMedia>,
+        _verified: &HashMap<String, MediaObject>,
+        _barrier: bool,
+    ) -> Result<(u64, Vec<Record>), SessionError> {
         Err(SessionError::Media(MediaError::NoStore))
     }
 
@@ -783,6 +798,16 @@ impl<B: SessionBackend> Writer for Session<B> {
         barrier: bool,
     ) -> Result<(u64, Vec<Record>), SessionError> {
         Session::append_input_media(self, records, media, barrier).await
+    }
+
+    async fn append_input_media_with_verified(
+        &mut self,
+        records: &[Record],
+        media: Vec<NewInputMedia>,
+        verified: &HashMap<String, MediaObject>,
+        barrier: bool,
+    ) -> Result<(u64, Vec<Record>), SessionError> {
+        Session::append_input_media_with_verified(self, records, media, verified, barrier).await
     }
 
     async fn send_records(&mut self, submission_id: &str) -> Result<Vec<Record>, SessionError> {

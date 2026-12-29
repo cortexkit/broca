@@ -16,6 +16,9 @@ use crate::record::{
 };
 use crate::session::{NewInputMedia, Reverted, Session, SessionError};
 
+mod copies;
+mod upload_links;
+
 cipher_tests!(
     a_results_media_is_stored_once_and_reads_back_after_reload,
     media_that_doesnt_match_its_part_is_refused_before_anything_is_written,

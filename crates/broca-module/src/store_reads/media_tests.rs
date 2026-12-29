@@ -142,7 +142,7 @@ async fn begin(store: &mut Store, run: &str) {
 }
 
 /// A run whose one tool call returns picture `n`.
-async fn tool_run(store: &mut Store, run: &str, n: u32) {
+pub(crate) async fn tool_run(store: &mut Store, run: &str, n: u32) {
     begin(store, run).await;
     tool_step(store, run, n).await;
     store.step(run, 2).await;

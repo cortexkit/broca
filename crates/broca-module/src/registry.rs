@@ -1776,21 +1776,23 @@ impl LineageRegistry {
         self.durable_ownership_checks(key).await?.with_known_owner()
     }
 
+    /// Upload link authorization must not rediscover the store after its caller pins a runtime.
+    pub(crate) async fn upload_ownership_in(
+        &self,
+        key: &LineageKey,
+        store: &crate::store_open::StoreRuntime,
+    ) -> Result<crate::store_authorization::OwnershipChecks, crate::serve::ServeError> {
+        allow_move_for_ownership(self.check_expired_on(store, key, None, None, true).await)?;
+        self.refuse_restoring(key)?;
+        allow_move_for_ownership(store.check_move(key, true))?;
+        read_store_ownership_checks(self, store, key).await
+    }
+
     async fn durable_ownership_checks(
         &self,
         key: &LineageKey,
     ) -> Result<crate::store_authorization::OwnershipChecks, OpenError> {
-        match self.check_move(key, true) {
-            // A move freezes sends, not reads: who owns a moving session is still read from it.
-            Err(
-                OpenError::SessionMoving { .. }
-                | OpenError::SessionMoved { .. }
-                | OpenError::SessionArchived { .. }
-                | OpenError::SessionLeft,
-            )
-            | Ok(()) => {}
-            Err(error) => return Err(error),
-        }
+        allow_move_for_ownership(self.check_move(key, true))?;
         match self.store_holding(key)? {
             Some(store) => store_ownership_checks(self, &store, key).await,
             // A session no send created has no run, so no owner yet.
@@ -1903,24 +1905,46 @@ impl LineageRegistry {
     }
 }
 
+fn allow_move_for_ownership<T>(result: Result<T, OpenError>) -> Result<(), OpenError> {
+    match result {
+        // Check ownership before disclosing that a session was moved, archived or left.
+        Err(
+            OpenError::SessionMoving { .. }
+            | OpenError::SessionMoved { .. }
+            | OpenError::SessionArchived { .. }
+            | OpenError::SessionLeft,
+        )
+        | Ok(_) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 async fn store_ownership_checks(
     registry: &LineageRegistry,
     store: &crate::store_open::StoreRuntime,
     key: &LineageKey,
 ) -> Result<crate::store_authorization::OwnershipChecks, OpenError> {
+    read_store_ownership_checks(registry, store, key)
+        .await
+        .map_err(crate::store_reads::open_error)
+}
+
+async fn read_store_ownership_checks(
+    registry: &LineageRegistry,
+    store: &crate::store_open::StoreRuntime,
+    key: &LineageKey,
+) -> Result<crate::store_authorization::OwnershipChecks, crate::serve::ServeError> {
+    use crate::serve::ServeError;
     use crate::store_reads::{StoreReadReply, StoreReadRequest};
     let checks = match store
         .read(registry, key, StoreReadRequest::AuthorizationChecks)
-        .await
-        .map_err(crate::store_reads::open_error)?
+        .await?
     {
         None => Default::default(),
-        Some(StoreReadReply::AuthorizationChecks(checks)) => *checks.map_err(OpenError::Open)?,
-        Some(_) => {
-            return Err(crate::store_reads::open_error(
-                crate::store_reads::mismatched(),
-            ))
+        Some(StoreReadReply::AuthorizationChecks(checks)) => {
+            *checks.map_err(|reason| ServeError::Open(reason, None))?
         }
+        Some(_) => return Err(crate::store_reads::mismatched()),
     };
     registry.note_owner(key, &checks.owner);
     Ok(checks)
@@ -3916,18 +3940,11 @@ impl LineageRegistry {
         *startup = false;
     }
 
-    async fn check_authorization_expired(&self, key: &LineageKey) -> Result<(), OpenError> {
-        match self.check_expired(key, None).await {
-            // Ownership must be checked against the old copy before disclosing a move or cut.
-            // The request's operation-specific move check runs after authorization succeeds.
-            Err(
-                OpenError::SessionMoving { .. }
-                | OpenError::SessionMoved { .. }
-                | OpenError::SessionArchived { .. }
-                | OpenError::SessionLeft,
-            ) => Ok(()),
-            result => result,
-        }
+    pub(crate) async fn check_authorization_expired(
+        &self,
+        key: &LineageKey,
+    ) -> Result<(), OpenError> {
+        allow_move_for_ownership(self.check_expired(key, None).await)
     }
 
     pub(crate) async fn check_expired(
@@ -3935,24 +3952,28 @@ impl LineageRegistry {
         key: &LineageKey,
         run: Option<&str>,
     ) -> Result<(), OpenError> {
-        self.check_expired_with_view(key, run, None)
+        let Some(runtime) = self.store_runtime() else {
+            return Ok(());
+        };
+        self.check_expired_on(&runtime, key, run, None, true)
             .await
             .map(|_| ())
     }
 
     /// Check the same expiry barrier as every operation, retaining its stored snapshot so a
-    /// read can serve it without loading an over-budget view again. `class` is the root the
+    /// read can serve it without loading an over-budget view again. Use the runtime serving
+    /// the request rather than checking policy on one store and loading a view from another.
+    /// `class` is the root the
     /// session is kept in when the caller already found it (`Some(None)`: no root holds it), so
     /// it isn't looked for again.
-    pub(crate) async fn check_expired_with_view(
+    pub(crate) async fn check_expired_on(
         &self,
+        runtime: &crate::store_open::StoreRuntime,
         key: &LineageKey,
         run: Option<&str>,
         class: Option<Option<broca_records::session_storage::StorageClass>>,
+        repair: bool,
     ) -> Result<crate::store_open::ExpiryRead, OpenError> {
-        let Some(runtime) = self.store_runtime() else {
-            return Ok(Default::default());
-        };
         let now_ms = self
             .inner
             .retention
@@ -3971,6 +3992,9 @@ impl LineageRegistry {
         };
         let mut read = check().await?;
         if read.needs_repair {
+            if !repair {
+                return Err(OpenError::NeedsRecovery);
+            }
             match self.repair_damaged(key).await {
                 Ok(()) => read = check().await?,
                 Err(repair::NotRepaired::Running) => return Err(repair::still_repairing()),

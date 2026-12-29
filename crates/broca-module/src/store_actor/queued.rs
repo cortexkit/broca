@@ -62,7 +62,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             frozen?;
             let staged = send_phase!(phases, Media, self.stage_media(&mut start.request, None).await)?;
             for item in &staged {
-                self.held.hold(&item.reference, Arc::clone(&item.bytes));
+                item.hold(&mut self.held);
             }
             let at_ms = start
                 .prepared
@@ -330,7 +330,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         delivery: broca_protocol::Delivery,
         prepared: crate::actor::pre_user::PreparedInput,
         selected_tier: Option<&str>,
-        staged: &[crate::person_media::StagedMedia],
+        staged: &[send_media::SendMedia],
         phases: &mut send_preview::SendPhases,
     ) -> SendOutcome {
         let Start {

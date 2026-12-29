@@ -1723,11 +1723,13 @@ pub use model_fallback::ReplyModelFallback;
 pub mod moves;
 pub use kept::InMemory;
 mod media;
+mod media_copies;
 use media::OpenLogIndex;
 pub use media::{
     message_media, record_objects, sent_messages, stored_media, MediaError, MediaObjects,
     NamedMediaIndex, NamedMedium, NewMedia,
 };
+pub use media_copies::{stored_media_copies_in, MediaRecordSnapshot, StoredMediaCopy};
 mod import;
 pub(crate) use import::numbers::highest_after;
 pub use import::numbers::{numbered_part, NumberedPart};
@@ -1749,6 +1751,7 @@ mod enrollment;
 pub use enrollment::EnrollmentOverlay;
 
 mod read;
+pub use crate::upload_link::{UploadLink, UploadLinkLookup};
 pub use read::SealedConversation;
 mod tail;
 pub use read::{

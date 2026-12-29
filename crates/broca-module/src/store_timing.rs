@@ -70,6 +70,7 @@ pub(crate) fn read_operation(request: &StoreReadRequest) -> Option<&'static str>
         | OutputRefNamespace
         | RunManifest(_)
         | HeldCalls { .. }
+        | UploadLink(_)
         | DurableView(_) => None,
         Compaction { method, .. } => match method.as_str() {
             "session.entries" => Some("session.entries"),
@@ -156,6 +157,7 @@ fn read_kind(request: &StoreReadRequest) -> &'static str {
         Compaction { .. } => "StoreRead::Compaction",
         HistoryHead { .. } => "StoreRead::HistoryHead",
         Media { .. } => "StoreRead::Media",
+        UploadLink(_) => "StoreRead::UploadLink",
         TagLocation(_) => "StoreRead::TagLocation",
         WritingView { .. } => "StoreRead::WritingView",
         RequestShowed { .. } => "StoreRead::RequestShowed",

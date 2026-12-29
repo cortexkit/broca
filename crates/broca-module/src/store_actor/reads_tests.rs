@@ -987,6 +987,7 @@ fn shape(reply: StoreReadReply) -> String {
         },
         StoreReadReply::HistoryHead(head) => format!("{head:?}"),
         StoreReadReply::Media(media) => format!("{media:?}"),
+        StoreReadReply::UploadLink(_) => "upload link".into(),
         StoreReadReply::TagLocation(location) => format!("{location:?}"),
         StoreReadReply::WritingView(view) => format!("{view:?}"),
         StoreReadReply::RequestShowed(showed) => format!("{showed:?}"),

@@ -209,8 +209,7 @@ async fn pinned_candidate_media_matches_the_full_fold_at_the_same_position() {
         .media_snapshot
         .as_ref()
         .unwrap()
-        .index_at(&view, through, fixture.readers.as_ref())
-        .is_some());
+        .matches_position(&view, through));
 
     let mut joined = opts.clone();
     joined.prompt.push(said("new input"));

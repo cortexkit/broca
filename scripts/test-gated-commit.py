@@ -23,6 +23,7 @@ class GatedCommitPaths(unittest.TestCase):
         (self.root / ".git").mkdir()
         self.bins = self.root / "bin"
         self.bins.mkdir()
+        self.executable(self.bins / "uname", "#!/bin/sh\necho Linux\n")
         self.executable(self.bins / "git", r'''#!/usr/bin/env python3
 import json, os, sys
 args = sys.argv[1:]
@@ -136,6 +137,26 @@ printf 'layout\n' >> "$LAYOUT_EVENTS"
         self.assertEqual(cargo, [["fmt", "--all", "--", "--check"]])
         self.assertEqual(self.layout_events.read_text(), "layout\n")
         self.assertIn("reusing passing Linux quickcheck", result.stdout)
+
+    def test_mac_requires_the_exact_linux_result_before_running_cargo(self):
+        self.executable(self.bins / "uname", "#!/bin/sh\necho Darwin\n")
+        for check in (None, ("other", "alpha"), ("tree", "alpha,beta")):
+            with self.subTest(check=check):
+                if check:
+                    self.attest(*check)
+                result = self.commit([" M crates/alpha/src/lib.rs"])
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("no matching Linux check", result.stderr)
+                self.assertFalse(self.crates.exists())
+                self.assertFalse(self.cargo_events.exists())
+                calls = [json.loads(line)[0] for line in self.events.read_text().splitlines()]
+                self.assertNotIn("add", calls)
+                self.assertNotIn("commit", calls)
+        self.attest()
+        result = self.commit([" M crates/alpha/src/lib.rs"])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("reusing passing Linux quickcheck", result.stdout)
+        self.assertFalse(self.crates.exists())
 
     def test_tree_or_crate_mismatch_keeps_the_local_quickcheck(self):
         for tree, crates in (("different-tree", "alpha"), ("tree", "beta")):

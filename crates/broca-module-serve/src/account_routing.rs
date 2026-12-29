@@ -1100,16 +1100,14 @@ fn classify_reply(
                 error_message = error.message.as_deref().filter(|_| log_message).unwrap_or("<none>"),
                 "route.account_for refusal",
             );
-            // A spending refusal carries only the limit and an optional approval card ID.
-            // Keep valid detail verbatim. Reject malformed detail before reading any
-            // diagnostic fields: even a decision_id can echo the private request.
+            // Read only the typed spending detail. Future fields must not hide a valid limit,
+            // and unrecognized fields can echo private request data, even in diagnostics.
             let detail = if error.code == SPEND_LIMIT_REACHED {
-                error.detail.filter(|value| {
-                    broca_protocol::SpendLimitReached::deserialize(value)
-                        .ok()
-                        .and_then(|limit| serde_json::to_value(limit).ok())
-                        .is_some_and(|checked| checked == *value)
-                })
+                error
+                    .detail
+                    .filter(|value| value["limit"].is_object())
+                    .and_then(|value| broca_protocol::SpendLimitReached::deserialize(value).ok())
+                    .and_then(|limit| serde_json::to_value(limit).ok())
             } else {
                 error.detail
             }

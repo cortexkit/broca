@@ -65,9 +65,13 @@ fn learn_latest<P, T>(seams: &Seams<'_, P, T>, evidence: &SpendLimitPause) {
 fn spend_pause<P, T>(
     seams: &Seams<'_, P, T>,
     admission: &Admission,
-    evidence: Box<SpendLimitPause>,
+    mut evidence: Box<SpendLimitPause>,
     error: Option<Value>,
 ) -> Pause {
+    // The previous release rejects a saved pause with an unknown field. Keep the reserved
+    // amount in the live verdict only until the oldest version we can roll back to reads it.
+    // The total used to enforce the limit is unchanged.
+    evidence.detail.limit.held_nanos = None;
     let routing_admission = seams
         .account_continue
         .and_then(|accounts| accounts.refused_admission())

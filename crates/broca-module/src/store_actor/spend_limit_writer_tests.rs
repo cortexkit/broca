@@ -659,6 +659,51 @@ impl Fixture {
 mod harness_freeze;
 
 #[tokio::test]
+async fn spend_limit_head_reports_the_reservation_but_the_rollback_record_keeps_only_the_total() {
+    let limit = SpendLimit::new(
+        Scope::Overall,
+        Period::Day,
+        5_000_000_000,
+        3_160_344_000,
+        RESET,
+    )
+    .with_held_nanos(2_993_944_000);
+    let mut fixture = Fixture::new(
+        "reserved-amount",
+        Lane::Api,
+        vec![
+            BudgetReply::answer(Verdict::allow_with_hold("example-hold", RESET + 600_000)),
+            BudgetReply::answer(Verdict::Refuse {
+                limit: limit.clone(),
+            }),
+        ],
+    )
+    .await;
+    fixture.start().await;
+    assert_eq!(fixture.count_sends(), 0);
+    let head = fixture.head_sample("reserved").await;
+    assert_eq!(head["last_run_state"]["reason"], "spend_limit");
+    assert_eq!(
+        head["last_run_spend_limit"]["limit"],
+        serde_json::to_value(&limit).unwrap()
+    );
+    let view = Session::view(
+        fixture.backend,
+        SessionAddr(ADDR.into()),
+        &triple(),
+        &deployment(),
+    )
+    .await
+    .unwrap();
+    let closed = crate::store_head::build(&view, &fixture.parts, false)
+        .await
+        .unwrap();
+    let stored = closed.reply.last_run_spend_limit.unwrap().limit;
+    assert_eq!(stored.spent_nanos, limit.spent_nanos);
+    assert_eq!(stored.held_nanos, None);
+}
+
+#[tokio::test]
 async fn spend_limit_writer_rechecks_on_interval_and_reset_without_changing_request_bytes() {
     let mut baseline = Fixture::new(
         "no-pause",

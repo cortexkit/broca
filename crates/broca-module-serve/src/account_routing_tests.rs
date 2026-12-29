@@ -2084,21 +2084,40 @@ async fn a_spending_refusal_does_not_log_the_saved_request_or_an_echo() {
 }
 
 #[tokio::test]
-async fn a_spending_refusal_keeps_valid_detail_verbatim_but_never_forwards_a_request_echo() {
+async fn a_spending_refusal_keeps_the_limit_but_never_forwards_a_request_echo() {
     let limit = json!({"scope":"overall", "period":"day", "limit_nanos":20,
         "spent_nanos":19, "resets_at_ms":30});
     let valid = json!({"limit":limit,"card_id":"fixture-card"});
+    let without_card = json!({"limit":limit});
+    let mut reserved = valid.clone();
+    reserved["limit"]["held_nanos"] = json!(17);
+    let mut future = reserved.clone();
+    future["limit"]["later_member"] = json!(1);
+    future["later_member"] = json!(1);
+    let mut impossible = reserved.clone();
+    impossible["limit"]["held_nanos"] = json!(20);
     let mut nested = valid.clone();
     nested["limit"]["extra"] = json!("echoed-question");
     for (detail, expected) in [
         (valid.clone(), Some(&valid)),
-        (json!({"limit":limit,"decision_id":"echoed-question"}), None),
+        (future, Some(&reserved)),
+        (impossible, None),
+        (
+            json!({"limit":limit,"decision_id":"echoed-question"}),
+            Some(&without_card),
+        ),
         (
             json!({"limit":limit,"params":{"pool":"echoed-question"}}),
-            None,
+            Some(&without_card),
         ),
         (json!({"params":{"pool":"echoed-question"}}), None),
-        (nested, None),
+        (json!({"limit":{"scope":"overall"}}), None),
+        (json!({"limit":limit,"card_id":1}), None),
+        (
+            json!({"limit":["overall",null,"day",20,19,17,30,null]}),
+            None,
+        ),
+        (nested, Some(&valid)),
     ] {
         let routing = FakeRouting::refusing(SPEND_LIMIT_REACHED, detail);
         let client = client(&routing);
@@ -4254,6 +4273,24 @@ fn spend_limit_admission_offer_keeps_the_budget_hold() {
         matches!(outcome, AccountForOutcome::Chosen { budget_hold: Some(hold), .. }
         if hold.hold_id == "example-hold" && hold.expires_at_ms == 1_900_000_120_000)
     );
+}
+
+#[test]
+fn spend_limit_admission_preserves_a_limit_with_a_future_member() {
+    let detail = json!({"limit": {
+        "scope": "overall", "period": "day", "limit_nanos": 20,
+        "spent_nanos": 19, "resets_at_ms": 30
+    }});
+    let mut extended = detail.clone();
+    extended["limit"]["later_member"] = json!(1);
+    let outcome = classify_account_for_reply(Err(serde_json::to_vec(&json!({
+        "code": "spend_limit_reached", "detail": extended
+    }))
+    .unwrap()));
+    let AccountForOutcome::Refused(refusal) = outcome else {
+        panic!("expected a refusal, got {outcome:?}");
+    };
+    assert_eq!(refusal.routing_detail.as_deref(), Some(&detail));
 }
 
 #[test]

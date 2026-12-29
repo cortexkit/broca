@@ -3163,6 +3163,9 @@ impl ServeHandler for crate::LineageRegistry {
             SendOutcome::HarnessFrozen => Err(ServeError::HarnessFrozen),
             SendOutcome::SessionMoving { cut_id } => Err(ServeError::SessionMoving { cut_id }),
             SendOutcome::SessionMoved { holder } => Err(ServeError::SessionMoved { holder }),
+            SendOutcome::SessionArchived { archive } => {
+                Err(ServeError::SessionArchived { archive })
+            }
             SendOutcome::Active { run_id, delivered } => Ok(SendResponse::Active {
                 run_id: run_id.0,
                 delivered,

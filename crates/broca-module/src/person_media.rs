@@ -16,6 +16,12 @@ use broca_provider::{
 
 pub type StagedMedia = broca_protocol::request::StagedUpload;
 
+pub(crate) enum StageSource {
+    Skip,
+    Held(Vec<StagedMedia>),
+    Uploads,
+}
+
 #[cfg(test)]
 thread_local! {
     pub(crate) static STAGING_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -42,74 +48,100 @@ pub fn stage(
     identity: &BindIdentity,
     request: &mut SubmissionRequest,
 ) -> Result<Vec<StagedMedia>, RunError> {
+    let staged = match stage_source(identity, request)? {
+        StageSource::Skip => return Ok(Vec::new()),
+        StageSource::Held(items) => items,
+        StageSource::Uploads => {
+            let uploads = staging_store(uploads)?;
+            let mut staged = Vec::new();
+            for part in &request.content {
+                let (mime, bytes) = uploads
+                    .read_committed(identity, part.upload_id(), now_seconds())
+                    .map_err(RunError::Upload)?;
+                staged.push(inspect(request, &mime, bytes)?);
+            }
+            request.staged_uploads = Some(std::sync::Arc::new(
+                broca_protocol::request::StagedUploads {
+                    identity: identity.clone(),
+                    items: staged.clone(),
+                    profile: None,
+                },
+            ));
+            staged
+        }
+    };
+    put_references(request, staged.iter())?;
+    Ok(staged)
+}
+
+pub(crate) fn stage_source(
+    identity: &BindIdentity,
+    request: &SubmissionRequest,
+) -> Result<StageSource, RunError> {
     if request.content.is_empty() {
-        return Ok(Vec::new());
+        return Ok(StageSource::Skip);
     }
     #[cfg(test)]
     STAGING_ATTEMPTS.with(|count| count.set(count.get() + 1));
     // A queued request already owns durable references; its upload may have expired.
     if broca_provider::person_media::references(&request.input).count() == request.content.len() {
-        return Ok(Vec::new());
+        return Ok(StageSource::Skip);
     }
-    let held = request.staged_uploads.clone();
-    let staged = if let Some(held) = held {
+    if let Some(held) = &request.staged_uploads {
         if held.identity != *identity {
             return Err(RunError::Config(
                 "staged uploads belong to another session".into(),
             ));
         }
-        held.items.clone()
+        Ok(StageSource::Held(held.items.clone()))
     } else {
-        let uploads =
-            uploads.ok_or_else(|| RunError::Config("upload staging is unavailable".into()))?;
-        let mut staged = Vec::new();
-        for part in &request.content {
-            let id = part.upload_id();
-            let (mime, bytes) = uploads
-                .read_committed(identity, id, now_seconds())
-                .map_err(RunError::Upload)?;
-            let reference =
-                broca_core::media_validation::inspect_media(&bytes, &mime).map_err(|reason| {
-                    let kind = if mime == "application/pdf" {
-                        MediaKind::Document
-                    } else if mime.starts_with("audio/") {
-                        MediaKind::Audio
-                    } else if mime.starts_with("video/") {
-                        MediaKind::Video
-                    } else {
-                        MediaKind::Image
-                    };
-                    RunError::MediaUnsupported(
-                        broca_provider::person_media::refusal(&model(request), kind, reason)
-                            .to_string(),
-                    )
-                })?;
-            staged.push(StagedMedia {
-                reference,
-                bytes: std::sync::Arc::new(bytes),
-            });
-        }
-        request.staged_uploads = Some(std::sync::Arc::new(
-            broca_protocol::request::StagedUploads {
-                identity: identity.clone(),
-                items: staged.clone(),
-                profile: None,
-            },
-        ));
-        staged
-    };
+        Ok(StageSource::Uploads)
+    }
+}
+
+pub(crate) fn staging_store(uploads: Option<&Uploads>) -> Result<&Uploads, RunError> {
+    uploads.ok_or_else(|| RunError::Config("upload staging is unavailable".into()))
+}
+
+pub(crate) fn inspect(
+    request: &SubmissionRequest,
+    mime: &str,
+    bytes: Vec<u8>,
+) -> Result<StagedMedia, RunError> {
+    let reference =
+        broca_core::media_validation::inspect_media(&bytes, mime).map_err(|reason| {
+            let kind = if mime == "application/pdf" {
+                MediaKind::Document
+            } else if mime.starts_with("audio/") {
+                MediaKind::Audio
+            } else if mime.starts_with("video/") {
+                MediaKind::Video
+            } else {
+                MediaKind::Image
+            };
+            RunError::MediaUnsupported(
+                broca_provider::person_media::refusal(&model(request), kind, reason).to_string(),
+            )
+        })?;
+    Ok(StagedMedia {
+        reference,
+        bytes: std::sync::Arc::new(bytes),
+    })
+}
+
+pub(crate) fn put_references<'a>(
+    request: &mut SubmissionRequest,
+    staged: impl Iterator<Item = &'a StagedMedia>,
+) -> Result<(), RunError> {
     let user = request
         .input
         .iter_mut()
         .rev()
         .find(|message| message.role == Role::User)
         .ok_or_else(|| RunError::Config("attachments require a user message".into()))?;
-    user.content.extend(
-        staged
-            .iter()
-            .map(|media| ContentBlock::Media(media.reference.clone())),
-    );
-    Ok(staged)
+    user.content
+        .extend(staged.map(|media| ContentBlock::Media(media.reference.clone())));
+    Ok(())
 }
 
 pub fn check(

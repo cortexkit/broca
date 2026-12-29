@@ -6,10 +6,12 @@
 //! [`PartStore`]. A part therefore reaches the deployment's setup store before any record that
 //! names it, and a run started after a restart can read back every part its start names.
 
+use std::collections::HashMap;
+
 use broca_session_store::backend::{BackendError, SessionBackend};
 use broca_session_store::fold::conversation::Conversation;
 use broca_session_store::fold::operations::Operations;
-use broca_session_store::record::{PartRef, Record};
+use broca_session_store::record::{MediaObject, PartRef, Record};
 use broca_session_store::session::{Carry, NewInputMedia, SessionError, StoredEntry};
 use broca_session_store::setup::{SetupError, SetupKey, SetupStore};
 
@@ -183,6 +185,19 @@ impl<W: Writer, S: PartStore> Writer for Durable<'_, W, S> {
         store_unstored(self.parts, self.store).await?;
         self.writer
             .append_input_media(records, media, barrier)
+            .await
+    }
+
+    async fn append_input_media_with_verified(
+        &mut self,
+        records: &[Record],
+        media: Vec<NewInputMedia>,
+        verified: &HashMap<String, MediaObject>,
+        barrier: bool,
+    ) -> Result<(u64, Vec<Record>), SessionError> {
+        store_unstored(self.parts, self.store).await?;
+        self.writer
+            .append_input_media_with_verified(records, media, verified, barrier)
             .await
     }
 

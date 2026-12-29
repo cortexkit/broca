@@ -516,7 +516,15 @@ pub fn prepare(
     aging: &MediaAging,
     view_media: &ViewMedia,
 ) -> Result<PreparedBundle, PrepareError> {
-    prepare_with_fit(session, profile, prompt, aging, view_media, &Fit::Legacy)
+    prepare_with_fit(
+        session,
+        profile,
+        prompt,
+        aging,
+        view_media,
+        &Fit::Legacy,
+        None,
+    )
 }
 
 fn prepare_with_fit(
@@ -526,6 +534,7 @@ fn prepare_with_fit(
     aging: &MediaAging,
     view_media: &ViewMedia,
     fit: &Fit,
+    source: Option<&dyn broca_core::media_store::MediaBytes>,
 ) -> Result<PreparedBundle, PrepareError> {
     let bindings = session.bindings(prompt);
     let mut by_location: HashMap<_, _> = bindings
@@ -612,7 +621,9 @@ fn prepare_with_fit(
             continue;
         }
         let profile = profile.expect("eligible profile");
-        let bytes = session.read(reference).map_err(PrepareError::Object)?;
+        let bytes = session
+            .read_with_source(reference, source)
+            .map_err(PrepareError::Object)?;
         let binding = binding.expect("eligible capture");
         bundle.media.push(PreparedMedia {
             id: id.expect("eligible occurrence"),

@@ -291,6 +291,17 @@ impl NamedMedium {
     pub fn stored(&self) -> bool {
         self.stored.is_some()
     }
+
+    /// The physical object, which can have been written before this reference named it.
+    pub fn stored_object(&self) -> Option<MediaObject> {
+        let (log, generation, seq) = self.stored?;
+        Some(MediaObject {
+            part: 0,
+            log,
+            generation,
+            seq,
+        })
+    }
 }
 
 /// The preferred naming record for each digest, with no media bytes.
@@ -371,7 +382,7 @@ fn media_parts(result: &ToolResult) -> impl Iterator<Item = (u32, &MediaRef)> {
 
 /// Where a record stored a medium's bytes: the open log, writer generation and seq its object is
 /// named by.
-type StoredAt = (crate::codec::Id128, crate::codec::Id128, u64);
+pub(super) type StoredAt = (crate::codec::Id128, crate::codec::Id128, u64);
 
 /// Every selected medium of `message`, with where `stored` says the bytes at that content block
 /// (and tool result part) are.
@@ -391,7 +402,7 @@ fn named_in_message(
 /// Every medium `record` names (optionally filtered by digest), each with where the record
 /// stored its bytes, if it did: an input message, a queued send's or a steer's messages, or a tool
 /// result.
-fn visit_named_in(
+pub(super) fn visit_named_in(
     record: &Record,
     sha256: Option<&str>,
     mut visit: impl FnMut(&MediaRef, Option<StoredAt>),
@@ -439,7 +450,7 @@ fn visit_named_in(
     }
 }
 
-fn may_name_media(kind: u32) -> bool {
+pub(super) fn may_name_media(kind: u32) -> bool {
     use crate::record::{Assistant, Input, QueuedSend, Steer, ToolReply};
     matches!(
         kind,
@@ -746,6 +757,20 @@ impl<B: SessionBackend> Session<B> {
         media: Vec<super::NewInputMedia>,
         barrier: bool,
     ) -> Result<(u64, Vec<Record>), SessionError> {
+        self.append_input_media_with_verified(records, media, &HashMap::new(), barrier)
+            .await
+    }
+
+    /// Like [`Self::append_input_media`], but for each digest in `verified`, reuse the open-log
+    /// object only if it is the one the caller verified. Otherwise store a new object for the
+    /// batch, shared by every attachment of that digest.
+    pub async fn append_input_media_with_verified(
+        &mut self,
+        records: &[Record],
+        media: Vec<super::NewInputMedia>,
+        verified: &HashMap<String, MediaObject>,
+        barrier: bool,
+    ) -> Result<(u64, Vec<Record>), SessionError> {
         if self.poisoned {
             return Err(SessionError::Poisoned);
         }
@@ -753,7 +778,10 @@ impl<B: SessionBackend> Session<B> {
         self.check_archive_append(records)?;
         let first = self.next_seq();
         let mut records = records.to_vec();
-        if self.store_input_media(&mut records, first, media).await? {
+        if self
+            .store_input_media(&mut records, first, media, verified)
+            .await?
+        {
             self.backend
                 .sync_objects(&self.addr, &self.log, self.version)
                 .await?;
@@ -762,15 +790,15 @@ impl<B: SessionBackend> Session<B> {
         Ok((at, records))
     }
 
-    /// Writes the object of each medium `media` lists that the open log doesn't name yet, under
-    /// the record of `records` naming it, which takes seq `first` plus its position, and records
-    /// in that record where the medium's bytes are. The objects aren't synced: the caller syncs
-    /// them before appending `records`. Returns whether any object was written.
+    /// Writes each object that the open log does not name at a reusable location, under the
+    /// record naming it (seq `first` plus its position). Records where each medium's bytes are.
+    /// The caller syncs new objects before appending `records`. Returns whether any were written.
     pub(super) async fn store_input_media(
         &mut self,
         records: &mut [Record],
         first: u64,
         media: Vec<super::NewInputMedia>,
+        verified: &HashMap<String, MediaObject>,
     ) -> Result<bool, SessionError> {
         // Objects written here, by digest: later media of the batch with the same bytes point at
         // the same object. The open log's index learns them only once the batch is appended, so
@@ -786,6 +814,11 @@ impl<B: SessionBackend> Session<B> {
                 .media
                 .get(&reference.sha256)
                 .map(|object| (object.log, object.generation, object.seq))
+                .filter(|location| {
+                    verified
+                        .get(&reference.sha256)
+                        .is_none_or(|at| (at.log, at.generation, at.seq) == *location)
+                })
                 .or_else(|| stored.get(&reference.sha256).copied());
             let (log, generation, seq) = match known {
                 Some(at) => at,
@@ -872,6 +905,14 @@ impl<B: SessionBackend> Session<B> {
     ) -> Result<Vec<u8>, SessionError> {
         let name = self.media_name(object, &reference.sha256);
         self.read_named_media(name, reference).await
+    }
+
+    /// Reads and verifies this copy's bytes directly from storage, bypassing cached contents.
+    pub async fn read_stored_media_copy(
+        &self,
+        copy: &super::StoredMediaCopy,
+    ) -> Result<Vec<u8>, SessionError> {
+        self.read_media(&copy.object, &copy.reference).await
     }
 
     /// The bytes of a stored input message's medium at content block `block` (and, inside a

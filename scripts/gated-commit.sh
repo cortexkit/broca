@@ -23,6 +23,7 @@
 # Usage:  scripts/gated-commit.sh <commit-message-file> [crate ...]   <- PREFER THIS
 #         scripts/gated-commit.sh -m "message" [crate ...]
 #         scripts/linux-quickcheck-attest.sh [--output FILE] [crate ...] on Linux
+# On macOS, supply the matching Linux result. The gate never starts a build on the Mac.
 #
 # PREFER THE FILE FORM FOR ANYTHING LONGER THAN A LINE. A commit message is prose about code, so
 # it naturally contains backticks, $, and quotes -- and inside `-m "..."` the shell evaluates all
@@ -182,11 +183,14 @@ if [ -f "$attestation_path" ] && git diff --quiet \
     current_tree=""
   fi
 fi
-# A matching record is an opt-in to reuse; absent, malformed or stale records keep the
-# original local quickcheck path exactly intact.
+# Never turn a missed server result into an unannounced build on a development Mac.
 if [ -n "$current_tree" ] && [ "$attestation_tree" = "$current_tree" ]; then
   attested_tree="$current_tree"
   echo "gated-commit: reusing passing Linux quickcheck; local fmt and layout checks passed"
+elif [ "$(uname -s)" = Darwin ]; then
+  echo "gated-commit: no matching Linux check for the staged tree and crates: $*" >&2
+  echo "Install the result of scripts/linux-quickcheck-attest.sh and name the same crates. No build or commit started." >&2
+  exit 1
 else
   # Capture the status directly: inside `if ! ...`, `$?` is the negation's status, so a failed
   # quickcheck could be reported as `exit 0` and accidentally allow a commit.

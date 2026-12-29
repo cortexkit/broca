@@ -166,6 +166,7 @@ async fn spend_limit_pause_projects_the_contract_and_serves_reader_samples() {
     for (name, card_id, private) in [
         ("with-card", detail.card_id.clone(), false),
         ("refused", None, false),
+        ("reserved", None, false),
         ("private-admission", detail.card_id.clone(), true),
     ] {
         let backend = MemoryBackend::default();
@@ -180,6 +181,11 @@ async fn spend_limit_pause_projects_the_contract_and_serves_reader_samples() {
         assert!(!writer.head().features.iter().any(|name| name == floor));
         let mut answer = detail.clone();
         answer.card_id = card_id.clone();
+        // Simulate a later writer. The current writer still omits this field on disk.
+        if name == "reserved" {
+            assert!(answer.limit.spent_nanos > 0);
+            answer.limit.held_nanos = Some(1);
+        }
         let mut pause = Pause {
             run_id: RUN.into(),
             reason: PauseReason::SpendLimit,
@@ -221,6 +227,11 @@ async fn spend_limit_pause_projects_the_contract_and_serves_reader_samples() {
         assert!(view.head().features.iter().any(|name| name == floor));
         let paused = served(&view, &parts, &bus).await;
         let mut expected = vectors.clone();
+        if name == "reserved" {
+            for surface in ["status", "result", "event"] {
+                expected[surface]["spend_limit"]["limit"]["held_nanos"] = json!(1);
+            }
+        }
         if card_id.is_none() {
             for surface in ["status", "result", "event"] {
                 expected[surface]["spend_limit"]
