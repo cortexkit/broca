@@ -35,13 +35,21 @@ jobs:
   tests:
     needs: [already_tested]
     if: ${{ !cancelled() && needs.already_tested.outputs.already_tested != 'true' }}
-    name: macOS 15 (${{ matrix.part }})
-    runs-on: macos-15
+    name: ${{ matrix.os_name }} (${{ matrix.part }})
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix:
         part: [libraries, real service]
+        arch: [arm64, x86_64]
+        include:
+          - arch: arm64
+            runner: macos-15
+            os_name: macOS 15
+          - arch: x86_64
+            runner: macos-15-intel
+            os_name: macOS 15 Intel
     defaults:
       run:
         working-directory: broca
@@ -50,6 +58,15 @@ jobs:
         with:
           persist-credentials: false
           path: broca
+      - name: Require the native runner architecture
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: |
+          actual_arch=$(uname -m)
+          if [ "$actual_arch" != "$EXPECTED_ARCH" ]; then
+            echo "Expected runner architecture $EXPECTED_ARCH, got $actual_arch" >&2
+            exit 1
+          fi
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable branch, given the version
         with:
           toolchain: ${{ env.RUST_VERSION }}
@@ -57,7 +74,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: broca -> target
-          shared-key: oldest-macos-${{ matrix.part == 'libraries' && 'libraries' || 'service' }}
+          shared-key: oldest-macos-${{ matrix.arch }}-${{ matrix.part == 'libraries' && 'libraries' || 'service' }}
           cache-on-failure: 'true'
       # The provider tests start this stand-in for a model provider.
       - name: Install aimock (npm ci)

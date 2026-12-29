@@ -46,6 +46,13 @@ jobs:
 
           # The precheck job in a run's job list is "<caller job id> / <job id here>".
           PRECHECK_JOB = "already_tested / check"
+          # A successful run with an incomplete matrix cannot prove every macOS suite ran.
+          OLDEST_MACOS_JOBS = {
+              "macOS 15 (libraries)",
+              "macOS 15 (real service)",
+              "macOS 15 Intel (libraries)",
+              "macOS 15 Intel (real service)",
+          }
           SHA_RE = re.compile(r"[0-9a-f]{40}")
           FILE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.ya?ml")
           REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
@@ -64,7 +71,7 @@ jobs:
               return json.loads(result.stdout)
 
 
-          def is_tested_success(jobs):
+          def is_tested_success(jobs, required_jobs):
               # Every job other than the precheck must have run and passed. A skipped,
               # cancelled, failed, or unfinished job means this run cannot vouch for
               # the commit. That also disqualifies a run that skipped its jobs for
@@ -76,6 +83,8 @@ jobs:
                   if job["name"] != PRECHECK_JOB:
                       tested.append(job)
               if not tested:
+                  return False
+              if required_jobs and not required_jobs.issubset(job["name"] for job in tested):
                   return False
               return all(
                   job.get("status") == "completed" and job.get("conclusion") == "success"
@@ -116,6 +125,7 @@ jobs:
 
               current_run_id = int(run_id_text)
               expected_path = f".github/workflows/{workflow_file}"
+              required_jobs = OLDEST_MACOS_JOBS if workflow_file == "oldest-macos.yml" else set()
               deadline = clock() + BUDGET_SECONDS
               runs_path = (f"repos/{repo}/actions/workflows/{workflow_file}/runs"
                            f"?head_sha={sha}&event=push&status=success&per_page=100")
@@ -155,9 +165,10 @@ jobs:
                   else:
                       checked += 1
                       jobs = list_jobs(repo, run_id, api)
-                      if is_tested_success(jobs):
+                      if is_tested_success(jobs, required_jobs):
                           return True, f"run {run_id} completed and passed every job on {sha}"
-                      notes.append(f"{run_id}: skipped, failed, or unfinished jobs")
+                      missing = "missing, " if required_jobs else ""
+                      notes.append(f"{run_id}: {missing}skipped, failed, or unfinished jobs")
 
               detail = "; ".join(notes[:10]) if notes else "no successful runs listed"
               return False, detail

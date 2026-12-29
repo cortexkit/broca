@@ -101,6 +101,8 @@ def macos_jobs(lane_conclusion="success", precheck_conclusion="success"):
         job_record(PRECHECK_JOB_NAME, conclusion=precheck_conclusion),
         job_record("macOS 15 (libraries)", conclusion=lane_conclusion),
         job_record("macOS 15 (real service)", conclusion=lane_conclusion),
+        job_record("macOS 15 Intel (libraries)", conclusion=lane_conclusion),
+        job_record("macOS 15 Intel (real service)", conclusion=lane_conclusion),
     ]
 
 
@@ -227,6 +229,24 @@ class PrecheckStepEndToEnd(unittest.TestCase):
                 wrong = dict(prior, path=f".github/workflows/{other}@refs/heads/train/v0.4.0")
                 table[runs_path(workflow_file)] = runs_reply([wrong])
                 self.assert_tests_run(self.run_step(table, WORKFLOW_FILE=workflow_file))
+
+    def test_oldest_macos_requires_every_named_lane_to_have_run_and_passed(self):
+        workflow_file = "oldest-macos.yml"
+        prior = run_record(503, path=f".github/workflows/{workflow_file}")
+        table = {runs_path(workflow_file): runs_reply([prior])}
+        jobs = macos_jobs()
+        for index, job in enumerate(jobs[1:], start=1):
+            for conclusion in ("missing", "skipped", "failure"):
+                with self.subTest(lane=job["name"], conclusion=conclusion):
+                    replacement = (job_record("Unrelated job") if conclusion == "missing"
+                                   else dict(job, conclusion=conclusion))
+                    table[jobs_path(503)] = jobs_reply([*jobs[:index], replacement, *jobs[index + 1:]])
+                    calls = self.assert_tests_run(self.run_step(table, WORKFLOW_FILE=workflow_file))
+                    self.assertEqual(calls, [["api", runs_path(workflow_file)], ["api", jobs_path(503)]])
+
+        # All named lanes passed, but the other job still needs to pass too.
+        table[jobs_path(503)] = jobs_reply(jobs + [job_record("Unrelated job", conclusion="failure")])
+        self.assert_tests_run(self.run_step(table, WORKFLOW_FILE=workflow_file))
 
     def test_outside_master_pushes_the_api_is_never_queried(self):
         outside = [

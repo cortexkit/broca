@@ -17,6 +17,7 @@ VERSION = '2.10.26'
 ARCHIVES = {
     ('Linux', 'x64'): ('linux-amd64', '6cbac67107e69c9e5a352d6f1555027f9da6a6b3fa81cceafefa9598b4451512'),
     ('Darwin', 'arm64'): ('darwin-arm64', 'b1e2fd61507703ee81b0b2c1c35894beeebf908ddc7a4a5b7928aca438f716e6'),
+    ('Darwin', 'x64'): ('darwin-amd64', 'c90e94a1a9537304ab59f9056baca6a3138d17c13d7fe218ccbbd24ca08ee8e9'),
     ('Windows', 'x64'): ('windows-amd64', 'fa5f29094dd2d25d42060e5c9df7d86a8b8c0820b319e9c6566a0bffa923f35f'),
     ('Windows', 'arm64'): ('windows-arm64', 'c6c010ebd95826fec4df54f27c4a04f3ed683bd134be3e251301f319de1684ff'),
 }

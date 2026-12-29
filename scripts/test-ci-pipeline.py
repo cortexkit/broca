@@ -1302,6 +1302,53 @@ class WorkflowGraph(unittest.TestCase):
         self.assertTrue(any('cargo test --locked --workspace --lib' in step.get('run', '')
                             for step in jobs['unit']['steps']))
 
+    def test_oldest_macos_runs_both_suites_on_each_native_runner(self):
+        job = self.workflow('oldest-macos.yml')['jobs']['tests']
+        matrix = job['strategy']['matrix']
+        self.assertEqual(job['strategy']['fail-fast'], 'false')
+        self.assertCountEqual(matrix['part'], ['libraries', 'real service'])
+        self.assertCountEqual(matrix['arch'], ['arm64', 'x86_64'])
+        self.assertCountEqual(matrix['include'], [
+            {'arch': 'arm64', 'runner': 'macos-15', 'os_name': 'macOS 15'},
+            {'arch': 'x86_64', 'runner': 'macos-15-intel', 'os_name': 'macOS 15 Intel'},
+        ])
+        self.assertEqual(job['name'], '${{ matrix.os_name }} (${{ matrix.part }})')
+        self.assertEqual(job['runs-on'], '${{ matrix.runner }}')
+        steps = {step['name']: step for step in job['steps'] if 'name' in step}
+        libraries = steps['Library and program tests']
+        self.assertEqual(libraries['if'], "matrix.part == 'libraries'")
+        self.assertIn('cargo nextest run --locked --workspace --lib --bins', libraries['run'])
+        service = steps['Integration tests against the real service']
+        self.assertEqual(service['if'], "matrix.part == 'real service'")
+        self.assertIn('cargo nextest run --locked --workspace --tests', service['run'])
+        self.assertIn('ck_broca_passes_the_llm_runner_conformance_suite', service['run'])
+        broker = steps['Install the pinned bus server for the tests']
+        self.assertEqual(broker['if'], service['if'])
+        self.assertEqual(broker['run'], 'python3 scripts/install-ci-nats.py')
+        self.assertLess(job['steps'].index(broker), job['steps'].index(service))
+        cache, = [step for step in job['steps'] if step.get('uses', '').startswith('Swatinem/rust-cache@')]
+        self.assertEqual(cache['with']['shared-key'],
+                         "oldest-macos-${{ matrix.arch }}-${{ matrix.part == 'libraries' && 'libraries' || 'service' }}")
+
+    def test_oldest_macos_refuses_a_mismatched_runner_architecture(self):
+        steps = self.workflow('oldest-macos.yml')['jobs']['tests']['steps']
+        guard, = [step for step in steps if step.get('name') == 'Require the native runner architecture']
+        toolchain, = [step for step in steps if step.get('uses', '').startswith('dtolnay/rust-toolchain@')]
+        self.assertLess(steps.index(guard), steps.index(toolchain))
+        self.assertNotIn('if', guard)
+        self.assertNotIn('continue-on-error', guard)
+        self.assertEqual(guard['env']['EXPECTED_ARCH'], '${{ matrix.arch }}')
+        stub = 'uname() { [ "$#" -eq 1 ] && [ "$1" = -m ] && printf "%s\\n" "$FIXTURE_ARCH"; }\n'
+        for expected in ('arm64', 'x86_64'):
+            for actual in ('arm64', 'x86_64'):
+                with self.subTest(expected=expected, actual=actual):
+                    result = subprocess.run(['bash', '-ec', stub + guard['run']],
+                                            env={**os.environ, 'EXPECTED_ARCH': expected, 'FIXTURE_ARCH': actual},
+                                            text=True, capture_output=True, timeout=5)
+                    self.assertEqual(result.returncode, 0 if expected == actual else 1, result.stderr)
+                    if expected != actual:
+                        self.assertIn(f'Expected runner architecture {expected}, got {actual}', result.stderr)
+
     def test_scripts_prefetch_locked_dependencies_before_offline_suites(self):
         steps = self.workflow('ci.yml')['jobs']['scripts']['steps']
         fetch = next(i for i, step in enumerate(steps) if step.get('run') == 'cargo fetch --locked')
@@ -1853,6 +1900,8 @@ class NatsInstall(unittest.TestCase):
     def test_installs_each_platform_archive_and_checks_its_version(self):
         for os_name, arch, machine, target in (
             ('Linux', 'x64', 'x86_64', 'linux-amd64'),
+            ('Darwin', 'arm64', 'arm64', 'darwin-arm64'),
+            ('Darwin', 'x64', 'x86_64', 'darwin-amd64'),
             ('Windows', 'x64', 'AMD64', 'windows-amd64'),
             ('Windows', 'arm64', 'ARM64', 'windows-arm64'),
         ):
@@ -1862,10 +1911,14 @@ class NatsInstall(unittest.TestCase):
                 with patch.dict(self.installer.ARCHIVES, {
                     (os_name, arch): (target, hashlib.sha256(archive).hexdigest())
                 }), patch.object(self.installer.urllib.request, 'urlopen',
-                                  return_value=io.BytesIO(archive)), \
+                                  return_value=io.BytesIO(archive)) as download, \
                          patch.object(self.installer.subprocess, 'run', return_value=
                                       subprocess.CompletedProcess([], 0, 'nats-server: v2.10.26\n')) as run:
                     binary = self.installer.install(self.destination, os_name, machine)
+                download.assert_called_once_with(
+                    f'https://github.com/nats-io/nats-server/releases/download/v2.10.26/nats-server-v2.10.26-{target}.tar.gz',
+                    timeout=self.installer.REQUEST_TIMEOUT_S,
+                )
                 self.assertEqual(binary.read_bytes(), b'broker fixture')
                 self.assertEqual(binary.suffix, '.exe' if os_name == 'Windows' else '')
                 # install() returns the resolved path; compare resolved, since macOS temp dirs
@@ -1874,6 +1927,11 @@ class NatsInstall(unittest.TestCase):
                 self.assertEqual(Path(executed).resolve(), binary)
                 self.assertEqual(args, ['--version'])
                 self.assertTrue(run.call_args.kwargs['check'])
+
+    def test_pins_the_official_intel_mac_archive_checksum(self):
+        self.assertEqual(self.installer.ARCHIVES['Darwin', 'x64'], (
+            'darwin-amd64', 'c90e94a1a9537304ab59f9056baca6a3138d17c13d7fe218ccbbd24ca08ee8e9',
+        ))
 
     def test_rejects_wrong_checksum_before_writing_or_executing(self):
         with patch.object(self.installer.urllib.request, 'urlopen',
