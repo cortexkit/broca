@@ -905,8 +905,19 @@ async fn opencode1_extract_import_install_view_and_first_owner_send_keep_history
     let refused: serde_json::Value = serde_json::from_slice(&refused.body).unwrap();
     assert_eq!(refused["code"], "send_id_reuse", "{refused}");
     assert_eq!(refused["detail"]["field"], "model", "{refused}");
-    let mut changed = send;
+    let mut changed = send.clone();
     changed["plan"]["model"]["model"] = serde_json::json!("different");
+    let response = rig
+        .request(
+            1,
+            serde_json::json!({"method":"session.send", "params":changed}),
+        )
+        .await;
+    let refused: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(refused["code"], "send_id_reuse", "{refused}");
+    assert_eq!(refused["detail"]["field"], "plan.model", "{refused}");
+    let mut changed = send;
+    changed["plan"]["compaction_item"]["preset"] = serde_json::json!("different");
     assert_eq!(rig.refused(1, "session.send", changed).await, "plan_drift");
     assert_eq!(
         rig.runner.calls.lock().unwrap().len(),

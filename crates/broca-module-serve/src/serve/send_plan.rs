@@ -99,7 +99,7 @@ pub(super) fn approve_scope_error() -> ErrorBody {
 }
 
 /// Check the send's plan before fetching its providers or opening a session actor.
-/// Later plans are only compared with the plan digest frozen by the session's first run.
+/// Only the actor can distinguish a retry of the creating send from a new keyed send.
 pub(super) async fn admit_send_plan<H: ServeHandler + ?Sized>(
     handler: &H,
     session: &broca_module::LineageKey,
@@ -205,19 +205,28 @@ pub(super) async fn admit_send_plan<H: ServeHandler + ?Sized>(
     // Even an unchanged frozen plan can carry persona text for a different model on a later send.
     // A send that left its model to the session is checked by the session's actor instead, once
     // the inherited model is resolved; the plan travels with the send for that.
-    let model_check = match model {
-        Some(model) => {
-            broca_fetch_plan::admit::check_plan_model(
-                &parsed,
-                &model.provider,
-                &model.model,
-                model.variant.as_deref(),
-            )?;
-            None
-        }
-        None => Some(std::sync::Arc::new(parsed.clone())),
-    };
+    if let Some(model) = model {
+        broca_fetch_plan::admit::check_plan_model(
+            &parsed,
+            &model.provider,
+            &model.model,
+            model.variant.as_deref(),
+        )?;
+    }
     match plan_state {
+        PlanState::Admitted { .. }
+            if params
+                .get("send_id")
+                .is_some_and(serde_json::Value::is_string) =>
+        {
+            // After a refresh, the original plan may no longer be either current or pending.
+            // Let the actor check drift against the right plan after resolving the sender's key.
+            Ok(broca_module::actor::SendPlan {
+                identity: parsed.identity.clone(),
+                manifest: None,
+                model_check: Some(std::sync::Arc::new(parsed)),
+            })
+        }
         broca_module::serve::PlanState::Admitted { frozen } => {
             // While a change is pending, a send whose plan is the effective plan or the latest
             // accepted one is not drift. Sessions that have never received a refresh still
@@ -236,9 +245,9 @@ pub(super) async fn admit_send_plan<H: ServeHandler + ?Sized>(
                 broca_fetch_plan::check_later_plan(frozen.as_deref(), &parsed.identity)?;
             }
             Ok(broca_module::actor::SendPlan {
-                identity: parsed.identity,
+                identity: parsed.identity.clone(),
                 manifest: None,
-                model_check,
+                model_check: model.is_none().then(|| std::sync::Arc::new(parsed)),
             })
         }
         broca_module::serve::PlanState::NotAdmitted | broca_module::serve::PlanState::Unknown => {
@@ -252,9 +261,9 @@ pub(super) async fn admit_send_plan<H: ServeHandler + ?Sized>(
             };
             let admitted = admitter.admit(&parsed, session, scope).await?;
             Ok(broca_module::actor::SendPlan {
-                identity: parsed.identity,
+                identity: parsed.identity.clone(),
                 manifest: Some(std::sync::Arc::new(admitted.manifest)),
-                model_check,
+                model_check: model.is_none().then(|| std::sync::Arc::new(parsed)),
             })
         }
     }

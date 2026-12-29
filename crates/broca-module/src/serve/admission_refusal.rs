@@ -260,6 +260,7 @@ pub fn send_field_of(differing: &str) -> Option<&'static str> {
         "delivery" => "delivery",
         "conversation_key" => "conversation_key",
         "model" => "model",
+        "plan.model" => "plan.model",
         "variant" => "model.variant",
         "reasoning_mode" => "reasoning_mode",
         "tool_choice" => "tool_choice",

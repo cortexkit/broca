@@ -15,8 +15,21 @@ Active {
     ),
 }
 == the retry's answer
-SendIdReuse {
-    differing: "model",
+Finished {
+    run_id: RunId(
+        "run-send_sample_first_0123456789abcdef",
+    ),
+    reason: Completed,
+    delivered: Some(
+        Delivered {
+            as: "turn",
+            ref: Some(
+                "run-send_sample_first_0123456789abcdef",
+            ),
+            call_key: None,
+            call_carrier: None,
+        },
+    ),
 }
 == the answers
 Ok(

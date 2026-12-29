@@ -89,6 +89,209 @@ fn sent_estimate(rig: &AliasTierRig, index: usize) -> u64 {
     standard_estimate(&rig.http.requests.lock().unwrap()[index].body)
 }
 
+#[tokio::test]
+async fn repeat_the_creating_request_with_its_original_model_source() {
+    if !run_catalog_drift_child(
+        "vault_spending::repeat_the_creating_request_with_its_original_model_source",
+    ) {
+        return;
+    }
+    let _catalog = install_queued_ultrafast_catalog();
+    for (name, explicit, plan) in [
+        ("both", true, true),
+        ("only-plan", false, true),
+        ("only-send", true, false),
+    ] {
+        let root = fresh_vault_root(name);
+        let budget = budget_request_samples::AdmissionBudget::start(&root, 2).await;
+        let mut rig = AliasTierRig::start(&root, keys(false), Some(&budget)).await;
+        let model = json!({"provider":OPENAI_ALIAS, "model":"test-ultrafast"});
+        let mut first = json!({"send_id":"direct","prompt":"turn direct",
+            "generation":{"max_output_tokens":MAX_OUTPUT},
+            "plan":selection_plan(plan.then(||model.clone()))});
+        if explicit {
+            first["model"] = model.clone();
+        }
+        let mut second = json!({"send_id":"later","prompt":"turn later", "generation":{"max_output_tokens":MAX_OUTPUT}});
+        if !plan {
+            second["model"] = model;
+        }
+        let mut accepted = Vec::new();
+        for request in [first, second] {
+            let run = tier_run(&rig.serve.call("session.send", request.clone()).await);
+            selection_completed(&mut rig.serve, &run).await;
+            let n = accepted.len();
+            assert_checked(&budget.verdicts()[n * 2..], &run, sent_estimate(&rig, n));
+            accepted.push((request, run));
+            for (original, run) in &accepted {
+                let response = rig.serve.call("session.send", original.clone()).await;
+                let reply = tier_reply(&response);
+                let status = tier_reply(
+                    &rig.serve
+                        .call(
+                            "session.send_status",
+                            json!({"send_id":original["send_id"]}),
+                        )
+                        .await,
+                );
+                assert_eq!(sent(&rig), n + 1);
+                assert_eq!(rig.routing.requests.lock().unwrap().len(), n + 1);
+                assert_eq!(budget.verdicts().len(), (n + 1) * 2);
+                assert_eq!(tier_run(&response), *run);
+                assert_eq!(reply["result"]["state"], "finished");
+                for field in ["run_id", "state", "reason", "delivered"] {
+                    assert_eq!(
+                        reply["result"][field], status["result"][field],
+                        "{name}: {field}"
+                    );
+                }
+            }
+        }
+        budget.finish().await;
+        rig.close(&root).await;
+    }
+}
+
+#[tokio::test]
+async fn first_plan_retry_keeps_the_original_delivery() {
+    if !run_catalog_drift_child("vault_spending::first_plan_retry_keeps_the_original_delivery") {
+        return;
+    }
+    let _catalog = install_queued_ultrafast_catalog();
+    let mut failures = Vec::new();
+    for delivery in ["queue", "steer", "interrupt"] {
+        for explicit in [false, true] {
+            let root = fresh_vault_root(&format!("first-{delivery}-{explicit}"));
+            let http = resume_http_fixture().await;
+            let mut rig = TierServeRig::start_paid(&root, &http.url).await;
+            rig.registry
+                .set_plan_admitter(Arc::new(HeadSelectionAdmitter));
+            let mut first = json!({"send_id":"first", "prompt":"one", "delivery":delivery,
+                "plan":selection_plan(Some(rig.fast_selection()))});
+            if explicit {
+                first["model"] = rig.model("test-other-fast");
+            }
+            let run = tier_run(&rig.call("session.send", first.clone()).await);
+            selection_completed(&mut rig, &run).await;
+            let retry = tier_reply(&rig.call("session.send", first.clone()).await);
+            if retry["result"]["run_id"] != run || retry["result"]["state"] != "finished" {
+                failures.push((delivery, explicit, retry));
+            }
+            first["delivery"] = if delivery == "queue" {
+                "steer"
+            } else {
+                "queue"
+            }
+            .into();
+            let other = tier_reply(&rig.call("session.send", first).await);
+            assert_eq!(other["code"], "send_id_reuse", "{other}");
+            assert_eq!(http.requests.lock().unwrap().len(), 1);
+            rig.close().await;
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[tokio::test]
+async fn first_plan_retry_while_active_and_after_a_model_refresh() {
+    if !run_catalog_drift_child(
+        "vault_spending::first_plan_retry_while_active_and_after_a_model_refresh",
+    ) {
+        return;
+    }
+    let _catalog = install_queued_ultrafast_catalog();
+    let root = fresh_vault_root("first-plan-after-refresh");
+    let release = Arc::new(tokio::sync::Notify::new());
+    let http = tier_http_fixture(vec![None, None], false, Some(release.clone())).await;
+    let mut rig = TierServeRig::start_paid(&root, &http.url).await;
+    rig.registry
+        .set_plan_admitter(Arc::new(HeadSelectionAdmitter));
+    let first = json!({"send_id":"first", "prompt":"one", "plan":selection_plan(Some(rig.fast_selection()))});
+    let run = tier_run(&rig.call("session.send", first.clone()).await);
+    broca_test_support::wait_until("first model request", || {
+        std::future::ready(if http.requests.lock().unwrap().is_empty() {
+            Err("not requested".to_owned())
+        } else {
+            Ok(())
+        })
+    })
+    .await;
+    let replay = rig.call("session.send", first.clone()).await;
+    assert_eq!(tier_run(&replay), run);
+    assert_eq!(tier_reply(&replay)["result"]["state"], "active");
+    let mut different = first.clone();
+    different["prompt"] = "different".into();
+    let refused = tier_reply(&rig.call("session.send", different).await);
+    assert_eq!(refused["code"], "send_id_reuse", "{refused}");
+    let mut different = first.clone();
+    different["plan"]["model"] = rig.model("test-other-fast");
+    let refused = tier_reply(&rig.call("session.send", different).await);
+    assert_eq!(refused["code"], "send_id_reuse", "{refused}");
+    assert_eq!(refused["detail"]["field"], "plan.model");
+    release.notify_one();
+    selection_completed(&mut rig, &run).await;
+    let newer = selection_plan(Some(rig.model("test-other-fast")));
+    let refresh = rig
+        .call(
+            "session.refresh",
+            json!({"plan":newer,"policy":"immediately","generation":1}),
+        )
+        .await;
+    assert_eq!(
+        refresh.header.ty,
+        subc_protocol::FrameType::Response,
+        "{refresh:?}"
+    );
+    let later = tier_run(
+        &rig.call("session.send", json!({"send_id":"later","prompt":"two"}))
+            .await,
+    );
+    selection_completed(&mut rig, &later).await;
+    assert_ne!(later, run);
+    rig.close().await;
+    let mut reopened = TierServeRig::start_paid(&root, &http.url).await;
+    let before = reopened.records().await;
+    assert_eq!(
+        before
+            .iter()
+            .filter(|record| matches!(record, Record::RunStart(_)))
+            .count(),
+        2
+    );
+    assert_eq!(
+        before
+            .iter()
+            .filter(|record| matches!(record, Record::Input(input) if input.run_id == run))
+            .count(),
+        1
+    );
+    let response = reopened.call("session.send", first.clone()).await;
+    assert_eq!(tier_run(&response), run);
+    assert_eq!(tier_reply(&response)["result"]["state"], "finished");
+    // The first send after restart opens the writer. That must be the only new record.
+    let opened = reopened.records().await;
+    let (marker, previous) = opened.split_last().expect("the reopened log");
+    assert!(matches!(marker, Record::WriterOpened(_)));
+    assert_eq!(previous, before.as_slice());
+    let again = reopened.call("session.send", first.clone()).await;
+    assert_eq!(tier_reply(&again), tier_reply(&response));
+    assert_eq!(reopened.records().await, opened);
+    let mut fresh = first;
+    fresh["send_id"] = "third".into();
+    let refused = tier_reply(&reopened.call("session.send", fresh).await);
+    assert_eq!(refused["code"], "plan_drift", "{refused}");
+    assert_eq!(reopened.records().await, opened);
+    let head = tier_reply(&reopened.call("session.head", json!({})).await);
+    assert_eq!(
+        head["result"]["model"]["model"], "test-other-fast",
+        "{head}"
+    );
+    assert_eq!(http.requests.lock().unwrap().len(), 2);
+    reopened.close().await;
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// Swapping which of two keys on the same route has plan coverage flips the check on the very
 /// next turn, both ways, with no stale answer and no answer borrowed from the other key.
 #[tokio::test]

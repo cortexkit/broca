@@ -1869,11 +1869,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         return false;
                     }
                 }
-                // The session's fetch plan is next: a send's own plan meets the frozen one before
-                // its key is looked at, so a retry under the same key with another plan is refused
-                // by name. The first send freezes the plan its send fetched.
+                // A retry of the admitting send must match its original plan. New sends follow
+                // the current plan and any pending refresh instead.
                 let mut manifest = frozen.clone();
-                let model_check = plan.as_ref().and_then(|plan| plan.model_check.clone());
+                let model_check = plan
+                    .as_ref()
+                    .filter(|_| session_model::leaves_model(&request))
+                    .and_then(|plan| plan.model_check.clone());
                 if let Some(plan) = plan {
                     if self.session.operations().owner.needs_admission() {
                         match plan.manifest {
@@ -1889,6 +1891,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                                 ));
                                 return false;
                             }
+                        }
+                    } else if self.retries_admission(&key, &run_id) {
+                        if let Err(refusal) =
+                            retries::creating_plan(&mut request, frozen.as_deref(), &plan)
+                        {
+                            let _ = reply.send(refusal);
+                            return false;
                         }
                     } else if let Err(refusal) = crate::plan_change::later_send_plan(
                         frozen.as_ref().map(|frozen| frozen.plan_identity.as_str()),
@@ -1923,40 +1932,6 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 }
                 let mut identity = None;
                 if key.is_keyed() {
-                    // Serve resolved plan.model on the imported head's admitting send, but a
-                    // retry arrives with an inherited-model placeholder. Hash that retry with
-                    // the admitting run's model, not the seed's model or a later selection.
-                    if self.session.operations().imported_ids.is_some()
-                        && request
-                            .inherit_frozen
-                            .contains(&broca_protocol::request::InheritedParam::Model)
-                    {
-                        if let Some(start) = self
-                            .session
-                            .operations()
-                            .owner
-                            .first_start
-                            .as_ref()
-                            .filter(|start| start.seeded != Some(true) && start.run_id == run_id.0)
-                        {
-                            match broca_session_loop::run::admission_of_start(start, &self.parts) {
-                                Ok(admitted) => {
-                                    request.model = admitted.model;
-                                    request.variant = admitted.variant;
-                                }
-                                Err(error) => {
-                                    warn_refusal(
-                                        &self.key,
-                                        Some(&run_id.0),
-                                        "read the imported head's admitting run",
-                                        error,
-                                    );
-                                    let _ = reply.send(SendOutcome::Transient("broca could not read this session's model settings. Try again.".into()));
-                                    return false;
-                                }
-                            }
-                        }
-                    }
                     // A keyed send arriving while a sign-in probe decided waited for that
                     // decision (`awaiting_probe`), so a retry of the paused send finds the run
                     // either still paused, and resumes it below, or running again.

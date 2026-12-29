@@ -2651,8 +2651,7 @@ async fn cores_creating_send_starts_a_head_in_the_new_storage_as_today() {
     let view = current().await;
     assert!(crate::store_entries::on_contract(&view));
 
-    // Core's retry of the creating send, byte for byte, once the session holds its plan: the
-    // serve layer then fetches nothing and hands over the plan's identity alone.
+    // The retry carries the same plan. No provider fetch is needed to recover the first turn.
     let written = current().await.open_log_records().await.unwrap().len();
     let mut retries = Vec::new();
     for (side, first) in [(&store, &first)] {
@@ -2668,15 +2667,19 @@ async fn cores_creating_send_starts_a_head_in_the_new_storage_as_today() {
             .await,
         );
     }
-    broca_test_support::pin!("the retry's answer", retries[0]);
     assert!(
-        !matches!(
-            retries[0],
-            SendOutcome::Active { .. } | SendOutcome::Pending { .. }
+        matches!(
+            &retries[0],
+            SendOutcome::Finished {
+                run_id,
+                reason: broca_protocol::RunFinishReason::Completed,
+                delivered: Some(_),
+            } if run_id.0 == format!("run-{first_id}")
         ),
-        "the retry started nothing: {:?}",
+        "the retry must return the completed first turn: {:?}",
         retries[0]
     );
+    broca_test_support::pin!("the retry's answer", retries[0]);
     assert_eq!(
         current().await.open_log_records().await.unwrap().len(),
         written,

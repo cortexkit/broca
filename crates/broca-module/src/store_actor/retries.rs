@@ -13,6 +13,50 @@ use broca_session_store::record::Record;
 use super::{finished, turn_receipt, warn_refusal, Keyed, StoreActor, READ_SEND_FAILED};
 use crate::actor::{SendKey, SendOutcome};
 
+/// Compare against what the creating send supplied, not what the session selects today.
+/// The `session.send` handler filled an omitted model from this plan before hashing the first request.
+pub(super) fn creating_plan(
+    request: &mut SubmissionRequest,
+    original: Option<&broca_records::record::PlanManifest>,
+    sent: &crate::actor::SendPlan,
+) -> Result<(), SendOutcome> {
+    if let Err(drift) = broca_fetch_plan::check_later_plan(
+        original.map(|plan| plan.plan_identity.as_str()),
+        &sent.identity,
+    ) {
+        // Only a different plan needs a field-by-field comparison. A change to the
+        // tools or system text remains plan drift, even under the same send ID.
+        let text = sent
+            .model_check
+            .as_ref()
+            .map(|plan| plan.text.as_str())
+            .or_else(|| sent.manifest.as_ref().map(|plan| plan.plan.as_json_text()));
+        if let (Some(original), Some(text)) = (original, text) {
+            if only_model_changed(original.plan.as_json_text(), text) {
+                return Err(SendOutcome::SendIdReuse {
+                    differing: "plan.model",
+                });
+            }
+        }
+        return Err(SendOutcome::PlanRefused(drift));
+    }
+    if super::session_model::leaves_model(request) {
+        if let Some(choice) = original.and_then(broca_core::head::manifest_selection) {
+            request.model = broca_protocol::ModelHandle::new(&choice.provider, &choice.model);
+            request.variant = choice.variant;
+        }
+    }
+    Ok(())
+}
+
+fn only_model_changed(original: &str, sent: &str) -> bool {
+    let parse = |text| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(text);
+    let (Ok(mut original), Ok(mut sent)) = (parse(original), parse(sent)) else {
+        return false;
+    };
+    original.remove("model") != sent.remove("model") && original == sent
+}
+
 /// What a keyed send's retry is compared on.
 #[derive(Clone, Copy)]
 pub(super) struct KeyedSend<'a> {
@@ -29,6 +73,22 @@ pub(super) struct KeyedSend<'a> {
 }
 
 impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
+    /// Resolve the sender's run ID before calling this: two senders may use the same key.
+    /// A chat opened by `session.adopt` already had its plan before the first send.
+    /// A file import only seeded the history; its first owner send chose the plan.
+    pub(super) fn retries_admission(&self, key: &SendKey, run_id: &RunId) -> bool {
+        let Some(id) = key.send_id() else {
+            return false;
+        };
+        let owner = &self.session.operations().owner;
+        owner.opened_plan.is_none()
+            && owner.first_start.as_ref().is_some_and(|start| {
+                start.seeded != Some(true)
+                    && start.run_id == run_id.0
+                    && start.send_id.as_deref() == Some(id)
+            })
+    }
+
     /// A keyed send is looked up by the run id its key names: a run started under the key answers
     /// the retry from that run's records when the payload is the same, and is refused naming
     /// what differs when it is not. A send that never started, a steer, or one queued and since
@@ -132,7 +192,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 differing: "request identity because the run's start recorded no digest",
             }));
         };
-        if stored != digest {
+        let matches = stored == digest
+            || (!request.inherit_frozen.is_empty()
+                && self.retries_admission(key, run_id)
+                && broca_core::admission::matches_creating_send(stored, &digest));
+        if !matches {
             let differing = broca_core::admission::send_identity_difference_with_conversation_key(
                 stored,
                 request,

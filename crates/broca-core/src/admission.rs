@@ -280,6 +280,20 @@ pub fn digest_has_input(stored: &str, request: &SubmissionRequest) -> Option<boo
     Some(stored.input == digest_json(serde_json::json!(logical_input(request))))
 }
 
+/// A new chat uses defaults for omitted settings. On a retry that could join a run,
+/// the `session.send` handler marks those same settings as inherited. Compare the
+/// retry with the first send's flags, keeping the distinction between an explicit
+/// model and one supplied by the plan. All other fields must still match exactly.
+pub fn matches_creating_send(stored: &str, digest: &str) -> bool {
+    let Ok(mut first) = serde_json::from_str::<SubmissionIdentityDigestV1>(digest) else {
+        return false;
+    };
+    first
+        .inherit_frozen
+        .retain(|param| *param == broca_protocol::request::InheritedParam::Model);
+    serde_json::to_string(&first).is_ok_and(|candidate| candidate == stored)
+}
+
 /// `digest` with the messages of the send whose digest is `stored`. For a repeated send whose text
 /// the runner makes itself: it can only be read back from the first send's record, which may hold
 /// other words by now.
@@ -891,6 +905,25 @@ mod tests {
             structured_output: None,
             client_message_id: None,
         }
+    }
+
+    #[test]
+    fn creating_retry_preserves_model_omission_and_explicit_parameters() {
+        use broca_protocol::request::InheritedParam::{Generation, Model, ToolChoice};
+        let mut original = request("first");
+        original.inherit_frozen = [Model].into();
+        let saved = submission_identity_digest(&original);
+        let matches = |repeat: &SubmissionRequest| {
+            matches_creating_send(&saved, &submission_identity_digest(repeat))
+        };
+        let mut repeated = original.clone();
+        repeated.inherit_frozen.extend([Generation, ToolChoice]);
+        assert!(matches(&repeated));
+        let mut named = repeated.clone();
+        named.inherit_frozen.remove(&Model);
+        assert!(!matches(&named));
+        repeated.context_limit = Some(42_000);
+        assert!(!matches(&repeated));
     }
 
     #[test]

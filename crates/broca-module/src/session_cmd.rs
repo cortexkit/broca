@@ -62,9 +62,9 @@ pub struct SendPlan {
     /// no episode when the serve layer checked it; the actor freezes it only if the session
     /// still has none when the send is admitted.
     pub manifest: Option<Arc<broca_records::record::PlanManifest>>,
-    /// The checked plan, present when the send left its model to the session. The serve layer
-    /// cannot know that model, so the actor checks the plan's model-bearing items against the
-    /// session's frozen model once it is resolved, refusing `plan_model_mismatch` there.
+    /// The checked plan for an inherited model or a possible retry of the creating send. The
+    /// actor checks model-bearing items after inheritance and distinguishes a changed model
+    /// from a different fetch plan when a caller reuses the first key.
     pub model_check: Option<Arc<broca_fetch_plan::Plan>>,
 }
 
