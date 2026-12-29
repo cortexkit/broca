@@ -485,7 +485,18 @@ async fn sealed_move_first_send_requires_model_variant_and_preset_and_ends_pagin
 /// The name is free again, and the same chat moves there once its model can be found.
 #[tokio::test]
 async fn a_refused_moves_session_is_released_and_its_name_used_again() {
-    let mut rig = Rig::start("sealed-move-refused").await;
+    // Keep the empty destination open longer than the two request deadlines.
+    let rig = Rig::start_with_idle("sealed-move-refused", Duration::from_secs(60)).await;
+    refused_move_and_reuse(rig, false).await;
+}
+
+#[tokio::test]
+async fn a_refused_move_released_after_idle_cleanup_is_already_absent() {
+    let rig = Rig::start("sealed-move-idle").await;
+    refused_move_and_reuse(rig, true).await;
+}
+
+async fn refused_move_and_reuse(mut rig: Rig, after_idle: bool) {
     rig.registry.set_retention_service(Arc::new(
         broca_module::retention::RetentionService::new(
             &rig.dir,
@@ -505,7 +516,24 @@ async fn a_refused_moves_session_is_released_and_its_name_used_again() {
     assert_eq!(refused["code"], "invalid_params", "{refused}");
     assert_eq!(refused["message"], "no such model", "{refused}");
     assert_eq!(refused["detail"], json!({"field":"move_list.model"}));
-    for state in ["deleted", "absent"] {
+    // Closing an untouched destination discards it. Only a release that wins
+    // that race can report that it deleted the session itself.
+    let first = if after_idle {
+        broca_test_support::wait_until("empty import destination closed", || async {
+            let slots = rig.registry.slot_counts();
+            if slots.open + slots.opening + slots.closing == 0 {
+                Ok(())
+            } else {
+                Err(format!("waiting for idle close: {slots:?}"))
+            }
+        })
+        .await;
+        "absent"
+    } else {
+        assert_eq!(rig.registry.slot_counts().open, 1);
+        "deleted"
+    };
+    for state in [first, "absent"] {
         let released = rig.result(1, "session.release", json!({})).await;
         assert_eq!(released, json!({"state":state}));
     }

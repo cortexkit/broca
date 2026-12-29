@@ -302,19 +302,26 @@ impl Drop for Rig {
 }
 
 impl Rig {
-    /// A module on a fresh state root whose new storage creates sessions. With `store` false,
-    /// it has no new storage at all.
+    /// A module on a fresh state root with a short idle timeout for reopen tests.
     async fn start(tag: &str) -> Self {
+        Self::start_with_idle(tag, Duration::from_millis(100)).await
+    }
+
+    async fn start_with_idle(tag: &str, idle: Duration) -> Self {
         let dir = broca_test_support::scratch_root().join(format!(
             "broca-head-import-serve-{}-{tag}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        Self::open(dir).await
+        Self::open_with_idle(dir, idle).await
     }
 
     async fn open(dir: PathBuf) -> Self {
+        Self::open_with_idle(dir, Duration::from_millis(100)).await
+    }
+
+    async fn open_with_idle(dir: PathBuf, idle: Duration) -> Self {
         let runner = HeadRunner::default();
         let executor: Arc<dyn RunExecutor> = Arc::new(runner.clone());
         let runtime = Arc::new(
@@ -322,7 +329,7 @@ impl Rig {
                 &dir,
                 broca_session_store::keys::DeploymentKey::new(1, &[7; 32]),
                 executor.clone(),
-                Duration::from_millis(100),
+                idle,
             )
             .await
             .unwrap(),
