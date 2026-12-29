@@ -42,13 +42,15 @@ fn refused_after(delay: Duration) -> RouteOpenScript {
 }
 
 fn reloading() -> Result<serde_json::Value, ConnError> {
-    Err(ConnError::Rejected(crate::connection::decode_error_body(
-        &serde_json::to_vec(&subc_protocol::ErrorBody::new(
-            "module_reloading",
-            "module 'aft' is draining for a restart",
-        ))
-        .unwrap(),
-    )))
+    Err(ConnError::Rejected(
+        crate::connection::daemon_tool_refusal_for_test(
+            &serde_json::to_vec(&subc_protocol::ErrorBody::new(
+                "module_reloading",
+                "module 'aft' is draining for a restart",
+            ))
+            .unwrap(),
+        ),
+    ))
 }
 
 #[test]

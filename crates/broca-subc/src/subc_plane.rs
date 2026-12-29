@@ -77,6 +77,8 @@ pub use scoped_management::{ScopedManagementRoute, ScopedRouteOpenError};
 mod tool_refusals;
 mod tool_routes;
 
+use crate::connection::ToolNonDelivery;
+
 #[cfg(all(feature = "test-route-close", not(debug_assertions)))]
 compile_error!("test-route-close must never be enabled in a shipping build");
 
@@ -2002,7 +2004,7 @@ impl SubcToolPlane {
         if !Self::wait_for_resend_turns(earlier, guard).await {
             return self.stopped_before_send(ctx, call);
         }
-        let _permit = match sem.acquire_owned().await {
+        let permit = match sem.acquire_owned().await {
             Ok(permit) => permit,
             Err(_) => {
                 return DispatchResult::NotSent {
@@ -2030,7 +2032,24 @@ impl SubcToolPlane {
             SendAttempt::NotSent { reason } => return DispatchResult::NotSent { reason },
             SendAttempt::Reply(reply) => reply,
         };
-        self.finish_or_retry_upgrade(
+        if !sent {
+            // The route was replaced before enqueue, so this was the first wire attempt.
+            return self
+                .finish_or_retry_upgrade(
+                    ctx,
+                    call,
+                    module_id,
+                    fence_key,
+                    fresh,
+                    composed_under,
+                    outcome,
+                    key,
+                    permit,
+                    guard,
+                )
+                .await;
+        }
+        self.finish_dispatch(
             ctx,
             call,
             module_id,
@@ -2039,8 +2058,7 @@ impl SubcToolPlane {
             composed_under,
             outcome,
             key,
-            _permit,
-            guard,
+            permit,
         )
         .await
     }
@@ -2308,10 +2326,10 @@ impl SubcToolPlane {
             Err(ConnError::Rejected(msg)) => {
                 let routed = routed_default.is_some();
                 let federated = routed && module_id.starts_with("fed:");
-                let local = crate::connection::classify_tool_route_refusal(&msg);
+                let non_delivery = msg.tool_non_delivery(module_id);
                 // llm-runner §9.25 counts only structured `fed_*` codes as federation refusals.
                 // Keep local route failures separate from answers returned by the target.
-                if local == crate::connection::ToolRouteRefusal::OutcomeUnknown
+                if msg.structured_code() == Some("outcome_unknown_root_reclaimed")
                     || (routed && msg.structured_code().is_none_or(str::is_empty))
                 {
                     self.remove_batch_call_route(ctx, &call.tool_call_id);
@@ -2320,15 +2338,33 @@ impl SubcToolPlane {
                         reason: msg.to_string(),
                     };
                 }
-                if local == crate::connection::ToolRouteRefusal::Reopen {
-                    // The transparent retry also lost its route. Keep the model-visible error,
-                    // but discard the known-dead replacement so the next call opens afresh.
+                if let Some(proof) = non_delivery {
+                    // The route refused delivery. Discard it for future calls, but don't retry
+                    // here: the call has used its retry, or was routed with only one attempt.
                     self.remove_batch_call_route(ctx, &call.tool_call_id);
                     let _ = self.invalidate_route_for_module(&ctx.bind, scope, module_id, sent_on);
                     if routed {
                         return DispatchResult::NotSent {
-                            reason: msg.to_string(),
+                            reason: match proof {
+                                ToolNonDelivery::Reopen => msg.to_string(),
+                                ToolNonDelivery::Reload | ToolNonDelivery::DaemonUpgrade => {
+                                    broca_protocol::bound_module_unavailable_detail(msg.as_ref())
+                                }
+                            },
                         };
+                    }
+                    if matches!(
+                        proof,
+                        ToolNonDelivery::Reload | ToolNonDelivery::DaemonUpgrade
+                    ) {
+                        return self.module_unavailable_result(
+                            ctx,
+                            call,
+                            module_id,
+                            msg.code(),
+                            &broca_protocol::bound_module_unavailable_detail(&msg.detail()),
+                            &fence_key,
+                        );
                     }
                 }
                 if federated {
@@ -2339,18 +2375,8 @@ impl SubcToolPlane {
                         return tool_routes::federation_refusal(code, msg.to_string());
                     }
                 }
-                // A reloading module did not receive the request. The refusal's size does
-                // not turn this local route failure into an answer from the target.
-                if routed && msg.code() == subc_protocol::error_codes::MODULE_RELOADING {
-                    self.remove_batch_call_route(ctx, &call.tool_call_id);
-                    let _ = self.invalidate_route_for_module(&ctx.bind, scope, module_id, sent_on);
-                    return DispatchResult::NotSent {
-                        reason: broca_protocol::bound_module_unavailable_detail(msg.as_ref()),
-                    };
-                }
-                let provider_refusal = local == crate::connection::ToolRouteRefusal::Other
-                    && msg.code() != subc_protocol::error_codes::MODULE_RELOADING;
-                if let Some(result) = provider_refusal
+                if let Some(result) = non_delivery
+                    .is_none()
                     .then(|| {
                         crate::content_v1::refusal_over_limits(
                             &call.tool_call_id,
@@ -2365,23 +2391,6 @@ impl SubcToolPlane {
                         .unwrap()
                         .insert(&ctx.batch_id, fence_key, result.clone());
                     return DispatchResult::Completed(result);
-                }
-                // `module_reloading` here answers the one re-send after a re-open: the module
-                // began draining again. The protocol refuses it before the request reaches the
-                // tool, so nothing was sent, and the call is reported exactly like a module that
-                // stayed down through the re-open wait. Not re-sent again: one re-send per call.
-                // The route is forgotten, not closed, for the reason the first refusal's is.
-                if msg.code() == subc_protocol::error_codes::MODULE_RELOADING {
-                    self.remove_batch_call_route(ctx, &call.tool_call_id);
-                    let _ = self.invalidate_route_for_module(&ctx.bind, scope, module_id, sent_on);
-                    return self.module_unavailable_result(
-                        ctx,
-                        call,
-                        module_id,
-                        msg.code(),
-                        &broca_protocol::bound_module_unavailable_detail(&msg.detail()),
-                        &fence_key,
-                    );
                 }
                 // A provider that received the call and refuses it with `scope_not_synced` (Plexus
                 // does this on its bot-write legs until the owner has synced) lands here like any
@@ -3822,32 +3831,8 @@ impl SubcToolPlane {
             composed_under = current;
         }
 
-        // A signal before writer enqueue returns typed NotSent below. Once the
-        // guarded push succeeds, reply failures are handled as sent calls:
-        //  - an `unknown_channel` rejection is provably pre-send: the daemon's router
-        //    freed the channel (the target module was drain-restarted) and refused the
-        //    request at routing — it never reached the tool. Evict the stale route and
-        //    retry ONCE against a fresh one, so a routine tool-module restart costs one
-        //    transparent retry instead of failing every dispatch until this process is
-        //    bounced;
-        //  - a `module_reloading` rejection occurs while the module is still draining for
-        //    restart. The protocol guarantees this rejection happens before the request is
-        //    sent to the tool, so re-dispatching cannot execute it twice. Without this
-        //    retry, an ordinary tool-module restart returns a `tool/route rejected` error to
-        //    the model. Re-opening waits out the drain with the tool-dispatch patience; a
-        //    second `module_reloading` on the one re-send is reported as the module being
-        //    unavailable, still never sent (see `finish_dispatch`);
-        //  - stale_route_epoch and provider route_not_bound / route_reclaimed share that retry;
-        //    outcome_unknown_root_reclaimed means the daemon lost the route's root after the
-        //    request might have arrived. Settle the call as unknown without a retry;
-        //  - any other typed Error frame (Rejected) is a DEFINITE negative response — a
-        //    graceful is_error result, terminal, never re-dispatched;
-        //  - a transport/protocol failure (timeout / reset / closed mid-call) means
-        //    the request may have reached the executor with no result coming back,
-        //    so the model gets an outcome_unknown result and the call is not retried.
-        //
-        // That last case is why the reply deadline is sized per call rather than fixed: a
-        // deadline shorter than the work turns a healthy call into an ambiguous one.
+        // Only positive non-delivery evidence allows one resend. A provider answer or an
+        // ambiguous transport failure is terminal even if it mentions a daemon refusal code.
         let first = match self
             .send_call(
                 ctx,
@@ -3864,13 +3849,15 @@ impl SubcToolPlane {
             SendAttempt::NotSent { reason } => return DispatchResult::NotSent { reason },
             SendAttempt::Reply(reply) => reply,
         };
-        let route_is_known_stale = matches!(&first.result, Err(ConnError::StaleRouteHandle(_)))
-            || matches!(&first.result, Err(ConnError::Rejected(msg)) if crate::connection::classify_tool_route_refusal(msg) == crate::connection::ToolRouteRefusal::Reopen);
-        let endpoint_is_reloading = first.result.as_ref().err().and_then(ConnError::code)
-            == Some(subc_protocol::error_codes::MODULE_RELOADING);
-        if !(route_is_known_stale || endpoint_is_reloading)
-            || daemon_upgrade::refused(&first.result)
-        {
+        let non_delivery = first
+            .result
+            .as_ref()
+            .err()
+            .and_then(|error| error.tool_non_delivery(&module_id));
+        if !matches!(
+            non_delivery,
+            Some(ToolNonDelivery::Reopen | ToolNonDelivery::Reload)
+        ) {
             return self
                 .finish_or_retry_upgrade(
                     ctx,
@@ -3922,7 +3909,7 @@ impl SubcToolPlane {
         // ambiguous outcome for the sibling. Evict only the refused handle: a sibling may
         // already have cached its replacement. The drain owns the old binding's teardown.
         let _ = self.invalidate_route_for_module(&ctx.bind, scope, &module_id, route_handle);
-        let reopened = if endpoint_is_reloading {
+        let reopened = if non_delivery == Some(ToolNonDelivery::Reload) {
             let lifecycle = self.capture_session_lifecycle_token(&ctx.bind);
             self.ensure_result_route_for_lifecycle_inner(
                 &ctx.bind,
@@ -3997,7 +3984,7 @@ impl SubcToolPlane {
             SendAttempt::Reply(reply) => reply,
         };
         // The re-sent request holds the fresh route's credit until its terminal.
-        self.finish_or_retry_upgrade(
+        self.finish_dispatch(
             ctx,
             call,
             &module_id,
@@ -4007,7 +3994,6 @@ impl SubcToolPlane {
             outcome,
             key,
             fresh_permit,
-            guard,
         )
         .await
     }

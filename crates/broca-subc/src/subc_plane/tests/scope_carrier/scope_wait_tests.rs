@@ -303,13 +303,15 @@ async fn a_queued_call_goes_out_once_under_the_later_epoch() {
 #[tokio::test(start_paused = true)]
 async fn a_refused_request_is_not_sent_again_under_the_later_epoch() {
     let (conn, plane, _) = rig(vec![
-        Err(ConnError::Rejected(crate::connection::decode_error_body(
-            &serde_json::to_vec(&subc_protocol::ErrorBody::new(
-                "module_reloading",
-                "draining",
-            ))
-            .unwrap(),
-        ))),
+        Err(ConnError::Rejected(
+            crate::connection::daemon_tool_refusal_for_test(
+                &serde_json::to_vec(&subc_protocol::ErrorBody::new(
+                    "module_reloading",
+                    "draining",
+                ))
+                .unwrap(),
+            ),
+        )),
         successful_tool_reply("the next call ran"),
     ]);
     let (scoped, read) = super::started(&plane).await;

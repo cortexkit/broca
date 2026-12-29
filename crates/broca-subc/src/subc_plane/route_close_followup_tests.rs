@@ -158,9 +158,11 @@ async fn followup_stale_refusal_does_not_orphan_a_sibling_replacement() {
             vec![catalog_entry("aft", &["echo"])],
         ],
         vec![
-            Err(ConnError::Rejected(crate::connection::decode_error_body(
-                br#"{"code":"module_reloading","message":"draining endpoint"}"#,
-            ))),
+            Err(ConnError::Rejected(
+                crate::connection::daemon_tool_refusal_for_test(
+                    br#"{"code":"module_reloading","message":"draining endpoint"}"#,
+                ),
+            )),
             successful_tool_reply("fresh"),
         ],
     );

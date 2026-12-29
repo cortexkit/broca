@@ -144,6 +144,7 @@ pub struct ModuleHealthSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RejectedMessage {
     pub(crate) daemon_pre_forward_reload: bool,
+    tool_reply: tool_call_refusal::ToolReplyEvidence,
     code: Option<String>,
     message: String,
     text: String,
@@ -163,6 +164,7 @@ impl RejectedMessage {
         let text = format!("{code} — {message}");
         Self {
             daemon_pre_forward_reload: false,
+            tool_reply: tool_call_refusal::ToolReplyEvidence::Unproven,
             code: Some(code),
             message,
             text,
@@ -206,6 +208,7 @@ impl From<String> for RejectedMessage {
     fn from(text: String) -> Self {
         Self {
             daemon_pre_forward_reload: false,
+            tool_reply: tool_call_refusal::ToolReplyEvidence::Unproven,
             code: None,
             message: text.clone(),
             text,
@@ -2714,7 +2717,7 @@ impl SubcConnection {
         let terminal = terminal?;
         match terminal.header.ty {
             FrameType::Response => Ok(terminal.body),
-            FrameType::Error => Err(ConnError::Rejected(decode_error_body(&terminal.body))),
+            FrameType::Error => Err(ConnError::Rejected(tool_call_refusal::decode(&terminal))),
             ty => Err(ConnError::Protocol(format!(
                 "unexpected tool-call frame {ty:?}"
             ))),
@@ -4707,10 +4710,7 @@ impl ModuleGates {
     }
 }
 
-/// Whether a daemon rejection names the router's freed-route code. Only the structured
-/// `ErrorBody` code counts: every daemon error frame carries one, and text that merely reads
-/// `unknown_channel — ...` does not prove the daemon wrote it. The tool plane re-opens and
-/// re-sends on this code ([`classify_tool_route_refusal`]), so it must be the daemon's.
+/// Whether the structured code names a freed route. This does not establish who sent it.
 pub fn rejection_is_unknown_channel(rejection: &RejectedMessage) -> bool {
     rejection.code.as_deref() == Some("unknown_channel")
 }
@@ -4720,18 +4720,6 @@ pub(crate) enum ToolRouteRefusal {
     Reopen,
     OutcomeUnknown,
     Other,
-}
-
-pub(crate) fn classify_tool_route_refusal(rejection: &RejectedMessage) -> ToolRouteRefusal {
-    // Retrying provider route_not_bound and route_reclaimed refusals is safe only because
-    // the provider guarantees they happen before dispatch. The daemon guarantees the same for
-    // unknown_channel and stale_route_epoch: the module never saw the request. An in-flight
-    // reclaimed call may have applied side effects and must never be re-sent; unfamiliar codes
-    // stay errors.
-    if rejection_is_unknown_channel(rejection) {
-        return ToolRouteRefusal::Reopen;
-    }
-    classify_tool_route_code(rejection.code())
 }
 
 pub(crate) fn classify_tool_route_code(code: &str) -> ToolRouteRefusal {
@@ -4939,6 +4927,10 @@ mod probe;
 mod renamed;
 mod subscribe_terminal;
 mod tool_call_body;
+mod tool_call_refusal;
+#[cfg(test)]
+pub(crate) use tool_call_refusal::daemon_tool_refusal_for_test;
+pub(crate) use tool_call_refusal::ToolNonDelivery;
 pub(crate) mod yield_log;
 pub use catalog_history::catalog_entry_is_present;
 pub(crate) use catalog_watch::CatalogGeneration;

@@ -192,7 +192,7 @@ impl ToolPlaneConnection for Rig {
             .push(schema_pin.map(str::to_owned));
         if self.refuse_next_as_reloading.swap(false, Ordering::SeqCst) {
             return Err(crate::connection::ApprovedCallError::AfterPush(
-                ConnError::Rejected(crate::connection::decode_error_body(
+                ConnError::Rejected(crate::connection::daemon_tool_refusal_for_test(
                     br#"{"code":"module_reloading","message":"draining endpoint"}"#,
                 )),
             ));
