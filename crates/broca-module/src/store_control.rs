@@ -851,7 +851,10 @@ impl StoreControl {
                         pause.reason,
                         resume_not_before_ms,
                         error,
-                        pause.spend_limit.as_ref().map(|pause| pause.detail.clone()),
+                        pause
+                            .spend_limit
+                            .as_ref()
+                            .map(|pause| pause.limit_for_reply()),
                     );
                     units.push(unit, event);
                 }

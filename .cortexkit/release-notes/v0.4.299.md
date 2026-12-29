@@ -1,0 +1,3 @@
+- Model Runner can reopen a chat saved with more detail about why a spending limit paused it. This update does not change how limits apply.
+- Closing a pipe early while reading help, version text or a plain report no longer makes the command fail. Incomplete machine-readable output still counts as a failure.
+- Model Runner uses the CortexKit icon on macOS and Windows.

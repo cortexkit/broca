@@ -1563,8 +1563,14 @@ impl<'a> AccountMoves<'a> {
             ContinueAnswer::Hold(hold) => {
                 let ask_again = saved_reset::hold_asks_again_at(&hold);
                 let spend_limit = if hold.routing_code == SPEND_LIMIT_REACHED {
-                    match serde_json::from_value(hold.detail) {
-                        Ok(detail) => Some(detail),
+                    match serde_json::from_value::<Box<broca_protocol::SpendLimitReached>>(
+                        hold.detail,
+                    ) {
+                        Ok(mut detail) => {
+                            // This answer also goes into the provider error, outside the pause.
+                            detail.causes = None;
+                            Some(detail)
+                        }
                         Err(error) => {
                             tracing::warn!(target: "accounts", %error, "routing returned invalid spend-limit evidence for a continuation hold");
                             None

@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use std::fmt::Write as _;
-use std::io::Write as _;
+use std::io::{self, Write as _};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -21,6 +21,7 @@ use ck_session_import::{
     SessionSummary,
 };
 use clap::{error::ErrorKind as ClapErrorKind, Parser};
+use cortexkit_cli_output::{errln, write_all, Report};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -92,32 +93,58 @@ struct Args {
 
 struct Output {
     json: bool,
+    failure: Option<io::Error>,
 }
 
 impl Output {
-    fn event(&self, value: Value, human: impl FnOnce() -> String) {
-        if self.json {
-            println!("{value}");
-        } else {
-            eprintln!("{}", human());
+    fn record_write(&mut self, result: io::Result<()>) {
+        if let Err(error) = result {
+            self.failure.get_or_insert(error);
         }
     }
 
-    fn done(&self, value: Value, human: impl FnOnce() -> String) {
-        if self.json {
-            println!("{value}");
-        } else {
-            eprintln!("{}", human());
+    fn json_line(&mut self, value: Value) {
+        if self.failure.is_none() {
+            self.record_write(write_json_line(&value));
         }
     }
 
-    fn error(&self, message: &str) {
+    fn event(&mut self, value: Value, human: impl FnOnce() -> String) {
         if self.json {
-            println!("{}", json!({"event": "error", "message": message}));
+            self.json_line(value);
         } else {
-            eprintln!("ERROR: {message}");
+            errln!("{}", human());
         }
     }
+
+    fn receipt(&mut self, value: Value, human: impl FnOnce() -> String) {
+        if self.json {
+            self.json_line(value);
+        } else if self.failure.is_none() {
+            let mut stderr = io::stderr().lock();
+            self.record_write(
+                stderr
+                    .write_all(format!("{}\n", human()).as_bytes())
+                    .and_then(|()| stderr.flush()),
+            );
+        }
+    }
+
+    fn error(&mut self, message: &str) {
+        if self.json {
+            self.json_line(json!({"event": "error", "message": message}));
+        } else {
+            errln!("ERROR: {message}");
+        }
+    }
+}
+
+fn write_json_line(value: &Value) -> io::Result<()> {
+    write_all(format!("{value}\n").as_bytes())
+}
+
+fn report_output_error(error: &io::Error) {
+    errln!("The output could not be written: {error}");
 }
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
@@ -127,46 +154,59 @@ async fn main() {
     let json_requested = raw_args.iter().any(|argument| argument == "--json");
     let args = match Args::try_parse_from(&raw_args) {
         Ok(args) => args,
-        Err(error)
+        Err(error) => {
             if matches!(
                 error.kind(),
                 ClapErrorKind::DisplayHelp | ClapErrorKind::DisplayVersion
-            ) =>
-        {
-            error.exit();
-        }
-        Err(error) => {
-            if json_requested {
-                println!(
-                    "{}",
-                    json!({"event": "error", "message": error.to_string()})
-                );
+            ) {
+                // Let Clap keep its terminal styling and rendering for help and version.
+                let result = error.print().and_then(|()| io::stdout().lock().flush());
+                if let Err(failure) = result {
+                    if failure.kind() != io::ErrorKind::BrokenPipe {
+                        report_output_error(&failure);
+                        std::process::exit(1);
+                    }
+                }
+            } else if json_requested {
+                if let Err(failure) =
+                    write_json_line(&json!({"event": "error", "message": error.to_string()}))
+                {
+                    report_output_error(&failure);
+                }
             } else {
                 let _ = error.print();
             }
             std::process::exit(error.exit_code());
         }
     };
-    let output = Output { json: args.json };
-    if args.harness_name == "opencode1-check" {
-        match run_opencode1_check(&args) {
-            Ok(true) => return,
-            Ok(false) => std::process::exit(1),
-            Err(error) => {
-                output.error(&error);
-                std::process::exit(1);
-            }
+    let mut output = Output {
+        json: args.json,
+        failure: None,
+    };
+    let result = if args.harness_name == "opencode1-check" {
+        run_opencode1_check(&args, &mut output)
+    } else {
+        run(args, &mut output).await.map(|()| true)
+    };
+    let succeeded = match result {
+        Ok(succeeded) => succeeded,
+        Err(error) => {
+            output.error(&error);
+            false
         }
+    };
+    if let Some(error) = output.failure {
+        report_output_error(&error);
+        std::process::exit(1);
     }
-    if let Err(error) = run(args, &output).await {
-        output.error(&error);
+    if !succeeded {
         std::process::exit(1);
     }
 }
 
 /// Print only counters or a code/ordinal refusal. Reader diagnostics can contain source ids
 /// and content, so this command never sends them through the ordinary CLI error formatter.
-fn run_opencode1_check(args: &Args) -> Result<bool, String> {
+fn run_opencode1_check(args: &Args, output: &mut Output) -> Result<bool, String> {
     let path = args
         .extract
         .as_deref()
@@ -184,20 +224,17 @@ fn run_opencode1_check(args: &Args) -> Result<bool, String> {
     }
     match ck_session_import::head::opencode1::check_with_history(path, session, &mut media) {
         Ok((history, counts)) => {
-            if let Some(output) = &args.moves_out {
-                let preview = match broca_module::store_import::offline_moves(
-                    history,
-                    args.tag_floor,
-                ) {
-                    Ok(preview) => preview,
-                    Err(refusal) => {
-                        println!(
-                            "{}",
-                            json!({"ok":false,"refusal":{"code":refusal.code,"message_ordinal":refusal.message_ordinal}})
-                        );
-                        return Ok(false);
-                    }
-                };
+            if let Some(moves_out) = &args.moves_out {
+                let preview =
+                    match broca_module::store_import::offline_moves(history, args.tag_floor) {
+                        Ok(preview) => preview,
+                        Err(refusal) => {
+                            output.json_line(json!({"ok":false,"refusal":{
+                                "code":refusal.code,"message_ordinal":refusal.message_ordinal
+                            }}));
+                            return Ok(false);
+                        }
+                    };
                 let newest_unminted = preview
                     .moves
                     .rows
@@ -210,7 +247,7 @@ fn run_opencode1_check(args: &Args) -> Result<bool, String> {
                 let mut file = broca_owner_only::OpenOptions::new()
                     .write(true)
                     .create_new(true)
-                    .open(output)
+                    .open(moves_out)
                     .map_err(|_| {
                         "offline moves file could not be created (it must not already exist)"
                             .to_owned()
@@ -218,11 +255,9 @@ fn run_opencode1_check(args: &Args) -> Result<bool, String> {
                 file.write_all(&bytes)
                     .and_then(|()| file.sync_all())
                     .map_err(|_| "offline moves file could not be written".to_owned())?;
-                eprintln!("{} added ids are unminted: their real ids require the store's message-id prefix and next record sequence; newest mid/digest are {}",preview.unminted,if newest_unminted {"also unminted"} else {"exact"});
+                errln!("{} added ids are unminted: their real ids require the store's message-id prefix and next record sequence; newest mid/digest are {}",preview.unminted,if newest_unminted {"also unminted"} else {"exact"});
             }
-            println!(
-                "{}",
-                json!({"ok":true,
+            output.json_line(json!({"ok":true,
                 "source_rows_by_role":counts.source_rows_by_role,
                 "imported_messages_by_role":counts.imported_messages_by_role,
                 "tool_calls":counts.tool_calls,
@@ -232,22 +267,18 @@ fn run_opencode1_check(args: &Args) -> Result<bool, String> {
                 "media_objects":counts.media_objects, "media_occurrences":counts.media_occurrences,
                 "dropped_system_rows":counts.dropped_system_rows,
                 "rows_projected_nothing":counts.rows_projected_nothing,
-                "finished_summaries":counts.finished_summaries})
-            );
+                "finished_summaries":counts.finished_summaries}));
             Ok(true)
         }
         Err(refusal) => {
-            println!(
-                "{}",
-                json!({"ok":false,"refusal":{"code":refusal.code,
-                "message_ordinal":refusal.message_ordinal}})
-            );
+            output.json_line(json!({"ok":false,"refusal":{"code":refusal.code,
+                "message_ordinal":refusal.message_ordinal}}));
             Ok(false)
         }
     }
 }
 
-async fn run(args: Args, output: &Output) -> Result<(), String> {
+async fn run(args: Args, output: &mut Output) -> Result<(), String> {
     if args.harness_name == "opencode1-extract" {
         let db = args
             .db
@@ -263,11 +294,8 @@ async fn run(args: Args, output: &Output) -> Result<(), String> {
             .ok_or("opencode1-extract requires --out-dir")?;
         let extracted = ck_session_import::opencode_extract::extract(db, session, dir)
             .map_err(|error| error.to_string())?;
-        println!(
-            "{}",
-            json!({"path": extracted.path, "sha256": extracted.sha256,
-            "messages": extracted.messages, "newest_mid": extracted.newest_mid})
-        );
+        output.json_line(json!({"path": extracted.path, "sha256": extracted.sha256,
+            "messages": extracted.messages, "newest_mid": extracted.newest_mid}));
         return Ok(());
     }
     let reader: Box<dyn HarnessReader> = match args.harness_name.as_str() {
@@ -316,22 +344,24 @@ async fn run(args: Args, output: &Output) -> Result<(), String> {
             .map_err(|error| format!("list {source_harness} sessions: {error}"))?;
         if output.json {
             for session in sessions {
-                println!(
-                    "{}",
-                    json!({
-                        "event": "progress",
-                        "action": "session",
-                        "id": session.id,
-                        "title": session.title,
-                        "cwd": session.cwd,
-                        "message_count": session.message_count,
-                        "approximate_size_bytes": session.approximate_size_bytes,
-                    })
-                );
+                output.json_line(json!({
+                    "event": "progress",
+                    "action": "session",
+                    "id": session.id,
+                    "title": session.title,
+                    "cwd": session.cwd,
+                    "message_count": session.message_count,
+                    "approximate_size_bytes": session.approximate_size_bytes,
+                }));
             }
-            println!("{}", json!({"event": "done", "action": "list"}));
+            output.json_line(json!({"event": "done", "action": "list"}));
         } else {
-            eprint!("{}", format_session_table(&sessions));
+            let mut report = Report::new(io::stderr().lock());
+            output.record_write(
+                report
+                    .write_all(format_session_table(&sessions).as_bytes())
+                    .and_then(|()| report.flush()),
+            );
         }
         return Ok(());
     }
@@ -343,6 +373,9 @@ async fn run(args: Args, output: &Output) -> Result<(), String> {
         json!({"event": "progress", "action": "converting", "source": source_id}),
         || format!("Converting {source_harness} session {source_id}..."),
     );
+    if output.failure.is_some() {
+        return Ok(());
+    }
     let (imported, source_cwd) =
         convert_source(reader.as_ref(), source_id, args.project_root.as_ref())?;
 
@@ -390,7 +423,9 @@ async fn run(args: Args, output: &Output) -> Result<(), String> {
         .validate_keyable()
         .map_err(|error| format!("invalid target identity: {error}"))?;
 
-    output.event(
+    // The session id must reach the caller before any import work so they can retry the same
+    // session. Finish conversion and preflight even if one of their JSON warning writes failed.
+    output.receipt(
         json!({
             "event": "progress",
             "action": "importing",
@@ -409,6 +444,9 @@ async fn run(args: Args, output: &Output) -> Result<(), String> {
             )
         },
     );
+    if output.failure.is_some() {
+        return Ok(());
+    }
 
     let connection = SubcConnection::connect(&subc)
         .await
@@ -426,7 +464,7 @@ async fn run(args: Args, output: &Output) -> Result<(), String> {
         .await
         .map_err(|error| format!("session.import: {error}"))?;
 
-    output.done(
+    output.receipt(
         json!({
             "event": "done",
             "session": session_id,

@@ -21,6 +21,7 @@ fn assert_no_saved_admission(body: &Value) {
         "routing_admission",
         "private-offer-credential",
         "private-offer-digest",
+        "private-cause",
     ] {
         assert!(
             !text.contains(private),
@@ -201,6 +202,8 @@ async fn spend_limit_pause_projects_the_contract_and_serves_reader_samples() {
         };
         if private {
             let spend = pause.spend_limit.as_mut().unwrap();
+            spend.detail.causes =
+                Some(json!([{"module":"example-router", "code":"private-cause"}]));
             spend.question = SpendLimitQuestion::RoutingAdmission;
             spend.request_id = RUN.into();
             let saved = json!({
@@ -225,6 +228,23 @@ async fn spend_limit_pause_projects_the_contract_and_serves_reader_samples() {
             .await
             .unwrap();
         assert!(view.head().features.iter().any(|name| name == floor));
+        if private {
+            let (_, restored) = view.newest_pause(RUN).await.unwrap().unwrap();
+            let evidence = restored.spend_limit.as_ref().unwrap();
+            assert_eq!(
+                evidence.detail.causes.as_ref().unwrap()[0]["code"],
+                "private-cause"
+            );
+            let head = crate::store_head::build(&view, &parts, false)
+                .await
+                .unwrap();
+            let body = serde_json::to_value(head.reply).unwrap();
+            assert_eq!(
+                body["last_run_spend_limit"],
+                serde_json::to_value(&detail).unwrap()
+            );
+            assert_no_saved_admission(&body);
+        }
         let paused = served(&view, &parts, &bus).await;
         let mut expected = vectors.clone();
         if name == "reserved" {

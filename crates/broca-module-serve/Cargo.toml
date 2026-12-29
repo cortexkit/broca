@@ -82,6 +82,7 @@ subc-os = { workspace = true }
 # The fleet logger this module installs as its process-global tracing subscriber.
 # Default features stay on: `store-paths` is what supplies `init_from_env`.
 cortexkit-log = { workspace = true }
+cortexkit-cli-output.workspace = true
 cortexkit-doctor.workspace = true
 cortexkit-lease.workspace = true
 sha2 = { workspace = true, features = ["compress"] }

@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 fn fixture() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -408,4 +408,165 @@ fn client_message_cap_fails_before_connecting_to_subc() {
         .as_str()
         .unwrap()
         .contains("--subc"));
+}
+
+fn closed_pipe() -> Stdio {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    Stdio::from(writer)
+}
+
+#[test]
+fn closed_pipe_keeps_help_and_version_successful() {
+    for flag in ["--help", "--version"] {
+        let output = broca_test_support::retry_executable_file_busy(|| {
+            command().arg(flag).stdout(closed_pipe()).output()
+        })
+        .unwrap();
+        assert_eq!(output.status.code(), Some(0), "{flag}: {output:?}");
+        assert!(output.stderr.is_empty(), "{flag}: {output:?}");
+    }
+}
+
+#[test]
+fn closed_pipe_does_not_fail_the_human_list() {
+    let output = broca_test_support::retry_executable_file_busy(|| {
+        command()
+            .args(["opencode", "--list", "--source-db"])
+            .arg(fixture())
+            .stderr(closed_pipe())
+            .output()
+    })
+    .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn closed_diagnostic_pipe_does_not_fail_json_listing() {
+    let dir = broca_test_support::scratch_root().join("cli-pi-list-closed-diagnostic-pipe");
+    let project = dir.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join("torn.jsonl"), b"{\"type\":").unwrap();
+    let list = || {
+        let mut cli = command();
+        cli.args(["pi", "--list", "--json", "--source-db"])
+            .arg(&dir);
+        cli
+    };
+    let normal = broca_test_support::retry_executable_file_busy(|| list().output()).unwrap();
+    assert_eq!(normal.status.code(), Some(0), "{normal:?}");
+    assert!(
+        String::from_utf8_lossy(&normal.stderr).contains("WARNING: skipped unreadable Pi session")
+    );
+    let closed =
+        broca_test_support::retry_executable_file_busy(|| list().stderr(closed_pipe()).output())
+            .unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(closed.status.code(), Some(0), "{closed:?}");
+    let done: serde_json::Value =
+        serde_json::from_slice(closed.stdout.strip_suffix(b"\n").unwrap()).unwrap();
+    assert_eq!(done, serde_json::json!({"action":"list","event":"done"}));
+    assert_eq!(closed.stdout, normal.stdout);
+}
+
+#[test]
+fn closed_diagnostic_pipe_preserves_command_and_parse_failures() {
+    for (argument, code) in [("unknown", 1), ("--not-a-real-option", 2)] {
+        let output = broca_test_support::retry_executable_file_busy(|| {
+            command().arg(argument).stderr(closed_pipe()).output()
+        })
+        .unwrap();
+        assert_eq!(output.status.code(), Some(code), "{argument}: {output:?}");
+        assert!(output.stdout.is_empty());
+    }
+}
+
+fn assert_output_error(output: std::process::Output, code: i32) {
+    assert_eq!(output.status.code(), Some(code), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).starts_with("The output could not be written: "),
+        "{output:?}"
+    );
+}
+
+#[test]
+fn closed_pipe_fails_json_list_and_keeps_json_parse_error_status() {
+    let output = broca_test_support::retry_executable_file_busy(|| {
+        command()
+            .args(["opencode", "--list", "--json", "--source-db"])
+            .arg(fixture())
+            .stdout(closed_pipe())
+            .output()
+    })
+    .unwrap();
+    assert_output_error(output, 1);
+
+    let output = broca_test_support::retry_executable_file_busy(|| {
+        command()
+            .args(["--json", "--not-a-real-option"])
+            .stdout(closed_pipe())
+            .output()
+    })
+    .unwrap();
+    assert_output_error(output, 2);
+}
+
+#[test]
+fn closed_pipe_fails_the_extract_receipt_but_leaves_the_completed_extract() {
+    let (dir, db) = check_fixture("extract-closed-pipe");
+    let extracted = dir.join("out");
+    let output = broca_test_support::retry_executable_file_busy(|| {
+        command()
+            .args(["opencode1-extract", "--session", "ses_synthetic", "--db"])
+            .arg(dir.join("extract.db"))
+            .arg("--out-dir")
+            .arg(&extracted)
+            .stdout(closed_pipe())
+            .output()
+    })
+    .unwrap();
+    let paths = std::fs::read_dir(extracted)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect::<Vec<_>>();
+    assert_eq!(paths.len(), 1, "{paths:?}");
+    assert_eq!(paths[0].extension().unwrap(), "db");
+    let check = check_extract(&paths[0]);
+    assert_eq!(check.status.code(), Some(0), "{check:?}");
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_output_error(output, 1);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn full_device_fails_help_version_and_human_list_without_panicking() {
+    fn full_device() -> Stdio {
+        Stdio::from(
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/full")
+                .unwrap(),
+        )
+    }
+
+    for flag in ["--help", "--version"] {
+        let output = broca_test_support::retry_executable_file_busy(|| {
+            command().arg(flag).stdout(full_device()).output()
+        })
+        .unwrap();
+        assert_output_error(output, 1);
+    }
+
+    let output = broca_test_support::retry_executable_file_busy(|| {
+        command()
+            .args(["opencode", "--list", "--source-db"])
+            .arg(fixture())
+            .stderr(full_device())
+            .output()
+    })
+    .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty());
 }

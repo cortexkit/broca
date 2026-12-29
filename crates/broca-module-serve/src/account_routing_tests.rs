@@ -2094,6 +2094,7 @@ async fn a_spending_refusal_keeps_the_limit_but_never_forwards_a_request_echo() 
     let mut future = reserved.clone();
     future["limit"]["later_member"] = json!(1);
     future["later_member"] = json!(1);
+    future["causes"] = json!([{"code":"future_reason","detail":"echoed-question"}]);
     let mut impossible = reserved.clone();
     impossible["limit"]["held_nanos"] = json!(20);
     let mut nested = valid.clone();

@@ -35,6 +35,7 @@ use broca_protocol::{DisplayEvent, MessageId, RunId, StepId};
 use broca_replay::{
     build_delta_frame, decode_emit_ns, encode_delta, monotonic_ns, pace, BodyEnvelope, Schedule,
 };
+use cortexkit_cli_output::{errln, outln};
 use serde::{Deserialize, Serialize};
 use subc_protocol::{Flags, Frame, FrameType, Priority};
 use subc_transport::{authenticate_client, connection_file, read_frame, write_frame};
@@ -416,7 +417,7 @@ fn aggregate(trials: &[Metrics]) -> ArmAgg {
 }
 
 fn report(name: &str, a: &ArmAgg) {
-    println!(
+    outln!(
         "  {name:<9} p50={:>6.1} p95={:>6.1} p99={:>6.1} [{:>5.1}..{:>6.1}] max={:>7.1} | jit_sd={:>5.1} drift={:>+6.1}  (us)",
         a.p50, a.p95, a.p99, a.p99_min, a.p99_max, a.max, a.jitter_sd, a.drift,
     );
@@ -426,7 +427,7 @@ fn report(name: &str, a: &ArmAgg) {
 /// the flood startup-backlog anomaly.
 fn report_profile(name: &str, a: &ArmAgg) {
     let cells: Vec<String> = a.decile_us.iter().map(|v| format!("{v:>6.1}")).collect();
-    println!(
+    outln!(
         "  {name:<9} steady_p99={:>6.1}us | deciles(us): {}",
         a.steady_p99,
         cells.join(" "),
@@ -479,13 +480,13 @@ async fn run_case(
         None
     };
 
-    println!("\n──────── {label} (n≈{count}, {trials} trials, median) ────────");
+    outln!("\n──────── {label} (n≈{count}, {trials} trials, median) ────────");
     report("inproc", &a_in);
     report("sock-raw", &a_raw);
     report("sock-json", &a_json);
     match &a_x {
         Some(ax) => report("xproc", ax),
-        None => println!("  xproc     (skipped — build broca-provider --features bench)"),
+        None => outln!("  xproc     (skipped — build broca-provider --features bench)"),
     }
 
     if matches!(sched, Schedule::Flood) {
@@ -493,10 +494,10 @@ async fn run_case(
         // real lossy display lane sheds), NOT per-hop cost — so the per-hop
         // decomposition is meaningless here. The meaningful flood metric is the
         // throughput ceiling; the decile profile is the saturation diagnostic.
-        println!(
+        outln!(
             "  flood latency = backpressure queue depth, NOT hop cost. Meaningful metric = throughput ceiling:"
         );
-        println!(
+        outln!(
             "  throughput ceiling (median): sock-raw={:.0}/s sock-json={:.0}/s{}",
             a_raw.throughput,
             a_json.throughput,
@@ -504,7 +505,7 @@ async fn run_case(
                 .map(|ax| format!(" xproc={:.0}/s", ax.throughput))
                 .unwrap_or_default(),
         );
-        println!("  ── decile latency profile (saturation queue diagnostic) ──");
+        outln!("  ── decile latency profile (saturation queue diagnostic) ──");
         report_profile("inproc", &a_in);
         report_profile("sock-raw", &a_raw);
         report_profile("sock-json", &a_json);
@@ -520,7 +521,7 @@ async fn run_case(
                 .as_ref()
                 .map(|ax| format!("{:+.1}us", get(ax) - get(&a_raw)))
                 .unwrap_or_else(|| "n/a".into());
-            println!(
+            outln!(
                 "  decomp {stage}: codec/loopback(raw−inproc)={:+.1}us | serde(json−raw)={:+.1}us | PROCESS(xproc−raw)={proc}",
                 get(&a_raw) - get(&a_in),
                 get(&a_json) - get(&a_raw),
@@ -592,7 +593,7 @@ fn parse_config() -> Config {
                     c.rates = v.split(',').filter_map(|s| s.parse().ok()).collect();
                 }
             }
-            other => eprintln!("broca-bench: ignoring unknown arg {other}"),
+            other => errln!("broca-bench: ignoring unknown arg {other}"),
         }
     }
     c
@@ -602,7 +603,7 @@ fn parse_config() -> Config {
 async fn main() -> Result<(), BoxError> {
     let c = parse_config();
     let provider_bin = provider_bin_path();
-    eprintln!(
+    errln!(
         "broca-bench (A): rates={:?} tok/s (~{}s each) + flood({}) | payload={}B warmup={} trials={}\n  raw body={}B  json body={}B  provider={}",
         c.rates, c.secs, c.flood_count, c.payload, c.warmup, c.trials,
         BodyCodec::Raw.body_bytes(c.payload),
@@ -639,7 +640,7 @@ async fn main() -> Result<(), BoxError> {
     )
     .await?;
 
-    println!(
+    outln!(
         "\n=== (A) verdict guide ===\n\
          HOLDS iff at the highest fixed rate: PROCESS cost (xproc−sock-raw) p99 ≪ cadence,\n\
          xproc drift ≈ 0, AND realistic sock-json per-delta p99 ≪ cadence. Throughput ceiling ≫ token rate."

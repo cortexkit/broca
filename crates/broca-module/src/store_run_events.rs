@@ -287,7 +287,7 @@ impl Projector {
                     spend_limit: pause
                         .spend_limit
                         .as_ref()
-                        .map(|pause| Box::new(pause.detail.clone())),
+                        .map(|pause| Box::new(pause.limit_for_reply())),
                 },
             )),
             Record::RunEnd(end) => {

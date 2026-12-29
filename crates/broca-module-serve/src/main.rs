@@ -16,6 +16,7 @@ use broca_module_serve::{
     spawn_catalog_poll, CatalogPoller, ConsumerRoutes, ServeEnd, ServeIoError,
 };
 use broca_subc::{SubcConnection, SubcToolPlane};
+use cortexkit_cli_output::{errln, out, outln};
 use subc_protocol::SUBC_MODULE_ID_ENV;
 use subc_transport::{authenticate_client, connection_file};
 use tokio::net::TcpStream;
@@ -140,26 +141,25 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     // Reject stray invocations before opening logs or reading config: discovery probes are
     // not daemon boots and must not leave records in the operator's production log.
     let args = parse_launch_args(std::env::args_os().skip(1)).unwrap_or_else(|error| {
-        eprintln!("ck-broca: {error}\nRun 'ck-broca --help' for usage.");
+        errln!("ck-broca: {error}\nRun 'ck-broca --help' for usage.");
         std::process::exit(2);
     });
     let conn_path = match args {
         LaunchArgs::Help => {
-            print!("{USAGE}");
+            out!("{USAGE}");
             return Ok(());
         }
         LaunchArgs::Version => {
-            println!("ck-broca {}", env!("CARGO_PKG_VERSION"));
+            outln!("ck-broca {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
         LaunchArgs::WalKnownFeatures => {
-            // scripts/place-release.sh compares these sorted names with the features in
-            // existing WALs to avoid installing a build that cannot read them.
+            // Placement must never accept a partial list of storage features.
             let mut names: Vec<_> = broca_records::floor::placement_features().collect();
             names.sort_unstable();
-            for name in names {
-                println!("{name}");
-            }
+            let list: String = names.iter().map(|name| format!("{name}\n")).collect();
+            cortexkit_cli_output::write_all(list.as_bytes())
+                .map_err(|error| format!("could not write the storage feature list: {error}"))?;
             return Ok(());
         }
         LaunchArgs::Manifest => {
@@ -170,10 +170,10 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
                 &launch_module_id(),
                 &launch_consumer_routes(launch_mock_provider_path()),
             );
-            println!(
-                "{}",
-                serde_json::to_string(&manifest).expect("the module manifest is serializable")
-            );
+            let mut line = serde_json::to_vec(&manifest)?;
+            line.push(b'\n');
+            cortexkit_cli_output::write_all(&line)
+                .map_err(|error| format!("could not write the module manifest: {error}"))?;
             return Ok(());
         }
         LaunchArgs::Daemon(path) => path,

@@ -1036,7 +1036,7 @@ impl Walk {
                 state.spend_limit = pause
                     .spend_limit
                     .as_ref()
-                    .map(|pause| Box::new(pause.detail.clone()));
+                    .map(|pause| Box::new(pause.limit_for_reply()));
                 state.account_limit_pause = pause
                     .account_limit
                     .as_ref()

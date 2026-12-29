@@ -151,6 +151,9 @@ jobs:
       # sources here; an independent job cannot borrow another job's Cargo home.
       - name: Prefetch locked dependencies for offline script checks
         run: cargo fetch --locked
+      # The fuzz targets have their own lockfile but depend on the workspace crates by path.
+      - name: Check the session store fuzz dependencies
+        run: cargo metadata --locked --manifest-path crates/broca-session-store/fuzz/Cargo.toml --format-version 1 > /dev/null
       - name: Operator script suites and deploy/export self-tests
         run: scripts/script-suites.sh
       - name: Verify clean worktree

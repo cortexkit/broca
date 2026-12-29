@@ -68,10 +68,10 @@ fn spend_pause<P, T>(
     mut evidence: Box<SpendLimitPause>,
     error: Option<Value>,
 ) -> Pause {
-    // The previous release rejects a saved pause with an unknown field. Keep the reserved
-    // amount in the live verdict only until the oldest version we can roll back to reads it.
-    // The total used to enforce the limit is unchanged.
+    // Undo to 0.4.298 must still reopen the pause. It understands the reserved amount
+    // but not the causes. Keep writing only the total and the card in this reader release.
     evidence.detail.limit.held_nanos = None;
+    evidence.detail.causes = None;
     let routing_admission = seams
         .account_continue
         .and_then(|accounts| accounts.refused_admission())

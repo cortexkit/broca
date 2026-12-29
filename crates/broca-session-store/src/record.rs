@@ -1999,6 +1999,16 @@ pub struct SpendLimitPause {
     pub question: SpendLimitQuestion,
 }
 
+impl SpendLimitPause {
+    /// A newer runner can leave a cause list on disk. Readers must preserve it there,
+    /// but the runner contract puts causes on the run, never inside its spending detail.
+    pub fn limit_for_reply(&self) -> broca_protocol::SpendLimitReached {
+        let mut detail = broca_protocol::SpendLimitReached::new(self.detail.limit.clone());
+        detail.card_id.clone_from(&self.detail.card_id);
+        detail
+    }
+}
+
 impl Value for SpendLimitPause {
     const WIRE: Wire = Wire::Len;
     const NAME: &'static str = "SpendLimitPause";
@@ -2032,6 +2042,7 @@ impl crate::held::HeldBytes for SpendLimitPause {
         self.request_id.capacity()
             + self.detail.limit.id.as_ref().map_or(0, String::capacity)
             + self.detail.card_id.as_ref().map_or(0, String::capacity)
+            + crate::held::HeldBytes::heap_bytes(&self.detail.causes)
     }
 }
 

@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use broca_protocol::{
     ContentBlock, Message, ModelHandle, Role, ToolCall, ToolCallId, ToolOutput, ToolResult,
 };
+use cortexkit_cli_output::errln;
 use serde_json::Value;
 
 use crate::{
@@ -115,7 +116,7 @@ impl HarnessReader for CodexReader {
             let metadata = match inspect_rollout(&path) {
                 Ok(metadata) => metadata,
                 Err(error) => {
-                    eprintln!(
+                    errln!(
                         "WARNING: skipped unreadable Codex rollout {} during enumeration: {error}",
                         path.display()
                     );

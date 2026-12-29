@@ -49,7 +49,7 @@ exclude = ["crates/broca-session-store/fuzz"]
 # checkouts are used only to build integration-test rig binaries.
 
 [workspace.package]
-version = "0.4.298"
+version = "0.4.299"
 edition = "2021"
 rust-version = "1.96"
 license = "MIT"
@@ -89,15 +89,16 @@ subc-client-rs = "=0.52.28"
 subc-os = { version = "0.1.95", features = ["tokio"] }
 cortexkit-lease = "=0.1.15"
 cortexkit-log = "=0.3.9"
+cortexkit-cli-output = "=0.1.0"
 cortexkit-doctor = "=0.7.4"
 cortexkit-doctor-conformance = "=0.7.4"
-cortexkit-windows-program-info = "=0.1.1"
+cortexkit-windows-program-info = "=0.1.2"
 cortexkit-log-manifest = "=0.3.5"
 cortexkit-role-harness = "=0.1.1"
 cortexkit-role-tool-provider = "=0.15.45"
 cortexkit-llm-tools = "=0.4.0"
 cortexkit-role-tool-provider-conformance = "=0.15.50"
-cortexkit-role-budget = "0.1.15"
+cortexkit-role-budget = "0.1.19"
 cortexkit-role-llm-runner = "0.10.85"
 # Recorded v1 requests must keep the exact tag-rendering bytes of their original contract.
 cortexkit-role-llm-runner-v1 = { package = "cortexkit-role-llm-runner", version = "0.7.48" }

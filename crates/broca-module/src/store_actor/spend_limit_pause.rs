@@ -223,6 +223,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             && run.paused == Some(PauseReason::SpendLimit))
         .then(|| tracked.budget.latest())
         .flatten()
+        .map(|mut latest| {
+            latest.causes = None;
+            latest
+        })
     }
 
     async fn spend_boundary(&self) -> Result<Option<(RunId, u64, SpendLimitReached)>, String> {

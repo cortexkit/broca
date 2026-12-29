@@ -20,6 +20,7 @@
 
 use std::io::Write;
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 use broca_module::serve::SubscribeFrom;
 use broca_module_serve::client::UnrecognizedRunState;
@@ -33,6 +34,10 @@ use broca_subc::SubcConnection;
 use clap::{Parser, Subcommand, ValueEnum};
 use cortexkit_role_llm_runner::cache::{Cache, Ttl};
 use sha2::{Digest, Sha256};
+
+#[path = "broca-session/output.rs"]
+mod output;
+use output::Output;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -608,33 +613,36 @@ fn content_import_id(messages: &[broca_protocol::Message]) -> Result<String, Str
     ))
 }
 
-fn main() {
+fn main() -> ExitCode {
     broca_provider::tls::install_crypto_provider();
     // What `#[tokio::main(flavor = "multi_thread", worker_threads = 2)]` builds, with each runtime
     // thread protected from other programs on Windows.
-    tokio::runtime::Builder::new_multi_thread()
+    let code = tokio::runtime::Builder::new_multi_thread()
         .on_thread_start(broca_owner_only::thread::protect_current_thread_or_exit)
         .worker_threads(2)
         .enable_all()
         .build()
         .expect("Failed building the Runtime")
-        .block_on(async_main())
+        .block_on(async_main());
+    ExitCode::from(code as u8)
 }
 
-async fn async_main() {
-    let args = Args::parse();
-    let json = args.json_events;
-    std::process::exit(match run(args).await {
+async fn async_main() -> i32 {
+    let args = match Args::try_parse() {
+        Ok(args) => args,
+        Err(error) => return output::clap_exit(error),
+    };
+    let mut output = Output::for_args(&args);
+    let code = match run(args, &mut output).await {
         Ok(code) => code,
         Err(e) => {
-            emit(
-                json,
-                &serde_json::json!({"event": "error", "msg": e}),
-                || format!("ERROR {e}"),
-            );
+            output.event(&serde_json::json!({"event": "error", "msg": e}), || {
+                format!("ERROR {e}")
+            });
             1
         }
-    });
+    };
+    output.finish(code)
 }
 
 fn validate_max_output_tokens(cmd: &Cmd) -> Result<(), String> {
@@ -670,22 +678,29 @@ fn parse_subscribe_cursor(raw: &str) -> Result<broca_wire::CursorWire, String> {
     Ok(cursor)
 }
 
-async fn run(args: Args) -> Result<i32, String> {
+async fn run(args: Args, output: &mut Output) -> Result<i32, String> {
     subc_path(&args)?;
     validate_max_output_tokens(&args.cmd)?;
     let plan = match &args.cmd {
         Cmd::Run { admission, .. } | Cmd::Send { admission, .. } => load_plan(&admission.plan)?,
         _ => None,
     };
-    let json = args.json_events;
+    let json = output.json;
     // The audit is dispatched before the broca management-surface bind, and it returns its own
     // exit code rather than an error: every way it can fail to run is exit 2, and an `Err` out
     // of here would be rendered as the exit-1 "wire/startup error" every other command uses.
     if let Cmd::CredentialAudit { .. } = &args.cmd {
-        return Ok(credential_audit(&args, json).await);
+        return Ok(credential_audit(&args, output).await);
     }
     if let Cmd::ComposePlan { items, scope } = &args.cmd {
-        return compose_plan(&args, items, scope.as_ref(), &mut std::io::stdin().lock()).await;
+        return compose_plan(
+            &args,
+            items,
+            scope.as_ref(),
+            &mut std::io::stdin().lock(),
+            output,
+        )
+        .await;
     }
     let session = bind_identity(&args)?;
     session
@@ -733,8 +748,7 @@ async fn run(args: Args) -> Result<i32, String> {
             | Cmd::Delete { .. }
     );
     if !raw_output {
-        emit(
-            json,
+        output.event(
             &serde_json::json!({
                 "event": "bound",
                 "module": args.module_id,
@@ -772,7 +786,7 @@ async fn run(args: Args) -> Result<i32, String> {
         } => {
             run_turn(
                 &client,
-                json,
+                output,
                 &prompt,
                 &model,
                 &tools,
@@ -855,11 +869,11 @@ async fn run(args: Args) -> Result<i32, String> {
                 let outcome = match outcome {
                     Ok(outcome) => outcome,
                     Err(error) => {
-                        emit_send_error(json, &error);
+                        emit_send_error(output, &error);
                         return Ok(1);
                     }
                 };
-                emit_send_outcome(json, &outcome);
+                emit_send_outcome(output, &outcome);
             }
             Ok(0)
         }
@@ -877,7 +891,7 @@ async fn run(args: Args) -> Result<i32, String> {
                     other => return Err(format!("--from must be start|live, got '{other}'")),
                 },
             };
-            observe(&client, json, from, until_runs, display).await
+            observe(&client, output, from, until_runs, display).await
         }
         Cmd::Import { file, source_ref } => {
             // Keep full-file scratch buffers out of the future while the import request is in
@@ -897,8 +911,7 @@ async fn run(args: Args) -> Result<i32, String> {
                 .import(messages, &import_id, &source_ref)
                 .await
                 .map_err(|error| format!("import: {error}"))?;
-            emit(
-                json,
+            output.event(
                 &serde_json::json!({"event": "import", "result": response}),
                 || format!("IMPORT {response:?}"),
             );
@@ -915,21 +928,16 @@ async fn run(args: Args) -> Result<i32, String> {
             let body = match reply {
                 Ok(body) => body,
                 Err(body) => {
-                    write_raw_reply_to(
-                        &body,
-                        None,
-                        &mut std::io::stdout().lock(),
-                        &mut std::io::stderr().lock(),
-                    )?;
+                    write_raw_reply(output, &body, None);
                     return Ok(1);
                 }
             };
-            restore_report(json, &body, &mut |line| println!("{line}"))
+            restore_report(json, &body, &mut |line| output.line(&line))
         }
         Cmd::TagMap { out, limit } => {
             // The output opens first, so an existing file refuses before any page is read, and
             // each page's rows are written as it arrives: memory holds one page at a time.
-            let output: Box<dyn Write> = match out {
+            let writer: Box<dyn Write> = match out {
                 Some(path) => {
                     let mut options = broca_owner_only::OpenOptions::new();
                     options.write(true).create_new(true);
@@ -937,9 +945,9 @@ async fn run(args: Args) -> Result<i32, String> {
                         "cannot create the tag map output (existing files are never overwritten)"
                     })?))
                 }
-                None => Box::new(std::io::stdout().lock()),
+                None => Box::new(std::io::stdout()),
             };
-            let mut document = TagMapDocument::start(output, &session.session)?;
+            let mut document = output.record(TagMapDocument::start(writer, &session.session));
             let mut after_ordinal = None;
             loop {
                 let params = broca_wire::tag_map::TagMapParams {
@@ -955,24 +963,23 @@ async fn run(args: Args) -> Result<i32, String> {
                 let body = match reply {
                     Ok(body) => body,
                     Err(body) => {
-                        write_raw_reply_to(
-                            &body,
-                            None,
-                            &mut std::io::stdout().lock(),
-                            &mut std::io::stderr().lock(),
-                        )?;
+                        write_raw_reply(output, &body, None);
                         return Ok(1);
                     }
                 };
                 let page = tag_map_page(&body)?;
                 let next = next_tag_map_page(after_ordinal, &page)?;
-                document.rows(&page.rows)?;
+                if let Some(mut writer) = document.take() {
+                    document = output.record(writer.rows(&page.rows).map(|()| writer));
+                }
                 match next {
                     Some(next) => after_ordinal = Some(next),
                     None => break,
                 }
             }
-            document.finish()?;
+            if let Some(document) = document {
+                let _ = output.record(document.finish());
+            }
             Ok(0)
         }
         Cmd::Memory => {
@@ -981,12 +988,9 @@ async fn run(args: Args) -> Result<i32, String> {
                 .await
                 .map_err(|error| format!("memory.report: {error}"))?;
             if json {
-                println!(
-                    "{}",
-                    serde_json::to_string(&report).map_err(|error| error.to_string())?
-                );
+                output.line(&serde_json::to_string(&report).map_err(|error| error.to_string())?);
             } else {
-                print!("{}", memory_table(&report));
+                output.print(format_args!("{}", memory_table(&report)));
             }
             Ok(0)
         }
@@ -1008,12 +1012,7 @@ async fn run(args: Args) -> Result<i32, String> {
                 Ok(body) => (body, 0),
                 Err(body) => (body, 1),
             };
-            write_raw_reply_to(
-                &body,
-                Some(elapsed_ms),
-                &mut std::io::stdout().lock(),
-                &mut std::io::stderr().lock(),
-            )?;
+            write_raw_reply(output, &body, Some(elapsed_ms));
             Ok(exit)
         }
         Cmd::Delete { paused_run } => {
@@ -1031,12 +1030,7 @@ async fn run(args: Args) -> Result<i32, String> {
                 Ok(body) => (body, 0),
                 Err(body) => (body, 1),
             };
-            write_raw_reply_to(
-                &body,
-                None,
-                &mut std::io::stdout().lock(),
-                &mut std::io::stderr().lock(),
-            )?;
+            write_raw_reply(output, &body, None);
             Ok(exit)
         }
         Cmd::RequestDump { run_id } => {
@@ -1053,12 +1047,7 @@ async fn run(args: Args) -> Result<i32, String> {
                 Ok(body) => (body, 0),
                 Err(body) => (body, 1),
             };
-            write_raw_reply_to(
-                &body,
-                None,
-                &mut std::io::stdout().lock(),
-                &mut std::io::stderr().lock(),
-            )?;
+            write_raw_reply(output, &body, None);
             Ok(exit)
         }
         Cmd::Admission { run_id } => {
@@ -1070,15 +1059,14 @@ async fn run(args: Args) -> Result<i32, String> {
                 Ok(body) => (body, 0),
                 Err(body) => (body, 1),
             };
-            write_raw_reply(&body)?;
+            write_raw_reply(output, &body, None);
             Ok(exit)
         }
         Cmd::Status { run_id, raw } => {
             match run_id {
                 None => {
                     let status = client.status().await.map_err(|e| format!("status: {e}"))?;
-                    emit(
-                        json,
+                    output.event(
                         &serde_json::json!({"event": "status", "status": format!("{status:?}")}),
                         || format!("STATUS {status:?}"),
                     );
@@ -1088,15 +1076,14 @@ async fn run(args: Args) -> Result<i32, String> {
                         .run_status_raw(&rid)
                         .await
                         .map_err(|e| format!("run_status: {e}"))?;
-                    write_raw_reply(&body)?;
+                    write_raw_reply(output, &body, None);
                 }
                 Some(rid) => {
                     let status = client
                         .run_status_reply(&rid)
                         .await
                         .map_err(|e| format!("run_status: {e}"))?;
-                    emit(
-                        json,
+                    output.event(
                         &serde_json::json!({"event": "run_status", "run_id": rid, "status": format!("{status:?}")}),
                         || format!("RUN_STATUS run_id={rid} status={status:?}"),
                     );
@@ -1109,7 +1096,7 @@ async fn run(args: Args) -> Result<i32, String> {
                 .role_describe_raw()
                 .await
                 .map_err(|e| format!("role_describe: {e}"))?;
-            write_raw_reply(&body)?;
+            write_raw_reply(output, &body, None);
             Ok(0)
         }
         Cmd::EventGet { event_key } => {
@@ -1117,7 +1104,7 @@ async fn run(args: Args) -> Result<i32, String> {
                 .run_event_get_raw(&event_key)
                 .await
                 .map_err(|e| format!("run_event_get: {e}"))?;
-            write_raw_reply(&body)?;
+            write_raw_reply(output, &body, None);
             Ok(0)
         }
         Cmd::Result { run_id, raw } => {
@@ -1126,14 +1113,13 @@ async fn run(args: Args) -> Result<i32, String> {
                     .run_result_raw(&run_id)
                     .await
                     .map_err(|e| format!("run_result: {e}"))?;
-                write_raw_reply(&body)?;
+                write_raw_reply(output, &body, None);
             } else {
                 let result = client
                     .run_result(&run_id)
                     .await
                     .map_err(|e| format!("run_result: {e}"))?;
-                emit(
-                    json,
+                output.event(
                     &serde_json::json!({"event": "run_result", "run_id": run_id, "result": format!("{result:?}")}),
                     || format!("RUN_RESULT run_id={run_id} result={result:?}"),
                 );
@@ -1145,8 +1131,7 @@ async fn run(args: Args) -> Result<i32, String> {
                 .cancel(&run_id)
                 .await
                 .map_err(|e| format!("cancel: {e}"))?;
-            emit(
-                json,
+            output.event(
                 &serde_json::json!({"event": "cancel", "result": format!("{resp:?}")}),
                 || format!("CANCEL {resp:?}"),
             );
@@ -1157,8 +1142,7 @@ async fn run(args: Args) -> Result<i32, String> {
                 .retract(&submission_id)
                 .await
                 .map_err(|e| format!("retract: {e}"))?;
-            emit(
-                json,
+            output.event(
                 &serde_json::json!({"event": "retract", "result": format!("{resp:?}")}),
                 || format!("RETRACT {resp:?}"),
             );
@@ -1172,8 +1156,7 @@ async fn run(args: Args) -> Result<i32, String> {
                 .promote(&send_id, &request_id)
                 .await
                 .map_err(|e| format!("promote: {e}"))?;
-            emit(
-                json,
+            output.event(
                 &serde_json::json!({"event": "promote", "result": reply}),
                 || format!("PROMOTE {reply:?}"),
             );
@@ -1209,7 +1192,7 @@ async fn run(args: Args) -> Result<i32, String> {
                 // same guarantee without the remembering. Keep it that way: a new wire field
                 // must reach this surface without anyone editing this function.
                 let event = read_page_event(&page, elapsed_us)?;
-                emit(json, &event, String::new);
+                output.event(&event, String::new);
             } else {
                 for message in &page.messages {
                     let text: String = message
@@ -1226,13 +1209,13 @@ async fn run(args: Args) -> Result<i32, String> {
                         .collect::<Vec<_>>()
                         .join(" ");
                     let preview: String = text.chars().take(80).collect();
-                    println!(
-                        "[{}] {:?} {} block(s) {}",
+                    output.print(format_args!(
+                        "[{}] {:?} {} block(s) {}\n",
                         message.ordinal,
                         message.message.role,
                         message.message.content.len(),
                         preview
-                    );
+                    ));
                 }
                 // Print `absent` rather than zeroes when the last run reported no usage. The
                 // two are different claims -- zeroes say the run was measured and spent
@@ -1254,23 +1237,23 @@ async fn run(args: Args) -> Result<i32, String> {
                     ),
                     None => "absent".to_string(),
                 };
-                println!(
-                    "READ_PAGE messages={} next_from_ordinal={:?} elapsed={}us last_run_usage={}",
+                output.print(format_args!(
+                    "READ_PAGE messages={} next_from_ordinal={:?} elapsed={}us last_run_usage={}\n",
                     page.messages.len(),
                     page.next_from_ordinal,
                     elapsed_us,
                     usage
-                );
+                ));
                 if let Some(tools) = &page.tools {
                     let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
-                    println!(
-                        "TOOLS run={} count={} names={}",
+                    output.print(format_args!(
+                        "TOOLS run={} count={} names={}\n",
                         page.tools_run_id.as_deref().unwrap_or("?"),
                         tools.len(),
                         names.join(",")
-                    );
+                    ));
                 } else if include_tools {
-                    println!("TOOLS absent");
+                    output.line("TOOLS absent");
                 }
             }
             Ok(0)
@@ -1283,6 +1266,7 @@ async fn compose_plan(
     path: &std::path::Path,
     scope: Option<&broca_subc::carrier_scope::CarrierScope>,
     proof_input: &mut impl std::io::Read,
+    output: &mut Output,
 ) -> Result<i32, String> {
     let scope = scope
         .map(|scope| scope.read_proof(proof_input))
@@ -1308,7 +1292,7 @@ async fn compose_plan(
     fetcher.close().await;
     let plan =
         result.map_err(|error| format!("compose-plan: {}: {}", error.code(), error.message()))?;
-    println!("{plan}");
+    output.print(format_args!("{plan}\n"));
     Ok(0)
 }
 
@@ -1645,10 +1629,10 @@ async fn request_vault_audit(args: &Args) -> Result<VaultAuditResponse, String> 
 }
 
 /// Run the daemon's credential audit, print it, and return this process's exit code.
-async fn credential_audit(args: &Args, json: bool) -> i32 {
+async fn credential_audit(args: &Args, output: &mut Output) -> i32 {
     let answer = request_vault_audit(args).await;
     for (event, line) in audit_events(&answer) {
-        emit(json, &event, || line);
+        output.event(&event, || line);
     }
     audit_exit_code(&answer)
 }
@@ -1920,12 +1904,13 @@ fn run_id_for_combined_turn(outcome: &SendOutcome) -> Result<&str, RunTurnRefusa
 /// terminal, and print its control units. Returns 0 for Completed/MaxSteps, else 1.
 async fn run_turn(
     client: &SessionClient,
-    json: bool,
+    output: &mut Output,
     prompt: &str,
     model: &str,
     tools: &Option<String>,
     knobs: SendKnobs,
 ) -> Result<i32, String> {
+    let json = output.json;
     let SendKnobs {
         deadline,
         session_class,
@@ -1975,11 +1960,11 @@ async fn run_turn(
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(error) => {
-            emit_send_error(json, &error);
+            emit_send_error(output, &error);
             return Ok(1);
         }
     };
-    emit_send_outcome(json, &outcome);
+    emit_send_outcome(output, &outcome);
     if let SendOutcome::Finished { reason, .. } = &outcome {
         return Ok(
             if matches!(
@@ -2012,7 +1997,15 @@ async fn run_turn(
                 if action == RunTurnAction::Ignore {
                     continue;
                 }
-                emit_control(ControlRenderMode::Run, json, cursor.wal_seq, &unit);
+                emit_control_to(
+                    ControlRenderMode::Run,
+                    json,
+                    cursor.wal_seq,
+                    &unit,
+                    &mut |line| {
+                        output.line(&line);
+                    },
+                );
                 // RunFinished has no run id, so it is ours only after the matching RunStarted.
                 // Paused carries a run id and is accepted only when it names this run.
                 match action {
@@ -2026,7 +2019,9 @@ async fn run_turn(
                 if action == RunTurnAction::Ignore {
                     continue;
                 }
-                emit_unrecognized_run_state(json, cursor.wal_seq, &state);
+                emit_unrecognized_run_state_to(json, cursor.wal_seq, &state, &mut |line| {
+                    output.line(&line);
+                });
                 match action {
                     RunTurnAction::Finished | RunTurnAction::Paused => break,
                     RunTurnAction::Ignore | RunTurnAction::Continue => {}
@@ -2035,7 +2030,13 @@ async fn run_turn(
             Ok(SubscribeEvent::UnknownControlUnit {
                 cursor, unit_type, ..
             }) => {
-                emit_unknown_control_unit(json, cursor.wal_seq, cursor.sub_index, &unit_type);
+                emit_unknown_control_unit_to(
+                    json,
+                    cursor.wal_seq,
+                    cursor.sub_index,
+                    &unit_type,
+                    &mut |line| output.line(&line),
+                );
             }
             Ok(SubscribeEvent::EventOnlyControl { .. }) => {}
             Ok(SubscribeEvent::Display(_)) => {} // lossy display, not asserted on
@@ -2043,7 +2044,7 @@ async fn run_turn(
         }
     }
 
-    emit_run_final_text(json, &tracker.final_text);
+    emit_run_final_text_to(json, &tracker.final_text, &mut |line| output.line(&line));
     // Preserve the finish-reason classification here: reporting success for a failed run silently
     // turns an automation failure into a passing step, which is worse than crashing.
     Ok(tracker.exit_code())
@@ -2054,10 +2055,8 @@ fn send_error_event(error: &broca_subc::ConnError) -> serde_json::Value {
                       "msg": format!("send: {error}")})
 }
 
-fn emit_send_error(json: bool, error: &broca_subc::ConnError) {
-    emit(json, &send_error_event(error), || {
-        format!("ERROR send: {error}")
-    });
+fn emit_send_error(output: &mut Output, error: &broca_subc::ConnError) {
+    output.event(&send_error_event(error), || format!("ERROR send: {error}"));
 }
 
 /// One display-lane event for an operator: its arrival time, type and text length. The text
@@ -2077,12 +2076,6 @@ fn display_line(event: &broca_protocol::DisplayEvent) -> serde_json::Value {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_millis() as u64);
     serde_json::json!({"event": "display", "type": kind, "chars": chars, "at_ms": at_ms})
-}
-
-fn emit_unknown_control_unit(json: bool, wal_seq: u64, sub_index: u32, unit_type: &str) {
-    emit_unknown_control_unit_to(json, wal_seq, sub_index, unit_type, &mut |line| {
-        println!("{line}")
-    });
 }
 
 fn emit_unknown_control_unit_to(
@@ -2220,11 +2213,15 @@ fn observed_event(finished: u32, cursor: Option<&broca_wire::CursorWire>) -> ser
 /// multi-turn replay (until_runs=2 drains two episodes).
 async fn observe(
     client: &SessionClient,
-    json: bool,
+    output: &mut Output,
     from: SubscribeFrom,
     until_runs: u32,
     display: bool,
 ) -> Result<i32, String> {
+    if output.failed() {
+        return Ok(1);
+    }
+    let json = output.json;
     let mut stream = client
         .subscribe(from)
         .await
@@ -2233,14 +2230,16 @@ async fn observe(
     // The last durable cursor this observer PROCESSED — emitted at the end so a caller can
     // resubscribe strictly after it (the client-owned last-processed position).
     let mut last_cursor = None;
-    loop {
+    while !output.failed() {
         let event = match stream.next().await {
             Ok(Some(body)) => body,
             Ok(None) => break, // the stream ended cleanly (or its underlying connection closed)
             Err(e) => return Err(format!("subscribe stream: {e}")),
         };
         if let Some((cursor, run_finished)) =
-            render_subscribe_frame(&event, json, display, &mut |line| println!("{line}"))?
+            render_subscribe_frame(&event, json, display, &mut |line| {
+                output.line(&line);
+            })?
         {
             last_cursor = Some(cursor);
             if run_finished {
@@ -2252,7 +2251,7 @@ async fn observe(
         }
     }
     let observed = observed_event(finished, last_cursor.as_ref());
-    emit(json, &observed, || {
+    output.event(&observed, || {
         let cursor = observed["cursor"]
             .as_str()
             .unwrap_or("none (resume with --from start)");
@@ -2265,13 +2264,12 @@ async fn observe(
     })
 }
 
-fn emit_send_outcome(json: bool, outcome: &SendOutcome) {
+fn emit_send_outcome(output: &mut Output, outcome: &SendOutcome) {
     match outcome {
         SendOutcome::Paused {
             run_id,
             pause_reason,
-        } => emit(
-            json,
+        } => output.event(
             &serde_json::json!({"event":"send", "state":"paused", "run_id":run_id, "pause_reason":pause_reason}),
             || {
                 format!(
@@ -2280,13 +2278,11 @@ fn emit_send_outcome(json: bool, outcome: &SendOutcome) {
                 )
             },
         ),
-        SendOutcome::Active { run_id } => emit(
-            json,
+        SendOutcome::Active { run_id } => output.event(
             &serde_json::json!({"event": "send", "state": "active", "run_id": run_id}),
             || format!("SEND state=active run_id={run_id}"),
         ),
-        SendOutcome::Finished { run_id, reason } => emit(
-            json,
+        SendOutcome::Finished { run_id, reason } => output.event(
             &serde_json::json!({"event": "send", "state": "finished", "run_id": run_id, "reason": reason}),
             || {
                 format!(
@@ -2295,8 +2291,7 @@ fn emit_send_outcome(json: bool, outcome: &SendOutcome) {
                 )
             },
         ),
-        SendOutcome::Pending { submission_id } => emit(
-            json,
+        SendOutcome::Pending { submission_id } => output.event(
             &serde_json::json!({"event": "send", "state": "pending", "submission_id": submission_id}),
             || format!("SEND state=pending submission_id={submission_id}"),
         ),
@@ -2307,10 +2302,6 @@ fn emit_send_outcome(json: bool, outcome: &SendOutcome) {
 enum ControlRenderMode {
     Run,
     Subscribe,
-}
-
-fn emit_control(mode: ControlRenderMode, json: bool, wal_seq: u64, unit: &ControlUnit) {
-    emit_control_to(mode, json, wal_seq, unit, &mut |line| println!("{line}"));
 }
 
 fn with_awaits<T: serde::Serialize>(
@@ -2597,10 +2588,6 @@ fn emit_control_to(
     }
 }
 
-fn emit_unrecognized_run_state(json: bool, wal_seq: u64, state: &UnrecognizedRunState) {
-    emit_unrecognized_run_state_to(json, wal_seq, state, &mut |line| println!("{line}"));
-}
-
 /// Report a pause or ending whose reason this client does not know. It gets its own event
 /// rather than `run_paused` or `run_finished` so that no consumer reads it as a known outcome:
 /// the run is not reported as failed, and not as waiting for re-authentication.
@@ -2635,10 +2622,6 @@ fn emit_unrecognized_run_state_to(
     );
 }
 
-fn emit_run_final_text(json: bool, text: &str) {
-    emit_run_final_text_to(json, text, &mut |line| println!("{line}"));
-}
-
 fn emit_run_final_text_to(json: bool, text: &str, output: &mut impl FnMut(String)) {
     if !text.trim().is_empty() {
         emit_to(
@@ -2650,13 +2633,15 @@ fn emit_run_final_text_to(json: bool, text: &str, output: &mut impl FnMut(String
     }
 }
 
-fn write_raw_reply(body: &[u8]) -> Result<(), String> {
-    write_raw_reply_to(
-        body,
-        None,
-        &mut std::io::stdout().lock(),
-        &mut std::io::stderr().lock(),
-    )
+fn write_raw_reply(output: &mut Output, body: &[u8], elapsed_ms: Option<u128>) {
+    if !output.failed() {
+        let _ = output.record(write_raw_reply_to(
+            body,
+            elapsed_ms,
+            &mut std::io::stdout().lock(),
+            &mut std::io::stderr().lock(),
+        ));
+    }
 }
 
 fn write_raw_reply_to(
@@ -2680,7 +2665,9 @@ fn write_raw_reply_to(
         writeln!(stderr, "RAW elapsed_ms={elapsed_ms}")
             .map_err(|error| format!("write raw reply elapsed time: {error}"))?;
     }
-    Ok(())
+    stderr
+        .flush()
+        .map_err(|error| format!("flush raw reply metadata: {error}"))
 }
 
 /// Emit one event: a JSON line (`--json-events`) or a greppable human marker.
@@ -2777,10 +2764,6 @@ fn restore_report(json: bool, body: &[u8], output: &mut impl FnMut(String)) -> R
     Ok(exit)
 }
 
-fn emit(json: bool, obj: &serde_json::Value, human: impl FnOnce() -> String) {
-    emit_to(json, obj, human, &mut |line| println!("{line}"));
-}
-
 fn emit_to(
     json: bool,
     obj: &serde_json::Value,
@@ -2816,9 +2799,15 @@ mod tests {
             panic!("expected compose-plan");
         };
         assert!(scope.is_none());
-        let error = super::compose_plan(&args, items, scope.as_ref(), &mut Unreadable)
-            .await
-            .unwrap_err();
+        let error = super::compose_plan(
+            &args,
+            items,
+            scope.as_ref(),
+            &mut Unreadable,
+            &mut super::Output::for_args(&args),
+        )
+        .await
+        .unwrap_err();
         assert!(error.starts_with("read --items missing-items.json:"));
     }
 
@@ -2854,9 +2843,15 @@ mod tests {
                 "scope_bind_proof_invalid: expected exactly 64 hex characters on stdin",
             ),
         ] {
-            let error = super::compose_plan(&args, items, scope.as_ref(), &mut input.as_bytes())
-                .await
-                .unwrap_err();
+            let error = super::compose_plan(
+                &args,
+                items,
+                scope.as_ref(),
+                &mut input.as_bytes(),
+                &mut super::Output::for_args(&args),
+            )
+            .await
+            .unwrap_err();
             assert_eq!(error, expected);
             assert_eq!(
                 error,
@@ -3263,7 +3258,7 @@ mod tests {
         parse_tools, run_id_for_combined_turn, ControlRenderMode, RunTurnAction, RunTurnRefusal,
         RunTurnTracker,
     };
-    use super::{next_tag_map_page, TagMapDocument};
+    use super::{next_tag_map_page, Output, TagMapDocument};
     use broca_module_serve::client::SendOutcome;
     use broca_module_serve::client::{
         decode_subscribe_event, SubscribeEvent, UnrecognizedRunState,
@@ -3536,7 +3531,11 @@ mod tests {
                 path.to_str().unwrap(),
             ])
             .unwrap();
-            assert!(run(args).await.unwrap_err().starts_with("parse --plan"));
+            let mut output = Output::for_args(&args);
+            assert!(run(args, &mut output)
+                .await
+                .unwrap_err()
+                .starts_with("parse --plan"));
         }
         std::fs::write(
             &path,
@@ -3639,8 +3638,9 @@ mod tests {
         ])
         .expect("zero is parsed so the CLI can explain its refusal");
 
+        let mut output = Output::for_args(&args);
         assert_eq!(
-            run(args).await.unwrap_err(),
+            run(args, &mut output).await.unwrap_err(),
             "--max-output-tokens must be greater than 0"
         );
     }

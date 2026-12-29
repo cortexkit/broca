@@ -21,6 +21,7 @@ use std::time::SystemTime;
 use broca_protocol::{
     ContentBlock, Message, ModelHandle, Role, ToolCall, ToolCallId, ToolOutput, ToolResult,
 };
+use cortexkit_cli_output::errln;
 use serde_json::Value;
 
 use crate::{
@@ -104,7 +105,7 @@ impl PiReader {
                     return Err(error);
                 }
                 Err(error) => {
-                    eprintln!(
+                    errln!(
                         "WARNING: skipped unreadable Pi session {} during discovery: {error}",
                         path.display()
                     );
@@ -143,7 +144,7 @@ impl HarnessReader for PiReader {
             let session = match LoadedSession::load(path.clone()) {
                 Ok(session) => session,
                 Err(error) => {
-                    eprintln!(
+                    errln!(
                         "WARNING: skipped unreadable Pi session {} during enumeration: {error}",
                         path.display()
                     );
@@ -166,7 +167,7 @@ impl HarnessReader for PiReader {
             let session = match LoadedSession::load(path.clone()) {
                 Ok(session) => session,
                 Err(error) => {
-                    eprintln!(
+                    errln!(
                         "WARNING: skipped unreadable Pi session {} during enumeration: {error}",
                         path.display()
                     );
@@ -176,7 +177,7 @@ impl HarnessReader for PiReader {
             let selected = match session.selected_path() {
                 Ok(selected) => selected,
                 Err(error) => {
-                    eprintln!(
+                    errln!(
                         "WARNING: skipped malformed Pi parent tree for session '{}': {error}",
                         session.id
                     );

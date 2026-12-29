@@ -21,6 +21,7 @@ broca-provider = { path = "../broca-provider", features = ["live"] }
 broca-subc = { path = "../broca-subc" }
 ck-session-import = { path = "../ck-session-import" }
 clap = { version = "4", features = ["derive"] }
+cortexkit-cli-output.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tokio.workspace = true

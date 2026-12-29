@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 use broca_protocol::{
     ContentBlock, Message, ModelHandle, Role, ToolCall, ToolCallId, ToolOutput, ToolResult,
 };
+use cortexkit_cli_output::errln;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -142,7 +143,7 @@ impl HarnessReader for ClaudeCodeReader {
             let rows = match load_summary_rows(&path) {
                 Ok(rows) => rows,
                 Err(error) => {
-                    eprintln!(
+                    errln!(
                         "WARNING: skipped unreadable Claude Code session {} during enumeration: {error}",
                         path.display()
                     );
@@ -152,7 +153,7 @@ impl HarnessReader for ClaudeCodeReader {
             let selected = match select_latest_branch(&rows) {
                 Ok(selected) => selected,
                 Err(error) => {
-                    eprintln!(
+                    errln!(
                         "WARNING: skipped malformed Claude Code session {} during enumeration: {error}",
                         path.display()
                     );

@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use broca_protocol::{
     ContentBlock, Message, ModelHandle, Role, ToolCall, ToolCallId, ToolOutput, ToolResult,
 };
+use cortexkit_cli_output::errln;
 use rusqlite::{Connection, ErrorCode, OptionalExtension};
 use serde_json::Value;
 
@@ -106,7 +107,7 @@ impl HarnessReader for OpenCodeReader {
             ..
         } = self.open()?;
         if let Some(warning) = fallback_warning {
-            eprintln!("{warning}");
+            errln!("{warning}");
         }
         let mut statement = connection
             .prepare(

@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use broca_protocol::{
     ContentBlock, Message, ModelHandle, Role, ToolCall, ToolCallId, ToolOutput, ToolResult,
 };
+use cortexkit_cli_output::errln;
 use rusqlite::OptionalExtension;
 use serde_json::Value;
 
@@ -76,7 +77,7 @@ impl HarnessReader for GooseReader {
             ..
         } = self.open()?;
         if let Some(warning) = fallback_warning {
-            eprintln!("{warning}");
+            errln!("{warning}");
         }
         let mut statement = connection.prepare(
             "SELECT s.id, s.name, s.working_dir, COUNT(m.id) \

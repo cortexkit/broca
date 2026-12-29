@@ -340,7 +340,8 @@ impl RunExecutor for Executor {
             budget: &budget,
             recheck,
             admission_pause: waiting_at_admission.then(|| SpendLimitPause {
-                detail: SpendLimitReached::new(limit(21 + checks as u64)),
+                detail: SpendLimitReached::new(limit(21 + checks as u64))
+                    .with_causes(serde_json::json!([{"code":"private-cause"}])),
                 request_id: req.run_id.0.clone(),
                 question: SpendLimitQuestion::RoutingAdmission,
             }),
@@ -845,6 +846,18 @@ async fn spend_limit_writer_admission_starts_without_an_account_and_refreezes_on
     );
     let sample = fixture.sample("admission").await;
     assert_eq!(sample.result["reason"], "spend_limit");
+    assert!(sample.result["spend_limit"].get("causes").is_none());
+    let (_, pause) = fixture
+        .actor
+        .session
+        .newest_pause(RUN)
+        .await
+        .unwrap()
+        .unwrap();
+    let detail = &pause.spend_limit.as_ref().unwrap().detail;
+    assert_eq!(detail.limit.spent_nanos, 21);
+    assert!(detail.causes.is_none());
+    assert!(fixture.actor.live_spend_limit().unwrap().causes.is_none());
     assert!(sample.result.get("auth_selection").is_none());
     assert!(fixture
         .actor

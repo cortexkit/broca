@@ -1107,7 +1107,11 @@ fn classify_reply(
                     .detail
                     .filter(|value| value["limit"].is_object())
                     .and_then(|value| broca_protocol::SpendLimitReached::deserialize(value).ok())
-                    .and_then(|limit| serde_json::to_value(limit).ok())
+                    .and_then(|mut limit| {
+                        // This reader has not requested causes on the route.
+                        limit.causes = None;
+                        serde_json::to_value(limit).ok()
+                    })
             } else {
                 error.detail
             }

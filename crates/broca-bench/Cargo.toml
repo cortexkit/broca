@@ -10,6 +10,7 @@ description = "The (A) latency/jitter test bench: in-process vs process-separate
 [dependencies]
 broca-protocol = { path = "../broca-protocol" }
 broca-replay = { path = "../broca-replay" }
+cortexkit-cli-output.workspace = true
 subc-protocol.workspace = true
 subc-transport.workspace = true
 serde.workspace = true

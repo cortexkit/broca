@@ -1,6 +1,6 @@
 //! Usage errors and fast probes must not create daemon state or production log segments.
 use std::path::PathBuf;
-use std::process::Output;
+use std::process::{Output, Stdio};
 
 struct Scratch {
     root: PathBuf,
@@ -24,7 +24,16 @@ impl Scratch {
     }
 
     fn spawn(&self, args: &[&str]) -> Output {
+        self.with_output(args, || Ok((Stdio::piped(), Stdio::piped())))
+    }
+
+    fn with_output(
+        &self,
+        args: &[&str],
+        streams: impl Fn() -> std::io::Result<(Stdio, Stdio)>,
+    ) -> Output {
         broca_test_support::retry_executable_file_busy(|| {
+            let (stdout, stderr) = streams()?;
             broca_test_support::ckdev_command(
                 env!("CARGO_BIN_EXE_ck-broca"),
                 broca_test_support::scratch_root(),
@@ -36,6 +45,8 @@ impl Scratch {
             .env_remove("BROCA_CONFIG_PATH")
             .env_remove("SUBC_LAUNCH_NONCE_FD")
             .env_remove("SUBC_MODULE_ID")
+            .stdout(stdout)
+            .stderr(stderr)
             .output()
         })
         .unwrap()
@@ -92,6 +103,44 @@ fn missing_subc_refuses_before_logger_or_state_creation() {
         );
         scratch.assert_untouched();
     }
+}
+
+#[test]
+fn a_closed_reader_is_harmless_only_for_text_for_people() {
+    let scratch = Scratch::new("closed-output");
+    // Drop the reader before the child starts: even the one-line version must see the error.
+    let closed = || std::io::pipe().map(|(_, writer)| Stdio::from(writer));
+    for arg in ["--help", "-h", "--version", "-V"] {
+        let output = scratch.with_output(&[arg], || Ok((closed()?, Stdio::piped())));
+        assert_eq!(output.status.code(), Some(0), "{arg}: {output:?}");
+        assert!(output.stderr.is_empty(), "{arg}: {output:?}");
+    }
+    for arg in ["--manifest", "--known-features"] {
+        let output = scratch.with_output(&[arg], || Ok((closed()?, Stdio::piped())));
+        assert_eq!(output.status.code(), Some(1), "{arg}: {output:?}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("could not write"), "{arg}: {error}");
+        assert!(!error.contains("panicked"), "{arg}: {error}");
+    }
+    let output = scratch.with_output(&["--invalid"], || Ok((closed()?, closed()?)));
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    scratch.assert_untouched();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_full_output_device_fails_even_for_help() {
+    let scratch = Scratch::new("full-output");
+    for arg in ["--help", "--version", "--manifest", "--known-features"] {
+        let output = scratch.with_output(&[arg], || {
+            let full = std::fs::OpenOptions::new().write(true).open("/dev/full")?;
+            Ok((full.into(), Stdio::piped()))
+        });
+        assert_eq!(output.status.code(), Some(1), "{arg}: {output:?}");
+        assert!(!output.stderr.is_empty(), "{arg}: {output:?}");
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("panicked"));
+    }
+    scratch.assert_untouched();
 }
 
 #[test]
