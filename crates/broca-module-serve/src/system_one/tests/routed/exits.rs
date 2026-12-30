@@ -427,6 +427,44 @@ async fn audit_exit_malformed_legacy_scope_keeps_original_refusal_bytes() {
     broca_test_support::remove_rig_dir(&path);
 }
 
+/// The store refuses to count the second item's request, which is therefore never sent. The first
+/// item's request was sent and stays counted, and sending the batch again asks only for the second.
+#[tokio::test]
+async fn a_request_that_could_not_be_counted_leaves_the_earlier_count() {
+    let (path, rig) = disk_rig("uncounted");
+    for (state, tokens) in [("sent", 7), ("uncounted", 9)] {
+        rig.provider
+            .script(state, vec![Script::Answer(answered(Some(tokens)))]);
+    }
+    let sql = rusqlite::Connection::open(path.join("system-one.db")).unwrap();
+    sql.execute_batch(
+        "CREATE TRIGGER store_full BEFORE UPDATE OF routing_runs ON batch \
+         WHEN json_extract(OLD.routing_runs, '$.runs[0].dispatched') = 1 \
+         AND json_extract(NEW.routing_runs, '$.runs[0].dispatched') = 2 \
+         AND NOT json_extract(NEW.routing_runs, '$.runs[0].finished') \
+         BEGIN SELECT RAISE(ABORT, 'the disk is full'); END;",
+    )
+    .unwrap();
+    let params = routed_request(&["sent", "uncounted"]);
+    let refusal = call(&rig, &params).await.unwrap_err();
+    assert_eq!(refusal["code"], "internal_error", "{refusal}");
+    assert_eq!(rig.provider.calls("uncounted"), 0);
+    let run = &journal(&rig)["runs"][0];
+    assert_eq!(run["dispatched"], 1, "{run}");
+    assert_eq!(run["finished"], true, "{run}");
+
+    sql.execute_batch("DROP TRIGGER store_full;").unwrap();
+    let reply: Value = serde_json::from_str(call(&rig, &params).await.unwrap().get()).unwrap();
+    for item in reply["items"].as_array().unwrap() {
+        assert!(item["answers"].is_object(), "{reply}");
+    }
+    assert_eq!(rig.provider.calls("sent"), 1);
+    assert_eq!(rig.provider.calls("uncounted"), 1);
+    drop(sql);
+    drop(rig);
+    broca_test_support::remove_rig_dir(&path);
+}
+
 async fn rejected_replacement(case: &str) {
     let mut rig = routed_rig(true, true);
     *rig.router.models.lock().unwrap() = vec![CLEF.into(), JEV.into()];
@@ -618,6 +656,11 @@ async fn audit_exit_provider_reply_is_polled_while_renewal_waits() {
     .await
     .unwrap();
     assert_eq!(renewal.available_permits(), 0);
+    assert_eq!(
+        rig.service.model_slot(JEV).available_permits(),
+        rig.service.config.model_calls,
+        "the answer is there, so another call may start while the renewal still waits"
+    );
     tokio::time::advance(std::time::Duration::from_secs(3)).await;
     renewal.add_permits(1);
     let reply: Value = serde_json::from_str(task.await.unwrap().unwrap().get()).unwrap();
@@ -626,6 +669,101 @@ async fn audit_exit_provider_reply_is_polled_while_renewal_waits() {
         "the provider completed before its response deadline even though routing was slow"
     );
     assert_eq!(rig.provider.calls("paid"), 1);
+}
+
+/// The provider is too busy and asks for two seconds. While the call sits them out, the only
+/// permit of its model is free for another account's call.
+#[tokio::test(start_paused = true)]
+async fn a_wait_for_the_next_attempt_holds_no_permit() {
+    let clock = ManualClock::new();
+    let mut rig = routed_rig(true, true);
+    let config = &mut Arc::get_mut(&mut rig.service).unwrap().config;
+    config.max_attempts = 2;
+    config.model_calls = 1;
+    rig.provider.script(
+        "busy",
+        vec![
+            Script::Status(429, Some(2_000)),
+            Script::Answer(answered(Some(7))),
+        ],
+    );
+    let service = rig.service.clone();
+    let task = tokio::spawn(async move {
+        service
+            .spawn_call(routed_request(&["busy"]), test_scope())
+            .await
+    });
+    wait_for("routing hears of the first attempt", || {
+        rig.router
+            .bodies("route.account_observe")
+            .iter()
+            .any(|body| body["kind"] == "attempt")
+    })
+    .await;
+    assert!(
+        rig.service.model_slot(JEV).try_acquire().is_ok(),
+        "nobody uses the provider now"
+    );
+    assert_eq!(rig.provider.calls("busy"), 1);
+
+    // Once `clock` is gone, the paused time moves on by itself to the next attempt.
+    drop(clock);
+    let reply: Value = serde_json::from_str(task.await.unwrap().unwrap().get()).unwrap();
+    assert!(reply["items"][0]["answers"].is_object(), "{reply}");
+    assert_eq!(rig.provider.calls("busy"), 2);
+}
+
+/// A call waits for one of the model's permits, and the computer sleeps past the account's lease.
+/// The permit that is free after the wake starts nothing until routing has renewed the lease, and
+/// nothing at all when routing refuses.
+#[cfg(feature = "test-clock")]
+#[tokio::test(start_paused = true)]
+async fn a_permit_after_a_sleep_starts_nothing_on_an_expired_lease() {
+    let _clock = ManualClock::new();
+    for refused in [true, false] {
+        let rig = routed_rig(true, true);
+        rig.router.lease_ms.store(12_000, Ordering::SeqCst);
+        rig.router.renew_refused.store(refused, Ordering::SeqCst);
+        rig.provider
+            .script("late", vec![Script::Answer(answered(Some(7)))]);
+        let permits = rig.service.model_slot(JEV);
+        let all = permits.available_permits() as u32;
+        let busy = permits.acquire_many(all).await.unwrap();
+        let service = rig.service.clone();
+        let task = tokio::spawn(async move {
+            service
+                .spawn_call(routed_request(&["late"]), test_scope())
+                .await
+        });
+        wait_for("the call is about to be sent", || {
+            rig.store
+                .routing(STORE_ROLE, "routed")
+                .unwrap()
+                .is_some_and(|row| {
+                    let runs: Value = serde_json::from_str(&row.runs).unwrap();
+                    runs["runs"][0]["dispatched"] == 1
+                })
+        })
+        .await;
+        // The clock stands still for the call, so this only lets it reach its wait.
+        tokio::task::spawn_blocking(|| std::thread::sleep(std::time::Duration::from_millis(100)))
+            .await
+            .unwrap();
+        assert!(rig.router.renew_times.lock().unwrap().is_empty());
+
+        broca_core::clock::pretend_sleep(std::time::Duration::from_secs(20));
+        drop(busy);
+        let reply: Value = serde_json::from_str(task.await.unwrap().unwrap().get()).unwrap();
+        assert_eq!(rig.router.renew_times.lock().unwrap().len(), 1);
+        let sent = usize::from(!refused);
+        assert_eq!(rig.provider.calls("late"), sent);
+        assert_eq!(journal(&rig)["runs"][0]["dispatched"], sent);
+        if refused {
+            assert_eq!(reply["items"][0]["error"]["code"], "routing_refused");
+        } else {
+            assert!(reply["items"][0].get("answers").is_some(), "{reply}");
+        }
+    }
 }
 
 #[test]

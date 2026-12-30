@@ -4,7 +4,9 @@ use super::{
 };
 use broca_core::{AuthSelection, RunRequest};
 use broca_provider::wire::FrozenRenderConfig;
-use broca_records::record::RunConfig;
+use broca_records::account_identity::{same_account, selection_uses_oauth};
+use broca_records::record::{RouteLimits, RunConfig};
+use broca_session_store::fold::operations::Run;
 use cortexkit_role_routing::limits::ResolvedLimits;
 
 pub(super) fn switched_limits<'a>(
@@ -90,10 +92,74 @@ pub(super) fn bound_switched(
     (output, window)
 }
 
+/// Whether `run` ended on another account, `now`, than its start chose. A run that waited at a
+/// spending limit before it had any account counts too.
+fn changed_account(run: &Run, now: Option<&AuthSelection>) -> bool {
+    if run.refrozen_auth.is_none() {
+        return false;
+    }
+    let started = run
+        .start
+        .as_ref()
+        .and_then(|start| start.auth_selection.as_ref()?.get("account_ref")?.as_str());
+    let Some((started, now, account)) = started
+        .zip(now)
+        .and_then(|(started, now)| Some((started, now, now.account_ref.as_deref()?)))
+    else {
+        return true;
+    };
+    started != account && !(selection_uses_oauth(now) && same_account(started, account))
+}
+
+/// Routing's own limits for the account the session's last run ended on, for a run of the same
+/// model that keeps it. The last caller's limits are left out: they counted for that run only.
+/// They stay in after a change of account, where nothing else tells what the account allows.
+fn kept_limits(req: &RunRequest, history: &EpisodeHistory<'_>) -> RouteLimits {
+    let last = history
+        .prior_folded_run
+        .zip(history.last_config)
+        .filter(|(_, config)| config.model == req.model);
+    let Some((run, config)) = last else {
+        return RouteLimits::default();
+    };
+    let Some(start) = run.start.as_ref().filter(|start| start.has_routed_limits()) else {
+        return RouteLimits::default();
+    };
+    let output = config.frozen_render_config["max_output_tokens"].as_u64();
+    if changed_account(run, config.auth_selection.as_ref()) {
+        // The start keeps the limits of the account it chose. Those of the new account lowered the
+        // run's where they were tighter, so the new account allows what the run ended with.
+        return RouteLimits {
+            context_tokens: config.context_limit,
+            output_tokens: output,
+        };
+    }
+    let frozen = RouteLimits::from_frozen(
+        config.context_limit,
+        output,
+        config.generation.max_output_tokens,
+    );
+    let Some(own) = start.route_limits() else {
+        return frozen;
+    };
+    // After its start a run only ever takes lower limits.
+    RouteLimits {
+        context_tokens: run.refrozen_context_limit().or(own.context_tokens),
+        output_tokens: own
+            .output_tokens
+            .into_iter()
+            .chain(frozen.output_tokens)
+            .min(),
+    }
+}
+
 #[derive(Default)]
 pub(super) struct AdmissionLimits<'a> {
-    pub(super) context: Option<Option<u64>>,
+    /// The limits the run freezes: routing's, lowered by the caller's.
+    pub(super) context: Option<u64>,
     pub(super) output: Option<u32>,
+    /// Routing's limits without the caller's.
+    own: RouteLimits,
     routed: Option<&'a ResolvedLimits>,
 }
 
@@ -107,19 +173,15 @@ impl<'a> AdmissionLimits<'a> {
             AccountChoice::Routed { limits, .. } => limits.as_deref(),
             _ => None,
         };
-        let reused = history.last_config.filter(|config| {
-            matches!(choice, AccountChoice::Reused(..)) && config.model == req.model
-        });
-        let context = reused
-            .map(|config| config.context_limit)
-            .or_else(|| routed.and_then(|limits| limits.context_tokens).map(Some))
-            .map(|window| {
-                window.map(|window| {
-                    req.context_limit
-                        .map_or(window, |caller| caller.min(window))
-                })
-            });
-        let routed_output = routed.and_then(|limits| limits.output_tokens).and_then(|output| {
+        let mut own = match (choice, routed) {
+            (AccountChoice::Reused(..), _) => kept_limits(req, history),
+            (_, Some(limits)) => RouteLimits {
+                context_tokens: limits.context_tokens,
+                output_tokens: limits.output_tokens,
+            },
+            _ => RouteLimits::default(),
+        };
+        let bound = own.output_tokens.and_then(|output| {
             match u32::try_from(output) {
                 Ok(output) => Some(output),
                 Err(_) => {
@@ -129,10 +191,12 @@ impl<'a> AdmissionLimits<'a> {
                 }
             }
         });
-        let inherited_output = reused
-            .and_then(|config| config.frozen_render_config["max_output_tokens"].as_u64())
-            .and_then(|output| u32::try_from(output).ok());
-        let output = routed_output.or(inherited_output).map(|bound| {
+        own.output_tokens = bound.map(u64::from);
+        let context = own.context_tokens.map(|window| {
+            req.context_limit
+                .map_or(window, |caller| caller.min(window))
+        });
+        let output = bound.map(|bound| {
             req.generation
                 .max_output_tokens
                 .map_or(bound, |caller| u64::from(bound).min(caller) as u32)
@@ -140,8 +204,26 @@ impl<'a> AdmissionLimits<'a> {
         Self {
             context,
             output,
+            own,
             routed,
         }
+    }
+
+    /// Routing's own limits, for the run's start to keep: only when the caller gave a limit and
+    /// the ones the run freezes would tell the next run something else.
+    pub(super) fn hidden_by_caller(
+        &self,
+        req: &RunRequest,
+        context_limit: Option<u64>,
+        provider: &broca_catalog::live::ProviderResolution,
+    ) -> Option<RouteLimits> {
+        let caller_output = req.generation.max_output_tokens;
+        if req.context_limit.is_none() && caller_output.is_none() {
+            return None;
+        }
+        let output = provider.provider.render_config_blob()["max_output_tokens"].as_u64();
+        let shown = RouteLimits::from_frozen(context_limit, output, caller_output);
+        (shown != self.own).then_some(self.own)
     }
 
     pub(super) fn log(

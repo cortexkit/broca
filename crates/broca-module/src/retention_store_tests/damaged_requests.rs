@@ -11,11 +11,12 @@ use broca_protocol::{
 };
 use broca_session_store::keys::Cipher;
 use broca_session_store::record::{Retention, RetentionEvent, SessionAdopted, SessionOpening};
+use broca_session_store::session::AppendWait;
 use cortexkit_role_llm_runner::session_retention::Keep;
 
 const CLASS: StorageClass = StorageClass::Ordinary;
 
-fn now_ms() -> u64 {
+pub(super) fn now_ms() -> u64 {
     crate::store_awaits::now_ms()
 }
 
@@ -151,6 +152,16 @@ async fn chat(
     seed(rig, class, name, records, &last, damaged).await
 }
 
+/// What `from` says in a message, as [`send`] sends it.
+fn hello(from: &BindPrincipal, scope: SendScope) -> broca_protocol::SubmissionRequest {
+    let mut request = crate::store_actor::move_in_tests::said("hello");
+    request.tools = None;
+    request.policy_allowed = Default::default();
+    request.principal = Some(from.clone());
+    request.scope = scope;
+    request
+}
+
 /// `session.send` as the wire serves it: who asks is checked, then the message is taken.
 async fn send(
     rig: &Rig,
@@ -160,11 +171,6 @@ async fn send(
 ) -> Result<SendResponse, ServeError> {
     let registry = &rig.registry;
     registry.authorize_session_send(key, Some(from)).await?;
-    let mut request = crate::store_actor::move_in_tests::said("hello");
-    request.tools = None;
-    request.policy_allowed = Default::default();
-    request.principal = Some(from.clone());
-    request.scope = scope;
     let request = SendRequest {
         list_wait: Default::default(),
         session_class: None,
@@ -174,7 +180,7 @@ async fn send(
         run_id: Some(RunId("r2".into())),
         send_id: Some("k2".into()),
         title: None,
-        request: Box::new(request),
+        request: Box::new(hello(from, scope)),
         skip_materialization: false,
         kind: crate::executor::RunKind::FreshOrResume,
         delivery: Delivery::Queue,
@@ -210,7 +216,7 @@ async fn answering(name: &str, idle_ttl: Duration) -> Rig {
 }
 
 /// Waits until no actor holds the chat.
-async fn closed(rig: &Rig, key: &BindIdentity) {
+pub(super) async fn closed(rig: &Rig, key: &BindIdentity) {
     broca_test_support::wait_until("the chat closes", || async {
         match rig.registry.slot_state(key) {
             None => Ok(()),
@@ -345,8 +351,9 @@ async fn an_operator_deletes_a_damaged_chat() {
     assert_eq!(rig.runtime.class_of(&key).unwrap(), None);
 
     // What its run spent is in its records alone.
-    let owing = &done[..done.len() - 1];
-    let key = chat(&rig, CLASS, "owing", owing, true).await;
+    let mut owing = done[..done.len() - 1].to_vec();
+    exportable(&mut owing);
+    let key = chat(&rig, CLASS, "owing", &owing, true).await;
     let kept = rig.registry.delete_session(&key, false).await;
     assert!(
         matches!(&kept, Err(ServeError::SessionBusy(why)) if why.contains("not exported")),
@@ -587,6 +594,48 @@ async fn a_message_whose_owner_was_lost_is_read_by_nobody() {
     assert!(rig.registry.stop_and_seal().await);
 }
 
+/// Creates the chat `name` with `synced`, then `unsynced` in one batch that no sync confirms.
+/// Returns its log, where the batch begins, and where it ends.
+async fn written(
+    rig: &Rig,
+    name: &str,
+    synced: &[Record],
+    unsynced: &[Record],
+) -> (BindIdentity, broca_session_store::codec::Id128, u64, u64) {
+    let key = rig.key(name);
+    let backend = LocalBackend::for_state_root(CLASS.store_root(&rig.root), &rig.root);
+    let mut session = Session::create(&backend, addr(&key), triple(&key), &deployment(), false)
+        .await
+        .unwrap();
+    session.append(synced, true).await.unwrap();
+    let (log, begins) = session.open_log();
+    session.append(unsynced, false).await.unwrap();
+    let (_, ends) = session.open_log();
+    (key, log, begins, ends)
+}
+
+/// Two messages were placed together, and a power cut took the first one's facts, which follow
+/// both. A page of the repaired chat holds both messages and the notice.
+#[tokio::test]
+async fn a_page_holds_messages_that_lost_their_facts() {
+    let rig = Rig::new("damaged-facts", Duration::from_secs(600)).await;
+    let done = finished(&owner(), None, now_ms());
+    let [third, thirds] = message(3, now_ms(), 10);
+    let [fourth, fourths] = message(4, now_ms(), 10);
+    let batch = [third, fourth, thirds, fourths];
+    let (_, _, begins, ends) = written(&rig, "measured", &done, &batch[..2]).await;
+    let messages = ends - begins;
+    let (key, log, begins, _) = written(&rig, "facts", &done, &batch).await;
+    damage(&CLASS.store_root(&rig.root), &key, &log, begins + messages);
+    let status = rig.registry.status(&key).await;
+    assert!(matches!(status, Ok(StatusResponse::Idle)), "{status:?}");
+    let page = crate::serve::SessionReadRequest::new(key.clone(), None, None);
+    let page = rig.registry.read(page).await.unwrap();
+    assert_eq!(page.messages.len(), 5, "four messages and the notice");
+    assert_eq!(repairs(&rig, &key).await, 1);
+    assert!(rig.registry.stop_and_seal().await);
+}
+
 /// A session that may have lost who started it isn't one that nobody has started, whether its
 /// first message is still there or not, so no caller with a name may release it.
 #[tokio::test]
@@ -634,6 +683,7 @@ async fn a_chat_without_a_run_whose_owner_is_known_stays_readable() {
         plan_identity: "plan-1".into(),
         last_ordinal: None,
         opening: Some(SessionOpening {
+            import_generation: None,
             principal: serde_json::to_value(owner()).unwrap(),
             scope: serde_json::to_value(&scope).unwrap(),
             setup,
@@ -684,6 +734,7 @@ async fn a_message_after_the_repair_ends_the_old_deadline() {
     let mut records = finished(&owner(), None, at_ms);
     // Its spend isn't exported, so nothing deletes it although it is due.
     records.pop();
+    exportable(&mut records);
     records.push(kept(Keep::days(1)));
     let last = message(3, at_ms, 10);
     let class = StorageClass::Ephemeral;
@@ -704,6 +755,36 @@ async fn a_message_after_the_repair_ends_the_old_deadline() {
     assert!(rig.holds(&key));
     assert_eq!(repairs(&rig, &key).await, 1);
     assert!(rig.registry.stop_and_seal().await);
+}
+
+/// A chat was due when its log was repaired, and it still owed the export of its spend. The next
+/// process opens it to export that, which is no use of the chat: the pass after it deletes it.
+#[tokio::test]
+async fn an_export_after_the_repair_gives_a_due_chat_no_new_time() {
+    let rig = Rig::new("damaged-exported", Duration::from_millis(50)).await;
+    let at_ms = now_ms() - 2 * DAY_MS;
+    let mut records = finished(&owner(), None, at_ms);
+    records.pop();
+    exportable(&mut records);
+    records.push(kept(Keep::days(1)));
+    let last = message(3, at_ms, 10);
+    let class = StorageClass::Ephemeral;
+    let key = seed(&rig, class, "exported", &records, &last, true).await;
+    assert_eq!(rig.registry.sweep_once(now_ms()).await.unwrap(), 0);
+    assert!(rig.holds(&key), "a chat that owes spend is kept");
+    assert!(rig.registry.stop_and_seal().await);
+
+    let idle = Duration::from_millis(50);
+    let mut next = Rig::at(rig.root.clone(), idle, Arc::new(NoRuns)).await;
+    next.borrowed_root = true;
+    next.registry.actor_for(&key).await.unwrap();
+    closed(&next, &key).await;
+    let view = next.runtime.current_view(&key).await.unwrap().unwrap();
+    assert!(view.operations.billing_owed.is_empty(), "it is exported");
+    drop(view);
+    assert_eq!(next.registry.sweep_once(now_ms()).await.unwrap(), 1);
+    assert!(!next.holds(&key));
+    assert!(next.registry.stop_and_seal().await);
 }
 
 /// A chat that was still busy when the power went had no deadline, however old its records are:
@@ -748,6 +829,433 @@ async fn a_chat_that_had_work_isnt_deleted_by_its_repair() {
             }
         }
     }
+}
+
+/// A model step of `r1` that answered with the chat's message `ordinal`, under 100 input and 20
+/// output tokens.
+pub(super) fn answered(step_id: u64, ordinal: u64, at_ms: u64) -> Vec<Record> {
+    use broca_session_store::codec::Digest;
+    use broca_session_store::record::{Assistant, Attempt, StepEnd};
+    let usage = broca_protocol::Usage {
+        input_tokens: Some(100),
+        output_tokens: Some(20),
+        ..Default::default()
+    };
+    let [_, facts] = message(ordinal, at_ms, 10);
+    vec![
+        step(step_id),
+        Record::Attempt(Box::new(Attempt {
+            run_id: "r1".into(),
+            step_id,
+            attempt: 1,
+            attempt_id: Some(format!("attempt-{step_id}")),
+            outcome: "complete".into(),
+            http_status: Some(200),
+            request_body_len: 10,
+            request_body_sha256: Digest([0; 32]),
+            response_body_len: 10,
+            response_body_sha256: Digest([0; 32]),
+            ts_ms: at_ms,
+            sent_at_ms: Some(at_ms),
+            first_content_at_ms: None,
+            last_content_at_ms: None,
+            transport: None,
+            served_account_ref: None,
+            billing: None,
+            telemetry: None,
+            reached_cache: None,
+            requested_cache_ttl_ms: None,
+            tools_digest: None,
+            system_digest: None,
+            signed_floor: None,
+            removed_reasoning: Vec::new(),
+            stopped_usage: None,
+            estimated: Vec::new(),
+            stopped_after_start: None,
+        })),
+        Record::Assistant(Assistant {
+            run_id: "r1".into(),
+            step_id,
+            provider_message_id: broca_protocol::MessageId("answer".into()),
+            message: Arc::new(broca_protocol::content::Message::new(
+                broca_protocol::content::Role::Assistant,
+                vec![broca_protocol::content::ContentBlock::Text {
+                    text: "an answer".into(),
+                }],
+            )),
+            usage: Some(usage),
+            written_at_ms: Some(at_ms),
+            last_content_at_ms: None,
+            tags_v1: None,
+            budget_finalize: None,
+            pruned: Vec::new(),
+            fallback_reasoning: Vec::new(),
+        }),
+        Record::StepEnd(StepEnd {
+            run_id: "r1".into(),
+            step_id,
+            usage: Some(usage),
+            finish_reason: None,
+            retries_used: 0,
+            service_tier_used: None,
+            speed_used: None,
+            call_count: 0,
+            fallback: None,
+            hooks: None,
+            budget_finalize: None,
+            total_usage: None,
+            stop_met: None,
+            limiting_stop_met: None,
+            by_model: Vec::new(),
+            estimated: Vec::new(),
+            stopped: None,
+        }),
+        facts,
+    ]
+}
+
+fn step(step_id: u64) -> Record {
+    Record::StepStart(broca_session_store::record::StepStart {
+        run_id: "r1".into(),
+        step_id,
+        mid: None,
+        started_at_ms: None,
+        account_ref: None,
+        steers: Vec::new(),
+    })
+}
+
+/// A power cut damaged a chat in the second step of its run. The repair ends the run, and the next
+/// open exports what the first step was measured at, and that the second one's usage is unknown.
+/// Then nothing holds the chat, and the pass after its time deletes it.
+#[tokio::test]
+async fn a_run_ended_by_a_repair_is_billed_once_and_its_chat_goes() {
+    use broca_core::system_one_fact::UsageExportSegment;
+    let rig = Rig::new("damaged-spend", Duration::from_millis(50)).await;
+    let at_ms = now_ms() - 60_000;
+    let mut records = vec![started(&owner(), None, at_ms)];
+    records.extend(message(1, at_ms, 10));
+    records.extend(answered(1, 2, at_ms));
+    records.push(step(2));
+    records.push(kept(Keep::days(1)));
+    exportable(&mut records);
+    let last = message(3, at_ms, 10);
+    let class = StorageClass::Ephemeral;
+    let key = seed(&rig, class, "spend", &records, &last, true).await;
+    for _ in 0..2 {
+        rig.registry.actor_for(&key).await.unwrap();
+        closed(&rig, &key).await;
+        let view = rig.runtime.current_view(&key).await.unwrap().unwrap();
+        assert!(view.operations.billing_owed.is_empty(), "it is exported");
+        let index = &rig.runtime.billing().unwrap().index;
+        let (mut attempts, mut segments) = (Vec::new(), Vec::new());
+        for fact in index.read_page(None, 100).unwrap().facts {
+            match fact.segment {
+                UsageExportSegment::Attempt(attempt) => attempts.push(attempt),
+                other => segments.push(other.as_session().unwrap().clone()),
+            }
+        }
+        let told: Vec<_> = attempts
+            .iter()
+            .map(|attempt| {
+                let usage = attempt.usage_by_model.as_ref();
+                let input = usage.map(|shares| shares[0].usage.input_tokens);
+                (attempt.step_id, attempt.outcome.as_str(), input)
+            })
+            .collect();
+        assert_eq!(
+            told,
+            [(1, "complete", Some(Some(100))), (2, "unknown", None)]
+        );
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].usage.input_tokens, Some(100));
+        assert!(segments[0].usage_in_attempts);
+        assert_eq!(
+            segments[0].terminal_reason,
+            Some(broca_protocol::RunFinishReason::Interrupted)
+        );
+    }
+    let later = now_ms() + 2 * DAY_MS;
+    assert_eq!(rig.registry.sweep_once(later).await.unwrap(), 1);
+    assert!(!rig.holds(&key));
+    assert!(rig.registry.stop_and_seal().await);
+}
+
+/// A run whose own records can't build its spend facts owes them for ever. That keeps its chat
+/// neither from its end nor from the operator's deletion.
+#[tokio::test]
+async fn spend_that_can_never_be_exported_keeps_no_chat() {
+    let rig = Rig::new("unbillable-kept", Duration::from_secs(600)).await;
+    let at_ms = now_ms() - 2 * DAY_MS;
+    let mut records = finished(&owner(), None, at_ms);
+    records.pop();
+    let class = StorageClass::Ephemeral;
+    let key = chat(&rig, class, "operator", &records, false).await;
+    let deleted = rig.registry.delete_session(&key, false).await;
+    assert!(deleted.unwrap().unwrap().deleted);
+
+    records.push(kept(Keep::days(1)));
+    let last = message(3, at_ms, 10);
+    let key = seed(&rig, class, "pass", &records, &last, false).await;
+    assert_eq!(rig.registry.sweep_once(now_ms()).await.unwrap(), 1);
+    assert!(!rig.holds(&key));
+}
+
+/// The message that [`send`] sends, as a chat of `from` keeps it while it waits for its turn.
+fn waiting(from: &BindPrincipal) -> Record {
+    let Record::QueuedSend(mut queued) = store_queued(None, now_ms()) else {
+        unreachable!("`store_queued` builds a queued send");
+    };
+    let request = hello(from, SendScope::Unstamped);
+    let mut receipt = queued.receipt.unwrap().parse();
+    receipt["principal"] = serde_json::to_value(from).unwrap();
+    receipt["request_identity_digest"] =
+        broca_core::send_identity_digest(&request, Delivery::Queue).into();
+    queued.receipt = Some(receipt.into());
+    queued.input = request.input;
+    queued.send_id = Some("k2".into());
+    queued.submission_id = "sub-r2".into();
+    Record::QueuedSend(queued)
+}
+
+/// A message that waited in a chat whose log was damaged may have been delivered or not, and
+/// nothing says which. Its sender is told so for good, by the status and by the repeat of the
+/// message, also after a restart, and nothing sends it again. With
+/// `BROCA_UNKNOWN_DELIVERY_SAMPLE_DIR` naming a folder, the replies are written there as wire
+/// samples, one file per request.
+#[tokio::test]
+async fn a_message_that_waited_in_a_damaged_chat_is_of_unknown_delivery() {
+    let rig = answering("damaged-waiting", Duration::from_secs(600)).await;
+    let mut records = finished(&owner(), None, now_ms());
+    records.push(waiting(&owner()));
+    let key = chat(&rig, CLASS, "waiting", &records, true).await;
+    let status = rig.registry.status(&key).await;
+    assert!(matches!(status, Ok(StatusResponse::Idle)), "{status:?}");
+
+    let replies = async |rig: &Rig| {
+        let registry = &rig.registry;
+        let ended = |error: ServeError| {
+            assert!(error.delivery_unknown(), "{error:?}");
+            let ServeError::SendEnded {
+                submission_id,
+                outcome,
+                reason,
+            } = error
+            else {
+                unreachable!("only an ended send is of unknown delivery");
+            };
+            let reply = broca_wire::ordered_send_ended_reply(&submission_id, outcome, reason);
+            serde_json::to_value(reply).unwrap()
+        };
+        let status = ServeHandler::send_status(registry, &key, "k2", Some(&owner())).await;
+        let run = ServeHandler::run_status_reply(registry, &key, RunId("r2".into())).await;
+        let repeat = send(rig, &key, &owner(), SendScope::Unstamped).await;
+        [
+            ("session.send_status", ended(status.unwrap_err())),
+            ("session.send", ended(repeat.unwrap_err())),
+            ("run.status", serde_json::to_value(run.unwrap()).unwrap()),
+        ]
+    };
+    let first = replies(&rig).await;
+    let unknown = serde_json::json!({
+        "state": "finished",
+        "submission_id": "sub-r2",
+        "delivered": {"as": "unknown"},
+    });
+    assert_eq!(first[0].1, unknown);
+    assert_eq!(first[1].1, unknown);
+    assert_eq!(first[2].1, serde_json::json!({"state": "unknown"}));
+    if let Some(folder) = std::env::var_os("BROCA_UNKNOWN_DELIVERY_SAMPLE_DIR") {
+        let folder = std::path::PathBuf::from(folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        for (request, reply) in &first {
+            let bytes = serde_json::to_vec(&serde_json::json!({ "result": reply })).unwrap();
+            std::fs::write(folder.join(format!("{request}.reply.json")), bytes).unwrap();
+        }
+    }
+
+    assert!(rig.registry.stop_and_seal().await);
+    let mut again = Rig::at(rig.root.clone(), Duration::from_secs(600), Arc::new(NoRuns)).await;
+    again.borrowed_root = true;
+    assert_eq!(replies(&again).await, first);
+    assert_eq!(repairs(&again, &key).await, 1);
+    let view = again.runtime.current_view(&key).await.unwrap().unwrap();
+    assert!(view.operations.queue.is_empty());
+    let started: Vec<_> = view
+        .records_from(0)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|(_, record)| match record {
+            Record::RunStart(start) => Some(start.run_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(started, ["r1"], "the message starts no run");
+    assert!(again.registry.stop_and_seal().await);
+}
+
+/// Keeps what the module tells about the work of its chats.
+#[derive(Default)]
+struct Told {
+    sends: std::sync::Mutex<Vec<crate::store_send_states::SendStateChange>>,
+    runs: std::sync::Mutex<Vec<broca_protocol::run_events::RunEvent>>,
+    routed: std::sync::Mutex<Vec<crate::store_run_events::RoutedRunEnd>>,
+}
+
+impl crate::store_run_events::RunEventSink for Told {
+    fn durable(
+        &self,
+        _: &BindIdentity,
+        _: &str,
+        _: u64,
+        events: Vec<broca_protocol::run_events::RunEvent>,
+    ) -> Option<AppendWait> {
+        self.runs.lock().unwrap().extend(events);
+        None
+    }
+
+    fn routed_ends(
+        &self,
+        _: &BindIdentity,
+        ends: Vec<crate::store_run_events::RoutedRunEnd>,
+    ) -> Option<AppendWait> {
+        self.routed.lock().unwrap().extend(ends);
+        None
+    }
+}
+
+impl crate::store_send_states::SendStateSink for Told {
+    fn durable(
+        &self,
+        _: &BindIdentity,
+        changes: Vec<crate::store_send_states::SendStateChange>,
+    ) -> Option<AppendWait> {
+        self.sends.lock().unwrap().extend(changes);
+        None
+    }
+}
+
+impl Told {
+    /// Each send's id, who sent it, and the state it moved to.
+    fn sends(&self) -> Vec<(String, String, &'static str)> {
+        let sends = self.sends.lock().unwrap();
+        sends
+            .iter()
+            .map(|change| {
+                let notice = &change.notice;
+                (notice.send_id.clone(), change.sender.clone(), notice.state)
+            })
+            .collect()
+    }
+}
+
+/// A module whose chats tell `told`, without an export of what they spend.
+async fn telling(name: &str, told: &Arc<Told>) -> Rig {
+    let root = broca_test_support::scratch_root()
+        .join(format!("retention-store-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let told = Arc::clone(told);
+    let idle = Duration::from_secs(600);
+    Rig::with_runtime(root, idle, Arc::new(NoRuns), |runtime| {
+        runtime.with_send_states(told.clone()).with_run_events(told)
+    })
+    .await
+}
+
+/// A chat with a running turn, which one module sent as `k1`, and a message `k2` that waits for
+/// it, sent by another.
+fn busy() -> Vec<Record> {
+    let Record::RunStart(mut start) = started(&owner(), None, now_ms()) else {
+        unreachable!("`started` builds a run start");
+    };
+    start.send_id = Some("k1".into());
+    start.run_choices = Some(serde_json::json!({"record": {
+        "sent_by": serde_json::to_value(owner()).unwrap(),
+    }}));
+    // Routing chose its account, and holds the admission until the run's end is reported.
+    start.auth_selection = Some(serde_json::json!({
+        "credential_id": "apikey:p",
+        "account_decision": {
+            "path": broca_records::record::ACCOUNT_DECISION_ROUTED,
+            "admission_id": "admission-1",
+        },
+    }));
+    let mut records = vec![Record::RunStart(start)];
+    records.extend(message(1, now_ms(), 10));
+    records.push(waiting(&flows()));
+    records
+}
+
+/// Who follows a chat's turns hears that a repair ended the running one, once, and so does the
+/// routing that admitted it. A turn that came in with an import has no events.
+#[tokio::test]
+async fn followers_hear_of_a_run_a_repair_ended() {
+    use broca_protocol::run_events::RunEventDetail;
+    use broca_protocol::RunFinishReason;
+    for seeded in [false, true] {
+        let told = Arc::new(Told::default());
+        let rig = telling(&format!("damaged-run-told-{seeded}"), &told).await;
+        let mut records = busy();
+        if let Record::RunStart(start) = &mut records[0] {
+            start.seeded = seeded.then_some(true);
+            if seeded {
+                start.auth_selection = None;
+            }
+        }
+        let key = chat(&rig, CLASS, "run told", &records, true).await;
+        let status = rig.registry.status(&key).await;
+        assert!(matches!(status, Ok(StatusResponse::Idle)), "{status:?}");
+        rig.registry.actor_for(&key).await.unwrap();
+        let runs = std::mem::take(&mut *told.runs.lock().unwrap());
+        assert_eq!(runs.len(), usize::from(!seeded), "{runs:?}");
+        for event in &runs {
+            assert_eq!(event.run_id, "r1");
+            assert!(
+                matches!(
+                    event.detail,
+                    RunEventDetail::Ended {
+                        terminal: RunFinishReason::Interrupted,
+                        ..
+                    }
+                ),
+                "{event:?}"
+            );
+        }
+        let routed = std::mem::take(&mut *told.routed.lock().unwrap());
+        let admissions: Vec<_> = routed
+            .iter()
+            .map(|end| (end.admission_id.as_str(), end.reason))
+            .collect();
+        let expected = [("admission-1", RunFinishReason::Interrupted)];
+        assert_eq!(admissions, expected[..usize::from(!seeded)]);
+        assert!(rig.registry.stop_and_seal().await);
+    }
+}
+
+/// Modules wait for the notice of a message they sent instead of asking. When the repair of a
+/// damaged chat ends the message, each is told once: whose message waited, and whose turn ran.
+#[tokio::test]
+async fn the_senders_hear_of_messages_a_repair_ended() {
+    let told = Arc::new(Told::default());
+    let rig = telling("damaged-told", &told).await;
+    let finished = |send: &str, sender: &str| (send.to_owned(), sender.to_owned(), "finished");
+    let expected = [
+        finished("k2", broca_core::scope_admission::FLOW_ONLY_MODULE),
+        finished("k1", "coordinator"),
+    ];
+    let key = chat(&rig, CLASS, "told", &busy(), true).await;
+    assert!(told.sends().is_empty());
+    let status = rig.registry.status(&key).await;
+    assert!(matches!(status, Ok(StatusResponse::Idle)), "{status:?}");
+    for opened in [false, true] {
+        if opened {
+            rig.registry.actor_for(&key).await.unwrap();
+        }
+        assert_eq!(told.sends(), expected, "opened {opened}");
+    }
+    assert!(rig.registry.stop_and_seal().await);
 }
 
 /// Leaves the chat `key` as a power cut during its repair does: its head says that a repair began,

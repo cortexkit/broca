@@ -50,7 +50,7 @@ pub fn ownership_with_first_episode(
     if let Some(first) = owner
         .first_start
         .as_ref()
-        .filter(|_| !owner.awaiting_import_admission())
+        .filter(|_| !owner.has_import_seed())
     {
         let admission = crate::run::admission_of_start(first, parts)
             .map_err(|error| format!("the first run's start: {error:?}"))?;

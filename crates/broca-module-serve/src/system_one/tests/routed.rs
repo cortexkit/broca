@@ -84,6 +84,7 @@ pub(crate) fn with_test_routing(mut service: SystemOne) -> SystemOne {
 }
 
 struct Router {
+    budget_hold: Mutex<Option<&'static str>>,
     refusal_detail: Mutex<Value>,
     renewal_refusal: Mutex<Option<(&'static str, &'static str)>>,
     override_refusal: Mutex<Option<(&'static str, &'static str)>>,
@@ -123,7 +124,7 @@ struct Router {
     renew_transport_failures: AtomicUsize,
     renew_times: Mutex<Vec<u64>>,
     renewed: Notify,
-    started: tokio::time::Instant,
+    started: broca_core::clock::SleepAwareInstant,
     started_ms: u64,
 }
 
@@ -145,6 +146,7 @@ impl Router {
             ]);
         }
         Arc::new(Self {
+            budget_hold: Mutex::new(None),
             refusal_detail: Mutex::new(json!({})),
             renewal_refusal: Mutex::new(None),
             override_refusal: Mutex::new(None),
@@ -184,7 +186,7 @@ impl Router {
             renew_transport_failures: AtomicUsize::new(0),
             renew_times: Mutex::new(vec![]),
             renewed: Notify::new(),
-            started: tokio::time::Instant::now(),
+            started: broca_core::clock::SleepAwareInstant::now(),
             started_ms: 1_000_000,
         })
     }
@@ -371,6 +373,10 @@ impl RoutingTransport for Router {
                     "account":{"provider":params["provider"],"method":"apikey","account_id":account,"credential_id":credential},
                     "pin":{"id":"pin","generation":generation,"affinity_expires_at_ms":self.now()+3_600_000,"admission_valid_until_ms":self.now()+60_000,"lease_valid_until_ms":self.now()+self.lease_ms.load(Ordering::SeqCst) as u64,"mode":if renewing {"renew"} else {"admit"}},
                     "reason":{"code":if renewing {"renewed"} else {"headroom"},"decision_id":decision,"policy_version":"test","quota_age_band":"fresh"}});
+                if let Some(id) = *self.budget_hold.lock().unwrap() {
+                    answer["budget_hold"] =
+                        json!({"hold_id":id,"expires_at_ms":self.now()+1_800_000});
+                }
                 if self.invalid_account.load(Ordering::SeqCst)
                     || (self.selects.load(Ordering::SeqCst) > 1
                         && self.invalid_reselection_account.load(Ordering::SeqCst))
@@ -631,6 +637,12 @@ fn answered(tokens: Option<u64>) -> String {
     body.to_string()
 }
 
+/// An answer of the wrong shape that the provider metered.
+fn unusable(tokens: u64) -> String {
+    json!({"model":"jev-1.13.0","answers":[],"usage":{"input_tokens":tokens,"output_tokens":0}})
+        .to_string()
+}
+
 async fn wait_for(label: &'static str, ready: impl Fn() -> bool) {
     broca_test_support::event_timeout(
         label,
@@ -647,6 +659,39 @@ async fn wait_for(label: &'static str, ready: impl Fn() -> bool) {
 
 const CLEF: &str = "cloudflare-workers-ai/@cf/cloudflare/clef";
 const UNSERVED_DECISION: &str = "openai/unserved-decision";
+
+#[tokio::test]
+async fn decision_requests_work_again_after_a_damaged_store_is_repaired_or_moved() {
+    use crate::start_databases::{StartDatabases, DECISION_DB};
+    let root = broca_test_support::scratch_root()
+        .join(format!("recovered-decisions-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join(DECISION_DB);
+    drop(SystemOneStore::open(&path).unwrap());
+    let intact = std::fs::read(&path).unwrap();
+    let broken = vec![0x5a; intact.len()];
+    let open = || {
+        StartDatabases::begin(Duration::ZERO)
+            .open_decision_store(&path, |path| SystemOneStore::open(path))
+            .unwrap()
+    };
+    for move_away in [false, true] {
+        std::fs::write(&path, &broken).unwrap();
+        assert!(open().is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), broken);
+        if move_away {
+            std::fs::rename(&path, root.join("diagnostic-copy.db")).unwrap();
+        } else {
+            std::fs::write(&path, &intact).unwrap();
+        }
+        let rig = routed_rig_with_store(Arc::new(open().unwrap()), Router::new(true, true));
+        rig.provider
+            .script("paid", vec![Script::Answer(answered(Some(10)))]);
+        call(&rig, &routed_request(&["paid"])).await.unwrap();
+        assert_eq!(rig.provider.calls("paid"), 1);
+    }
+    broca_test_support::remove_rig_dir(&root);
+}
 
 /// A recent spending hold remained to be released when the batch's seven days ended.
 /// The archived row has no questions, answers or run to rebuild the release from.
@@ -698,10 +743,11 @@ async fn audit_paid_answer_is_committed_before_observation_crash() {
         std::fs::create_dir_all(&root).unwrap();
         let path = root.join("system-one.db");
         let router = Router::new(true, true);
-        let rig = routed_rig_with_store(
+        let mut rig = routed_rig_with_store(
             Arc::new(SystemOneStore::open(&path).unwrap()),
             router.clone(),
         );
+        let original = budget::attach(&mut rig);
         // Panic cleanup releases its hold on a detached blocking task. Keep that task
         // pending so restart cannot accidentally depend on how quickly it is scheduled.
         let (release_fallback, gate) = std::sync::mpsc::channel::<()>();
@@ -751,13 +797,16 @@ async fn audit_paid_answer_is_committed_before_observation_crash() {
         router.fail_attempts.store(false, Ordering::SeqCst);
         let store = Arc::new(SystemOneStore::open(&path).unwrap());
         store.release_abandoned().unwrap();
-        let resumed = routed_rig_with_store(store, router.clone());
+        let mut resumed = routed_rig_with_store(store, router.clone());
+        let tracker = budget::attach(&mut resumed);
         let replay = call(&resumed, &routed_request(&["paid"])).await.unwrap();
         assert_eq!(resumed.provider.calls("paid"), 0);
         if let Ok(first) = first {
             assert_eq!(replay.get(), first.get());
         }
         resumed.service.recover_routing().await.unwrap();
+        let returned = [original.released(), tracker.released()].concat();
+        assert_eq!(returned, ["batch-hold"]);
         let row = resumed
             .store
             .routing(STORE_ROLE, "routed")
@@ -1159,7 +1208,8 @@ async fn audit_admission_grant_crash_replays_intent_and_releases_before_next_run
 #[tokio::test(start_paused = true)]
 async fn audit_latest_renewal_admission_releases_bound_pin() {
     let _clock = ManualClock::new();
-    let rig = routed_rig(true, true);
+    let mut rig = routed_rig(true, true);
+    let tracker = budget::attach(&mut rig);
     rig.router.lease_ms.store(12_000, Ordering::SeqCst);
     let gate = Arc::new(Semaphore::new(0));
     rig.provider
@@ -1183,6 +1233,10 @@ async fn audit_latest_renewal_admission_releases_bound_pin() {
     let admissions = rig.router.bodies("route.account_for");
     let original_id = admissions[0]["admission_id"].as_str().unwrap();
     let latest_id = admissions[1]["admission_id"].as_str().unwrap();
+    assert!(
+        tracker.released().is_empty(),
+        "the run still needs its hold"
+    );
     let wrong_finish = json!({"method":"route.account_observe", "params":{"event_id":"negative-control", "kind":"run_finished", "admission_id":original_id}});
     rig.router
         .request(serde_json::to_vec(&wrong_finish).unwrap())
@@ -1200,6 +1254,7 @@ async fn audit_latest_renewal_admission_releases_bound_pin() {
         rig.router.bodies("route.account_observe").last().unwrap()["admission_id"],
         latest_id
     );
+    assert_eq!(tracker.released(), ["batch-hold"]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -2101,6 +2156,44 @@ async fn routed_without_run_reports_waits_for_final_and_reports_once() {
     assert!(reports[0]["usage"].get("input_tokens").is_none());
     assert!(reports[0]["usage"].get("cost_usd").is_none());
     assert!(reports[0]["usage"].get("run_id").is_none());
+}
+
+/// An answer that couldn't be used is metered, and a later attempt replaces its outcome. A report of
+/// one run counts it; a report of the whole decision, which sums the stored outcomes, gives no
+/// number rather than one that misses it.
+#[tokio::test]
+async fn routed_reports_never_lose_a_replaced_metered_attempt() {
+    for run_reports in [true, false] {
+        let rig = routed_rig(run_reports, false);
+        rig.provider.script(
+            "retry",
+            vec![
+                Script::Answer(unusable(5)),
+                Script::Answer(answered(Some(7))),
+            ],
+        );
+        rig.provider
+            .script("done", vec![Script::Answer(answered(Some(11)))]);
+        let params = routed_request(&["retry", "done"]);
+        let first: Value = serde_json::from_str(call(&rig, &params).await.unwrap().get()).unwrap();
+        assert_eq!(first["items"][0]["error"]["code"], "provider_error");
+        let again: Value = serde_json::from_str(call(&rig, &params).await.unwrap().get()).unwrap();
+        assert!(again["items"][0]["answers"].is_object(), "{again}");
+        let used: Vec<Value> = rig
+            .router
+            .bodies("route.report")
+            .iter()
+            .map(|report| report["usage"]["input_tokens"].clone())
+            .collect();
+        assert_eq!(
+            used,
+            if run_reports {
+                vec![json!(16), json!(7)]
+            } else {
+                vec![Value::Null]
+            }
+        );
+    }
 }
 
 #[tokio::test]
@@ -3037,8 +3130,15 @@ async fn routed_restart_after_account_failure_before_cascade_cannot_dispatch_aga
 #[path = "routed/billing.rs"]
 mod billing;
 
+#[path = "routed/budget.rs"]
+mod budget;
+
 #[path = "routed/exits.rs"]
 mod exits;
+
+#[cfg(feature = "test-clock")]
+#[path = "routed/late_lease.rs"]
+mod late_lease;
 
 #[path = "routed/refusals.rs"]
 mod refusals;

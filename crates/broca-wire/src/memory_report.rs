@@ -133,9 +133,9 @@ pub struct MemorySession {
     pub run_id: Option<String>,
     /// Its estimated bytes by holder.
     pub holders: MemoryHolders,
-    /// The rendered body of the request in flight, in bytes. Absent: the body lives in the
-    /// provider's transport, which the report doesn't reach yet; `request_body_untracked` says so
-    /// while a model call is in flight.
+    /// The rendered bodies that a run which is kept warm holds to send again, in bytes; `holders`
+    /// counts them too. Absent for any other run: the body of its request in flight lives in the
+    /// provider's transport, which the report doesn't reach, and `request_body_untracked` says so.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_body_bytes: Option<u64>,
     /// Why `request_body_bytes` is absent while a model call is in flight.

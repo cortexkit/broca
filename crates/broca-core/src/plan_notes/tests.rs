@@ -44,12 +44,12 @@ fn two_runs() -> CallOptions {
         EpisodeRenderInput {
             prompt_start: 0,
             first_user: Some(0),
-            frozen_config: serde_json::Value::Null,
+            frozen_config: Arc::default(),
         },
         EpisodeRenderInput {
             prompt_start: 2,
             first_user: Some(2),
-            frozen_config: serde_json::Value::Null,
+            frozen_config: Arc::default(),
         },
     ]));
     opts.declared_markers = vec![

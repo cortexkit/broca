@@ -798,8 +798,13 @@ async fn a_session_that_arrives_for_the_first_time_refuses_sends_until_its_activ
             let mut to = Wire::new(&receiver, entorhinal(), true).await;
             to.call("import", params.clone()).await.unwrap();
         }
-        // An import installs nothing yet and can still be called off, so it holds no name.
-        receiver.registry.check_move(&session, true).unwrap();
+        // An import installs nothing yet, but a session started under this name before the
+        // activation would be in its way.
+        assert!(matches!(
+            receiver.registry.check_move(&session, true),
+            Err(OpenError::SessionMoving { cut_id }) if cut_id == cut
+        ));
+        receiver.registry.check_move(&session, false).unwrap();
         let (mut step, mut before_its_head) = (0, 0);
         loop {
             let here = root("first-arrival-stops");

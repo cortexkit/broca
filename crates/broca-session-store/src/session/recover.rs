@@ -26,9 +26,10 @@
 //! 6. **Write and commit.** A ledger segment holds the kept ledger records and a final batch:
 //!    `ChangeAborted` for a change the damaged log shows never committed, `RecoveryCut`, and the
 //!    recovery's `ChangeIntent`. A new open log holds a checkpoint, the kept transcript records
-//!    and one recovery batch: `WriterOpened`, closing results, the damage notice and the ledger's
-//!    closing records. The damaged bytes are saved for an operator for a week. Then one
-//!    compare-and-swap makes the new log the session's open log.
+//!    and one recovery batch: `WriterOpened`, the facts of kept messages that lost theirs (see
+//!    `facts`), closing results, the damage notice, the records the session's compaction views are
+//!    rebuilt from (see `views`) and the ledger's closing records. The damaged bytes are saved for
+//!    an operator for a week. Then one compare-and-swap makes the new log the session's open log.
 //!
 //! **A damaged checkpoint** is rebuilt, not cut: cutting at the log's first batch would cut the
 //! whole log. Every change that creates an open log keeps a copy of that log's checkpoint in the
@@ -39,6 +40,9 @@
 //! Not built yet: sends waiting to steer an interrupted run, withdrawals
 //! owed for provider-held calls, the crash-loop limit, and showing the damage notice at system
 //! authority and keeping it in view until a model step has seen it (the run loop's part).
+
+mod facts;
+mod views;
 
 use super::{display_activity::DisplayActivity, media::OpenLogIndex};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -62,9 +66,10 @@ use crate::placement::{entry_facts, lifetime_tag_high, raise_tag_high, runner_no
 use crate::record::{
     CallOutcome, ChangeAborted, ChangeIntent, ChangeKind, Input, OutcomeDisplayFact, Placement,
     Record, RecoveryCut, RunEnd, SendEnded, Stream, ToolOutcome, ToolReply, WriterOpened,
+    STORAGE_DAMAGE,
 };
 
-use super::seal::{Created, Sealed, GRACE_MS};
+use super::seal::{views_carried, Created, Sealed, GRACE_MS};
 use super::{chain_base, log_bind, MediaFeed, MediaFold, Session, SessionError};
 use crate::directory::{Pages, FANOUT};
 use crate::segment::Segment;
@@ -127,7 +132,14 @@ struct Call<'a> {
     tool_name: Option<&'a str>,
     call_key: Option<&'a str>,
     on_transcript: bool,
+    /// How many of the message's calls carry this id. A model can repeat an id in one message:
+    /// only the first copy is ever sent, and each copy is answered.
+    asked: usize,
+    /// The kept result, the last when several copies have one.
     reply: Option<&'a ToolReply>,
+    /// How many of the copies have a kept result, and how many a kept ledger outcome.
+    replies: usize,
+    outcomes: usize,
     repeated: bool,
     /// Its ledger intent was kept.
     intent: bool,
@@ -397,6 +409,13 @@ impl<B: SessionBackend> Session<B> {
         let mut transcript: Vec<(u64, u64, Record)> = Vec::new();
         let mut dropped: Vec<Record> = Vec::new();
         let mut ledger: Vec<(u64, Record)> = Vec::new();
+        // The records the session's compaction views are rebuilt from (see `views`).
+        let mut view_records: Vec<Record> = Vec::new();
+        let ledger_gap = debris
+            .regions
+            .iter()
+            .find(|region| region.ledger == Lost::CantProve)
+            .map(|region| region.bytes.start);
         let mut last_transcript = checkpoint.transcript_base;
         for frame in &debris.harvested {
             let Some(record) = &frame.record else {
@@ -404,6 +423,11 @@ impl<B: SessionBackend> Session<B> {
             };
             match record.stream() {
                 Stream::Ledger if frame.header.seq > checkpoint.covers_through => {
+                    if matches!(record, Record::View(_) | Record::ViewApplied(_))
+                        && ledger_gap.is_none_or(|gap| frame.at < gap)
+                    {
+                        view_records.push(record.clone());
+                    }
                     ledger.push((frame.header.seq, record.clone()));
                 }
                 Stream::Ledger => {}
@@ -536,9 +560,17 @@ impl<B: SessionBackend> Session<B> {
             let mut lost_parts = Vec::new();
             for ((turn, id), call) in calls.entries {
                 let run_id = turn.run_id();
-                let closing_reply =
-                    (open_turn == Some(turn) && call.on_transcript && call.reply.is_none())
-                        .then(|| repair_reply(run_id, id, &call, now_ms));
+                // The conversation closes the turn only once every copy of the call has a result.
+                let missing = if open_turn == Some(turn) && call.on_transcript {
+                    call.asked.saturating_sub(call.replies)
+                } else {
+                    0
+                };
+                // The kept outcomes beyond the kept results are of copies that lost theirs.
+                let finished = call.outcomes.saturating_sub(call.replies);
+                let closing_replies: Vec<ToolReply> = (0..missing)
+                    .map(|copy| repair_reply(run_id, id, &call, copy < finished, now_ms))
+                    .collect();
                 if !call.outcome && (call.reply.is_none() || call.in_log) {
                     let (outcome, result_digest, is_error, reason) = if let Some(reply) = call.reply
                     {
@@ -557,7 +589,7 @@ impl<B: SessionBackend> Session<B> {
                             CallOutcome::Unknown,
                             digest(UNKNOWN_TEXT.as_bytes()),
                             true,
-                            Some("storage_damage".to_string()),
+                            Some(STORAGE_DAMAGE.to_string()),
                         )
                     };
                     let mut outcome = ToolOutcome {
@@ -582,15 +614,15 @@ impl<B: SessionBackend> Session<B> {
                     if display_facts && !call.repeated {
                         outcome.display_fact = Some(OutcomeDisplayFact::for_terminal(
                             &outcome,
-                            call.reply.or(closing_reply.as_ref()),
+                            call.reply.or(closing_replies.first()),
                             now_ms,
                             false,
                         ));
                     }
                     closing_ledger.push(Record::ToolOutcome(outcome));
                 }
-                if let Some(reply) = closing_reply {
-                    closing_transcript.push(Record::ToolReply(reply));
+                if missing > 0 {
+                    closing_transcript.extend(closing_replies.into_iter().map(Record::ToolReply));
                 } else if call.intent && !call.on_transcript {
                     lost_parts.push(lost_part_line(id, &call));
                 }
@@ -601,11 +633,17 @@ impl<B: SessionBackend> Session<B> {
                     submission_id: pending.submission_id.clone(),
                     reason: Some(serde_json::json!({
                         "code": "delivery_unknown",
-                        "cause": "storage_damage",
+                        "cause": STORAGE_DAMAGE,
                     })),
                 }));
             }
-            for run_id in open_runs(&operations, &ledger, &transcript) {
+            for run_id in open_runs(
+                &checkpoint.operational,
+                &operations,
+                &ledger,
+                &transcript,
+                checkpoint.covers_through,
+            ) {
                 recovered.interrupted_runs.push(run_id.clone());
                 closing_ledger.push(Record::RunEnd(RunEnd {
                     run_id,
@@ -613,7 +651,7 @@ impl<B: SessionBackend> Session<B> {
                     usage: None,
                     ts_ms: Some(now_ms),
                     retries_used: 0,
-                    interrupt_reason: Some("storage_damage".into()),
+                    interrupt_reason: Some(STORAGE_DAMAGE.into()),
                     error: None,
                 }));
             }
@@ -719,6 +757,10 @@ impl<B: SessionBackend> Session<B> {
         let media = super::media_index::recovery_commit(media, intent_seq);
         let mut settled = operations;
         settled.open_change = None;
+        // The views' records are sealed with the ledger, and the new log needs them as after any
+        // seal.
+        let views = views::carry(&mut settled, view_records.iter());
+        views_carried(&settled, &views)?;
         // The new log starts from this state, and the records sealed here aren't folded again.
         for (_, record) in &ledger {
             raise_tag_high(&checkpoint.conversation, &mut settled, record);
@@ -744,6 +786,7 @@ impl<B: SessionBackend> Session<B> {
             enrollment: Default::default(),
             sealed_entries: Default::default(),
             observer: None,
+            append_waits: Default::default(),
             kept: super::kept::KeptRecords::from_next(intent_seq + 1, false),
             request_history: Default::default(),
             media: Default::default(),
@@ -822,6 +865,22 @@ impl<B: SessionBackend> Session<B> {
             let first = encoder.next_seq();
             let prefix = session.message_id_prefix();
             let on_contract = settled.on_contract();
+            if transcript_loss {
+                let evidence = facts::Evidence {
+                    transcript: &transcript,
+                    dropped: &dropped,
+                    ledger: &ledger,
+                    sealed: &checkpoint.operational,
+                };
+                // They follow `WriterOpened`, the first record of the batch.
+                let mint = |place: usize| format!("{prefix}.{}", first + 1 + place as u64);
+                batch.extend(facts::restore(
+                    &evidence,
+                    &mut conversation,
+                    &mut numbered,
+                    mint,
+                )?);
+            }
             let tag_base = if conversation.session.archive || (loss_aware && on_contract) {
                 lifetime_tag_high(&conversation, &numbered).map_err(SessionError::Fold)?
             } else {
@@ -863,6 +922,7 @@ impl<B: SessionBackend> Session<B> {
                 );
                 batch.extend([record, facts]);
             }
+            batch.extend(views);
             batch.extend(closing_ledger);
             let mut operations = settled.clone();
             for (offset, record) in batch.iter().enumerate() {
@@ -996,8 +1056,14 @@ const UNKNOWN_TEXT: &str = "outcome_unknown: storage damage removed this tool ca
 /// The closing result of a call whose outcome was kept but whose result was lost.
 const LOST_OUTPUT_TEXT: &str = "This tool call finished, but storage damage removed its output.";
 
-fn repair_reply(run_id: &str, id: &ToolCallId, call: &Call<'_>, now_ms: u64) -> ToolReply {
-    let text = if call.outcome {
+fn repair_reply(
+    run_id: &str,
+    id: &ToolCallId,
+    call: &Call<'_>,
+    finished: bool,
+    now_ms: u64,
+) -> ToolReply {
+    let text = if finished {
         LOST_OUTPUT_TEXT
     } else {
         UNKNOWN_TEXT
@@ -1076,6 +1142,17 @@ fn results_mid<'a>(
         })
 }
 
+/// Whether the run `run_id` shows the model part numbers, as the facts of its newest message say.
+fn renders_tags(conversation: &Conversation, run_id: &str) -> bool {
+    conversation
+        .open_entry
+        .iter()
+        .chain(conversation.entries.iter().rev())
+        .filter_map(|entry| entry.facts.as_deref())
+        .find(|facts| facts.run_id.as_deref() == Some(run_id))
+        .is_some_and(|facts| facts.render_tags)
+}
+
 fn repair_entry_facts(
     record: &Record,
     ordinal: u64,
@@ -1093,14 +1170,7 @@ fn repair_entry_facts(
         ),
         _ => unreachable!("repair facts follow a closing reply or the damage notice"),
     };
-    let render_tags = on_contract
-        && conversation
-            .open_entry
-            .iter()
-            .chain(conversation.entries.iter().rev())
-            .filter_map(|entry| entry.facts.as_deref())
-            .find(|facts| facts.run_id.as_deref() == Some(run_id.as_str()))
-            .is_some_and(|facts| facts.render_tags);
+    let render_tags = on_contract && renders_tags(conversation, run_id);
     let mut facts = entry_facts(record, ordinal, mid, written_at_ms, tag_base, render_tags);
     facts.run_id = (!run_id.is_empty()).then(|| run_id.as_str().into());
     facts.notice = notice.map(Into::into);
@@ -1195,6 +1265,7 @@ fn known_calls<'a>(
             |known, call| {
                 known.intent |= call.intent;
                 known.outcome |= call.terminal.is_some();
+                known.outcomes += usize::from(call.terminal.is_some());
                 known.call_key = call.key.as_deref().or(known.call_key);
                 known.in_log = true;
             },
@@ -1236,6 +1307,7 @@ fn known_calls<'a>(
                 let (run, batch) = (outcome.run_id.as_str(), outcome.batch_id.as_str());
                 let call = calls.slot(by_batch(run, batch), &outcome.tool_call_id, Some(batch));
                 call.outcome = true;
+                call.outcomes += 1;
                 call.in_log = true;
             }
             _ => {}
@@ -1255,12 +1327,14 @@ fn known_calls<'a>(
                 });
                 calls.plan(turn, None, planned, |call, ()| {
                     call.on_transcript = true;
+                    call.asked += 1;
                     call.in_log |= seq > covers_through;
                 });
             }
             Record::ToolReply(reply) => {
                 let call = calls.slot(turn, &reply.result.tool_call_id, reply.batch_id.as_deref());
                 call.reply = Some(reply);
+                call.replies += 1;
             }
             _ => {}
         }
@@ -1272,11 +1346,19 @@ fn known_calls<'a>(
     )
 }
 
-/// Runs a kept record or the folded state names that no kept record ends.
+/// Runs a kept record or the folded state names that no kept record ends. `sealed` is the state
+/// the damaged log's checkpoint holds, which covers the records through `covers_through`.
+///
+/// A seal moves every ledger record out of the log but copies the window's messages into the new
+/// one, so a message from before the checkpoint can belong to a run whose end is sealed. Such a
+/// message says nothing about whether its run is open. The checkpoint does: at most the latest
+/// run was open when it was written.
 fn open_runs(
+    sealed: &crate::fold::operations::Operations,
     operations: &crate::fold::operations::Operations,
     ledger: &[(u64, Record)],
     transcript: &[(u64, u64, Record)],
+    covers_through: u64,
 ) -> Vec<String> {
     let mut named: Vec<String> = Vec::new();
     let mut ended: BTreeSet<String> = BTreeSet::new();
@@ -1285,7 +1367,14 @@ fn open_runs(
             named.push(id.to_string());
         }
     };
-    if let Some(run) = &operations.run {
+    // The same run at both points is as its later state says.
+    let earlier = sealed.run.as_ref().filter(|run| {
+        operations
+            .run
+            .as_ref()
+            .is_none_or(|latest| latest.run_id != run.run_id)
+    });
+    for run in operations.run.iter().chain(earlier) {
         name(&run.run_id);
         if run.finished.is_some() {
             ended.insert(run.run_id.clone());
@@ -1299,7 +1388,7 @@ fn open_runs(
             ended.insert(end.run_id.clone());
         }
     }
-    for (_, _, record) in transcript {
+    for (_, _, record) in transcript.iter().filter(|(seq, ..)| *seq > covers_through) {
         match record {
             Record::Input(input) if !input.run_id.is_empty() => name(&input.run_id),
             Record::Assistant(assistant) => name(&assistant.run_id),

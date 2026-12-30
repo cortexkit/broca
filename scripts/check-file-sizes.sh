@@ -9,8 +9,8 @@
 # test_*.rs. Inline `mod tests` blocks still count, because they compile into the library.
 #
 # A limit can only come down: an entry the committed allowlist (HEAD's) lacks, or a limit above
-# its committed one, fails, since either would let a file grow past 5,000 lines. Where HEAD has no
-# allowlist yet, every entry is accepted.
+# its committed one, fails, since either would let a file grow past 5,000 lines. An empty list
+# means there are no exceptions. Only the first commit in a new repository can introduce them.
 #
 # Exit 0 when every file is within its limit, 1 naming each file that is not or each raised
 # limit, 2 on a malformed allowlist line. Plain bash 3.2 and awk, so it runs as macOS ships them.
@@ -26,19 +26,23 @@ counts=$(git ls-files -z --cached --others --exclude-standard -- 'crates/*.rs' |
     (*/tests/*|*/tests.rs|*_tests.rs|*/test_*.rs) continue ;;
   esac
   [ -f "$path" ] && printf '%s %s\n' "$(wc -l < "$path" | tr -d ' ')" "$path"
-done)
+done) || { echo "check-file-sizes: could not count Rust sources" >&2; exit 2; }
 
 source "$root/scripts/lib/exit-guard.sh"
 committed=$(mktemp "${TMPDIR:-/tmp}/file-size-committed.XXXXXX") || exit 2
 trap 'broca_exit_guard rm -f "$committed"' EXIT
-git show "HEAD:$allowlist" > "$committed" 2>/dev/null || : > "$committed"
+had=0
+if git rev-parse --verify --quiet HEAD >/dev/null; then
+  git show "HEAD:$allowlist" > "$committed" || exit 2
+  had=1
+fi
 
-printf '%s\n' "$counts" | awk -v allowlist="$allowlist" -v committed="$committed" -v limit=5000 '
+printf '%s\n' "$counts" | awk -v allowlist="$allowlist" -v committed="$committed" -v had="$had" -v limit=5000 '
   BEGIN {
     while ((getline line < committed) > 0) {
       if (line ~ /^[[:space:]]*(#|$)/) continue
       split(line, field, " ")
-      if (field[1] ~ /^[0-9]+$/) { before[field[2]] = field[1] + 0; had = 1 }
+      if (field[1] ~ /^[0-9]+$/) before[field[2]] = field[1] + 0
     }
     while ((getline line < allowlist) > 0) {
       if (line ~ /^[[:space:]]*(#|$)/) continue

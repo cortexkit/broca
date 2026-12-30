@@ -523,6 +523,14 @@ async fn extractor_audit_makes_workers_ai_ready_while_boot_listings_are_held() {
     assert_eq!(cold["items"][0]["error"]["code"], "provider_error");
     assert_eq!(cold["items"][0]["error"]["class"], "transient");
     assert!(cold["items"][0]["error"].get("retry_after_ms").is_none());
+    // The batch must wait for the held credential listing and nothing else. A refusal for another
+    // passing reason, such as a model list that can't be checked, would hide whether the vault audit
+    // below is what lets the batch go out.
+    let message = cold["items"][0]["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("the vault credential listing has not loaded yet"),
+        "{message}"
+    );
     assert!(subject.received("startup-first").await.is_empty());
 
     subject.ready_workers_ai().await;

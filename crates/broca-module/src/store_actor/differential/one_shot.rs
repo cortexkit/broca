@@ -11,13 +11,24 @@ async fn opened(steps: Vec<Vec<NormalizedEvent>>, gate: Option<Arc<Notify>>) -> 
 async fn send(module: &Module, run_id: &str, text: &str, one_shot: bool) -> SendOutcome {
     module
         .registry
-        .route_submission_with_materialization(
+        .route_submission(
             &module.key,
-            RunId(run_id.into()),
-            module.caller.shape(run_id, &SendKey::RunId, request(text)),
-            RunKind::FreshOrResume,
-            SendKey::RunId,
-            one_shot,
+            crate::session_cmd::ActorSend {
+                list_wait: Default::default(),
+                session_class: None,
+                retention: None,
+                stop_sequences_named: false,
+                conversation_key: None,
+                title: None,
+                run_id: Some(RunId(run_id.into())),
+                request: Box::new(module.caller.shape(run_id, &SendKey::RunId, request(text))),
+                kind: RunKind::FreshOrResume,
+                key: SendKey::RunId,
+                skip_materialization: one_shot,
+                delivery: broca_protocol::Delivery::Queue,
+                plan: None,
+                order: None,
+            },
         )
         .await
         .expect("the send routes")

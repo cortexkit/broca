@@ -218,6 +218,7 @@ impl SystemOne {
                 to_raw_value(&extractor.describe())
                     .map_err(|e| error_body(INTERNAL_ERROR, &e.to_string()))
             }
+            OP_EXTRACT_RUN if self.store_damaged() => Err(super::store_damaged_body()),
             OP_EXTRACT_RUN => {
                 let scope = caller_scope_for(principal, send, STORE_ROLE).map_err(|e| {
                     self.metrics
@@ -404,7 +405,7 @@ impl Extractor {
             // A live hold still refuses before request preparation. If startup left a dead
             // owner's claim behind, refresh the snapshot so preparation can use its outcomes.
             let (store, role, id, owner) = (
-                service.store.clone(),
+                service.store().clone(),
                 service.role.clone(),
                 request.batch_id.clone(),
                 service.owner.clone(),
@@ -501,7 +502,7 @@ impl Extractor {
         });
         let claimed = {
             let (store, role, owner, id, model, scope) = (
-                service.store.clone(),
+                service.store().clone(),
                 service.role.clone(),
                 service.owner.clone(),
                 request.batch_id.clone(),
@@ -831,7 +832,7 @@ impl Extractor {
     async fn discard_fresh(&self, hold: &mut Hold<'_>) -> Result<(), Refusal> {
         let id = hold.batch_id.clone();
         let (store, role, owner) = (
-            self.service.store.clone(),
+            self.service.store().clone(),
             self.service.role.clone(),
             self.service.owner.clone(),
         );
@@ -1048,6 +1049,9 @@ impl Extractor {
                     if error.stops_the_call() {
                         stopped = Some(error.clone())
                     }
+                    // Only a `provider_error` may have cost money, and it is stored, so it always
+                    // counts against the ceiling, also when the item can be sent again. An error
+                    // that isn't stored is about the account or the model, and costs nothing.
                     let stored = error.is_stored();
                     let item = ItemResult::failed(i, error);
                     if stored || batch.tool {

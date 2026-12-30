@@ -22,11 +22,13 @@ pub trait HeldReleaseTransport: Send + Sync {
 type Claim = (String, String, String);
 type WakeFeed = dyn Fn(&str) + Send + Sync;
 
-/// The longest wait between two attempts of a release nothing has delivered yet.
-const RETRY_CAP: Duration = Duration::from_secs(30);
+/// The longest wait between two attempts of a release nothing has delivered yet, and of a withdrawal
+/// ([`crate::held_withdrawals`]).
+pub(crate) const RETRY_CAP: Duration = Duration::from_secs(30);
 /// How long one claim keeps retrying before it is given up. The claim is then free again, so a
-/// later steer may ask once more.
-const RETRY_BUDGET: Duration = Duration::from_secs(600);
+/// later steer may ask once more. A withdrawal nothing delivers is given up after as long, until
+/// the next start.
+pub(crate) const RETRY_BUDGET: Duration = Duration::from_secs(600);
 
 struct Claimed {
     release: HeldRelease,

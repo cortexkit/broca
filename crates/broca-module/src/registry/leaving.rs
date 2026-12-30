@@ -11,17 +11,19 @@ use broca_protocol::{BindPrincipal, SendScope, SessionScope};
 use broca_records::move_fence::left::{self, Left, LeftSession};
 use broca_session_store::backend::SessionAddr;
 use broca_session_store::codec::hex;
+use broca_session_store::record::Record;
 use broca_session_store::session::{NoPartRef, PartSession};
 use cortexkit_role_llm_runner::errors;
 use cortexkit_role_llm_runner::sealed::{LeaveRequest, ReleasePartRequest};
 use cortexkit_role_llm_runner::session_retention::{ReleaseExpect, ReleaseState};
 
 use super::exporting::PackageError;
-use super::{CutLockMode, LineageKey, LineageRegistry, OpenError};
+use super::{moved_away, CutLockMode, LineageKey, LineageRegistry, OpenError};
 use crate::actor::ReleaseOutcome;
 use crate::harness_move::MoveRefusal;
 use crate::serve::ServeError;
 use crate::store_open::StoreRuntime;
+use crate::store_read::StoredLocalView;
 
 /// The longest ids a request may carry, in characters.
 pub(super) const MAX_MOVE_ID: usize = 128;
@@ -157,6 +159,26 @@ fn owns(ownership: &SessionOwnershipV1, principal: Option<&BindPrincipal>) -> bo
             .is_some_and(|scope| principal == Some(&scope.owner))
 }
 
+/// The refusal of a release by `principal`, unless it made the session's first send, as `first`:
+/// as for any session, nobody else releases it.
+pub(super) fn not_first_sender(
+    first: Option<BindPrincipal>,
+    principal: Option<&BindPrincipal>,
+) -> Option<ReleaseOutcome> {
+    if principal == first.as_ref() {
+        return None;
+    }
+    Some(match first {
+        Some(first) => {
+            ReleaseOutcome::NotOwner(Box::new(broca_core::OwnerMismatch::FirstPrincipal {
+                first,
+                presented_principal: principal.cloned(),
+            }))
+        }
+        None => ReleaseOutcome::Unowned,
+    })
+}
+
 impl LineageRegistry {
     /// Finds out which sessions need other sessions' messages, if this state root's index of that
     /// isn't there yet. Until it is, no part is released.
@@ -254,7 +276,7 @@ impl LineageRegistry {
         if let Some(reason) = crate::store_open::left::unfinished(&view.operations) {
             return Err(not_idle(reason));
         }
-        if runtime.billing().is_some() && self.owes_spend(runtime, key, &view).await? {
+        if self.owes_spend(runtime, key, &view).await? {
             return Ok(false);
         }
         let own_part = match view.sealed_part().await {
@@ -298,8 +320,10 @@ impl LineageRegistry {
         Ok(true)
     }
 
-    /// Whether the session still owes the export of what a run spent. A run whose own records
-    /// can't build its spend facts owes them forever, so it holds nothing up.
+    /// Whether the session still owes the export of what a run or a cache warm spent. A run whose
+    /// own records can't build its spend facts owes them forever, so it holds nothing up. The warms
+    /// recorded since the last run was billed are exported here: nothing but the export says whether
+    /// it has them, and nobody opens the session again once it is left.
     async fn owes_spend(
         &self,
         runtime: &StoreRuntime,
@@ -308,27 +332,28 @@ impl LineageRegistry {
             broca_session_store::backend::LocalBackend,
         >,
     ) -> Result<bool, SealedHistoryError> {
-        let owed = &view.operations.billing_owed;
-        if owed.is_empty() {
+        let Some(billing) = runtime.billing() else {
             return Ok(false);
-        }
+        };
         let class = runtime
             .class_of(key)?
             .ok_or(SealedHistoryError::NotFrozen)?;
         let parts = runtime.parts_for(class, view.head().cipher());
-        for run_id in owed {
-            let records = broca_session_loop::billing::session_records(view, run_id)
-                .await
-                .map_err(SealedHistoryError::Transient)?;
-            match broca_session_loop::billing::billing_records(&records, run_id, key, parts) {
-                Ok(_) => return Ok(true),
-                // A setup part that waits for its key can be read later.
-                Err(_) if runtime.deployment().has_pending_keys() => return Ok(true),
-                Err(error) => tracing::warn!(session = %key.session, %run_id, %error,
-                    "a run's spend can't be read from its records; the session is left without exporting it"),
-            }
+        let keys_pending = runtime.deployment().has_pending_keys();
+        let owes = crate::store_billing::owes_exportable_spend(view, key, parts, keys_pending)
+            .await
+            .map_err(SealedHistoryError::Transient)?;
+        if owes {
+            return Ok(true);
         }
-        Ok(false)
+        let billed = |record: &Record| matches!(record, Record::Billed(_));
+        let since_billed = view.ledger_tail_until(billed).await.map_err(|error| {
+            SealedHistoryError::Transient(format!(
+                "what the session's cache warms spent couldn't be read: {error:?}"
+            ))
+        })?;
+        let exported = billing.insert_late_warms(view, key, parts, &since_billed);
+        Ok(!exported.await)
     }
 
     async fn durable_view(
@@ -377,25 +402,20 @@ impl LineageRegistry {
         };
         // Refuses while the key the session is locked with hasn't loaded.
         self.store_holding(key)?;
-        let ownership = self.owner_ownership(key).await?;
-        // As for any session, only the module that made its first send releases it.
-        if principal != ownership.first_principal.as_ref() {
-            return Ok(Some(match ownership.first_principal {
-                Some(first) => {
-                    ReleaseOutcome::NotOwner(Box::new(broca_core::OwnerMismatch::FirstPrincipal {
-                        first,
-                        presented_principal: principal.cloned(),
-                    }))
-                }
-                None => ReleaseOutcome::Unowned,
-            }));
+        let away = self.moved_view(&runtime, key).await?;
+        let first = match &away {
+            Some(view) => moved_away::first_principal(view)?,
+            None => self.owner_ownership(key).await?.first_principal,
+        };
+        if let Some(refusal) = not_first_sender(first, principal) {
+            return Ok(Some(refusal));
         }
         if mark.own_part {
             return Ok(Some(ReleaseOutcome::PartInUse));
         }
         if let Some(expect) = expect {
             if let Some(head) = self
-                .changed_revision(&runtime, key, principal, scope, expect)
+                .changed_revision(&runtime, key, away, (principal, scope), expect)
                 .await?
             {
                 return Ok(Some(ReleaseOutcome::RevisionChanged(head)));
@@ -407,16 +427,21 @@ impl LineageRegistry {
         Ok(Some(ReleaseOutcome::Released(ReleaseState::deleted())))
     }
 
-    /// The session's head, when `expect` names another state of it.
-    async fn changed_revision(
+    /// The session's head, when `expect` names another state of it. `away` is the copy of a
+    /// session that moved away, which no other read gives.
+    pub(super) async fn changed_revision(
         &self,
         runtime: &StoreRuntime,
         key: &LineageKey,
-        principal: Option<&BindPrincipal>,
-        scope: &SendScope,
+        away: Option<StoredLocalView>,
+        (principal, scope): (Option<&BindPrincipal>, &SendScope),
         expect: &ReleaseExpect,
     ) -> Result<Option<Box<broca_wire::HeadResponse>>, OpenError> {
-        let Some(view) = runtime.current_view_for(key, "session.release").await? else {
+        let view = match away {
+            Some(view) => Some(view),
+            None => runtime.current_view_for(key, "session.release").await?,
+        };
+        let Some(view) = view else {
             return Ok(None);
         };
         if *expect == crate::store_head::revision(&view) {

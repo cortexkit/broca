@@ -66,6 +66,12 @@ pub(super) fn prepare(root: &Path) -> io::Result<()> {
 }
 
 pub(crate) fn insert(root: &Path, addr: &SessionAddr) -> io::Result<()> {
+    let mut inserted = Ok(());
+    super::blocking::section(&mut || inserted = insert_and_sync(root, addr));
+    inserted
+}
+
+fn insert_and_sync(root: &Path, addr: &SessionAddr) -> io::Result<()> {
     let dir = root.join(DIRECTORY);
     // Sync existing markers too: a previous attempt may have created the file but failed
     // its directory barrier, and must not let a retry start an unindexed run.

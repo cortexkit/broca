@@ -176,20 +176,22 @@ async fn first_retained_send_after_open_does_not_read_the_sealed_transcript() {
     let reads_before = backend.object_reads();
     actor
         .handle(LineageCmd::Send {
-            list_wait: Default::default(),
-            session_class: None,
-            retention: Some(SECONDS + 1),
-            stop_sequences_named: false,
-            conversation_key: None,
-            title: None,
-            run_id: Some(RunId("next".into())),
-            request: Box::new(request("next")),
-            kind: RunKind::FreshOrResume,
-            key: SendKey::Minted,
-            skip_materialization: false,
-            delivery: Delivery::Queue,
-            plan: None,
-            order: None,
+            send: crate::session_cmd::ActorSend {
+                list_wait: Default::default(),
+                session_class: None,
+                retention: Some(SECONDS + 1),
+                stop_sequences_named: false,
+                conversation_key: None,
+                title: None,
+                run_id: Some(RunId("next".into())),
+                request: Box::new(request("next")),
+                kind: RunKind::FreshOrResume,
+                key: SendKey::Minted,
+                skip_materialization: false,
+                delivery: Delivery::Queue,
+                plan: None,
+                order: None,
+            },
             reply,
         })
         .await;

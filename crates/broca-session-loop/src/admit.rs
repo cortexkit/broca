@@ -75,6 +75,7 @@ pub fn admission<P: Provider>(
         context_limit: control.admitted_context_limit,
         asked_context_limit: req.context_limit,
         routed_limits: control.routed_limits,
+        route_limits: control.route_limits,
         compaction_plan_version: control.new_log_compaction_plan_version,
         // A new run takes it from its plan.
         render_tags: false,

@@ -22,7 +22,7 @@ mod live_common;
 mod render_golden_support;
 // The rig is shared with the library's unit tests, which use parts this binary doesn't.
 #[allow(dead_code)]
-#[path = "../session_loop_rig.rs"]
+#[path = "../support/session_loop_rig.rs"]
 mod session_loop_rig;
 
 #[cfg(feature = "live")]

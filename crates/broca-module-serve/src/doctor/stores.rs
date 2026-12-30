@@ -1,5 +1,9 @@
 use std::path::Path;
 
+use broca_module_serve::held_runtime::LATE_RESULTS_DB;
+use broca_module_serve::start_databases::{
+    database_damaged_read_only, DECISION_DB, DECISION_DB_DAMAGED,
+};
 use cortexkit_doctor::store::{Store, READ_PRAGMAS};
 use cortexkit_doctor::{Finding, Severity};
 use rusqlite::{config::DbConfig, Connection, OpenFlags};
@@ -19,7 +23,7 @@ const STORES: &[Database] = &[
         rebuildable: false,
     },
     Database {
-        file: "system-one.db",
+        file: DECISION_DB,
         rebuildable: false,
     },
     Database {
@@ -27,19 +31,50 @@ const STORES: &[Database] = &[
         rebuildable: false,
     },
     Database {
-        file: "late-results.db",
+        file: LATE_RESULTS_DB,
         rebuildable: true,
     },
 ];
+
+pub(super) fn decision_check(root: &Path) -> Option<Finding> {
+    let path = root.join(DECISION_DB);
+    let file = std::fs::symlink_metadata(&path).ok()?.file_type();
+    (file.is_file() && database_damaged_read_only(&path, false)).then(decision_finding)
+}
+
+fn decision_finding() -> Finding {
+    finding(
+        "store.damaged_decisions",
+        Severity::Error,
+        DECISION_DB_DAMAGED,
+        store_evidence(&[DECISION_DB]),
+    )
+}
 
 pub(super) fn checks(root: &Path) -> Vec<Finding> {
     let mut findings: Vec<Finding> = Vec::new();
     let mut corrupt = Vec::new();
     let mut rebuildable_only = true;
     for store in STORES {
-        match Store::new(root.join(store.file)).read(quick_check) {
-            Ok(None | Some(Ok(true))) => {}
-            Ok(Some(Ok(false) | Err(_))) => {
+        let path = root.join(store.file);
+        let reader = Store::new(&path);
+        if store.file == DECISION_DB && decision_check(root).is_some() {
+            findings.push(decision_finding());
+            continue;
+        }
+        let damaged = reader.read(|uri| {
+            if matches!(store.file, DECISION_DB | LATE_RESULTS_DB) {
+                // The general Doctor URI can read a stopped database without locks. These
+                // stores require a probe that also honors SQLite's rollback journal and locks.
+                database_damaged_read_only(&path, true)
+            } else {
+                !quick_check(uri).unwrap_or(false)
+            }
+        });
+        match damaged {
+            Ok(None | Some(false)) => {}
+            Ok(Some(true)) if store.file == DECISION_DB => findings.push(decision_finding()),
+            Ok(Some(true)) => {
                 corrupt.push(store.file);
                 rebuildable_only &= store.rebuildable;
             }

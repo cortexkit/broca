@@ -71,22 +71,24 @@ async fn queue(commands: &Commands, message: &Message) {
             let (reply, answer) = oneshot::channel();
             commands
                 .send(LineageCmd::Send {
-                    list_wait: Default::default(),
-                    session_class: None,
-                    retention: None,
-                    stop_sequences_named: false,
-                    conversation_key: None,
-                    title: None,
-                    run_id: Some(RunId(message.run_id.into())),
-                    request: Box::new(request),
-                    kind: RunKind::FreshOrResume,
-                    key: SendKey::Minted,
-                    skip_materialization: false,
-                    delivery: Delivery::Queue,
-                    plan: None,
-                    order: Some(Box::new(
-                        serde_json::from_value(json!({"modes": modes})).unwrap(),
-                    )),
+                    send: crate::session_cmd::ActorSend {
+                        list_wait: Default::default(),
+                        session_class: None,
+                        retention: None,
+                        stop_sequences_named: false,
+                        conversation_key: None,
+                        title: None,
+                        run_id: Some(RunId(message.run_id.into())),
+                        request: Box::new(request),
+                        kind: RunKind::FreshOrResume,
+                        key: SendKey::Minted,
+                        skip_materialization: false,
+                        delivery: Delivery::Queue,
+                        plan: None,
+                        order: Some(Box::new(
+                            serde_json::from_value(json!({"modes": modes})).unwrap(),
+                        )),
+                    },
                     reply,
                 })
                 .unwrap();

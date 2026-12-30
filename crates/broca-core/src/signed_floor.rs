@@ -104,8 +104,8 @@ pub fn tool_set_digest(tools: &[Tool], frozen_render_config: &Value) -> String {
 /// refreeze or a revert. The run loop's own cut and the compaction views' `signed_parts` both
 /// follow it. The member `preserved_reasoning` holds the catalog's fact, frozen at admission:
 /// - `false` never drops, on any family;
-/// - `true` drops on Anthropic Messages with renderer version 4 or later, OpenAI Responses and
-///   ChatGPT Responses, the families broca knows how to drop on safely;
+/// - `true` drops on Anthropic Messages with renderer version 4 or later, OpenAI Responses,
+///   ChatGPT Responses and Bedrock Converse, the families broca knows how to drop on safely;
 /// - absent (unknown) drops on Anthropic Messages with renderer version 4 or later only, which
 ///   is what every run did before the fact existed.
 ///
@@ -123,7 +123,7 @@ pub fn drops_reasoning_before_change(config: &Value) -> bool {
             anthropic_v4
                 || matches!(
                     family,
-                    Some("openai_responses" | "openai_responses_chatgpt")
+                    Some("openai_responses" | "openai_responses_chatgpt" | "bedrock_converse")
                 )
         }
         None => anthropic_v4,

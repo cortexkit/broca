@@ -121,27 +121,23 @@ pub async fn compaction_runner(
     method: String,
     params: Box<RawValue>,
 ) -> Result<Box<RawValue>, Refusal> {
-    use crate::store_reads::{StoreReadReply, StoreReadRequest};
-    let request = StoreReadRequest::Compaction {
+    use crate::store_reads::query;
+    let question = query::Compaction {
         key: key.clone(),
         caller,
         method,
         params,
     };
-    match store.read(registry, key, request.clone()).await {
-        Ok(Some(StoreReadReply::Compaction(answer))) => answer,
-        Ok(Some(_)) => Err(internal(format!("{:?}", crate::store_reads::mismatched()))),
+    match store.read(registry, key, question.clone()).await {
+        Ok(Some(answer)) => answer,
         // The session's creation never committed: the route's own refusal for it.
         Ok(None) => {
-            let StoreReadRequest::Compaction {
+            let query::Compaction {
                 caller,
                 method,
                 params,
                 ..
-            } = request
-            else {
-                unreachable!("built above");
-            };
+            } = question;
             // No root holds the session, so it names no parts: any root's parts serve it.
             serve_compaction::<broca_session_store::backend::LocalBackend>(
                 store.parts_for(
@@ -315,32 +311,17 @@ pub(crate) async fn serve_compaction_with_actor<B: SessionBackend>(
             };
             let mut page = match (&request.select, request.max_bytes) {
                 _ if sealed.is_some() => sealed.expect("just checked"),
-                (Select::After { .. }, _) if actor.is_some() => {
-                    page::after(session, &full_request, request.max_bytes.is_some(), finish)
-                        .await
-                        .map_err(internal)?
-                }
-                // With no count limit, only the byte cap bounds the page, and reading, projecting
-                // and counting every entry after the start to keep the few that fit cost the whole
-                // rest of the transcript per page. Read a growing prefix instead, until the page
-                // stops short of what was read or nothing follows it. Paging stops at the first
-                // entry that doesn't fit, and each entry is counted alone, so the page is the one
-                // the whole rest would have made.
-                (Select::After { limit: None, .. }, Some(_)) => {
-                    let mut count = CAPPED_ENTRIES_FIRST;
-                    loop {
-                        let mut bounded = full_request.clone();
-                        if let Select::After { limit, .. } = &mut bounded.select {
-                            *limit = Some(count);
-                        }
-                        let read = entries_page(session, &bounded).await.map_err(internal)?;
-                        let (read_len, exhausted) = (read.entries.len(), read.next_after.is_none());
-                        let page = finish(read);
-                        if exhausted || page.entries.len() < read_len {
-                            break page;
-                        }
-                        count = count.saturating_mul(4);
-                    }
+                (Select::After { .. }, max_bytes) if actor.is_some() || max_bytes.is_some() => {
+                    let has_byte_cap = max_bytes.is_some();
+                    page::after(
+                        session,
+                        &full_request,
+                        has_byte_cap,
+                        actor.is_some(),
+                        finish,
+                    )
+                    .await
+                    .map_err(internal)?
                 }
                 _ => finish(
                     entries_page(session, &full_request)
@@ -426,10 +407,10 @@ pub(crate) use earlier::{entries_of, projected};
 pub(crate) mod move_list;
 mod page;
 
-/// How many entries a byte-capped `session.entries` read with no count limit reads first; each
-/// further read takes four times as many (see `serve_compaction`). Small in tests, so a short
-/// session exercises the reads that follow the first.
-const CAPPED_ENTRIES_FIRST: u64 = if cfg!(test) { 1 } else { 64 };
+/// How many entries a byte-capped `session.entries` read of a stored session reads first; each
+/// further step takes the page to four times as many (see [`page::after`]). Small in tests, so a
+/// short session exercises the steps that follow the first.
+const CAPPED_ENTRIES_FIRST: usize = if cfg!(test) { 1 } else { 64 };
 
 /// The route's admission, as every method of it is admitted: only the compaction provider the
 /// plan in force names, on a session on the current compaction contract. The session, once
@@ -708,24 +689,27 @@ pub async fn history_head(
     key: &BindIdentity,
     mid: Option<&str>,
 ) -> Result<HistoryHead, crate::serve::ServeError> {
-    use crate::store_reads::{StoreReadReply, StoreReadRequest};
-    let request = StoreReadRequest::HistoryHead {
-        mid: mid.map(str::to_owned),
-    };
-    match store.read(registry, key, request).await? {
-        Some(StoreReadReply::HistoryHead(head)) => head,
-        Some(_) => Err(crate::store_reads::mismatched()),
-        // The session's creation never committed, so it holds nothing, as `session.read` serves
-        // it.
-        None => Ok(HistoryHead {
-            incarnation: "unwritten".into(),
-            history_version: 0,
-            last_ordinal: None,
-            first_ordinal: 1,
-            borders: Vec::new(),
-            mid_ordinal: None,
-        }),
-    }
+    use crate::store_reads::query;
+    // The session's creation never committed, so it holds no history.
+    store
+        .read(
+            registry,
+            key,
+            query::HistoryHead {
+                mid: mid.map(str::to_owned),
+            },
+        )
+        .await?
+        .unwrap_or_else(|| {
+            Ok(HistoryHead {
+                incarnation: "unwritten".into(),
+                history_version: 0,
+                last_ordinal: None,
+                first_ordinal: 1,
+                borders: Vec::new(),
+                mid_ordinal: None,
+            })
+        })
 }
 
 /// The [`HistoryHead`] of a loaded `session`, resolving `mid` when the read names a message.
@@ -782,6 +766,7 @@ pub(crate) async fn attach_part_tags<B: SessionBackend>(
     parts: &dyn Parts,
     messages: &mut [broca_core::SessionReadMessage],
     numbering: &std::collections::BTreeMap<u64, (String, u64)>,
+    reply_cleaning: &std::collections::BTreeMap<u64, (broca_protocol::tags::ReplyCleaning, bool)>,
 ) -> Result<(), String> {
     use broca_protocol::tags::{ComputedRules, ComputedTags, PartTags};
     let mut runs: std::collections::HashMap<String, Option<ComputedRules>> = Default::default();
@@ -807,16 +792,26 @@ pub(crate) async fn attach_part_tags<B: SessionBackend>(
             message.message.set_tags(None);
             continue;
         };
+        let cleaning = reply_cleaning
+            .get(&message.ordinal)
+            .map(|(rule, _)| *rule)
+            .unwrap_or_default();
         if let Some((_, base)) = numbered {
             let mut high = *base;
-            broca_protocol::tags::number_message(&mut message.message, rules, &mut high)
-                .map_err(|_| format!("message {}'s part numbers overflow", message.ordinal))?;
+            broca_protocol::tags::number_message_with_rule(
+                &mut message.message,
+                rules,
+                cleaning,
+                &mut high,
+            )
+            .map_err(|_| format!("message {}'s part numbers overflow", message.ordinal))?;
         } else if rules.clean {
             message.message.set_tags(Some(std::sync::Arc::new(PartTags {
                 parts: vec![None; message.message.content.len()],
                 computed: Some(ComputedTags {
                     render: true,
                     clean: true,
+                    reply_cleaning: cleaning,
                     base: 0,
                 }),
             })));

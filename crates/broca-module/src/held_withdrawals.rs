@@ -1,9 +1,19 @@
-//! A cancellation seal is the durable withdrawal intent. The SQLite outbox retains its
-//! registration even after intake pruning, and bounds transport retries: a withdrawal whose route
-//! keeps refusing is tried at most `MAX_ATTEMPTS` times while the process runs, and once more,
-//! with the same budget, at each start. A provider answering `withdraw_pending` has accepted the
-//! withdrawal but can't yet confirm the call stopped, so that withdrawal stays owed and is asked
-//! again, with no attempt limit, until the provider answers it.
+//! A cancellation seal is the durable withdrawal intent. A call closed because its run's scope
+//! ended has none: its outbox row says that the withdrawal is owed, before the provider is asked.
+//!
+//! The SQLite outbox retains a call's registration even after intake pruning, and bounds retries: a
+//! withdrawal whose provider keeps failing it is tried at most `MAX_ATTEMPTS` times while the
+//! process runs, and once more, with the same budget, at each start. An attempt that never reached
+//! the provider, because it is restarting or its route is gone, uses up none of them: the
+//! withdrawal goes on for as long as the release of a held call does, ten minutes.
+//! A provider answering `withdraw_pending` has accepted the withdrawal but can't yet confirm the
+//! call stopped, so that withdrawal stays owed and is asked again, with no attempt limit, until the
+//! provider answers it.
+//!
+//! A call that was closed because its run's scope ended can hardly be withdrawn right then: the
+//! daemon opens no route under a scope that has ended. Its withdrawal stays owed when it is refused
+//! for that, and is asked again when the chat next runs, which its owner can only do with the scope
+//! live again, and at each start, until seven days after the scope's end.
 //!
 //! Each `drive` sends one attempt and returns; a retry waits in a task of its own, so neither a
 //! run's end nor a recovery sweep waits out a retry delay.
@@ -19,24 +29,42 @@ use broca_core::tool_plane::{LateResultRegistration, ProviderHeldReply};
 use cortexkit_role_tool_provider::withdraw::WithdrawVerdict;
 use serde_json::{json, Value};
 
-use crate::{held_slots::HeldWithdrawal, late_results_store::LateResultsStore};
+use crate::{
+    held_slots::{release, HeldWithdrawal},
+    late_results_store::LateResultsStore,
+};
 
 const MAX_ATTEMPTS: u32 = 3;
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(25);
+/// How long a withdrawal waits for the ended scope of its call to be live again. The rebuild of a
+/// lost database looks for owed withdrawals as far back.
+const SCOPE_WAIT: Duration = crate::late_results_puller::REBUILD_WINDOW;
 const RECOVERY_SESSIONS_PER_BATCH: usize = 4;
 const RECOVERY_BATCH_INTERVAL: Duration = Duration::from_secs(3);
 /// How often a sweep waiting for the deployment key checks whether it has loaded.
 const KEY_WAIT_INTERVAL: Duration = Duration::from_millis(250);
 
+/// What one attempt to withdraw a call came to: the verdict by the tool-provider caller policy, with
+/// the raw answer, which is retained for unclassified replies and diagnostics rather than guessed
+/// into a successful result. `Err` is the refusal of an attempt that never reached the provider and
+/// may be made again.
+pub type Withdrawal = Result<(WithdrawVerdict, Value), Value>;
+
 #[async_trait]
 pub trait WithdrawTransport: Send + Sync {
-    /// The verdict follows tool-provider caller policy; the raw answer is retained for
-    /// unclassified replies and diagnostics rather than guessed into a successful result.
-    async fn withdraw(
-        &self,
-        call: &LateResultRegistration,
-        session_identity: bool,
-    ) -> (WithdrawVerdict, Value);
+    async fn withdraw(&self, call: &LateResultRegistration, session_identity: bool) -> Withdrawal;
+}
+
+/// The attempts in a row that never reached the provider.
+#[derive(Clone, Copy)]
+struct Undelivered {
+    since: tokio::time::Instant,
+    attempts: u32,
+}
+
+/// The wait after the `attempt`th failed one: a second, doubling to a minute.
+fn backoff_ms(attempt: u32) -> u64 {
+    1_000 << attempt.saturating_sub(1).min(6)
 }
 
 pub struct HeldWithdrawals {
@@ -44,9 +72,14 @@ pub struct HeldWithdrawals {
     this: std::sync::Weak<HeldWithdrawals>,
     store: Arc<LateResultsStore>,
     transport: Arc<dyn WithdrawTransport>,
-    active: Mutex<HashSet<(String, String)>>,
-    /// Withdrawals waiting out a retry delay in their own task.
+    /// The withdrawals being sent. A deletion that finds one here leaves it the identity it read
+    /// before the session went.
+    active: Mutex<HashMap<(String, String), Option<bool>>>,
+    /// Withdrawals waiting out a retry delay in their own task, which holds their identity.
     waiting: Mutex<HashSet<(String, String)>>,
+    /// Withdrawals refused because the scope of their call has ended, which wait for their chat to
+    /// run again, with how they name the session. The next start reads them from the outbox.
+    scope_ended: Mutex<HashMap<(String, String), (LateResultRegistration, bool)>>,
     health: Mutex<Value>,
     stopping: std::sync::OnceLock<tokio_util::sync::CancellationToken>,
     sweep: Mutex<SweepProgress>,
@@ -83,6 +116,7 @@ impl HeldWithdrawals {
             transport,
             active: Mutex::default(),
             waiting: Mutex::default(),
+            scope_ended: Mutex::default(),
             health: Mutex::new(json!({"failed": 0, "pending": 0, "scope_gone": 0})),
             stopping: std::sync::OnceLock::new(),
             sweep: Mutex::default(),
@@ -189,7 +223,8 @@ impl HeldWithdrawals {
         // A failed withdrawal is asked again once per start, with a fresh retry budget: what made
         // the provider refuse may be gone since (it restarted, was fixed, or its task ended), and
         // until it answers the row keeps the module's health degraded with nothing to clear it.
-        // A withdrawal settled without a usable scope stays settled. A provider's
+        // A withdrawal settled without a usable scope stays settled: one that a person's stop owed,
+        // or one whose scope hasn't come back in `SCOPE_WAIT`. A provider's
         // withdraw_not_permitted refusal is also left out: the caller policy makes it final.
         for (call, state, attempts) in self.store.withdrawal_rows()? {
             if !matches!(state.as_str(), "scope_gone" | "not_permitted") {
@@ -307,22 +342,26 @@ impl HeldWithdrawals {
             // Whether each call was cancelled while held, from one read of the session's ledger
             // back to the oldest of their intents, rather than one read per call.
             let calls: Vec<_> = rows.iter().map(|(call, _, _)| call.clone()).collect();
-            let mut identities =
-                match store::cancellation_identities(&self.cancellation_memo, &runtime, &calls)
+            let identities = async {
+                let owed = self.store.owed_after_scope_end(&calls)?;
+                store::cancellation_identities(&self.cancellation_memo, &runtime, &calls, &owed)
                     .await
-                {
-                    Ok(identities) => Some(identities),
-                    Err(error) => {
-                        tally.failure = Some(error);
-                        None
-                    }
-                };
-            // A call whose withdrawal is owed keeps its watch, whatever the drive below managed:
-            // a drive already under way for it elsewhere records its attempt on that watch.
-            let owed: HashSet<String> = identities
+            };
+            let mut identities = match identities.await {
+                Ok(identities) => Some(identities),
+                Err(error) => {
+                    tally.failure = Some(error);
+                    None
+                }
+            };
+            // The calls that owe no withdrawal by this read. A call that owes one keeps its watch,
+            // whatever the drive below managed: a drive already under way for it elsewhere records
+            // its attempt on that watch. So does a call whose cancellation or plan can't be read
+            // now: the watch is all that makes a later sweep ask again.
+            let not_owed: HashSet<String> = identities
                 .iter()
                 .flatten()
-                .filter(|(_, identity)| matches!(identity, Ok(Some(_))))
+                .filter(|(_, identity)| matches!(identity, Ok(None)))
                 .map(|(key, _)| key.clone())
                 .collect();
             for (call, state, attempts) in &rows {
@@ -334,7 +373,7 @@ impl HeldWithdrawals {
                 let known = identities
                     .as_mut()
                     .and_then(|identities| identities.remove(&call.call_key));
-                match self.drive_with(call.clone(), attempts, known).await {
+                match self.drive_with(call.clone(), attempts, known, None).await {
                     Ok(sent) => tally.withdrawals_sent += sent,
                     // Named, so a failure the sweep reports can be traced to its session.
                     Err(error) => {
@@ -356,7 +395,7 @@ impl HeldWithdrawals {
                 };
                 let (inline, held): (Vec<_>, Vec<_>) = settled
                     .into_iter()
-                    .filter(|watch| !owed.contains(&watch.call_key))
+                    .filter(|watch| watch.never_owed || not_owed.contains(&watch.call_key))
                     .partition(|watch| watch.inline);
                 let inline: Vec<_> = inline.iter().filter_map(|w| module(&w.call_key)).collect();
                 let held: Vec<_> = held.iter().filter_map(|w| module(&w.call_key)).collect();
@@ -407,6 +446,10 @@ impl HeldWithdrawals {
             .forget_calls(bind, rows.iter().map(|(call, _, _)| call.call_key.as_str()));
         for (call, _, _) in rows {
             self.note_deleted(&call.module, &call.call_key);
+            self.scope_ended
+                .lock()
+                .expect("withdrawals without a scope")
+                .remove(&(call.module.clone(), call.call_key.clone()));
         }
         let calls: Vec<_> = rows
             .iter()
@@ -424,7 +467,8 @@ impl HeldWithdrawals {
             if state == "scope_gone" {
                 continue;
             }
-            // A row the removal above kept had a withdrawal attempted.
+            // A row the removal above kept had a withdrawal attempted, or owed one since its run's
+            // scope ended.
             match self.store.withdrawal_state(&call.module, &call.call_key) {
                 Ok(Some(_)) => match self
                     .store
@@ -454,15 +498,17 @@ impl HeldWithdrawals {
         call: LateResultRegistration,
         attempts: Option<u32>,
     ) -> Result<u32, String> {
-        self.drive_with(call, attempts, None).await
+        self.drive_with(call, attempts, None, None).await
     }
 
-    /// [`Self::drive`], with the call's cancellation identity already read when `known` holds it.
+    /// [`Self::drive`], with the call's cancellation identity already read when `known` holds it,
+    /// and with the attempts just before this one that never reached the provider.
     async fn drive_with(
         &self,
         call: LateResultRegistration,
         attempts: Option<u32>,
         known: Option<Result<Option<bool>, String>>,
+        undelivered: Option<Undelivered>,
     ) -> Result<u32, String> {
         let stopping = self
             .stopping
@@ -488,15 +534,21 @@ impl HeldWithdrawals {
         {
             return Ok(0);
         }
-        if !self
-            .active
-            .lock()
-            .expect("withdrawal active")
-            .insert(key.clone())
         {
-            return Ok(0);
+            let mut active = self.active.lock().expect("withdrawal active");
+            if let Some(identity) = active.get_mut(&key) {
+                if let Some(Ok(Some(given))) = known {
+                    *identity = Some(given);
+                }
+                return Ok(0);
+            }
+            active.insert(key.clone(), None);
         }
-        let _guard = Active {
+        self.scope_ended
+            .lock()
+            .expect("withdrawals without a scope")
+            .remove(&key);
+        let claim = Active {
             set: &self.active,
             key,
         };
@@ -516,12 +568,18 @@ impl HeldWithdrawals {
             None if retry_failed => 0,
             None => durable_attempts,
         };
-        let given = known.is_some();
         // Live callers arrive only after sync. Recovery reads the same sealed log: an open
         // hold, a shutdown pause, or an interrupted restart is never a withdrawal intent.
         let identity = match known {
             Some(identity) => identity?,
-            None => self.cancellation_identity(&call).await?,
+            None => {
+                let read = self.cancellation_identity(&call).await;
+                // The session may have been deleted while it was read.
+                match claim.given() {
+                    Some(given) => Some(given),
+                    None => read?,
+                }
+            }
         };
         let Some(session_identity) = identity else {
             return Ok(0);
@@ -541,7 +599,37 @@ impl HeldWithdrawals {
             reply = tokio::time::timeout(ATTEMPT_TIMEOUT, self.transport.withdraw(&call, session_identity)) => reply,
         };
         let (verdict, raw) = match reply {
-            Ok(result) => result,
+            Ok(Ok(answered)) => answered,
+            Ok(Err(refusal)) => {
+                let attempts = attempts - 1;
+                let now = tokio::time::Instant::now();
+                let mut undelivered = undelivered.unwrap_or(Undelivered {
+                    since: now,
+                    attempts: 0,
+                });
+                undelivered.attempts += 1;
+                let left = (undelivered.since + release::RETRY_BUDGET).duration_since(now);
+                let state = if left.is_zero() { "failed" } else { "pending" };
+                self.store
+                    .record_withdrawal(&call, state, attempts, &refusal)?;
+                self.refresh_health();
+                if left.is_zero() {
+                    self.cancellation_memo.forget(&call);
+                } else {
+                    let delay = Duration::from_millis(backoff_ms(undelivered.attempts))
+                        .min(release::RETRY_CAP)
+                        .min(left);
+                    self.retry_later(
+                        call,
+                        attempts,
+                        session_identity,
+                        Some(undelivered),
+                        delay,
+                        stopping.clone(),
+                    );
+                }
+                return Ok(0);
+            }
             Err(_) => {
                 let raw = json!({"code": "module_timeout", "message": "tool.withdraw timed out"});
                 (
@@ -564,20 +652,37 @@ impl HeldWithdrawals {
             _ => None,
         };
         if let Some(error) = retry {
-            // A retry asks with the identity this attempt used when it was given rather than
-            // read: the session it came from may be gone by then (see
-            // [`Self::withdraw_before_delete`]).
-            let given = given.then_some(session_identity);
             self.store
                 .record_withdrawal(&call, "pending", attempts, &raw)?;
             self.refresh_health();
             // The provider's delay hint, or a doubling backoff, within the contract's 1 to 60
             // second bounds.
-            let backoff_ms = 1_000u64.saturating_mul(1 << (attempts - 1).min(6));
             let delay = Duration::from_millis(
-                cortexkit_role_tool_provider::errors::withdraw_retry_delay_ms(error, backoff_ms),
+                cortexkit_role_tool_provider::errors::withdraw_retry_delay_ms(
+                    error,
+                    backoff_ms(attempts),
+                ),
             );
-            self.retry_later(call, attempts, given, delay, stopping.clone());
+            self.retry_later(
+                call,
+                attempts,
+                session_identity,
+                None,
+                delay,
+                stopping.clone(),
+            );
+            return Ok(1);
+        }
+        if self.scope_may_return(&call, &verdict)? {
+            // Nothing was withdrawn and no attempt is used up: the next one starts afresh.
+            self.store.record_withdrawal(&call, "pending", 0, &raw)?;
+            self.cancellation_memo.forget(&call);
+            let key = (call.module.clone(), call.call_key.clone());
+            self.scope_ended
+                .lock()
+                .expect("withdrawals without a scope")
+                .insert(key, (call, session_identity));
+            self.refresh_health();
             return Ok(1);
         }
         let failed = matches!(
@@ -593,13 +698,35 @@ impl HeldWithdrawals {
         Ok(1)
     }
 
+    /// Whether `verdict` refuses `call` only because its scope isn't live, and the withdrawal is
+    /// owed since that scope's end and no longer than [`SCOPE_WAIT`].
+    fn scope_may_return(
+        &self,
+        call: &LateResultRegistration,
+        verdict: &WithdrawVerdict,
+    ) -> Result<bool, String> {
+        let WithdrawVerdict::Terminal(refusal) = verdict else {
+            return Ok(false);
+        };
+        if !matches!(refusal.code.as_str(), "scope_ended" | "scope_not_live") {
+            return Ok(false);
+        }
+        let since = self.store.owed_since_scope_end(call)?;
+        let now = crate::actor::epoch_ms();
+        Ok(since
+            .is_some_and(|since| u128::from(now.saturating_sub(since)) < SCOPE_WAIT.as_millis()))
+    }
+
     /// Asks `call` again after `delay`, counting on from `attempts`, unless the module stops
-    /// first. The call stays claimed while it waits, so nothing else sends it meanwhile.
+    /// first. The call stays claimed while it waits, so nothing else sends it meanwhile. It asks
+    /// with the identity of the attempt before, which is never read again: the session may be
+    /// deleted by then.
     fn retry_later(
         &self,
         call: LateResultRegistration,
         attempts: u32,
-        session_identity: Option<bool>,
+        session_identity: bool,
+        undelivered: Option<Undelivered>,
         delay: Duration,
         stopping: tokio_util::sync::CancellationToken,
     ) {
@@ -622,8 +749,9 @@ impl HeldWithdrawals {
                 .expect("withdrawal waiting")
                 .remove(&key);
             if !stopping.is_cancelled() {
-                let known = session_identity.map(|identity| Ok(Some(identity)));
-                if let Err(error) = this.drive_with(call, Some(attempts), known).await {
+                let known = Some(Ok(Some(session_identity)));
+                let asked = this.drive_with(call, Some(attempts), known, undelivered);
+                if let Err(error) = asked.await {
                     this.health.lock().expect("withdrawal health")["error"] = json!(error);
                 }
             } else {
@@ -639,8 +767,9 @@ impl HeldWithdrawals {
             || !self.waiting.lock().expect("withdrawal waiting").is_empty()
     }
 
-    /// Whether `call` was cancelled while held, and if so whether its withdrawal names the
-    /// session's identity. `None` when it wasn't cancelled, or the store doesn't hold it.
+    /// Whether `call` was cancelled while held, or closed by the end of its run's scope, and if so
+    /// whether its withdrawal names the session's identity. `None` when it wasn't, or the store
+    /// doesn't hold it.
     async fn cancellation_identity(
         &self,
         call: &LateResultRegistration,
@@ -655,7 +784,10 @@ impl HeldWithdrawals {
             self.cancellation_memo.forget(call);
             return Ok(None);
         }
-        store::cancellation_identity(&self.cancellation_memo, &runtime, call).await
+        let owed = self
+            .store
+            .owed_after_scope_end(std::slice::from_ref(call))?;
+        store::cancellation_identity(&self.cancellation_memo, &runtime, call, &owed).await
     }
 }
 
@@ -670,9 +802,18 @@ impl Drop for SweepGuard<'_> {
 }
 
 struct Active<'a> {
-    set: &'a Mutex<HashSet<(String, String)>>,
+    set: &'a Mutex<HashMap<(String, String), Option<bool>>>,
     key: (String, String),
 }
+
+impl Active<'_> {
+    /// The identity a deletion left for this attempt meanwhile.
+    fn given(&self) -> Option<bool> {
+        let active = self.set.lock().expect("withdrawal active");
+        active.get(&self.key).copied().flatten()
+    }
+}
+
 impl Drop for Active<'_> {
     fn drop(&mut self) {
         self.set
@@ -687,7 +828,8 @@ impl crate::retention::WithdrawBeforeDelete for HeldWithdrawals {
     /// Sends one withdrawal for each of `calls` at once, each bounded by the attempt timeout,
     /// with the identity read from the session's plan before it is deleted. A call already
     /// withdrawn, or never registered here, is skipped. One the provider asks to ask again is
-    /// retried later with that same identity, since the session can't be read any more.
+    /// retried later with that same identity, since the session can't be read any more. So is one
+    /// that is being sent, or waits to be asked again, when the deletion comes.
     async fn withdraw_before_delete(&self, calls: Vec<crate::retention::HeldAtDeletion>) {
         for held in &calls {
             self.note_deleted(&held.module, &held.call_key);
@@ -702,7 +844,7 @@ impl crate::retention::WithdrawBeforeDelete for HeldWithdrawals {
                 }
             };
             let known = Some(Ok(Some(held.session_identity)));
-            if let Err(error) = self.drive_with(call, None, known).await {
+            if let Err(error) = self.drive_with(call, None, known, None).await {
                 self.health.lock().expect("withdrawal health")["error"] = json!(error);
             }
         });
@@ -738,6 +880,44 @@ impl HeldWithdrawal for HeldWithdrawals {
         }
         Ok(())
     }
+
+    fn run_starts(&self, bind: &broca_protocol::BindIdentity) {
+        let owed: Vec<_> = {
+            let ended = self
+                .scope_ended
+                .lock()
+                .expect("withdrawals without a scope");
+            let of_chat = ended.values().filter(|(call, _)| call.bind == *bind);
+            of_chat.cloned().collect()
+        };
+        for (call, session_identity) in owed {
+            let Some(this) = self.this.upgrade() else {
+                return;
+            };
+            tokio::spawn(async move {
+                let known = Some(Ok(Some(session_identity)));
+                if let Err(error) = this.drive_with(call, Some(0), known, None).await {
+                    this.health.lock().expect("withdrawal health")["error"] = json!(error);
+                }
+            });
+        }
+    }
+
+    async fn withdraw_after_scope_end(&self, reply: &ProviderHeldReply) -> Result<(), String> {
+        let owed = self
+            .store
+            .owe_withdrawal_after_scope_end(&reply.module, &reply.call_key);
+        if let Err(error) = owed.await {
+            self.health.lock().expect("withdrawal health")["error"] = json!(error);
+            return Err(error);
+        }
+        if let Some(this) = self.this.upgrade() {
+            let reply = reply.clone();
+            // `withdraw` puts its failure into the health itself.
+            tokio::spawn(async move { this.withdraw(&reply).await });
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -749,7 +929,7 @@ mod release_tests {
 
     #[async_trait]
     impl WithdrawTransport for NoWithdrawal {
-        async fn withdraw(&self, _: &LateResultRegistration, _: bool) -> (WithdrawVerdict, Value) {
+        async fn withdraw(&self, _: &LateResultRegistration, _: bool) -> Withdrawal {
             panic!("an unregistered call has no withdrawal to send")
         }
     }

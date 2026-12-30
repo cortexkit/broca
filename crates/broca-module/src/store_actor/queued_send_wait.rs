@@ -1,6 +1,8 @@
 //! A queued send whose run was refused before its start by something that passes: routing is
-//! having a saved reset used (see `broca_core::saved_reset_wait`), or one of the helpers a run
-//! needs isn't there for a moment. The send stays queued and its run is asked for again.
+//! having a saved reset used (see `broca_core::saved_reset_wait`), one of the helpers a run
+//! needs isn't there for a moment, or something stored for the run can't be read yet, such as a
+//! part under a storage key that hasn't loaded. The send stays queued and its run is asked for
+//! again.
 //!
 //! The wait is the actor's, not the executor's: until a run's start is durable the actor serves
 //! few commands or none, and a person must be able to take the message back meanwhile. Only a
@@ -15,8 +17,8 @@ use std::sync::OnceLock;
 /// A missing helper is asked for again after this long, then after twice as long each time.
 const FIRST_DELAY_MS: u64 = 2_000;
 const LONGEST_DELAY_MS: u64 = 60_000;
-/// How long a send waits for a missing helper. Only time with a network counts: without one the
-/// vault can't renew a sign-in, for as long as that lasts.
+/// How long a run is asked for again while a helper is missing. Only time with a network counts:
+/// without one the vault can't renew a sign-in, for as long as that lasts.
 const HELPER_WINDOW_MS: u64 = 10 * 60 * 1000;
 /// How long before the end of a stored wait the vault is asked for the last time. No run may start
 /// after the end, so a try that left just then would always come back too late.
@@ -36,11 +38,15 @@ pub(super) struct QueuedSendWait {
 enum Reason {
     /// Routing has a saved reset used, and said so first at this time.
     SavedReset { first_refused_ms: u64 },
-    /// The vault, routing or another helper of a run isn't there.
+    /// The vault, routing or another helper of a run isn't there, or the store can't give what the
+    /// run needs yet.
     MissingHelper(MissingHelper),
 }
 
-struct MissingHelper {
+/// The tries of a run that is refused because a helper it needs isn't there for a moment: when it
+/// is asked for again, and how much of its time is used up. A queued send's run and a run that
+/// waited for its account limit count by this one rule.
+pub(super) struct MissingHelper {
     refused_ms: u64,
     delay_ms: u64,
     /// How much of the wait before `refused_ms` had a network.
@@ -50,9 +56,13 @@ struct MissingHelper {
 }
 
 impl MissingHelper {
-    /// The wait after a refusal at `now`, or `None` when the send has waited long enough.
-    /// `reload_ends_ms` is when the send's stored wait for a reloading vault ends.
-    fn after(earlier: Option<&Self>, now: u64, reload_ends_ms: Option<u64>) -> Option<Self> {
+    /// The wait after a refusal at `now`, or `None` when the tries went on for long enough.
+    /// `reload_ends_ms` is when a queued send's stored wait for a reloading vault ends.
+    pub(super) fn after(
+        earlier: Option<&Self>,
+        now: u64,
+        reload_ends_ms: Option<u64>,
+    ) -> Option<Self> {
         let (counted_ms, delay_ms) = earlier.map_or((0, FIRST_DELAY_MS), |earlier| {
             // Never more than the delay it waited: a computer that slept meanwhile gave the
             // helper no time to come back.
@@ -86,6 +96,11 @@ impl MissingHelper {
             network: Arc::default(),
         })
     }
+
+    /// When the run is asked for again.
+    pub(super) fn ask_again_ms(&self) -> u64 {
+        self.refused_ms.saturating_add(self.delay_ms)
+    }
 }
 
 /// Whether a run was refused because one of Model Runner's helpers isn't there for a moment.
@@ -110,7 +125,36 @@ fn helper_is_missing(error: &broca_core::RunError) -> bool {
     }
 }
 
+/// Returns once another storage key has loaded, and never when none can.
+pub(super) async fn key_loaded(keys_loaded: &mut Option<tokio::sync::watch::Receiver<()>>) {
+    if let Some(keys_loaded) = keys_loaded {
+        if keys_loaded.changed().await.is_ok() {
+            return;
+        }
+    }
+    std::future::pending().await
+}
+
 impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
+    /// Whether a queued send waits for something whose return nobody announces a time for, so
+    /// that a storage key that loads may be what it waits for.
+    pub(super) fn queued_send_waits_for_helper(&self) -> bool {
+        self.queued_send_deadline().is_some()
+            && self
+                .queued_send_wait
+                .as_ref()
+                .is_some_and(|wait| matches!(wait.reason, Reason::MissingHelper(_)))
+    }
+
+    /// A storage key loaded: the waiting send's run is asked for now, not when its timer runs out.
+    pub(super) async fn key_loaded_for_queued_send(&mut self) {
+        let now = (self.now_ms)();
+        if let Some(wait) = &mut self.queued_send_wait {
+            wait.ask_again_ms = wait.ask_again_ms.min(now);
+        }
+        self.wake_queued_send().await;
+    }
+
     /// Keeps the queued send `submission`, whose run was refused with `error`, waiting when the
     /// refusal is only for the moment. False when the send must end with it instead: any other
     /// refusal, a wait that has lasted too long, or one for the vault that can't be stored.
@@ -153,8 +197,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             let helper = helper_is_missing(error)
                 .then(|| MissingHelper::after(helper, now, ends_ms))
                 .flatten()?;
-            let at = now.saturating_add(helper.delay_ms);
-            Some((at, Reason::MissingHelper(helper)))
+            Some((helper.ask_again_ms(), Reason::MissingHelper(helper)))
         });
         if next.is_some() && !reloading {
             stored = self.leave_vault_wait(submission, now).await.map(|()| None);
@@ -179,7 +222,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             );
         }
         if let Reason::MissingHelper(helper) = &reason {
-            self.ask_for_network(Arc::clone(&helper.network));
+            self.ask_for_network(helper);
         }
         self.queued_send_wait = Some(QueuedSendWait {
             submission: submission.clone(),
@@ -192,8 +235,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
 
     /// Asks beside the actor, which serves commands meanwhile. Time whose answer is still out
     /// counts, as does all of it where nobody can answer.
-    fn ask_for_network(&self, answer: Arc<OnceLock<bool>>) {
+    pub(super) fn ask_for_network(&self, helper: &MissingHelper) {
         if let Some(network) = self.executor.network_check() {
+            let answer = Arc::clone(&helper.network);
             let failed_at = tokio::time::Instant::now();
             tokio::spawn(async move {
                 let _ = answer.set(network.is_there(failed_at).await);
@@ -256,8 +300,14 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let Some(wait) = &self.queued_send_wait else {
             return;
         };
-        // An order that can't be read back is the drain's to end.
-        if !matches!(self.first_to_drain().await, Ok(Some(first)) if first == wait.submission.0) {
+        let first = match self.first_to_drain().await {
+            Ok(first) => first,
+            // The waiting send's own order may be what can't be read yet.
+            Err((first, PartReadError::Transient(_))) => Some(first),
+            // An order that can't be read back is the drain's to end.
+            Err((_, PartReadError::Damaged(_))) => None,
+        };
+        if first.as_ref() != Some(&wait.submission.0) {
             self.end_queued_send_wait("it no longer starts first");
             self.drain().await;
         }

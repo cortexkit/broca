@@ -6,15 +6,17 @@ use crate::fold::operations::{Operations, Pending, PendingInput, Plan};
 use crate::head::Head;
 use crate::record::{self, PartKind, Record};
 use broca_records::floor::{
-    CATALOG_TRUST_FEATURE as V16, CHAT_ARRIVAL_ORDER_FEATURE as V10, HARNESS_EXPORT_FEATURE as V18,
-    HARNESS_FREEZE_FEATURE as V17, HOOKED_HELD_RESULT_FEATURE as V19, KNOWN_FEATURES,
-    LOGICAL_SERVICE_TIER_FEATURE as V15, PERSISTENT_REASONING_FEATURE as V8,
-    RECORD_FIELDS_FEATURE_V1 as V1, RECORD_FIELDS_FEATURE_V2 as V2, RECORD_FIELDS_FEATURE_V3 as V3,
-    RECORD_FIELDS_FEATURE_V4 as V4, RECORD_FIELDS_FEATURE_V5 as V5, RECORD_FIELDS_FEATURE_V6 as V6,
-    RECORD_FIELDS_FEATURE_V7 as V7, ROUTED_CONTEXT_WINDOW_FEATURE as V11,
-    ROUTING_ADMISSION_FEATURE as V13, SEALED_IMPORT_FEATURE, SEND_PROMOTED_FEATURE as V20,
-    SEND_WAITING_FEATURE as V21, SESSION_ADOPTED_FEATURE as V14, STOPPED_STEP_USAGE_FEATURE as V9,
-    TOOL_REMOVALS_FEATURE as V12, TOOL_ROUTES_FEATURE, WRITTEN_RECORD_FIELDS_FEATURES,
+    ADOPT_IMPORT_FEATURE as V23, CATALOG_TRUST_FEATURE as V16, CHAT_ARRIVAL_ORDER_FEATURE as V10,
+    HARNESS_EXPORT_FEATURE as V18, HARNESS_FREEZE_FEATURE as V17,
+    HOOKED_HELD_RESULT_FEATURE as V19, KNOWN_FEATURES, LOGICAL_SERVICE_TIER_FEATURE as V15,
+    PERSISTENT_REASONING_FEATURE as V8, RECORD_FIELDS_FEATURE_V1 as V1,
+    RECORD_FIELDS_FEATURE_V2 as V2, RECORD_FIELDS_FEATURE_V3 as V3, RECORD_FIELDS_FEATURE_V4 as V4,
+    RECORD_FIELDS_FEATURE_V5 as V5, RECORD_FIELDS_FEATURE_V6 as V6, RECORD_FIELDS_FEATURE_V7 as V7,
+    REPLY_CLEANING_FEATURE as V38, RESTORE_BOUNDARY_FEATURE as V22,
+    ROUTED_CONTEXT_WINDOW_FEATURE as V11, ROUTING_ADMISSION_FEATURE as V13, SEALED_IMPORT_FEATURE,
+    SEND_PROMOTED_FEATURE as V20, SEND_WAITING_FEATURE as V21, SESSION_ADOPTED_FEATURE as V14,
+    STOPPED_STEP_USAGE_FEATURE as V9, TOOL_REMOVALS_FEATURE as V12, TOOL_ROUTES_FEATURE,
+    WRITTEN_RECORD_FIELDS_FEATURES,
 };
 use std::any::TypeId;
 use std::collections::BTreeSet;
@@ -48,6 +50,7 @@ const MESSAGES: &[MessageCoverage] = &[
         (24, "named_speaker", V1),
         (26, "kept_notice", V1),
         (28, "imported_display", SEALED_IMPORT_FEATURE),
+        (31, "reply_cleaning", V38),
     ]),
     message::<record::RunStart>(&[
         (28, "imported_ids", V1),
@@ -83,6 +86,7 @@ const MESSAGES: &[MessageCoverage] = &[
         (12, "named_speaker", V1),
         (13, "kept_notice", V1),
     ]),
+    message::<record::SessionOpening>(&[(5, "import_generation", V23)]),
     message::<record::SessionRefresh>(&[(9, "system_note", V1)]),
     message::<record::RefreshApplied>(&[
         (6, "reason", V1),
@@ -215,6 +219,7 @@ const KINDS: &[FloorRow] = &[
     (114, "HarnessExported", V18),
     (115, "SendPromoted", V20),
     (116, "SendWaiting", V21),
+    (117, "RestoreBoundary", V22),
 ];
 
 // The existing tool-routes floor covers the routed plan variant, not the record kinds or setup
@@ -304,6 +309,9 @@ fn mid_run_refresh_floor_is_reader_only() {
 
 #[test]
 fn session_adopted_floor_is_not_raised_on_open() {
+    assert_eq!(V23, "record-fields/v23");
+    check_floor(V23);
+    assert!(!WRITTEN_RECORD_FIELDS_FEATURES.contains(&V23));
     assert_eq!(V14, "record-fields/v14");
     check_floor(V14);
     assert!(!WRITTEN_RECORD_FIELDS_FEATURES.contains(&V14));
@@ -410,6 +418,59 @@ fn send_waiting_floor_is_not_raised_on_open() {
     assert_eq!(V21, "record-fields/v21");
     check_floor(V21);
     assert!(!WRITTEN_RECORD_FIELDS_FEATURES.contains(&V21));
+}
+
+#[test]
+fn restore_boundary_floor_is_not_raised_on_open() {
+    assert_eq!(V22, "record-fields/v22");
+    check_floor(V22);
+    assert!(!WRITTEN_RECORD_FIELDS_FEATURES.contains(&V22));
+}
+
+#[test]
+fn reply_cleaning_floor_is_only_required_by_stamped_replies() {
+    assert_eq!(V38, "record-fields/v38");
+    check_floor(V38);
+    assert!(!WRITTEN_RECORD_FIELDS_FEATURES.contains(&V38));
+
+    crate::message! {
+        @fixture
+        #[derive(Debug, PartialEq)]
+        struct PreviousFacts {
+            1 req ordinal: u64,
+            3 req tag_base: u64,
+            7 req native: bool,
+            8 req render_tags: bool,
+            9 req clean_reply: bool,
+            10 req mid: String,
+        }
+    }
+    let before = PreviousFacts {
+        ordinal: 2,
+        tag_base: 1,
+        native: true,
+        render_tags: true,
+        clean_reply: true,
+        mid: "reply".into(),
+    };
+    let old_bytes = before.encode();
+    let mut current = record::EntryFacts::decode(&old_bytes).unwrap();
+    assert_eq!(current.encode(), old_bytes);
+    assert_eq!(current.reply_cleaning(false).unwrap().plan_version(), 3);
+
+    current.reply_cleaning = Some(broca_protocol::tags::ReplyCleaning::SECTION_SIGNS);
+    let new_bytes = current.encode();
+    assert_eq!(record::EntryFacts::decode(&new_bytes).unwrap(), current);
+    assert_eq!(
+        PreviousFacts::decode(&new_bytes).unwrap_err().kind,
+        super::DecodeErrorKind::MustUnderstand { field: 31 }
+    );
+
+    let mut unreadable = old_bytes;
+    super::put_one(&mut unreadable, 31, true, &7_u32);
+    let error = record::EntryFacts::decode(&unreadable).unwrap_err();
+    assert!(error.to_string().contains("reply_cleaning"), "{error}");
+    assert_eq!(error.kind, super::DecodeErrorKind::UnknownVariant(7));
 }
 
 #[test]

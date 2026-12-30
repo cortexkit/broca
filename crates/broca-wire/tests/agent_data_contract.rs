@@ -72,7 +72,7 @@ fn session_reference_v2_uses_bare_runner_and_ignores_folder() {
 
 #[test]
 fn broca_describe_names_its_agent_owned_wal_store() {
-    // The exact bytes entorhinal receives. A record-fields floor name added to
+    // The exact bytes entorhinal receives. A record-fields or sealed-import floor name added to
     // `KNOWN_FEATURES` changes the declared formats, and so these bytes.
     assert_eq!(
         serde_json::to_string(&agent_data::describe_reply()).unwrap(),
@@ -81,7 +81,7 @@ fn broca_describe_names_its_agent_owned_wal_store() {
             r#""stores":[{"name":"broca/session-wals","sync_class":"agent"}],"#,
             r#""external":false,"archive":true,"#,
             r#""formats":{"writes":{"broca-sealed-part":"broca/record-fields-v8","broca-session":"broca/record-fields-v8"},"#,
-            r#""reads":["broca/record-fields-v1","broca/record-fields-v2","broca/record-fields-v3","broca/record-fields-v4","broca/record-fields-v5","broca/record-fields-v6","broca/record-fields-v7","broca/record-fields-v8","broca/record-fields-v9","broca/record-fields-v10","broca/record-fields-v11","broca/record-fields-v12","broca/record-fields-v13","broca/record-fields-v14","broca/record-fields-v15","broca/record-fields-v16","broca/record-fields-v17","broca/record-fields-v18","broca/record-fields-v19","broca/record-fields-v20","broca/record-fields-v21"]},"#,
+            r#""reads":["broca/record-fields-v1","broca/record-fields-v2","broca/record-fields-v3","broca/record-fields-v4","broca/record-fields-v5","broca/record-fields-v6","broca/record-fields-v7","broca/record-fields-v8","broca/record-fields-v9","broca/record-fields-v10","broca/record-fields-v11","broca/record-fields-v12","broca/record-fields-v13","broca/record-fields-v14","broca/record-fields-v15","broca/record-fields-v16","broca/record-fields-v17","broca/record-fields-v18","broca/record-fields-v19","broca/record-fields-v20","broca/record-fields-v21","broca/record-fields-v22","broca/record-fields-v23","broca/record-fields-v38","broca/sealed-import-v1","broca/sealed-import-v2"]},"#,
             r#""features":["prepare_others"]}"#
         )
     );
@@ -103,19 +103,24 @@ fn unconditional_record_fields_write_floor_is_pinned() {
 }
 
 #[test]
-fn describe_formats_follow_every_record_fields_floor_this_build_knows() {
+fn describe_formats_follow_every_session_format_this_build_knows() {
     let reply = agent_data::describe_reply();
     let formats = reply.formats.as_ref().expect("describe declares formats");
-    let known: Vec<(u32, String)> = broca_records::floor::KNOWN_FEATURES
+    // The layout of a state root says nothing about a session, and the plan of tool routes isn't
+    // declared.
+    let mut expected: Vec<String> = broca_records::floor::KNOWN_FEATURES
         .iter()
-        .filter_map(|name| {
-            let number = name.strip_prefix("record-fields/v")?.parse().ok()?;
-            Some((number, format!("broca/{}", name.replace('/', "-"))))
+        .filter(|name| {
+            ![
+                broca_records::floor::SESSION_STORAGE_FEATURE,
+                broca_records::floor::TOOL_ROUTES_FEATURE,
+            ]
+            .contains(*name)
         })
+        .map(|name| format!("broca/{}", name.replace('/', "-")))
         .collect();
     let mut reads = formats.reads.clone();
     reads.sort();
-    let mut expected: Vec<String> = known.iter().map(|(_, format)| format.clone()).collect();
     expected.sort();
     assert_eq!(reads, expected);
     // A build reads a format one release before it writes it, so it declares the newest format

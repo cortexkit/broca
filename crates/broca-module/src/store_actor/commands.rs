@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 use tokio::sync::mpsc;
 
 use super::LineageCmd;
@@ -6,7 +8,9 @@ use super::LineageCmd;
 /// one in tests.
 pub struct Commands {
     receiver: CommandReceiver,
-    pub(super) deferred: Option<LineageCmd>,
+    /// Commands taken from the channel that wait for their turn, in the order they came. They go
+    /// before anything still in the channel.
+    pub(super) deferred: VecDeque<LineageCmd>,
 }
 
 enum CommandReceiver {
@@ -16,13 +20,26 @@ enum CommandReceiver {
 
 impl Commands {
     pub(super) async fn recv(&mut self) -> Option<LineageCmd> {
-        if self.deferred.is_some() {
-            return self.deferred.take();
+        match self.deferred.pop_front() {
+            Some(command) => Some(command),
+            None => self.receiver.recv().await,
         }
-        match &mut self.receiver {
-            CommandReceiver::Bounded(commands) => commands.recv().await,
-            CommandReceiver::Unbounded(commands) => commands.recv().await,
+    }
+
+    /// The first command that `passes`, whatever came before it. Those stay in their order for
+    /// [`Self::recv`]. The end of the channel is left for it, too.
+    pub(super) async fn recv_past(&mut self, passes: impl Fn(&LineageCmd) -> bool) -> LineageCmd {
+        let waiting = self.deferred.iter().position(&passes);
+        if let Some(command) = waiting.and_then(|at| self.deferred.remove(at)) {
+            return command;
         }
+        while let Some(command) = self.receiver.recv().await {
+            if passes(&command) {
+                return command;
+            }
+            self.deferred.push_back(command);
+        }
+        std::future::pending().await
     }
 
     /// [`Self::recv`]. While the active run has not `started`, the end of the channel is left for
@@ -35,10 +52,12 @@ impl Commands {
     }
 
     pub(super) fn try_recv(&mut self) -> Option<LineageCmd> {
-        self.deferred.take().or_else(|| match &mut self.receiver {
-            CommandReceiver::Bounded(commands) => commands.try_recv().ok(),
-            CommandReceiver::Unbounded(commands) => commands.try_recv().ok(),
-        })
+        self.deferred
+            .pop_front()
+            .or_else(|| match &mut self.receiver {
+                CommandReceiver::Bounded(commands) => commands.try_recv().ok(),
+                CommandReceiver::Unbounded(commands) => commands.try_recv().ok(),
+            })
     }
 
     pub(super) fn len(&self) -> usize {
@@ -46,7 +65,16 @@ impl Commands {
             CommandReceiver::Bounded(commands) => commands.len(),
             CommandReceiver::Unbounded(commands) => commands.len(),
         };
-        received + usize::from(self.deferred.is_some())
+        received + self.deferred.len()
+    }
+}
+
+impl CommandReceiver {
+    async fn recv(&mut self) -> Option<LineageCmd> {
+        match self {
+            Self::Bounded(commands) => commands.recv().await,
+            Self::Unbounded(commands) => commands.recv().await,
+        }
     }
 }
 
@@ -54,7 +82,7 @@ impl From<mpsc::Receiver<LineageCmd>> for Commands {
     fn from(commands: mpsc::Receiver<LineageCmd>) -> Self {
         Self {
             receiver: CommandReceiver::Bounded(commands),
-            deferred: None,
+            deferred: VecDeque::new(),
         }
     }
 }
@@ -63,9 +91,16 @@ impl From<mpsc::UnboundedReceiver<LineageCmd>> for Commands {
     fn from(commands: mpsc::UnboundedReceiver<LineageCmd>) -> Self {
         Self {
             receiver: CommandReceiver::Unbounded(commands),
-            deferred: None,
+            deferred: VecDeque::new(),
         }
     }
+}
+
+/// Whether `command` says that the session is in use, which puts off its idle close and its
+/// subscribers' parking. The intake asks every few seconds whether a call that a provider holds
+/// still waits, for as long as it does, and asks the session as stored once it is closed.
+pub(super) fn is_use(command: &LineageCmd) -> bool {
+    !matches!(command, LineageCmd::StoreRead { request, .. } if request.is_internal())
 }
 
 /// Whether serving `command` can append to the session: everything but the reads and a

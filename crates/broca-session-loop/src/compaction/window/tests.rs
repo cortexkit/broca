@@ -664,6 +664,43 @@ async fn a_view_that_shows_a_sealed_message_again_hides_its_removed_reasoning() 
     );
 }
 
+/// The memory report counts each decoded value of the settings a run's list of runs holds once,
+/// however many of the runs froze it, and nothing once the run dropped the list.
+#[test]
+fn the_report_counts_settings_that_runs_share_once() {
+    use broca_protocol::request::{EpisodeRenderInput, RenderHistory};
+    use broca_session_store::held::HeldBytes;
+
+    let list = |configs: &[&Arc<Value>]| {
+        let runs = configs.iter().enumerate().map(|(at, config)| {
+            let frozen_config = Arc::clone(config);
+            EpisodeRenderInput {
+                prompt_start: at,
+                first_user: Some(at),
+                frozen_config,
+            }
+        });
+        Arc::new(RenderHistory::from(runs.collect::<Vec<_>>()))
+    };
+    let bytes = |list: &Arc<RenderHistory>| super::WeakWindow::of(None, list).settings_bytes();
+    let (high, low) = (
+        Arc::new(json!({"effort": "high"})),
+        Arc::new(json!({"effort": "low", "speed": "fast"})),
+    );
+    let one = list(&[&high]);
+    let two_more = 2 * std::mem::size_of::<EpisodeRenderInput>();
+    assert!(bytes(&one) > high.heap_bytes());
+    assert_eq!(bytes(&list(&[&high, &high, &high])), bytes(&one) + two_more);
+    assert_eq!(
+        bytes(&list(&[&high, &low, &high])),
+        bytes(&one) + two_more + low.heap_bytes()
+    );
+    let handle = super::WeakWindow::of(None, &one);
+    drop(one);
+    assert_eq!(handle.settings_bytes(), 0);
+}
+
 mod between_runs;
 mod changed_in_place;
+mod ride_wait;
 mod step_cost;

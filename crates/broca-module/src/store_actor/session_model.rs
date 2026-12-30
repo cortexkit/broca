@@ -12,7 +12,7 @@ use broca_session_loop::writer::Writer as _;
 use broca_session_store::backend::SessionBackend;
 use cortexkit_role_llm_runner::head_selection::PlanModel;
 
-use super::{warn_refusal, Start, StoreActor, READ_PLAN_RETRY, READ_RUN_FAILED};
+use super::{read_failed, warn_refusal, Start, StoreActor, READ_PLAN_RETRY, RUN_SETTINGS};
 use crate::actor::SendOutcome;
 
 /// Whether `request` leaves its model to the session.
@@ -82,7 +82,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         }
         let latest = self.latest_admission().map_err(|error| {
             refused("read the latest run's model for a queued send", &error);
-            SendOutcome::Error(READ_RUN_FAILED.into())
+            read_failed(&error, RUN_SETTINGS)
         })?;
         // Without an earlier run the model it was accepted on is the only one there is.
         if let Some(latest) = latest {

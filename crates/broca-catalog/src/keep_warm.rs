@@ -1,7 +1,7 @@
 //! Current in-memory prices for cache maintenance, separate from render and admission freezes.
 
 use broca_core::keep_warm::WarmCosts;
-use broca_provider::spec::{CostSchedule, WireFamilyId};
+use broca_provider::spec::{CostSchedule, WireFamilyId, ONE_HOUR_WRITE_PER_INPUT};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PricingUnavailable {
@@ -123,7 +123,7 @@ pub fn costs_from_schedule(
             // The catalog's write price is the five-minute tariff. A one-hour write is billed
             // at twice input instead, so multiplying a missing write rate would be incorrect.
             let bust = if ttl == 3_600_000 {
-                required(input, "input")? * 2.0
+                required(input, "input")? * ONE_HOUR_WRITE_PER_INPUT
             } else {
                 required(write, "cache_write")?
             };

@@ -10,6 +10,8 @@ use cortexkit_role_llm_runner::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub(crate) mod back;
+
 use crate::{
     chat_border::page_start,
     registry::LineageKey,
@@ -318,12 +320,9 @@ pub async fn read<H: ServeHandler + ?Sized>(
     } else {
         end.min(start.saturating_add(limit)).min(highest)
     };
-    let mut entries = Vec::new();
-    let mut entry_bytes = 0;
-    let mut row_shape = None;
-    let mut from = start;
-    while from < stop {
-        let mut read = SessionReadRequest::new(session.clone(), Some(from), Some(stop - from));
+    // One read of messages, all of them in one place of the chat.
+    let step = |from: u64, count: u64| {
+        let mut read = SessionReadRequest::new(session.clone(), Some(from), Some(count));
         read.history_version = Some(head.history_version);
         read.include_rich_ui = request.form() == HistoryForm::Display;
         read.include_reply_method = request.form() == HistoryForm::Display;
@@ -339,30 +338,27 @@ pub async fn read<H: ServeHandler + ?Sized>(
         } else {
             request.media.unwrap_or_default()
         };
-        let page = handler.read(read).await?;
-        row_shape = page.row_shape;
-        match (page.messages.last(), page.next_from_ordinal) {
-            (Some(last), _) => from = last.ordinal.saturating_add(1),
-            // A page of only messages that reads don't list.
-            (None, Some(next)) if next > from => from = next,
-            (None, _) => break,
+        read
+    };
+    // Limits can make a display page smaller than the messages it is read from; cursors still
+    // cover every omitted entry.
+    let (entries, row_shape) = if backward {
+        back::newest(handler, start, stop, step).await?
+    } else {
+        let mut read = (Vec::new(), None);
+        let mut from = start;
+        while from < stop && read.0.is_empty() {
+            let page = handler.read(step(from, stop - from)).await?;
+            let next = page.next_from_ordinal;
+            read = (page.messages, page.row_shape);
+            match next {
+                // A page of only messages that reads don't list.
+                Some(next) if next > from => from = next,
+                _ => break,
+            }
         }
-        for entry in page.messages {
-            entry_bytes += broca_protocol::serialized_json_bytes(&entry);
-            entries.push(entry);
-        }
-        if !backward && !entries.is_empty() {
-            break;
-        }
-        // Stage only a bounded raw suffix before deriving descriptors. Limits can make a
-        // display page smaller than its byte budget; cursors still cover every omitted entry.
-        let mut dropped = 0;
-        while entries.len() - dropped > 1 && entry_bytes > broca_wire::READ_MAXIMUM_MAX_BYTES {
-            entry_bytes -= broca_protocol::serialized_json_bytes(&entries[dropped]);
-            dropped += 1;
-        }
-        entries.drain(..dropped);
-    }
+        read
+    };
     let mut creation_times = Vec::with_capacity(entries.len());
     for entry in &entries {
         // session.read already derives durable and legacy message times. Do not substitute

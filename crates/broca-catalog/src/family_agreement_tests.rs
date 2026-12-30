@@ -1,6 +1,7 @@
 //! Compare the independent, pinned producer facts with the renderer selection Broca runs.
 
 use super::{catalog_wire_family, credential_persona_route, wire_family};
+use crate::live::{family_for_method, AuthMethod};
 use broca_provider::spec::WireFamilyId;
 use serde::Deserialize;
 use serde_json::Value;
@@ -60,10 +61,10 @@ fn broca_family(row: &Row) -> (Option<WireFamilyId>, String) {
                 format!("credential_persona_route({:?}, {method:?})", row.provider),
             );
         }
-        // Use the serving layer's authority for wire-changing credentials, not a second
+        // Use the same mapping as the daemon for wire-changing credentials, not a second
         // ChatGPT/Code-Assist table that could agree with the fixture while production drifts.
-        if let Some(method) = broca_catalog::live::AuthMethod::from_token(method) {
-            if let Some(family) = broca_module_serve::auth_routing::family_for_method(method) {
+        if let Some(method) = AuthMethod::from_token(method) {
+            if let Some(family) = family_for_method(method) {
                 return (Some(family), format!("family_for_method({method:?})"));
             }
         }

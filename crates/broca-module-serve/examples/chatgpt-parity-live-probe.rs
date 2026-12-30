@@ -279,11 +279,12 @@ async fn probe(provider: &dyn Provider, mut opts: CallOptions) -> Result<(), &'s
 
 async fn live(model: &str) -> Result<(), &'static str> {
     use broca_catalog::live::{
-        resolve_catalog_episode_with_client, AuthMode, EpisodeRenderConfig, ResolveOptions,
+        family_for_method, resolve_catalog_episode_with_client, AuthMode, EpisodeRenderConfig,
+        ResolveOptions,
     };
     use broca_module_serve::{
-        chatgpt_identity, claude_code_identity, family_for_method,
-        vault_config::load_devtools_handle, AuthMethod, CredentialId,
+        chatgpt_identity, claude_code_identity, vault_config::load_devtools_handle, AuthMethod,
+        CredentialId,
     };
     use broca_protocol::BindIdentity;
     use broca_subc::{SubcConnection, VaultClient};

@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tomllib
 import unittest
 from unittest import mock
 
@@ -45,6 +46,53 @@ def tree(*args):
 
 
 class DependencyGraphProof(unittest.TestCase):
+    def test_standalone_locks_follow_workspace_packages(self):
+        # Cargo's root update does not visit excluded workspaces. Build servers
+        # still load their lockfiles before a job, even for an unrelated crate.
+        def versions(path):
+            with path.open('rb') as lock:
+                return {p['name']: p['version'] for p in tomllib.load(lock)['package']
+                        if 'source' not in p or p['name'] == 'subc-os'}
+
+        workspace = versions(ROOT / 'Cargo.lock')
+        for path, required in [
+            ('crates/broca-session-store/fuzz/Cargo.lock', 'broca-session-store'),
+            ('crates/broca-module-serve/tests/support/fake-surface/Cargo.lock', 'subc-os'),
+        ]:
+            with self.subTest(path=path):
+                nested = versions(ROOT / path)
+                shared = workspace.keys() & nested.keys()
+                self.assertIn(required, shared)
+                for package in sorted(shared):
+                    self.assertEqual(nested[package], workspace[package], package)
+
+    def test_builds_do_not_reintroduce_unused_direct_dependencies(self):
+        excluded = {
+            "broca-module": {"tokio-tungstenite", "cortexkit-role-llm-runner-v1"},
+            "broca-module-serve": {"rustls"},
+            "broca-provider": {"subc-protocol"},
+            "broca-subc": {"broca-module-serve"},
+        }
+        metadata = json.loads(cargo_output(
+            "metadata", "--locked", "--no-deps", "--format-version", "1",
+        ))
+        packages = {package["name"]: package for package in metadata["packages"]}
+        for name, unused in excluded.items():
+            with self.subTest(package=name):
+                declared = {
+                    dep["rename"] or dep["name"] for dep in packages[name]["dependencies"]
+                }
+                self.assertEqual(declared & unused, set())
+
+    def test_lower_level_test_graphs_exclude_the_daemon_adapter(self):
+        for package in ["broca-catalog", "broca-subc", "ck-session-import"]:
+            with self.subTest(package=package):
+                output = tree(
+                    "-p", package, "-e", "normal,build,dev", "--prefix", "none", "--target", "all",
+                )
+                self.assertRegex(output, r"\A" + re.escape(package) + r" v\d")
+                self.assertNotRegex(output, r"(?m)^broca-module-serve v\d")
+
     def test_production_tokio_excludes_test_util(self):
         # broca-module-serve owns ck-broca. Dev dependencies must be excluded:
         # test-util synchronizes Tokio's clock even when production never pauses it.
@@ -65,8 +113,7 @@ class DependencyGraphProof(unittest.TestCase):
         self.assertIn('tokio feature "test-util"', output)
 
     def test_every_member_declares_identical_dev_tokio(self):
-        # Cargo resolves inherited declarations for us, avoiding a TOML parser
-        # dependency or a requirement for Python 3.11's tomllib on CI runners.
+        # Cargo resolves inherited declarations for us.
         metadata = json.loads(cargo_output(
             "metadata", "--locked", "--no-deps", "--format-version", "1",
         ))

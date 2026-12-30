@@ -248,7 +248,7 @@ fn render(
     fixtures: &[Fixture],
     tool_choice: &ToolChoice,
 ) -> Result<Vec<u8>, &'static str> {
-    let family = wire_family(frozen.family_id).ok_or("wire family unavailable")?;
+    let family = wire_family(frozen.family_id);
     let mut options = CallOptions::new(history.to_vec());
     options.step_context = Some(broca_protocol::StepContext {
         run_id: "media-live-check".into(),
@@ -392,7 +392,7 @@ async fn send_once(
             .map_err(|_| "error_detail_write_failed")?,
         None => false,
     };
-    let family = wire_family(frozen.family_id).ok_or("wire family unavailable")?;
+    let family = wire_family(frozen.family_id);
     let mut normalizer = family.normalizer(frozen, StepId(budget.sent as u64));
     let mut events = normalizer
         .push(&bytes)
@@ -662,7 +662,7 @@ async fn run_live(
         secret.token.as_str(),
         secret.account_id.as_deref().unwrap_or_default(),
     ];
-    let family = wire_family(route.family).ok_or("wire family unavailable")?;
+    let family = wire_family(route.family);
     let client = build_single_attempt_http_client();
     let mut budget = plan::Budget::default();
     let mut history = initial_history();
@@ -1036,7 +1036,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(route.live_skip_reason(&frozen), None);
-        let family = wire_family(route.family).unwrap();
+        let family = wire_family(route.family);
         let fixtures = fixtures();
         let mut history = initial_history();
         add_exchange(&mut history, &frozen, &fixtures, 0);

@@ -175,7 +175,9 @@ async fn a_stale_login_list_cannot_authorize_a_saved_admission() {
     let client = RoutingClient::new(router, AccountSelectionConfig::default());
     let cache = ListingCache::default();
     cache.store(listing(&["apikey:a"]));
-    cache.latest.lock().unwrap().as_mut().unwrap().1 -= LISTING_MAX_AGE;
+    tokio::time::pause();
+    tokio::time::advance(LISTING_MAX_AGE).await;
+    tokio::time::resume();
     assert!(
         replay_saved_admission(&client, &saved, &cache, &|_| false, None)
             .await

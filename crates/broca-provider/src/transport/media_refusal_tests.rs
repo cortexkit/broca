@@ -60,7 +60,7 @@ fn media_refusal_classifies_captured_openai_chat_count() {
 
 fn stream(family: WireFamilyId, negotiated: bool) -> Vec<ProviderError> {
     let frozen = crate::families::frozen_config_for_family(family, "gpt-6-luna");
-    let wire = crate::registry::wire_family(family).unwrap();
+    let wire = crate::registry::wire_family(family);
     // Transport stops at the first terminal event. Give each captured alternative its own
     // stream and restore the final SSE delimiter trimmed when the error excerpt was saved.
     std::str::from_utf8(OPENAI_RESPONSES_COUNT)

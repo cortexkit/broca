@@ -258,7 +258,7 @@ mod tests {
 
     fn sent_prefix(config: &Value) -> Vec<Value> {
         let frozen: FrozenRenderConfig = serde_json::from_value(config.clone()).unwrap();
-        let family = crate::registry::wire_family(frozen.family_id).unwrap();
+        let family = crate::registry::wire_family(frozen.family_id);
         prefix(&serde_json::from_slice(&family.render(&frozen, &request())).unwrap())
     }
 

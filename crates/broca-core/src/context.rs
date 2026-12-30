@@ -59,6 +59,12 @@ pub trait RunEventBodies: Send + Sync {
 pub struct SessionRefs {
     pub sessions: std::collections::BTreeMap<String, (String, BindIdentity)>,
     pub complete: bool,
+    /// How many stored chats can't be named, because neither their head nor an older version of
+    /// it can be read.
+    pub unreadable: u64,
+    /// Chats with a damaged head are all the index lacks, apart from what its incomplete marker
+    /// may stand for. A move still can't tell that a ref is absent, but new chats may start.
+    pub only_damaged: bool,
 }
 
 pub trait SessionRefResolver: Send + Sync {

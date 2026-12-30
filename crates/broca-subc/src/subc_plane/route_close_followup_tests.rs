@@ -227,7 +227,7 @@ async fn followup_stale_refusal_does_not_orphan_a_sibling_replacement() {
 #[tokio::test]
 async fn followup_late_open_real_caller_preserves_the_reopened_generation() {
     let conn = ScriptedToolPlaneConnection::new(
-        vec![Vec::new(), Vec::new()],
+        vec![Vec::new(); 3],
         vec![successful_tool_reply("fresh")],
     );
     let open_gate = RouteOpenGate::new();

@@ -7,6 +7,7 @@ use super::*;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use broca_core::clock::SleepAwareInstant;
 use broca_module::LineageRegistry;
 use fusiform_protocol::{CatalogTrustState, CatalogUse};
 use tokio::sync::watch;
@@ -48,6 +49,16 @@ impl<F: Fn() -> TrustObservation + Send + Sync> Observe for TestSource<F> {
 struct Ticket {
     generation: u64,
     started_at: Instant,
+    /// The same moment on a clock that counts sleep. The waits here stay with `started_at`: they
+    /// limit how long this program works, and a sleeping computer doesn't.
+    asked_at: SleepAwareInstant,
+}
+
+impl Ticket {
+    /// Whether the computer has slept since the question was asked.
+    fn slept(&self) -> bool {
+        !self.asked_at.slept().is_zero()
+    }
 }
 
 /// The trust id of the model list saved on this computer: `None` without a saved list, and
@@ -109,7 +120,20 @@ impl State {
         Ticket {
             generation: self.generation,
             started_at,
+            asked_at: SleepAwareInstant::now(),
         }
+    }
+
+    /// Drops what was read or asked before the computer last slept, so that the next check, and
+    /// one that is waiting, reads again. Says whether there was anything.
+    fn forget_before_sleep(&mut self) -> bool {
+        let recent = self.recent.take_if(|(ticket, _)| ticket.slept());
+        let flight = self.flight.take_if(|ticket| ticket.slept());
+        let any = recent.is_some() || flight.is_some();
+        if any {
+            self.dropped = self.generation;
+        }
+        any
     }
 
     fn withdrawal_held(&self, durable: u64) -> bool {
@@ -241,6 +265,9 @@ pub struct CatalogTrustReader {
     /// make the answer out of date at that moment.
     #[cfg(any(test, feature = "test-clock"))]
     pub(super) on_answer: Mutex<Option<Box<OnAnswer>>>,
+    /// Replaces [`super::send_check::RUN_PATIENCE`], so that a test needn't wait that long.
+    #[cfg(any(test, feature = "test-clock"))]
+    pub(super) run_patience: Mutex<Option<Duration>>,
 }
 
 impl CatalogTrustReader {
@@ -362,6 +389,8 @@ impl CatalogTrustReader {
             writer: StoreWriter::start(disk),
             #[cfg(any(test, feature = "test-clock"))]
             on_answer: Mutex::new(None),
+            #[cfg(any(test, feature = "test-clock"))]
+            run_patience: Mutex::new(None),
         })
     }
 
@@ -390,6 +419,15 @@ impl CatalogTrustReader {
         );
     }
 
+    /// The state, without anything from before a sleep of the computer.
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        let mut state = self.state.lock().unwrap();
+        if state.forget_before_sleep() {
+            self.changed.send_replace(());
+        }
+        state
+    }
+
     fn saved_list(&self) -> Option<&SavedListId> {
         self.saved_list.get().map(|id| id.as_ref())
     }
@@ -398,7 +436,7 @@ impl CatalogTrustReader {
     /// still required, reading that record again when the last result has expired.
     pub(crate) fn saved_list_replaced(self: &Arc<Self>) {
         {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state();
             if !state.saved.verification_required {
                 return;
             }
@@ -422,7 +460,7 @@ impl CatalogTrustReader {
     /// The ticket of the read that answers a check now, starting one if needed. Reads only run
     /// between the durable process-open marker and the start of shutdown.
     fn begin(self: &Arc<Self>) -> Option<Ticket> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state();
         let durable = self.writer.durable_revision();
         if state.closing || state.open_revision.is_none_or(|open| open > durable) {
             return None;
@@ -459,7 +497,7 @@ impl CatalogTrustReader {
     }
 
     fn finish(&self, ticket: Ticket, observation: Option<TrustObservation>) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state();
         if state.flight != Some(ticket) {
             return;
         }
@@ -556,6 +594,7 @@ impl CatalogTrustReader {
             ticket: Ticket {
                 generation: 0,
                 started_at,
+                asked_at: SleepAwareInstant::now(),
             },
         };
         if !self.wait_until_open(deadline).await {
@@ -569,7 +608,7 @@ impl CatalogTrustReader {
             let _ = clock_wakes.borrow_and_update();
             let held = self.clock_is_held();
             let until = {
-                let state = self.state.lock().unwrap();
+                let state = self.state();
                 if state.closing {
                     return refused;
                 }
@@ -646,7 +685,7 @@ impl CatalogTrustReader {
 
     /// What the newest unexpired observation decides, and how much longer that may be used.
     pub(super) fn decision_now(&self) -> Option<(TrustDecision, Duration)> {
-        let state = self.state.lock().unwrap();
+        let state = self.state();
         let (ticket, observation) = state.recent.as_ref().filter(|_| !state.closing)?;
         let expires = ticket.started_at + CHECK_WINDOW;
         let usable_for = expires.checked_duration_since((self.now)())?;
@@ -659,10 +698,21 @@ impl CatalogTrustReader {
         self.changed.subscribe()
     }
 
+    /// Whether the shutdown has begun, after which no check is answered any more.
+    pub(super) fn is_closing(&self) -> bool {
+        self.state().closing
+    }
+
+    /// Waits until a check can have another answer than the last one, or until `deadline`.
+    pub(super) async fn next_look(&self, changes: &mut watch::Receiver<()>, deadline: Instant) {
+        let left = deadline.saturating_duration_since(self.now());
+        let _ = tokio::time::timeout(left, self.outdated(changes)).await;
+    }
+
     /// Waits until `changes` tells of a newer observation, or the newest one expires.
     pub(super) async fn outdated(&self, changes: &mut watch::Receiver<()>) {
         let expires = {
-            let state = self.state.lock().unwrap();
+            let state = self.state();
             state.recent.as_ref().map_or(CHECK_WINDOW, |(ticket, _)| {
                 (ticket.started_at + CHECK_WINDOW).saturating_duration_since((self.now)())
             })
@@ -675,7 +725,7 @@ impl CatalogTrustReader {
 
     /// No waiting: permission must still come from the newest unexpired observation.
     pub(crate) fn is_current(&self, check: &TrustCheck) -> bool {
-        let state = self.state.lock().unwrap();
+        let state = self.state();
         !state.closing
             && state.recent.as_ref().is_some_and(|(ticket, observation)| {
                 *ticket == check.ticket

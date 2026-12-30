@@ -29,7 +29,7 @@ use broca_diagnostics::{spawn_blocking, spawn_blocking_on, JobKind};
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, OnceLock,
+        Arc,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -43,9 +43,7 @@ use broca_core::{clock::Clock, provider::ModelsReadFailure, provider::Provider};
 use broca_protocol::{
     display::DisplayEvent,
     error::{
-        ErrorClass, GoogleRpcErrorDetails, GoogleRpcErrorInfo, GoogleRpcQuotaFailure,
-        GoogleRpcQuotaViolation, GoogleRpcRetryInfo, ProviderError, ACCOUNT_LIMIT_EXHAUSTED,
-        BILLING_EXHAUSTED, CREDIT_INSUFFICIENT,
+        ErrorClass, ProviderError, ACCOUNT_LIMIT_EXHAUSTED, BILLING_EXHAUSTED, CREDIT_INSUFFICIENT,
     },
     AttemptOutcome, CallOptions, CredentialRefresh, GenerationConfig, ModelAttempt, ModelHandle,
     NormalizedEvent, ProviderControl, StepId, ToolChoice,
@@ -67,19 +65,16 @@ use crate::{
     credential_hosts::CredentialHosts,
     credential_refresh::CredentialRefresher,
     families::fresh_admission_config_error,
-    google_rpc::{
-        google_rpc_error_info, normalize_http_tos_policy_code, GOOGLE_RPC_ERROR_INFO_TYPE,
-        GOOGLE_TOS_VIOLATION,
-    },
+    google_rpc::{google_quota_exhausted, normalize_http_tos_policy_code, GOOGLE_TOS_VIOLATION},
     normalize::classify_error_with_status_defaults,
-    persistent_reasoning,
+    persistent_reasoning, system_time_millis,
     wire::{
         AuthHandle, FrozenRenderConfig, HttpRequest, NormalizeError, StreamNormalizer, WireFamily,
     },
 };
 
 #[cfg(test)]
-use crate::attempt_policy::{MAX_RETRY_AFTER_DELAY, RETRY_WALL_BUDGET};
+use crate::attempt_policy::{is_rejected_token, MAX_RETRY_AFTER_DELAY, RETRY_WALL_BUDGET};
 
 #[cfg(test)]
 #[path = "transport/websocket_tests.rs"]
@@ -134,6 +129,8 @@ pub use cache_runtime::files as cache_evidence_files;
 
 #[path = "transport/content_deadline.rs"]
 mod content_deadline;
+mod warm;
+use warm::{send_warm, send_warm_legacy};
 #[path = "transport/warm_body.rs"]
 mod warm_body;
 use warm_body::read_warm_body_legacy;
@@ -144,6 +141,7 @@ mod certificate;
 mod completion;
 #[path = "transport/content_gaps.rs"]
 mod content_gaps;
+mod http_pools;
 mod network;
 #[path = "transport/network_retry.rs"]
 mod network_retry;
@@ -180,6 +178,7 @@ use http_error_body::{
     classify_http_error_in_family, extract_provider_code, http_error_message,
     normalize_oauth_policy_code, parse_http_error_body, truncate_error_body,
 };
+mod empty_balance;
 mod failure;
 #[cfg(test)]
 mod media_refusal_tests;
@@ -191,6 +190,7 @@ use opencode_gateway::{
 };
 mod render_job;
 mod request_dumps;
+use empty_balance::empty_balance;
 use failure::{
     attempt_url, check_endpoint_url, read_error_text, redact_account_path, redact_endpoint_error,
     transport_error, without_endpoint,
@@ -219,11 +219,11 @@ mod request_gzip_tests;
 
 /// Shareable HTTP transport handle. Clones retain the same reqwest connection pools.
 ///
-/// Reqwest decides response decoding per client, and a
-/// client that decodes also adds an `accept-encoding` header to every request it sends.
-/// Anthropic's first-party API gets Claude Code's `accept-encoding` and a client that decodes
-/// what comes back; every other host gets a client without decoding, so its requests go out
-/// exactly as they did before decoding existed. Journaled model requests use pools of their own.
+/// Reqwest decides response decoding per client, and a client that decodes also adds an
+/// `accept-encoding` header to every request it sends. Anthropic's first-party API gets Claude
+/// Code's `accept-encoding` and a client that decodes what comes back; every other host gets a
+/// client without decoding, so its requests go out exactly as they did before decoding existed.
+/// Journaled model requests use pools of their own.
 /// No pool sends a request a second time on its own or follows a redirect (see
 /// `provider_client_builder`).
 #[derive(Clone, Debug)]
@@ -233,11 +233,7 @@ pub struct ProviderHttpClient {
     warm_quota_observer: Option<Arc<dyn crate::quota::QuotaObserver>>,
     /// Set on a run-local clone; see `with_send_check`.
     send_check: send_check::SendCheck,
-    /// Every host except `api.anthropic.com`. No response decoding and no `accept-encoding`.
-    identity: reqwest::Client,
-    /// `api.anthropic.com` only. Decodes gzip, deflate, brotli and zstd responses as they stream.
-    decoding: reqwest::Client,
-    journaled: Arc<JournaledHttpClients>,
+    pools: Arc<http_pools::HttpPools>,
     request_gzip: request_gzip::RequestGzipPolicy,
     /// Which hosts answered or were given up on, shared by every clone of the client.
     refusals: Arc<certificate::HostRefusals>,
@@ -256,45 +252,15 @@ pub struct ProviderHttpClient {
     fail_connects: Arc<AtomicUsize>,
 }
 
-struct JournaledHttpClients {
-    clients: OnceLock<(reqwest::Client, reqwest::Client)>,
-    builder: Box<dyn Fn() -> reqwest::ClientBuilder + Send + Sync>,
-}
-
-impl std::fmt::Debug for JournaledHttpClients {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("JournaledHttpClients")
-            .field("initialized", &self.clients.get().is_some())
-            .finish_non_exhaustive()
-    }
-}
-
-fn build_http_pool(builder: reqwest::ClientBuilder, decode: bool) -> reqwest::Client {
-    crate::tls::install_crypto_provider();
-    builder
-        .gzip(decode)
-        .deflate(decode)
-        .brotli(decode)
-        .zstd(decode)
-        .build()
-        .expect("the provider HTTP client configuration is valid")
-}
-
 impl ProviderHttpClient {
     fn build(
         builder: impl Fn() -> reqwest::ClientBuilder + Send + Sync + 'static,
         request_gzip: request_gzip::RequestGzipPolicy,
     ) -> Self {
         Self {
-            identity: build_http_pool(builder(), false),
+            pools: Arc::new(http_pools::HttpPools::new(builder)),
             warm_quota_observer: None,
             send_check: Default::default(),
-            decoding: build_http_pool(builder(), true),
-            journaled: Arc::new(JournaledHttpClients {
-                clients: OnceLock::new(),
-                builder: Box::new(builder),
-            }),
             request_gzip,
             chatgpt_connections: ChatgptConnections::default(),
             refusals: Arc::default(),
@@ -307,40 +273,24 @@ impl ProviderHttpClient {
         }
     }
 
-    /// The client for a request: the decoding one only for Anthropic's first-party host.
-    pub fn for_host(&self, anthropic_api_host: bool) -> &reqwest::Client {
-        if anthropic_api_host {
-            &self.decoding
-        } else {
-            &self.identity
-        }
+    /// The client for a request that is sent now: the decoding one only for Anthropic's
+    /// first-party host.
+    pub fn for_host(&self, anthropic_api_host: bool) -> reqwest::Client {
+        self.pools.client(anthropic_api_host, false)
     }
 
-    fn for_model_host(&self, anthropic_api_host: bool, journaled: bool) -> &reqwest::Client {
-        if !journaled {
-            return self.for_host(anthropic_api_host);
-        }
-        // Sends without an attempt journal never initialize these pools, even when using the
-        // HTTP/1.1 fallback client after a transient transport failure.
-        let (identity, decoding) = self.journaled.clients.get_or_init(|| {
-            (
-                build_http_pool((self.journaled.builder)(), false),
-                build_http_pool((self.journaled.builder)(), true),
-            )
-        });
-        if anthropic_api_host {
-            decoding
-        } else {
-            identity
-        }
+    /// Sends without an attempt journal never open the journaled pools, even when using the
+    /// HTTP/1.1 fallback client after a transient transport failure.
+    fn for_model_host(&self, anthropic_api_host: bool, journaled: bool) -> reqwest::Client {
+        self.pools.client(anthropic_api_host, journaled)
     }
 
     /// A new HTTP/1.1 client for one retry past a broken pool, with this client's send check and
     /// other settings.
     fn http1_escape(&self) -> Self {
-        let own = Arc::clone(&self.journaled);
+        let own = Arc::clone(&self.pools);
         let mut escaped =
-            Self::build(move || (own.builder)().http1_only(), self.request_gzip).knowing_what(self);
+            Self::build(move || own.builder().http1_only(), self.request_gzip).knowing_what(self);
         escaped.send_check = self.send_check.clone();
         escaped.with_test_hooks_from(self)
     }
@@ -361,8 +311,8 @@ impl ProviderHttpClient {
 
     /// The client that never decodes responses, for diagnostic tools that record a response
     /// exactly as it came off the connection.
-    pub fn without_response_decoding(&self) -> &reqwest::Client {
-        &self.identity
+    pub fn without_response_decoding(&self) -> reqwest::Client {
+        self.pools.client(false, false)
     }
 
     /// The executor-owned, full-session-bind socket owner; never serialized or global.
@@ -386,14 +336,12 @@ impl ProviderHttpClient {
 impl From<reqwest::Client> for ProviderHttpClient {
     fn from(client: reqwest::Client) -> Self {
         Self {
-            identity: client.clone(),
+            pools: Arc::new(http_pools::HttpPools::of_client(
+                client,
+                provider_client_builder,
+            )),
             warm_quota_observer: None,
             send_check: Default::default(),
-            decoding: client,
-            journaled: Arc::new(JournaledHttpClients {
-                clients: OnceLock::new(),
-                builder: Box::new(provider_client_builder),
-            }),
             request_gzip: request_gzip::RequestGzipPolicy::isolated(false),
             chatgpt_connections: ChatgptConnections::default(),
             refusals: Arc::default(),
@@ -1667,519 +1615,6 @@ const WARM_TIMEOUT: Duration = Duration::from_secs(60);
 /// Bound warm answers even when a backend streams generated content with its usage.
 const MAX_WARM_RESPONSE_BYTES: usize = 1024 * 1024;
 
-/// Send one prepared warm request and read its answer.
-///
-/// A warm to `api.anthropic.com` has the same wire shape as the step it warms: a compressed
-/// body when the step's would be, and one uncompressed re-send if the compression is refused.
-async fn send_warm(
-    client: &ProviderHttpClient,
-    clock: &Clock,
-    request: HttpRequest,
-    family: impl Into<AccountLimitContext>,
-    served_account_ref: Option<String>,
-    hook: Option<Arc<dyn broca_core::run::AttemptHook>>,
-    policy: Option<broca_core::cache_warm::WarmSendPolicy>,
-) -> Result<broca_core::WarmSent, broca_core::WarmFailure> {
-    let family = family.into();
-    match hook {
-        None => send_warm_legacy(client, clock, request, family, served_account_ref).await,
-        Some(hook) => {
-            send_warm_journaled(
-                client,
-                clock,
-                request,
-                family,
-                served_account_ref,
-                Some(hook),
-                policy,
-            )
-            .await
-        }
-    }
-}
-
-/// Keep legacy requests on the original path: no billing parse, envelope or extra boxed call.
-async fn send_warm_legacy(
-    client: &ProviderHttpClient,
-    clock: &Clock,
-    request: HttpRequest,
-    family: impl Into<AccountLimitContext>,
-    served_account_ref: Option<String>,
-) -> Result<broca_core::WarmSent, broca_core::WarmFailure> {
-    let classification = family.into();
-    let family = classification.family;
-    let warm_body_sha256 = lower_hex(&Sha256::digest(&request.body));
-    let anthropic_api_host = request_gzip::is_anthropic_api_host(&request.url);
-    let identity = Bytes::from(request.body);
-    let failed = |message: String| {
-        broca_core::WarmFailure::Provider(Box::new(ProviderError {
-            provider_details: None,
-            cause: None,
-            provider_subcode: None,
-            refusal: None,
-            class: ErrorClass::Transient,
-            message,
-            status: None,
-            retry_after_secs: None,
-            provider_code: None,
-            resets_at_ms: None,
-            resets_at_source: None,
-            limit_window: None,
-            account_ref: None,
-            credential_id: None,
-            affordable_max_tokens: None,
-            account_continue: None,
-            media_failure: None,
-        }))
-    };
-    let exchange = async {
-        let mut gzip = encode_request_gzip(client, anthropic_api_host, &identity).await;
-        let (sent_at_ms, status, header_map, body) = loop {
-            #[cfg(feature = "test-harness")]
-            if let Some(body) = &client.warm_reply {
-                break (
-                    now_millis(),
-                    reqwest::StatusCode::OK,
-                    reqwest::header::HeaderMap::new(),
-                    body.to_vec(),
-                );
-            }
-            client.ask_warm_check().await?;
-            let sent_at_ms = now_millis();
-            let response = attempt_request_builder(
-                client,
-                &request.url,
-                &request.headers,
-                anthropic_api_host,
-                gzip.is_some(),
-                false,
-            )
-            .body(gzip.clone().unwrap_or_else(|| identity.clone()))
-            .send()
-            .await
-            .map_err(|error| failed(warm_body::unsent(&error)))?;
-            let status = response.status();
-            let header_map = response.headers().clone();
-            if let Some(observer) = &client.warm_quota_observer {
-                observer.headers(&header_map, now_millis());
-            }
-            let body =
-                read_warm_body_legacy(response, &failed, client.warm_quota_observer.as_deref())
-                    .await?;
-            if gzip.is_some() {
-                if let Some(rejection) = request_gzip::classify_rejection(
-                    status.as_u16(),
-                    &header_map,
-                    &String::from_utf8_lossy(&body),
-                ) {
-                    client.request_gzip.latch(status.as_u16(), rejection);
-                    gzip = None;
-                    continue;
-                }
-            }
-            break (sent_at_ms, status, header_map, body);
-        };
-        let retry_after_secs = parse_retry_after_header(&header_map);
-        let headers = response_headers(&header_map);
-        let ratelimit_headers: Vec<(String, String)> = header_map
-            .iter()
-            .filter(|(name, _)| {
-                name.as_str()
-                    .starts_with(crate::cache_warm::RATELIMIT_HEADER_PREFIX)
-            })
-            .filter_map(|(name, value)| {
-                value
-                    .to_str()
-                    .ok()
-                    .map(|value| (name.as_str().to_owned(), value.to_owned()))
-            })
-            .collect();
-        if !status.is_success() {
-            let code = status.as_u16();
-            let text = String::from_utf8_lossy(&body);
-            log_opencode_go_refusal(&request.headers, code, &headers, &text);
-            let error = classify_http_error_in_family(
-                code,
-                &text,
-                retry_after_secs,
-                None,
-                Some(family),
-                (family == crate::spec::WireFamilyId::OpenAiResponsesChatgpt).then_some(&headers),
-            );
-            let error = classify_account_limit_exhausted_with_auth(
-                classification,
-                code,
-                &headers,
-                &text,
-                UNIX_EPOCH + Duration::from_millis(clock.now_ms()),
-                error,
-            );
-            let error = opencode_payment_required(&request.url, code, error);
-            let error = inception_payment_required(&request.url, code, error);
-            return Err(broca_core::WarmFailure::Provider(Box::new(error)));
-        }
-        let usage = match family {
-            crate::spec::WireFamilyId::OpenAiResponses
-            | crate::spec::WireFamilyId::OpenAiResponsesChatgpt => {
-                crate::cache_warm::responses_response_usage(&body)
-            }
-            _ => crate::cache_warm::anthropic_response_usage(&body),
-        };
-        if family == crate::spec::WireFamilyId::OpenAiResponsesChatgpt
-            && usage.cached_input_tokens == Some(0)
-        {
-            tracing::info!(
-                "Codex cache warm read zero cached tokens; best-effort re-prime, not retried"
-            );
-        }
-        Ok(broca_core::WarmSent {
-            request_body_bytes: Some(gzip.as_ref().unwrap_or(&identity).len() as u64),
-            warm_body_sha256,
-            sent_at_ms,
-            usage,
-            served_account_ref,
-            ratelimit_headers,
-            http_status: status.as_u16(),
-        })
-    };
-    tokio::time::timeout(WARM_TIMEOUT, exchange)
-        .await
-        .unwrap_or_else(|_| Err(failed("warm timed out waiting for its answer".into())))
-}
-
-async fn send_warm_journaled(
-    client: &ProviderHttpClient,
-    clock: &Clock,
-    request: HttpRequest,
-    family: impl Into<AccountLimitContext>,
-    served_account_ref: Option<String>,
-    hook: Option<Arc<dyn broca_core::run::AttemptHook>>,
-    policy: Option<broca_core::cache_warm::WarmSendPolicy>,
-) -> Result<broca_core::WarmSent, broca_core::WarmFailure> {
-    let classification = family.into();
-    let family = classification.family;
-    use broca_records::record::{AttemptEnvelope, AttemptSent, BillingAttemptOutcome as Outcome};
-    let warm_body_sha256 = lower_hex(&Sha256::digest(&request.body));
-    let anthropic_api_host = request_gzip::is_anthropic_api_host(&request.url);
-    let identity = Bytes::from(request.body);
-    let failed = |message: String| {
-        broca_core::WarmFailure::Provider(Box::new(ProviderError {
-            provider_details: None,
-            cause: None,
-            provider_subcode: None,
-            refusal: None,
-            class: ErrorClass::Transient,
-            message,
-            status: None,
-            retry_after_secs: None,
-            provider_code: None,
-            resets_at_ms: None,
-            resets_at_source: None,
-            limit_window: None,
-            account_ref: None,
-            credential_id: None,
-            affordable_max_tokens: None,
-            account_continue: None,
-            media_failure: None,
-        }))
-    };
-    let mut id = None;
-    let mut envelope = AttemptEnvelope::default();
-    let mut send_index = 0;
-    let model_sent = serde_json::from_slice::<Value>(&identity)
-        .ok()
-        .and_then(|body| body.get("model").and_then(Value::as_str).map(str::to_owned))
-        .unwrap_or_default();
-    let exchange = async {
-        let mut gzip = encode_request_gzip(client, anthropic_api_host, &identity).await;
-        let (sent_at_ms, status, header_map, body) = loop {
-            send_index += 1;
-            envelope = AttemptEnvelope::default();
-            client.ask_warm_check().await?;
-            if let Some(hook) = &hook {
-                id = Some(
-                    tokio::time::timeout(
-                        Duration::from_secs(30),
-                        hook.before_send(
-                            broca_core::run::PhysicalSend {
-                                attempt: send_index - 1,
-                                send_index,
-                                endpoint_host: reqwest::Url::parse(&request.url)
-                                    .ok()
-                                    .and_then(|url| url.host_str().map(str::to_owned))
-                                    .unwrap_or_default(),
-                                model_sent: model_sent.clone(),
-                                request_body_bytes: gzip.as_ref().unwrap_or(&identity).len() as u64,
-                                compressed: gzip.is_some(),
-                                account_ref: served_account_ref.clone(),
-                                auth_refreshed: policy
-                                    .as_ref()
-                                    .is_some_and(|policy| policy.auth_refreshed),
-                                speed_requested: serde_json::from_slice::<Value>(&identity)
-                                    .ok()
-                                    .and_then(|body| {
-                                        body.get("speed").and_then(Value::as_str).map(str::to_owned)
-                                    }),
-                                warm: policy.clone(),
-                            },
-                            tokio_util::sync::CancellationToken::new(),
-                        ),
-                    )
-                    .await
-                    .map_err(|_| failed("warm reservation permission deadline expired".into()))?
-                    .map_err(|error| broca_core::WarmFailure::Provider(Box::new(error)))?,
-                );
-            }
-            // Should the check say no, or the warm end while it is asked, the reservation is
-            // closed as never sent. Nothing may be awaited between a yes and the send below.
-            envelope.sent = AttemptSent::No;
-            envelope.outcome = Outcome::Cancelled;
-            client.ask_warm_check().await?;
-            envelope.outcome = Outcome::default();
-            let sent_at_ms = now_millis();
-            envelope.sent_at_ms = Some(sent_at_ms);
-            envelope.sent = AttemptSent::Yes;
-            let response = attempt_request_builder(
-                client,
-                &request.url,
-                &request.headers,
-                anthropic_api_host,
-                gzip.is_some(),
-                hook.is_some(),
-            )
-            .body(gzip.clone().unwrap_or_else(|| identity.clone()))
-            .send()
-            .await
-            .map_err(|error| {
-                envelope.outcome = if error.is_connect() {
-                    envelope.sent = AttemptSent::No;
-                    envelope.sent_at_ms = None;
-                    Outcome::ConnectFailed
-                } else {
-                    Outcome::NoStatus
-                };
-                failed(warm_body::unsent(&error))
-            })?;
-            let status = response.status();
-            envelope.http_status = Some(status.as_u16());
-            envelope.vendor_request_id = vendor_request_id(response.headers());
-            let header_map = response.headers().clone();
-            if let Some(observer) = &client.warm_quota_observer {
-                observer.headers(&header_map, now_millis());
-            }
-            let body = read_warm_body(
-                response,
-                &failed,
-                &mut envelope,
-                client.warm_quota_observer.as_deref(),
-            )
-            .await?;
-            warm_billing_usage(&body, family, &mut envelope);
-            if gzip.is_some() {
-                if let Some(rejection) = request_gzip::classify_rejection(
-                    status.as_u16(),
-                    &header_map,
-                    &String::from_utf8_lossy(&body),
-                ) {
-                    client.request_gzip.latch(status.as_u16(), rejection);
-                    envelope.outcome = Outcome::CompressionRefused;
-                    envelope.finished_at_ms = Some(now_millis());
-                    if let (Some(hook), Some(id)) = (&hook, id.take()) {
-                        hook.warm_finished(id, envelope.clone(), None, warm_body_sha256.clone())
-                            .await
-                            .map_err(|error| broca_core::WarmFailure::Provider(Box::new(error)))?;
-                    }
-                    gzip = None;
-                    continue;
-                }
-            }
-            break (sent_at_ms, status, header_map, body);
-        };
-        let retry_after_secs = parse_retry_after_header(&header_map);
-        let headers = response_headers(&header_map);
-        let ratelimit_headers: Vec<(String, String)> = header_map
-            .iter()
-            .filter(|(name, _)| {
-                name.as_str()
-                    .starts_with(crate::cache_warm::RATELIMIT_HEADER_PREFIX)
-            })
-            .filter_map(|(name, value)| {
-                value
-                    .to_str()
-                    .ok()
-                    .map(|value| (name.as_str().to_owned(), value.to_owned()))
-            })
-            .collect();
-        if !status.is_success() {
-            envelope.outcome = Outcome::HttpError;
-            let code = status.as_u16();
-            let text = String::from_utf8_lossy(&body);
-            log_opencode_go_refusal(&request.headers, code, &headers, &text);
-            let error = classify_http_error_in_family(
-                code,
-                &text,
-                retry_after_secs,
-                None,
-                Some(family),
-                (family == crate::spec::WireFamilyId::OpenAiResponsesChatgpt).then_some(&headers),
-            );
-            let error = classify_account_limit_exhausted_with_auth(
-                classification,
-                code,
-                &headers,
-                &text,
-                UNIX_EPOCH + Duration::from_millis(clock.now_ms()),
-                error,
-            );
-            let error = opencode_payment_required(&request.url, code, error);
-            let error = inception_payment_required(&request.url, code, error);
-            return Err(broca_core::WarmFailure::Provider(Box::new(error)));
-        }
-        let usage = match family {
-            crate::spec::WireFamilyId::OpenAiResponses
-            | crate::spec::WireFamilyId::OpenAiResponsesChatgpt => {
-                crate::cache_warm::responses_response_usage(&body)
-            }
-            _ => crate::cache_warm::anthropic_response_usage(&body),
-        };
-        if family == crate::spec::WireFamilyId::OpenAiResponsesChatgpt
-            && usage.cached_input_tokens == Some(0)
-        {
-            tracing::info!(
-                "Codex cache warm read zero cached tokens; best-effort re-prime, not retried"
-            );
-        }
-        envelope.outcome = Outcome::Complete;
-        Ok(broca_core::WarmSent {
-            request_body_bytes: Some(gzip.as_ref().unwrap_or(&identity).len() as u64),
-            warm_body_sha256: warm_body_sha256.clone(),
-            sent_at_ms,
-            usage,
-            served_account_ref: served_account_ref.clone(),
-            ratelimit_headers,
-            http_status: status.as_u16(),
-        })
-    };
-    let result = match tokio::time::timeout(WARM_TIMEOUT, exchange).await {
-        Ok(result) => result,
-        Err(_) => {
-            envelope.outcome = match (envelope.sent, envelope.http_status) {
-                (AttemptSent::No, _) => Outcome::Cancelled,
-                (_, Some(_)) => Outcome::IdleTimeout,
-                (_, None) => Outcome::HeaderTimeout,
-            };
-            Err(failed("warm timed out waiting for its answer".into()))
-        }
-    };
-    envelope.finished_at_ms = Some(now_millis());
-    if let (Some(hook), Some(id)) = (&hook, id.take()) {
-        hook.warm_finished(
-            id,
-            envelope,
-            result.as_ref().ok().cloned(),
-            warm_body_sha256,
-        )
-        .await
-        .map_err(|error| broca_core::WarmFailure::Provider(Box::new(error)))?;
-    }
-    result
-}
-
-/// Retain reported usage even on an HTTP refusal. An absent usage object remains unknown,
-/// rather than turning a failed warm into a measured zero-token call.
-fn warm_billing_usage(
-    body: &[u8],
-    family: crate::spec::WireFamilyId,
-    envelope: &mut AttemptEnvelope,
-) {
-    let value = serde_json::from_slice::<Value>(body).ok().or_else(|| {
-        std::str::from_utf8(body)
-            .ok()?
-            .lines()
-            .filter_map(|line| {
-                let value =
-                    serde_json::from_str::<Value>(line.strip_prefix("data:")?.trim()).ok()?;
-                value
-                    .get("response")
-                    .cloned()
-                    .filter(|response| response.get("usage").is_some())
-            })
-            .next_back()
-    });
-    let Some(value) = value else {
-        return;
-    };
-    let mut evidence = crate::normalize::ResponseEvidence::default();
-    evidence.observe_response(&value);
-    if let Some(raw) = value.get("usage").filter(|usage| usage.is_object()) {
-        let usage = match family {
-            crate::spec::WireFamilyId::OpenAiResponses
-            | crate::spec::WireFamilyId::OpenAiResponsesChatgpt => {
-                crate::cache_warm::responses_response_usage(body)
-            }
-            _ => crate::cache_warm::anthropic_response_usage(body),
-        };
-        evidence.observe_usage(raw, usage);
-    }
-    evidence.finish_reason = value
-        .get("stop_reason")
-        .and_then(Value::as_str)
-        .map(crate::normalize::map_stop_reason)
-        .or_else(|| {
-            value
-                .pointer("/incomplete_details/reason")
-                .and_then(Value::as_str)
-                .map(crate::families::openai_responses::map_incomplete_reason)
-        })
-        .or_else(|| {
-            value
-                .get("status")
-                .and_then(Value::as_str)
-                .map(crate::families::openai_responses::map_response_status)
-        });
-    *envelope = AttemptEnvelope {
-        sent: envelope.sent,
-        sent_at_ms: envelope.sent_at_ms,
-        finished_at_ms: envelope.finished_at_ms,
-        response_bytes: envelope.response_bytes,
-        http_status: envelope.http_status,
-        outcome: envelope.outcome,
-        ..response_envelope(evidence, envelope.vendor_request_id.take())
-    };
-}
-
-/// Read a whole warm answer, up to its size limit.
-async fn read_warm_body(
-    response: reqwest::Response,
-    failed: &impl Fn(String) -> broca_core::WarmFailure,
-    envelope: &mut AttemptEnvelope,
-    observer: Option<&dyn crate::quota::QuotaObserver>,
-) -> Result<Vec<u8>, broca_core::WarmFailure> {
-    let mut quota_sse = crate::quota::SseTap::new(observer);
-    let mut body = Vec::new();
-    let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|error| {
-            envelope.outcome = BillingAttemptOutcome::ChunkError;
-            failed(format!("warm answer unreadable: {error}"))
-        })?;
-        envelope.response_bytes += chunk.len() as u64;
-        let received_at = quota_sse.as_ref().map(|_| now_millis());
-        if body.len() + chunk.len() > MAX_WARM_RESPONSE_BYTES {
-            envelope.outcome = BillingAttemptOutcome::ByteLimit;
-            return Err(failed("warm answer exceeded its size limit".into()));
-        }
-        body.extend_from_slice(&chunk);
-        if let Some(tap) = &mut quota_sse {
-            tap.push(&body, received_at.expect("quota tap timestamp"));
-        }
-    }
-    if let Some(tap) = &mut quota_sse {
-        tap.finish(&body);
-    }
-    Ok(body)
-}
-
 /// The compressed body for this send, or `None` to send the identity body. Compressed only for
 /// `api.anthropic.com`, under the client's request-gzip policy, with fresh padding each call so
 /// every attempt, retries included, is padded and compressed anew. A failure to compress sends
@@ -2370,7 +1805,8 @@ impl StreamRateWindow {
 // Otherwise a transient failure (including 429) gets MAX_ATTEMPTS sends and a 2 s jittered
 // doubling delay with a 30 s nominal cap. The worst computed wait total is 72 s. Longer
 // Retry-After delays are bounded per wait and by RETRY_WALL_BUDGET (240 s, excluding streamed
-// generation). One 401 with a fresh token can re-send outside the send count, not the budget.
+// generation, and the first attempt that alone stayed silent for longer). One 401 with a fresh
+// token can re-send outside the send count, not the budget.
 // The two Responses families use `codex_retry` for ordinary failures; server times there are
 // not capped by a waiting budget. `attempt_policy` owns the ordinary counts and retry vetoes.
 // All observed ChatGPT response cuts fell in 901.1–901.3 s after send; allow a small
@@ -2473,15 +1909,6 @@ pub use crate::request_dump::request_dump_filename;
 
 pub(crate) fn now_millis() -> u64 {
     broca_core::clock::epoch_millis().unwrap_or(0)
-}
-
-fn system_time_millis(time: SystemTime) -> u64 {
-    u64::try_from(
-        time.duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis(),
-    )
-    .unwrap_or(u64::MAX)
 }
 
 // The distinct handles keep cancellation, the immutable render job, and retry state visibly
@@ -2865,8 +2292,7 @@ where
                 if let Err(error) = refreshed.hosts.check(&refreshed.auth, &request.url) {
                     return Err((*error, attempt_index.saturating_sub(1) as u32));
                 }
-                // Compared as a boolean only; neither side is ever formatted.
-                if refreshed.auth != *recovery.sent_auth || request.codex_wire {
+                if refreshed.replaces(&recovery.sent_auth) || request.codex_wire {
                     recovery.adopt(
                         refreshed.auth,
                         refreshed.account_ref,
@@ -3270,6 +2696,20 @@ where
                     }
                 }
 
+                // While this computer has no network, a lost connection says nothing about the
+                // provider. Then the step goes on after the outage instead of ending here.
+                let mut after_outage = false;
+                if matches!(&decision, AttemptDecision::EndStep { reason, .. } if *reason == EndReason::WaitingBudget)
+                {
+                    match network.outage_passed(&backoff, &request, &failure).await {
+                        None => return Ok((Vec::new(), 0)),
+                        Some(waited) => after_outage = waited,
+                    }
+                    if after_outage {
+                        decision = attempt_policy::resend_after_outage(&mut attempts, &facts);
+                    }
+                }
+
                 let switch_to_https = match &decision {
                     AttemptDecision::Resend {
                         switch_to_https, ..
@@ -3312,29 +2752,7 @@ where
                                 .refresher
                                 .note_unrecovered_rejection(failure.error.status.unwrap_or(401));
                         }
-                        let (decision, warning_reason) = match reason {
-                            EndReason::Authentication => ("not_retryable", "authentication"),
-                            EndReason::AccountChanged => ("not_retryable", "account_changed"),
-                            EndReason::CredentialHostNotAllowed => {
-                                ("not_retryable", "credential_host_not_allowed")
-                            }
-                            EndReason::UnchangedCredential => {
-                                ("not_retryable", "unchanged_credential")
-                            }
-                            EndReason::RetryVeto => ("not_retryable", "retry_veto"),
-                            EndReason::AttemptLimit => ("attempts_exhausted", "attempt_limit"),
-                            EndReason::WaitingBudget => ("wall_exhausted", "waiting_budget"),
-                            EndReason::RetryAfterExceedsDeadline => {
-                                ("not_retryable", "retry_after_exceeds_deadline")
-                            }
-                            EndReason::CodexTerminal => ("not_retryable", "codex_terminal"),
-                            EndReason::NoServerRetryTime => {
-                                ("not_retryable", "no_server_retry_time")
-                            }
-                            EndReason::ConnectionAttemptLimit => {
-                                ("attempts_exhausted", "connection_attempt_limit")
-                            }
-                        };
+                        let (decision, warning_reason) = reason.log_words();
                         warn_attempt_retry(&failure, &trace, decision, warning_reason);
                         if matches!(
                             reason,
@@ -3371,7 +2789,7 @@ where
                         );
                         // A rejected-token resend resets the display without entering the sleep
                         // effect, unlike an ordinary retry whose server-advised delay is zero.
-                        if !recovering {
+                        if !recovering && !after_outage {
                             let Some(elapsed) = network
                                 .wait_to_resend(&backoff, &request, &failure, &trace, delay)
                                 .await
@@ -3391,16 +2809,6 @@ where
             }
         }
     }
-}
-
-/// Whether a failed attempt means the provider rejected the token itself: an Auth-class HTTP
-/// 401, including a ChatGPT socket upgrade refused with 401. A 403, on HTTPS or on a socket
-/// upgrade, is not: an HTTPS 403 is an entitlement refusal, and a refused upgrade 403 is sent
-/// again over HTTPS before it is classified. A ChatGPT backend 401 about its own upstream API key
-/// is classified Transient before it gets here, so it does not qualify either.
-#[cfg(test)]
-fn is_rejected_token(error: &ProviderError) -> bool {
-    error.class == ErrorClass::Auth && error.status == Some(401)
 }
 
 fn chatgpt_account(auth: &AuthHandle) -> Option<&str> {
@@ -3811,7 +3219,7 @@ async fn drive_http_attempt(
             None => (error, None),
         };
         let error = opencode_payment_required(&request.url, code, error);
-        let mut error = inception_payment_required(&request.url, code, error);
+        let mut error = empty_balance(&request.url, code, error);
         redact_endpoint_error(&mut error, account_id);
         if code == 429
             && matches!(
@@ -4598,6 +4006,7 @@ fn classify_account_limit_exhausted_with_auth(
 
 #[path = "transport_kimi.rs"]
 mod kimi;
+mod zai;
 
 fn classify_attempt_account_limit(
     context: AccountLimitContext,
@@ -4615,6 +4024,9 @@ fn classify_attempt_account_limit(
     }
     if let Some(wall) = kimi::usage_wall(context.family, status, body, &error) {
         return wall;
+    }
+    if let Some(refusal) = zai::plan_refusal(context.family, status, body, now, &error) {
+        return (refusal, None);
     }
     let mut error = classify_other_account_limit(context, status, headers, body, now, error);
     // Keep the attempt's original routing window while serving OpenCode Go's labels in the
@@ -5021,296 +4433,6 @@ fn xai_spending_limit_reached(
     }
 }
 
-/// Inception documents HTTP 402 as "billing inactive or quota exceeded"
-/// (https://docs.inceptionlabs.ai/resources/error-codes), with the generic `account_error` body
-/// "Account is inactive" (https://docs.inceptionlabs.ai/api-reference/chat/create-a-chat-completion).
-/// The 100M free tokens are a one-time credit (https://docs.inceptionlabs.ai/resources/faq), not a
-/// resetting allowance: retrying cannot replenish them. Use the status on the exact API host, not
-/// the body wording, so routing fences the exhausted credential while other OpenAI-compatible
-/// providers keep their own 402 semantics. Preserve the provider's message.
-fn inception_payment_required(
-    request_url: &str,
-    status: u16,
-    error: ProviderError,
-) -> ProviderError {
-    if status != 402
-        || !reqwest::Url::parse(request_url)
-            .is_ok_and(|url| url.host_str() == Some("api.inceptionlabs.ai"))
-    {
-        return error;
-    }
-    ProviderError {
-        refusal: None,
-        class: ErrorClass::Permanent,
-        provider_code: Some(BILLING_EXHAUSTED.to_string()),
-        resets_at_ms: None,
-        resets_at_source: None,
-        limit_window: None,
-        account_ref: None,
-        credential_id: None,
-        affordable_max_tokens: None,
-        account_continue: None,
-        ..error
-    }
-}
-
-/// Google's account quota wall: a 429 whose body's `error.details[]` holds a
-/// `google.rpc.ErrorInfo` with `reason: "QUOTA_EXHAUSTED"`.
-///
-/// Shaped like production traffic: an Antigravity (Code Assist) run gets this 429
-/// with `status: "RESOURCE_EXHAUSTED"`, an ErrorInfo of reason `QUOTA_EXHAUSTED` from domain
-/// `cloudcode-pa.googleapis.com`, and metadata `quotaResetDelay: "15m0.250000000s"` plus a
-/// `quotaResetTimeStamp`. Retrying it six times over a minute changed nothing, because the
-/// quota refills only after the stated reset.
-///
-/// `status: "RESOURCE_EXHAUSTED"` alone is NOT the discriminator: Google uses it for its
-/// per-minute rate limits too, and those clear within seconds and must keep retrying. Neither is
-/// the English message ("Individual quota reached..."), which is prose and may change. The
-/// ErrorInfo reason is the machine-readable field Google defines for this distinction.
-///
-/// `resets_at_ms` comes from `quotaResetTimeStamp` (RFC 3339, source `body`), else from now plus
-/// `quotaResetDelay` (a Go duration such as `15m0.250000000s`, source `retry_after`, the same
-/// label the ChatGPT path gives its relative `resets_in_seconds`), else it is left empty. A
-/// malformed value is skipped rather than failing the classification: the wall is still a wall
-/// even when its reset time cannot be read. `limit_window` is left empty because Google does not
-/// name the window that ran out.
-fn google_quota_exhausted(body: &str, now: SystemTime, error: ProviderError) -> ProviderError {
-    match serde_json::from_str::<Value>(body) {
-        Ok(body) => google_quota_exhausted_in(&body, now, error),
-        Err(_) => ProviderError {
-            provider_details: None,
-            ..error
-        },
-    }
-}
-
-/// [`google_quota_exhausted`] for an already-parsed body. A Gemini or Code Assist stream that
-/// answered 200 can end with the same `{"error": ...}` object a 429 carries, and its normalizer
-/// passes that object here so the wall is recognized the same way in both places.
-pub(crate) fn google_quota_exhausted_in(
-    body: &Value,
-    now: SystemTime,
-    error: ProviderError,
-) -> ProviderError {
-    let provider_details = google_rpc_error_details(body).map(Box::new);
-    let Some(info) = google_rpc_error_info(body.get("error"), GOOGLE_QUOTA_EXHAUSTED_REASON) else {
-        return ProviderError {
-            provider_details,
-            ..error
-        };
-    };
-    let metadata = info.get("metadata");
-    let field = |name: &str| {
-        metadata
-            .and_then(|metadata| metadata.get(name))
-            .and_then(Value::as_str)
-    };
-    let resets_at_ms = field("quotaResetTimeStamp")
-        .and_then(|stamp| chrono::DateTime::parse_from_rfc3339(stamp.trim()).ok())
-        .and_then(|stamp| u64::try_from(stamp.timestamp_millis()).ok())
-        .map(|time| (time, "body"))
-        .or_else(|| {
-            field("quotaResetDelay")
-                .and_then(parse_go_duration_millis)
-                .map(|delay| (system_time_millis(now).saturating_add(delay), "retry_after"))
-        });
-    ProviderError {
-        refusal: None,
-        class: ErrorClass::Transient,
-        provider_code: Some(ACCOUNT_LIMIT_EXHAUSTED.to_string()),
-        resets_at_ms: resets_at_ms.map(|(time, _)| time),
-        resets_at_source: resets_at_ms.map(|(_, source)| source.to_owned()),
-        limit_window: None,
-        account_ref: None,
-        credential_id: None,
-        affordable_max_tokens: None,
-        account_continue: None,
-        provider_details,
-        ..error
-    }
-}
-
-const GOOGLE_RPC_METADATA_MAX_KEYS: usize = 16;
-const GOOGLE_RPC_DIMENSIONS_MAX_KEYS: usize = 8;
-const GOOGLE_RPC_VIOLATIONS_MAX: usize = 8;
-
-/// Copy only bounded typed quota fields; provider messages can contain request content.
-fn google_rpc_error_details(body: &Value) -> Option<GoogleRpcErrorDetails> {
-    let details = body
-        .get("error")
-        .and_then(|error| error.get("details"))
-        .and_then(Value::as_array)?;
-    let mut error_info = None;
-    let mut violations = Vec::new();
-    let mut retry_info = None;
-
-    for detail in details {
-        match detail.get("@type").and_then(Value::as_str) {
-            Some(GOOGLE_RPC_ERROR_INFO_TYPE) if error_info.is_none() => {
-                error_info = Some(GoogleRpcErrorInfo {
-                    reason: bounded_google_string(detail.get("reason"), 128),
-                    domain: bounded_google_string(detail.get("domain"), 128),
-                    metadata: bounded_google_string_map(
-                        detail.get("metadata"),
-                        GOOGLE_RPC_METADATA_MAX_KEYS,
-                    ),
-                });
-            }
-            Some(GOOGLE_RPC_QUOTA_FAILURE_TYPE) if violations.len() < GOOGLE_RPC_VIOLATIONS_MAX => {
-                let Some(items) = detail.get("violations").and_then(Value::as_array) else {
-                    continue;
-                };
-                for item in items
-                    .iter()
-                    .take(GOOGLE_RPC_VIOLATIONS_MAX - violations.len())
-                {
-                    if let Some(violation) = google_rpc_quota_violation(item) {
-                        violations.push(violation);
-                    }
-                }
-            }
-            Some(GOOGLE_RPC_RETRY_INFO_TYPE) if retry_info.is_none() => {
-                if let Some(retry_delay) = bounded_google_string(detail.get("retryDelay"), 128) {
-                    retry_info = Some(GoogleRpcRetryInfo {
-                        retry_delay: Some(retry_delay),
-                    });
-                }
-            }
-            _ => {}
-        }
-    }
-
-    let quota_failure = (!violations.is_empty()).then_some(GoogleRpcQuotaFailure { violations });
-    if error_info.is_none() && quota_failure.is_none() && retry_info.is_none() {
-        return None;
-    }
-    Some(GoogleRpcErrorDetails {
-        error_info,
-        quota_failure,
-        retry_info,
-    })
-}
-
-fn google_rpc_quota_violation(value: &Value) -> Option<GoogleRpcQuotaViolation> {
-    let violation = GoogleRpcQuotaViolation {
-        subject: bounded_google_string(value.get("subject"), 256),
-        description: bounded_google_string(value.get("description"), 256),
-        quota_metric: bounded_google_string(value.get("quotaMetric"), 128),
-        quota_id: bounded_google_string(value.get("quotaId"), 128),
-        quota_dimensions: bounded_google_string_map(
-            value.get("quotaDimensions"),
-            GOOGLE_RPC_DIMENSIONS_MAX_KEYS,
-        ),
-        quota_value: bounded_google_number_or_string(value.get("quotaValue"), 128),
-        future_quota_value: bounded_google_number_or_string(value.get("futureQuotaValue"), 128),
-    };
-    (violation.subject.is_some()
-        || violation.description.is_some()
-        || violation.quota_metric.is_some()
-        || violation.quota_id.is_some()
-        || !violation.quota_dimensions.is_empty()
-        || violation.quota_value.is_some()
-        || violation.future_quota_value.is_some())
-    .then_some(violation)
-}
-
-fn bounded_google_string(value: Option<&Value>, max_chars: usize) -> Option<String> {
-    value
-        .and_then(Value::as_str)
-        .map(|value| value.chars().take(max_chars).collect())
-}
-
-fn bounded_google_number_or_string(value: Option<&Value>, max_chars: usize) -> Option<String> {
-    let value = value?;
-    let value = value.as_str().map(str::to_owned).or_else(|| {
-        value
-            .as_i64()
-            .map(|number| number.to_string())
-            .or_else(|| value.as_u64().map(|number| number.to_string()))
-    })?;
-    Some(value.chars().take(max_chars).collect())
-}
-
-fn bounded_google_string_map(
-    value: Option<&Value>,
-    max_keys: usize,
-) -> std::collections::BTreeMap<String, String> {
-    value
-        .and_then(Value::as_object)
-        .into_iter()
-        .flat_map(|object| object.iter())
-        .filter_map(|(key, value)| {
-            let value = bounded_google_string(Some(value), 128)?;
-            let key = key.chars().take(128).collect();
-            Some((key, value))
-        })
-        .take(max_keys)
-        .collect()
-}
-
-/// Parse a non-negative Go `time.Duration` string (`15m0.250000000s`, `1h30m`, `500ms`, `0`)
-/// into whole milliseconds, rounding a fractional millisecond UP so a reset computed from it is
-/// never earlier than the one Google stated. Returns `None` for anything Go would reject, and for
-/// a negative duration, which cannot describe a future reset.
-fn parse_go_duration_millis(text: &str) -> Option<u64> {
-    let text = text.trim();
-    let text = text.strip_prefix('+').unwrap_or(text);
-    if text == "0" {
-        return Some(0);
-    }
-    if text.is_empty() {
-        return None;
-    }
-    let mut rest = text;
-    let mut total_nanos: u128 = 0;
-    while !rest.is_empty() {
-        let number_len = rest
-            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
-            .unwrap_or(rest.len());
-        let (number, after_number) = rest.split_at(number_len);
-        let (whole, fraction) = number.split_once('.').unwrap_or((number, ""));
-        if (whole.is_empty() && fraction.is_empty()) || fraction.contains('.') {
-            return None;
-        }
-        let unit_len = after_number
-            .find(|c: char| c.is_ascii_digit() || c == '.')
-            .unwrap_or(after_number.len());
-        let (unit, after_unit) = after_number.split_at(unit_len);
-        let unit_nanos: u128 = match unit {
-            "ns" => 1,
-            "us" | "\u{b5}s" | "\u{3bc}s" => 1_000,
-            "ms" => 1_000_000,
-            "s" => 1_000_000_000,
-            "m" => 60_000_000_000,
-            "h" => 3_600_000_000_000,
-            _ => return None,
-        };
-        let whole: u128 = if whole.is_empty() {
-            0
-        } else {
-            whole.parse().ok()?
-        };
-        // Only the first nine fraction digits can matter at nanosecond resolution; the rest
-        // are dropped instead of overflowing the integer arithmetic.
-        let fraction = &fraction[..fraction.len().min(9)];
-        let fraction_nanos = if fraction.is_empty() {
-            0
-        } else {
-            let scale = 10u128.pow(fraction.len() as u32);
-            fraction.parse::<u128>().ok()? * unit_nanos / scale
-        };
-        total_nanos = total_nanos
-            .checked_add(whole.checked_mul(unit_nanos)?)?
-            .checked_add(fraction_nanos)?;
-        rest = after_unit;
-    }
-    u64::try_from(total_nanos.div_ceil(1_000_000)).ok()
-}
-
-const GOOGLE_RPC_QUOTA_FAILURE_TYPE: &str = "type.googleapis.com/google.rpc.QuotaFailure";
-const GOOGLE_RPC_RETRY_INFO_TYPE: &str = "type.googleapis.com/google.rpc.RetryInfo";
-const GOOGLE_QUOTA_EXHAUSTED_REASON: &str = "QUOTA_EXHAUSTED";
-
 use cortexkit_anthropic_policy::{
     UNIFIED_REPRESENTATIVE_CLAIM as ANTHROPIC_UNIFIED_REPRESENTATIVE_CLAIM,
     UNIFIED_RESET as ANTHROPIC_UNIFIED_RESET, UNIFIED_STATUS as ANTHROPIC_UNIFIED_STATUS,
@@ -5360,6 +4482,7 @@ fn http_error_in_family(
     let provider_code = normalize_oauth_policy_code(code, family, body.as_ref(), provider_code);
     let error_object = body.as_ref().and_then(|body| body.get("error"));
     let provider_code = normalize_http_tos_policy_code(family, error_object, provider_code);
+    let provider_code = http_error_body::rejected_key_code(code, error_object, provider_code);
     let provider_code = match provider_code.as_deref() {
         Some("insufficient_quota") => Some(BILLING_EXHAUSTED.to_string()),
         Some("personal-team-blocked:spending-limit")
@@ -5420,6 +4543,8 @@ fn http_error_in_family(
     });
     let class = if overflow_code.is_some() {
         ErrorClass::ContextOverflow
+    } else if http_error_body::anthropic_sign_in_revoked(code, family, error_object) {
+        ErrorClass::Auth
     } else {
         classify_error_with_status_defaults(provider_code.as_deref(), Some(code))
     };

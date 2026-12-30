@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::future::{pending, Future};
 
+use broca_core::clock::{wakes, SleepAwareInstant};
 use futures::stream::{self, StreamExt};
 use tokio::time::Instant;
 
@@ -30,11 +31,15 @@ impl KeyLoader {
             let mut delay = self.backoff.first;
             // A failed listing holds off the next attempt for its backoff, even when the
             // charge basis asks for a listing sooner.
-            let mut not_before = Instant::now();
+            let mut not_before = SleepAwareInstant::now();
+            // Every chat with an encrypted store waits for the vault to open, and the backoff can
+            // have grown to a minute by then.
+            let mut locked = false;
+            let mut wakes = wakes();
             loop {
                 let mut next = delay;
                 let due_in = listing.refresh_due_in();
-                let held_off = not_before.saturating_duration_since(Instant::now());
+                let held_off = not_before.saturating_duration_since(SleepAwareInstant::now());
                 if !due_in.is_zero() {
                     delay = self.backoff.first;
                     next = due_in;
@@ -50,6 +55,7 @@ impl KeyLoader {
                         }
                         listed = source.list() => listed,
                     };
+                    locked = matches!(listed, Err(broca_subc::VaultError::VaultLocked));
                     match listed {
                         Ok(listed) => {
                             listing.store_listed(ticket, listed);
@@ -58,12 +64,12 @@ impl KeyLoader {
                             // answering for the charge basis; at once when it was superseded.
                             next = listing.refresh_due_in();
                         }
-                        Err(error) => {
+                        Err(_) => {
                             // A malformed reply can contain credential data. Never echo it.
-                            if matches!(error, broca_subc::VaultError::VaultLocked) {
+                            if locked {
                                 self.slot.set_vault_locked(true);
                             }
-                            not_before = Instant::now() + next;
+                            not_before = SleepAwareInstant::now() + next;
                             delay = (delay * 2).min(self.backoff.max);
                         }
                     }
@@ -73,7 +79,14 @@ impl KeyLoader {
                     biased;
                     _ = stopping.cancelled() => return,
                     _ = tokio::time::sleep(next) => {}
+                    _ = source.unlocked(), if locked => {
+                        locked = false;
+                        not_before = SleepAwareInstant::now();
+                        delay = self.backoff.first;
+                    }
                     _ = listing.listing_wanted() => {}
+                    // The times above are worked out again, now with the sleep counted.
+                    _ = wakes.changed() => {}
                 }
             }
         };

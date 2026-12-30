@@ -1,10 +1,32 @@
 //! The run loop's entry point, and how its errors convert.
 
 use super::*;
+use crate::parts::NotingFailure;
 
 impl From<SessionError> for LoopError {
     fn from(error: SessionError) -> Self {
         LoopError::Session(error)
+    }
+}
+
+/// What `read` makes of the stored parts a run is prepared from. When it stops at a part that only
+/// couldn't be read just now, the run is refused for the moment, as when a helper it needs is
+/// missing, so its caller can ask for it again. A damaged part refuses it for good.
+pub fn read_for_run<T>(
+    parts: &dyn Parts,
+    read: impl FnOnce(&dyn Parts) -> Result<T, LoopError>,
+) -> Result<T, LoopError> {
+    let noted = NotingFailure::new(parts);
+    read(&noted).map_err(|error| refused_for_now(noted.passes(), error))
+}
+
+/// `error`, which kept a run from starting, as the refusal it is when its reason `passes`.
+fn refused_for_now(passes: bool, error: LoopError) -> LoopError {
+    match error {
+        LoopError::Parts(text) if passes => {
+            LoopError::Refused(broca_core::RunError::Transient(text))
+        }
+        error => error,
     }
 }
 
@@ -62,7 +84,7 @@ where
         seams
             .auth_selection
             .as_ref()
-            .and_then(|selection| selection.account_ref.as_deref()),
+            .map(broca_records::account_identity::evidence_account),
         &admission.render_config,
         (seams.now_ms)(),
     )
@@ -117,7 +139,10 @@ where
     admission.compaction_plan_version = crate::compaction::recorded_plan_version(contract);
     let mut input = std::mem::take(&mut admission.input);
     if contract {
-        admission.global_system = Arc::new(global_system(writer, parts, &mut input, &admission)?);
+        let system = read_for_run(&*parts, |parts| {
+            global_system(writer, parts, &mut input, &admission)
+        })?;
+        admission.global_system = Arc::new(system);
     } else if let Some(previous) = writer.operations().run.as_ref() {
         // A later run outside the contract: its system messages must repeat the session's.
         // Only the window's system messages are compared, so only they are copied out of it.
@@ -142,13 +167,15 @@ where
     let previous_cut_run = signed_floor::drops_reasoning(&admission.render_config)
         .then(|| signed_floor::Prior::of(writer))
         .flatten();
+    let noted = NotingFailure::new(&*parts);
     let checkpoint = shown_high(
         writer,
-        parts,
+        &noted,
         signed_floor::drops_reasoning(&admission.render_config),
         &run_facts::held(seams),
     )
-    .await?;
+    .await
+    .map_err(|error| refused_for_now(noted.passes(), error))?;
     // The enrolling run decides what the session serves about the messages placed before it,
     // numbered after the highest number any earlier request showed, and stores the decisions
     // before its start's batch names them.
@@ -166,7 +193,9 @@ where
     }
     // From here the run holds the decoded values of the parts its start names, as its resume
     // and the session's next run read them, so all of them render the same requests.
-    let setup = store_setup(parts, &mut admission)?;
+    let mut noted = NotingFailure::new(&mut *parts);
+    let setup = store_setup(&mut noted, &mut admission)
+        .map_err(|error| refused_for_now(noted.passes(), error))?;
     let runner = broca_core::tags::rules_for(
         Some(broca_records::record::ComputedTagRules { checkpoint }),
         frozen_render_tags(&admission),
@@ -180,9 +209,10 @@ where
     // Once this run's start is written, the fold no longer knows the run before it.
     let previous = crate::compaction::EndedOn::of(writer.operations());
     let mut placed = Placed::for_run(writer, &admission, contract, runner);
-    // A run routing refused at a spending limit is started in one batch with its pause, or with
-    // its end when its caller already cancelled it: a start is never durable without either.
-    let (starting, starts_at) = spend_limit::starting_record(seams, &admission).unzip();
+    // A run refused before it started is written in one batch with its end, and one routing
+    // refused at a spending limit in one batch with its pause, or with its end when its caller
+    // already cancelled it: such a start is never durable alone.
+    let (starting, starts_at) = spend_limit::starting_record(seams, &admission)?.unzip();
     if let Some(ready) = &seams.model_call_ready {
         ready.may_start_run().await.map_err(LoopError::Refused)?;
     }
@@ -206,22 +236,24 @@ where
         Some(spend_limit::StartsAt::Cancelled) => {
             return Ok(finished(&placed, RunFinishReason::Cancelled));
         }
-        None => {}
+        Some(spend_limit::StartsAt::Refused) | None => {}
     }
+    let refused = matches!(starts_at, Some(spend_limit::StartsAt::Refused));
     let compaction =
-        compaction_ctx(&placed, parts, &admission, seams, true, previous.as_ref()).await?;
-    let finished = match &admission.pre_model_error {
-        Some(error) => {
-            end_with_error(
-                &mut placed,
-                seams,
-                &admission.run_id,
-                RunFinishReason::Error,
-                error,
-            )
-            .await?
-        }
-        None => match seams.pause_for_auth_at_start.clone() {
+        match compaction_ctx(&placed, parts, &admission, seams, true, previous.as_ref()).await {
+            Ok(compaction) => compaction,
+            // The refused run has ended already, so nothing here may fail it a second time.
+            Err(error) if refused => {
+                tracing::warn!(target: "compaction", run_id = %admission.run_id, ?error,
+                    "could not set up the compaction state of a run refused at its start");
+                None
+            }
+            Err(error) => return Err(error),
+        };
+    let finished = if refused {
+        finished(&placed, RunFinishReason::Error)
+    } else {
+        match seams.pause_for_auth_at_start.clone() {
             Some(error) => {
                 sign_in_at_start(
                     &mut placed,
@@ -245,7 +277,7 @@ where
                 ))
                 .await?
             }
-        },
+        }
     };
     if let Some(ctx) = &compaction {
         let after_input = crate::repetition::after_input(&admission.render_config);

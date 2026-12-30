@@ -550,9 +550,10 @@ fn select_2_1_280_betas(body: &Value, model: &str, host_betas: &[&str]) -> Strin
 
 /// Whether the persona's main requests to `model` carry `per-turn-control`, the beta that lets a
 /// request change effort with a per-message `output_config`. Only a run recorded before the
-/// catalog's `effort_change_cache` decided this asks here, so the list gains no new model. Claude Code 2.1.302 sends it on
-/// Sonnet 5.5, Opus 5.5, Fable 5.1 and Haiku 5.5; its 2.1.325 catalog adds Fable 5.2 and Mythos
-/// 5.2, and Opus 5 and Mythos 5.1 take it too (Anthropic's per-message effort page lists them).
+/// catalog's `effort_change_cache` decided this asks here, so the list gains no new model.
+/// Claude Code 2.1.302 sends the beta on Sonnet 5.5, Opus 5.5, Fable 5.1 and Haiku 5.5; its
+/// 2.1.325 catalog adds Fable 5.2 and Mythos 5.2, and Opus 5 and Mythos 5.1 take it too
+/// (Anthropic's per-message effort page lists them).
 pub fn sends_per_turn_control(model: &str) -> bool {
     [
         "claude-sonnet-5-5",

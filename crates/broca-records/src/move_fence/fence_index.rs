@@ -1,7 +1,13 @@
 //! A durable per-ref shortcut for pending cut intents. Cut JSON remains the
 //! downgrade authority; an uninitialized reader falls back to scanning it.
+//!
+//! A file named by a ref alone says which cut has a pending release or activation of it. An import
+//! that waits for its activation has a file of its own, `<ref>.<cut id>`, because it only keeps
+//! the session from being written here: another cut may still take the session. Versions that
+//! don't know these files never look them up, and remove them like every other at their next boot.
 use super::*;
 use std::sync::{Mutex, MutexGuard};
+use std::time::SystemTime;
 
 static WRITE: Mutex<()> = Mutex::new(());
 fn root(state_root: &Path) -> PathBuf {
@@ -52,14 +58,19 @@ fn refs(state: &Value) -> io::Result<Vec<&str>> {
     if !matches!(op, "release" | "activate") {
         return Ok(Vec::new());
     }
+    let named = named_sessions(state)?;
+    if named.iter().any(|reference| !is_indexed(reference)) {
+        return Err(invalid("invalid cut session ref"));
+    }
+    Ok(named)
+}
+
+/// The refs of sessions that the cut in `state` names.
+fn named_sessions(state: &Value) -> io::Result<Vec<&str>> {
     let refs = state
         .get("refs")
         .or_else(|| state.get("ref_set"))
-        .or_else(|| {
-            intent
-                .get("request")
-                .and_then(|request| request.get("refs"))
-        })
+        .or_else(|| state.pointer("/intent/request/refs"))
         .and_then(Value::as_array)
         .ok_or_else(|| invalid("cut fence has no refs"))?;
     let mut result = Vec::new();
@@ -73,13 +84,89 @@ fn refs(state: &Value) -> io::Result<Vec<&str>> {
             .and_then(Value::as_str)
             .ok_or_else(|| invalid("cut ref has no value"))?;
         if names_a_session(kind) {
-            if !is_indexed(value) {
-                return Err(invalid("invalid cut session ref"));
-            }
             result.push(value);
         }
     }
     Ok(result)
+}
+
+/// The sessions that the cut in `state` is bringing here and that wait for their activation: its
+/// import is under way or done, and neither its activation has begun nor its abort is done. A
+/// record that names no session holds none.
+fn waiting(state: &Value) -> Vec<&str> {
+    let op = state.pointer("/intent/op").and_then(Value::as_str);
+    if op == Some("import") || (op != Some("activate") && step(state) == Some("imported")) {
+        indexed_sessions(state)
+    } else {
+        Vec::new()
+    }
+}
+
+/// The sessions that the cut in `state` has put in place here.
+fn activated(state: &Value) -> Vec<&str> {
+    if step(state) == Some("activated") {
+        indexed_sessions(state)
+    } else {
+        Vec::new()
+    }
+}
+
+fn step(state: &Value) -> Option<&str> {
+    state.get("step").and_then(Value::as_str)
+}
+
+fn indexed_sessions(state: &Value) -> Vec<&str> {
+    let mut named = named_sessions(state).unwrap_or_default();
+    named.retain(|reference| is_indexed(reference));
+    named
+}
+
+/// The imports among a computer's cuts that wait for their activation.
+///
+/// A later cut of the same session can be activated while an earlier one still waits, for example
+/// because the earlier was held for an operator. The session lives here since then, so the
+/// earlier import holds it no longer. Which of two cuts is later shows in when their records were
+/// saved last.
+#[derive(Default)]
+struct Arrivals {
+    /// The ref, the cut, and when the cut's record was saved.
+    waiting: Vec<(String, String, SystemTime)>,
+    activated: Vec<(String, SystemTime)>,
+}
+
+impl Arrivals {
+    fn add(&mut self, cut_id: &str, state: &Value, saved: SystemTime) {
+        for reference in waiting(state) {
+            self.waiting
+                .push((reference.to_owned(), cut_id.to_owned(), saved));
+        }
+        for reference in activated(state) {
+            self.activated.push((reference.to_owned(), saved));
+        }
+    }
+
+    /// Each import that still holds its session, as the session's ref and the cut.
+    fn holding(self) -> Vec<(String, String)> {
+        let Self { waiting, activated } = self;
+        waiting
+            .into_iter()
+            .filter(|(reference, _, saved)| {
+                !activated
+                    .iter()
+                    .any(|(lives, since)| lives == reference && since >= saved)
+            })
+            .map(|(reference, cut_id, _)| (reference, cut_id))
+            .collect()
+    }
+}
+
+/// When the record at `cut` was saved last.
+fn saved_at(cut: &Path) -> io::Result<SystemTime> {
+    fs::metadata(cut)?.modified()
+}
+
+fn waiting_name(reference: &str, cut_id: &str) -> String {
+    format!("{reference}.{cut_id}")
 }
 
 /// Whether `reference` can name a fence file: a session's ref, 32 hex digits, or a part's locator,
@@ -106,12 +193,26 @@ fn publish(state_root: &Path, cut_id: &str, refs: &[&str]) -> io::Result<()> {
 pub(super) struct Publication<'a> {
     _lock: WriteLock,
     state_root: &'a Path,
-    /// The cut id and the session refs it fences, when the index is initialized.
-    indexed: Option<(String, Vec<String>)>,
+    /// What the cut writes into the index, when the index is initialized.
+    indexed: Option<Indexed>,
 }
+
+struct Indexed {
+    cut_id: String,
+    /// The names of its files.
+    keep: Vec<String>,
+    /// The sessions it has put in place, which no other cut's import holds any more.
+    activated: Vec<String>,
+}
+
 impl Publication<'_> {
     pub(super) fn finish(self) -> io::Result<()> {
-        let Some((cut_id, keep)) = &self.indexed else {
+        let Some(Indexed {
+            cut_id,
+            keep,
+            activated,
+        }) = &self.indexed
+        else {
             return Ok(());
         };
         for entry in fs::read_dir(root(self.state_root))? {
@@ -125,7 +226,10 @@ impl Publication<'_> {
             {
                 continue;
             }
-            if read_json::<String>(&path)?.as_deref() == Some(cut_id) {
+            let overtaken = name.rsplit_once('.').is_some_and(|(reference, _)| {
+                activated.iter().any(|activated| activated == reference)
+            });
+            if overtaken || read_json::<String>(&path)?.as_deref() == Some(cut_id) {
                 unlink(&path)?;
             }
         }
@@ -162,10 +266,24 @@ pub(super) fn before<'a>(
     // Fence first, intent second. A crash may over-fence, never expose bytes
     // whose activation/release intent is durable but whose fence is missing.
     publish(state_root, &cut_id, &refs)?;
+    let waiting: Vec<_> = waiting(&state)
+        .into_iter()
+        .map(|reference| waiting_name(reference, &cut_id))
+        .collect();
+    for name in &waiting {
+        publish(state_root, &cut_id, &[name.as_str()])?;
+    }
+    let mut keep = waiting;
+    keep.extend(refs.into_iter().map(str::to_owned));
+    let activated = activated(&state).into_iter().map(str::to_owned).collect();
     Ok(Some(Publication {
         _lock: lock,
         state_root,
-        indexed: Some((cut_id, refs.into_iter().map(str::to_owned).collect())),
+        indexed: Some(Indexed {
+            cut_id,
+            keep,
+            activated,
+        }),
     }))
 }
 
@@ -203,6 +321,7 @@ fn rebuild_with_read_dir(
         unlink(&entry.path())?;
     }
     let cuts = state_root.join("agent-data/cuts");
+    let mut arrivals = Arrivals::default();
     match read_dir(&cuts) {
         Ok(entries) => {
             for entry in entries {
@@ -233,10 +352,22 @@ fn rebuild_with_read_dir(
                     Err(error) => return Ok(Some((path, error))),
                 };
                 publish(state_root, cut_id, &refs)?;
+                let saved = match saved_at(&path) {
+                    Ok(saved) => saved,
+                    Err(error) => return Ok(Some((path, error))),
+                };
+                arrivals.add(cut_id, &state, saved);
             }
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
+    }
+    for (reference, cut_id) in arrivals.holding() {
+        publish(
+            state_root,
+            &cut_id,
+            &[waiting_name(&reference, &cut_id).as_str()],
+        )?;
     }
     atomic_json(state_root, &ready(state_root), &true)?;
     Ok(None)
@@ -266,6 +397,64 @@ pub(super) fn check(state_root: &Path, reference: &str) -> io::Result<Option<Opt
         return Ok(None);
     }
     Ok(Some(read_json(&root(state_root).join(reference))?))
+}
+
+/// The cuts whose import holds one of the sessions that `references` name. A file in the index
+/// only says where to look: whether the import still waits, the cut's own record decides.
+pub(super) fn waiting_imports(state_root: &Path, references: &[&str]) -> io::Result<Vec<String>> {
+    if !fs::try_exists(&ready(state_root))? {
+        let mut holding = scan_arrivals(state_root)?.holding();
+        holding.retain(|(reference, _)| references.contains(&reference.as_str()));
+        return Ok(holding.into_iter().map(|(_, cut_id)| cut_id).collect());
+    }
+    let mut cuts = Vec::new();
+    let fences = root(state_root);
+    for entry in fs::read_dir(&fences)? {
+        // Another cut's file can go while they are listed.
+        let Some(entry) = listed_boot_entry(&fences, entry)? else {
+            continue;
+        };
+        let name = entry.file_name();
+        let Some((reference, cut_id)) = name.to_str().and_then(|name| name.rsplit_once('.')) else {
+            continue;
+        };
+        if !references.contains(&reference) {
+            continue;
+        }
+        let state: Option<Value> = read_json(&cut_path(state_root, cut_id))?;
+        if state.is_some_and(|state| waiting(&state).contains(&reference)) {
+            cuts.push(cut_id.to_owned());
+        }
+    }
+    Ok(cuts)
+}
+
+fn cut_path(state_root: &Path, cut_id: &str) -> PathBuf {
+    state_root
+        .join("agent-data/cuts")
+        .join(format!("{cut_id}.json"))
+}
+
+fn scan_arrivals(state_root: &Path) -> io::Result<Arrivals> {
+    let mut arrivals = Arrivals::default();
+    let entries = match fs::read_dir(state_root.join("agent-data/cuts")) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(arrivals),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().is_none_or(|extension| extension != "json") {
+            continue;
+        }
+        let state: Value = read_json(&path)?.ok_or_else(|| invalid("cut state disappeared"))?;
+        let cut_id = path
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| invalid("invalid cut path"))?;
+        arrivals.add(cut_id, &state, saved_at(&path)?);
+    }
+    Ok(arrivals)
 }
 
 #[cfg(test)]

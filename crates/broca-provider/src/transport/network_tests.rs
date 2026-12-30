@@ -112,6 +112,29 @@ async fn a_provider_that_answered_after_the_failure_proves_the_network() {
     assert!(dial.asked().is_empty());
 }
 
+/// A laptop that slept may be in another place. What was reached before says nothing any more, and
+/// neither does what wasn't.
+#[tokio::test(start_paused = true)]
+async fn an_answer_from_before_a_sleep_is_asked_for_again() {
+    let dial = Reaches::default();
+    let mut client = build_provider_http_client();
+    client.network = Arc::new(network(&dial));
+    let failed_at = Instant::now();
+    dial.hosts.lock().unwrap().push("provider.example");
+    assert!(client.network.is_there(PROVIDER, failed_at).await);
+    client.answered(PROVIDER);
+    dial.asked();
+
+    dial.hosts.lock().unwrap().clear();
+    broca_core::clock::pretend_sleep(Duration::from_secs(8 * 60 * 60));
+    assert!(!client.network.is_there(PROVIDER, failed_at).await);
+    assert_eq!(dial.asked(), [COMMON, OWN]);
+
+    dial.hosts.lock().unwrap().push("provider.example");
+    broca_core::clock::pretend_sleep(Duration::from_secs(60));
+    assert!(client.network.is_there(PROVIDER, failed_at).await);
+}
+
 /// Where a proxy is set, the proxy is asked instead of the provider, which couldn't be reached
 /// directly anyway. The common host is asked directly all the same: it answers a laptop whose
 /// proxy is in another network.

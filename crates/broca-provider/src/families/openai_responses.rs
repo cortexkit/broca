@@ -2776,6 +2776,10 @@ pub(crate) fn map_response_status(status: &str) -> FinishReason {
     }
 }
 
+/// Why a response ended `incomplete`. A reason without a name here keeps the answer so far: the one
+/// OpenAI added since, the end of the time that a run gave the model, is a limit too. A limit is met
+/// again at every try, so asking again would only pay for more half answers. Codex ends its turn
+/// at such a response and doesn't ask again.
 pub(crate) fn map_incomplete_reason(reason: &str) -> FinishReason {
     match reason {
         "max_output_tokens" => FinishReason::Length,

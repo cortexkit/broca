@@ -1,6 +1,6 @@
 use super::*;
 use crate::reader_admission::{admit, ReadAccess};
-use crate::store_reads::{StoreReadReply, StoreReadRequest};
+use crate::store_reads::{query, StoreReadReply, StoreReadRequest};
 use broca_records::record::OpaqueJson;
 use broca_session_store::record::{QueuedSend, Retraction};
 use serde_json::{json, Value};
@@ -51,7 +51,7 @@ fn policy(label: &str, reader: &str, senders: Value) -> PlanManifest {
 
 async fn served(m: &Module, request: StoreReadRequest) -> StoreReadReply {
     runtime(m)
-        .read(&m.registry, &m.key, request)
+        .read_raw(&m.registry, &m.key, request)
         .await
         .unwrap()
         .unwrap()
@@ -66,11 +66,15 @@ async fn reads_match(m: &Module, cases: &[(ReadAccess, bool)], using_full_view: 
         let expected = admit(&view, parts, access, 0).await;
         assert_eq!(expected.is_ok(), *allowed, "{access:?}: {expected:?}");
         for _ in 0..2 {
-            let StoreReadReply::AuthorizationRead(actual) =
-                served(m, StoreReadRequest::AuthorizationRead(access.clone())).await
-            else {
-                panic!("expected a read decision");
-            };
+            let actual = runtime(m)
+                .read(
+                    &m.registry,
+                    &m.key,
+                    query::AuthorizationRead(access.clone()),
+                )
+                .await
+                .expect("expected a read decision")
+                .unwrap();
             assert_eq!(
                 format!("{actual:?}").as_bytes(),
                 format!("{expected:?}").as_bytes(),
@@ -99,11 +103,11 @@ async fn ownership_matches(
     )
     .map_err(|error| format!("the session's stored owner can't be read: {error}"));
     for _ in 0..2 {
-        let StoreReadReply::AuthorizationOwnership(actual) =
-            served(m, StoreReadRequest::AuthorizationOwnership).await
-        else {
-            panic!("expected full ownership");
-        };
+        let actual = runtime(m)
+            .read(&m.registry, &m.key, query::AuthorizationOwnership)
+            .await
+            .expect("expected full ownership")
+            .unwrap();
         assert_eq!(
             serde_json::to_vec(&actual).unwrap(),
             serde_json::to_vec(&expected).unwrap()
@@ -435,7 +439,7 @@ async fn closed_authorization_refuses_a_moved_session_even_with_kept_facts() {
         StoreReadRequest::AuthorizationRead(access),
         StoreReadRequest::AuthorizationOwnership,
     ] {
-        match store.read(&m.registry, &m.key, request).await {
+        match store.read_raw(&m.registry, &m.key, request).await {
             Err(error) => assert_eq!(
                 format!("{error:?}").as_bytes(),
                 format!("{expected:?}").as_bytes()
@@ -498,7 +502,7 @@ fn closed_authorization_40k_peak() {
                 let mut peaks = Vec::new();
                 for _ in 0..2 {
                     let measure = group.start();
-                    let reply = store.read(&m.registry, &m.key, request.clone()).await.unwrap();
+                    let reply = store.read_raw(&m.registry, &m.key, request.clone()).await.unwrap();
                     peaks.push(measure.read().peak);
                     drop(measure);
                     match reply {

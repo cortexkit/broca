@@ -51,7 +51,7 @@ characters. A bounded reply is not a complete inventory or a pagination cursor.
 
 | Check | Source and rule |
 | --- | --- |
-| `paused_runs` | Runs whose newest outcome is a pause for sign-in (`auth_required`) or an account limit, independent of the window, grouped by provider and credential. Warn; error 24 hours after the pause. A pause from before broca started is reported once its session opens: the sign-in sweep at startup opens every session paused for sign-in. |
+| `paused_runs` | Runs whose newest outcome is a pause that somebody can end: for sign-in (`auth_required`), a spending limit, a held tool call that waits for a person, or an account limit. A pause that waits for the answer to a card or a sign-in window (a held call, or a spending limit that asks) counts once it has waited for an hour, the others at once. Independent of the window, grouped by provider and credential. Warn; error 24 hours after the pause. A pause from before broca started is reported once its session opens: the sign-in sweep at startup opens every session paused for sign-in. |
 | `deletion_fenced` | Process map of retention refusals/deferments, keyed by session address and fence kind. Includes held intake, incomplete relocation and overhaul deferral. Warn; cleared only after deletion completion. Rebuilds as retention sweeps observe sessions after boot. |
 | `late_results_rebuild_required` | State-root `late-results-rebuild-required` marker. Error; observation never clears or repairs it. |
 | `catalog_stale` | Cached catalog age beyond the 30-minute poll cadence, or timestamped refused/failed polls in the window. Age warns after 30 minutes and errors after six hours; historical poll refusals warn separately with their observed count. |
@@ -97,7 +97,9 @@ retained identifiers longer than 256 bytes are replaced by stable SHA-256 identi
 
 `health.check.metrics.session_address_refusals` exposes lifetime counters for
 `incomplete_inventory`, `gap_marker`, `store_error`, `ambiguous` and `invalid_identity`,
-including zeros. Only the three unavailable-inventory reasons create this error finding.
+including zeros. Beside them, `unreadable_chats` is how many stored chats the last check of
+the session index couldn't read; a `session-ref census` WARN names each one's address and
+reason. Only the three unavailable-inventory reasons create this error finding.
 They also produce a one-line `session_address` WARN, at most once per reason per 60
 seconds; warning throttling never drops counters or diagnostic events. Counters reset
 on restart and findings age with the requested window, so neither is an assertion
@@ -106,8 +108,9 @@ returns its existing explicit error rather than inventing healthy evidence.
 
 The three run checks read run outcomes, one more process-local ring. Each
 session reports its runs' outcomes there from its records once those records are
-durable: an error or interrupted end, a pause for sign-in or an account
-limit, and the resume or other end that clears such a pause. A completed run
+durable: an error or interrupted end, a pause for sign-in, a spending limit, a
+held tool call that waits for a person or an account limit, and the resume or
+other end that clears such a pause. A completed run
 records nothing, so the ring's 20,000 outcomes span far more runs. An outcome
 names the run, its provider and its credential (the one an account move chose,
 once there is one), the error's shared class and provider code, and the

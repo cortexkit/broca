@@ -700,6 +700,14 @@ impl ProviderHeldLifecycle for HeldScript {
         ));
         Ok(())
     }
+
+    async fn withdraw_after_scope_end(&self, call: &ProviderHeldReply) -> Result<(), String> {
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("withdraw_after_scope_end {}", call.tool_call_id.0));
+        Ok(())
+    }
 }
 
 impl Spy {
@@ -1617,7 +1625,7 @@ fn warm_script() -> Option<Arc<WarmPair>> {
 }
 
 /// A scripted keep-warm driver both loops get. The cache clock says the last request went out
-/// at time 0 and a warm is due a millisecond after it, so every warm is due at once; each costs
+/// a second ago and a warm is due a millisecond after it, so every warm is due at once; each costs
 /// one unit against a cache rewrite of three and a half, so one tool wait sends exactly three
 /// warms and stops on its spending cap. It logs every warm with the run and model it was
 /// asked to refresh.
@@ -1665,7 +1673,7 @@ impl broca_core::keep_warm_wait::KeepWarmDriver<Admission> for NewWarmer {
         self.0.timing()
     }
     fn last_sent_at_ms(&self) -> Option<u64> {
-        Some(0)
+        broca_core::clock::epoch_millis().map(|now| now.saturating_sub(1_000))
     }
     fn note_attempt(&self, attempt: &broca_protocol::ModelAttempt) {
         self.0.note(attempt);
@@ -2474,7 +2482,10 @@ fn layout() -> Option<u32> {
 /// Both layouts a new session can start under. Today's actor starts a session under the
 /// current compaction contract only when its plan names a compaction provider, but a later run
 /// may drop it, so a session on the contract can run without one too.
-const LAYOUTS: [Option<u32>; 2] = [None, Some(cortexkit_compaction_view::PLAN_VERSION)];
+const LAYOUTS: [Option<u32>; 2] = [
+    None,
+    Some(broca_core::compaction_v2::conditions::RECORDED_PLAN_VERSION),
+];
 
 /// One scenario: what the caller sends and what the provider and tools answer.
 #[derive(Clone)]
@@ -2883,7 +2894,7 @@ impl Writer for Recording<'_, '_> {
             self.session.next_seq(),
         );
         if !records.is_empty() {
-            let barrier = barrier || broca_session_loop::writer::ends_run(&records);
+            let barrier = barrier || broca_session_loop::writer::must_be_durable(&records);
             self.append(&records, barrier).await?;
         }
         Ok(records)
@@ -7892,6 +7903,18 @@ impl broca_core::hooks::HookPlane for HarnessHooks {
                 }
                 return Ok(HookAnswer::Pass);
             }
+            // An edit no read shows when the run cleans its replies: a part number's notation.
+            if blocks
+                .first()
+                .is_some_and(|text| text.contains("number me"))
+            {
+                return Ok(HookAnswer::Ops {
+                    ops: vec![serde_json::from_value(
+                        json!({"op": "append", "block": 0, "text": " §9§"}),
+                    )
+                    .unwrap()],
+                });
+            }
             if !blocks
                 .first()
                 .is_some_and(|text| text.contains("review me"))
@@ -8418,7 +8441,7 @@ async fn a_repeated_call_id_closes_its_turn_after_every_crash_cut() {
 async fn compare_compacted(scenario: Scenario, script: CompactionScript) {
     LAYOUT
         .scope(
-            Some(cortexkit_compaction_view::PLAN_VERSION),
+            Some(broca_core::compaction_v2::conditions::RECORDED_PLAN_VERSION),
             COMPACTION.scope(Some(Arc::new(script)), Box::pin(compare_in(scenario))),
         )
         .await;
@@ -8431,7 +8454,7 @@ async fn compare_compacted(scenario: Scenario, script: CompactionScript) {
 async fn compare_compacted_every_cut(scenario: Scenario, script: CompactionScript) {
     LAYOUT
         .scope(
-            Some(cortexkit_compaction_view::PLAN_VERSION),
+            Some(broca_core::compaction_v2::conditions::RECORDED_PLAN_VERSION),
             COMPACTION.scope(
                 Some(Arc::new(script)),
                 Box::pin(compare_every_cut_in(scenario)),
@@ -8524,7 +8547,7 @@ async fn a_provider_that_lost_its_setup_mid_run_gets_setup_before_the_next_step(
             .scope(
                 lost,
                 LAYOUT.scope(
-                    Some(cortexkit_compaction_view::PLAN_VERSION),
+                    Some(broca_core::compaction_v2::conditions::RECORDED_PLAN_VERSION),
                     COMPACTION.scope(Some(Arc::new(script())), new_loop(&scenario)),
                 ),
             )
@@ -8655,7 +8678,7 @@ async fn a_compacted_run_with_every_send_fact_calls_compaction_alike() {
             .await;
             LAYOUT
                 .scope(
-                    Some(cortexkit_compaction_view::PLAN_VERSION),
+                    Some(broca_core::compaction_v2::conditions::RECORDED_PLAN_VERSION),
                     COMPACTION.scope(
                         Some(Arc::new(CompactionScript {
                             context_limit: 100_000,
@@ -8692,7 +8715,7 @@ async fn a_compacted_run_whose_tools_change_reports_the_signed_floor_alike() {
     );
     LAYOUT
         .scope(
-            Some(cortexkit_compaction_view::PLAN_VERSION),
+            Some(broca_core::compaction_v2::conditions::RECORDED_PLAN_VERSION),
             COMPACTION.scope(
                 Some(Arc::new(CompactionScript {
                     context_limit: 100_000,
@@ -8769,7 +8792,7 @@ async fn the_signed_floor_is_stated_after_its_entry_is_sealed() {
     let runs = ["r1", "r2", "r3"].map(|run| format!("{run}@{model}"));
     LAYOUT
         .scope(
-            Some(cortexkit_compaction_view::PLAN_VERSION),
+            Some(broca_core::compaction_v2::conditions::RECORDED_PLAN_VERSION),
             COMPACTION.scope(
                 Some(Arc::new(CompactionScript {
                     context_limit: 3_000,
@@ -8844,7 +8867,7 @@ async fn the_signed_floor_is_stated_after_its_entry_is_sealed() {
 async fn a_second_compacted_run_compares_with_the_first_runs_request() {
     LAYOUT
         .scope(
-            Some(cortexkit_compaction_view::PLAN_VERSION),
+            Some(broca_core::compaction_v2::conditions::RECORDED_PLAN_VERSION),
             COMPACTION.scope(
                 Some(Arc::new(CompactionScript {
                     context_limit: 100_000,
@@ -8870,7 +8893,7 @@ async fn a_second_compacted_run_compares_with_the_first_runs_request() {
 async fn a_cut_seals_the_history_before_it_and_requests_stay_the_same() {
     LAYOUT
         .scope(
-            Some(cortexkit_compaction_view::PLAN_VERSION),
+            Some(broca_core::compaction_v2::conditions::RECORDED_PLAN_VERSION),
             COMPACTION.scope(
                 Some(Arc::new(CompactionScript {
                     context_limit: 100_000,
@@ -8896,7 +8919,7 @@ async fn a_cut_seals_the_history_before_it_and_requests_stay_the_same() {
 async fn a_cut_past_two_runs_keeps_only_the_runs_that_shape_requests() {
     LAYOUT
         .scope(
-            Some(cortexkit_compaction_view::PLAN_VERSION),
+            Some(broca_core::compaction_v2::conditions::RECORDED_PLAN_VERSION),
             COMPACTION.scope(
                 Some(Arc::new(CompactionScript {
                     context_limit: 100_000,
@@ -8941,7 +8964,7 @@ async fn a_seal_inside_a_run_bounds_the_runs_its_later_requests_carry() {
         .scope(
             Arc::clone(&seen),
             LAYOUT.scope(
-                Some(cortexkit_compaction_view::PLAN_VERSION),
+                Some(broca_core::compaction_v2::conditions::RECORDED_PLAN_VERSION),
                 COMPACTION.scope(
                     Some(Arc::new(CompactionScript {
                         context_limit: 100_000,
@@ -9079,7 +9102,7 @@ async fn a_run_after_a_cut_through_an_earlier_run_continues_alike() {
     ]);
     LAYOUT
         .scope(
-            Some(cortexkit_compaction_view::PLAN_VERSION),
+            Some(broca_core::compaction_v2::conditions::RECORDED_PLAN_VERSION),
             COMPACTION.scope(
                 Some(Arc::new(CompactionScript {
                     // The first run's answer adds to the token estimate per request byte, so the
@@ -9123,7 +9146,7 @@ async fn a_ledger_seal_between_runs_keeps_the_compaction_views() {
         .scope(
             true,
             LAYOUT.scope(
-                Some(cortexkit_compaction_view::PLAN_VERSION),
+                Some(broca_core::compaction_v2::conditions::RECORDED_PLAN_VERSION),
                 COMPACTION.scope(
                     Some(Arc::new(CompactionScript {
                         context_limit: 1_200,
@@ -9153,7 +9176,7 @@ async fn a_ledger_seal_between_runs_keeps_the_compaction_views() {
 async fn a_view_dropping_the_final_tool_turn_is_refused() {
     LAYOUT
         .scope(
-            Some(cortexkit_compaction_view::PLAN_VERSION),
+            Some(broca_core::compaction_v2::conditions::RECORDED_PLAN_VERSION),
             COMPACTION.scope(
                 Some(Arc::new(CompactionScript {
                     context_limit: 1_200,
@@ -11296,7 +11319,7 @@ async fn enroll_run_with(
     let control = RunControl {
         manifest: this.manifest.clone(),
         new_log_compaction_plan_version: compacted
-            .then_some(cortexkit_compaction_view::PLAN_VERSION),
+            .then_some(broca_core::compaction_v2::conditions::RECORDED_PLAN_VERSION),
         admitted_context_limit: compacted.then_some(this.limit.unwrap_or(ENROLLED_LIMIT)),
         ..Default::default()
     };
@@ -13254,6 +13277,8 @@ mod overflow_ride;
 
 #[path = "differential/client_fallback.rs"]
 mod client_fallback;
+#[path = "differential/live_replies.rs"]
+mod live_replies;
 #[path = "differential/ordered_hooks.rs"]
 mod ordered_hooks;
 /// The probe placement of rides after a tool turn's results, run on the new loop alone.
@@ -13355,7 +13380,7 @@ async fn a_replaced_tool_output_is_released_and_reads_back_whole() {
         .scope(std::cell::RefCell::new(Vec::new()), async {
             LAYOUT
                 .scope(
-                    Some(cortexkit_compaction_view::PLAN_VERSION),
+                    Some(broca_core::compaction_v2::conditions::RECORDED_PLAN_VERSION),
                     COMPACTION.scope(
                         Some(Arc::new(CompactionScript {
                             context_limit: 1_200,
@@ -13671,14 +13696,13 @@ fn assert_scope_end(source: &Source) {
         1,
         "no request after scope end"
     );
-    let batch_close = source
-        .records
-        .iter()
-        .position(|record| matches!(record, Record::BatchEnd(_)))
-        .unwrap();
-    assert!(source.records[batch_close + 1..]
-        .iter()
-        .any(|record| matches!(record, Record::RunEnd(_))));
+    let at = |wanted: fn(&Record) -> bool| source.records.iter().position(wanted).unwrap();
+    let batch_close = at(|record| matches!(record, Record::BatchEnd(_)));
+    let run_end = at(|record| matches!(record, Record::RunEnd(_)));
+    assert!(batch_close < run_end);
+    // A crash that kept the one without the other would leave a run that goes on to the model.
+    let between = batch_close + 1..=run_end;
+    assert!(!source.batch_ends.iter().any(|kept| between.contains(kept)));
 }
 
 fn assert_scope_result(source: &Source, id: &str, text: &str, sent: bool) {
@@ -13788,14 +13812,19 @@ async fn scope_end_mid_batch_closes_and_withdraws_an_unanswered_held_call() {
     assert_scope_end(&source);
     assert_scope_result(&source, "c1", "may have run", true);
     assert_scope_result(&source, "c2", "scope_ended", false);
+    // Its provider is asked to stop once, as soon as the call's end is stored. The run's records
+    // don't say that a withdrawal is owed, as they do after a cancel, so it isn't left to them.
+    let calls = &source.outcome.calls;
+    let asked: Vec<_> = calls
+        .iter()
+        .filter(|entry| entry.contains("withdraw"))
+        .collect();
+    assert_eq!(asked, ["\"withdraw_after_scope_end c1\""], "{calls:?}");
+    let ended = logged_at(calls, "terminal_synced c1");
+    assert!(ended.is_some(), "{calls:?}");
     assert!(
-        source
-            .outcome
-            .calls
-            .iter()
-            .any(|entry| entry.contains("withdraw c1 after_run_end=true")),
-        "{:?}",
-        source.outcome.calls
+        ended < logged_at(calls, "withdraw_after_scope_end c1"),
+        "{calls:?}"
     );
 }
 

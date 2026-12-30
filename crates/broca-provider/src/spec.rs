@@ -65,9 +65,10 @@ impl WireFamilyId {
     pub fn announces_block_order(self, arrival_order: bool) -> bool {
         !matches!(self, Self::OpenAiChat) || arrival_order
     }
-    /// Anthropic rejects thinking when the preceding conversation was rewritten.
-    /// Bedrock Converse drops thinking; there is no prefix-binding evidence for
-    /// the other families, so their reasoning is left unchanged.
+    /// Whether every model of this family binds its thinking to the conversation before it: only
+    /// Anthropic Messages rejects thinking after a rewrite whatever the model. On the other
+    /// families it depends on the model, which the catalog states (see
+    /// [`FrozenRenderConfig::preserved_reasoning`](crate::wire::FrozenRenderConfig::preserved_reasoning)).
     pub fn thinking_is_prefix_bound(self) -> bool {
         match self {
             Self::AnthropicMessages => true,
@@ -568,6 +569,10 @@ pub struct CostSchedule {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tiers: Vec<CostTier>,
 }
+
+/// What a token written to the cache for an hour costs, in base input tokens. The catalog's
+/// `cache_write` is the price of a five-minute write, and no catalog states this one.
+pub const ONE_HOUR_WRITE_PER_INPUT: f64 = 2.0;
 
 /// One context-size pricing tier: the rates that apply once the prompt is at least
 /// `min_context` tokens. Rates are optional for the same reason as `CostSchedule`.

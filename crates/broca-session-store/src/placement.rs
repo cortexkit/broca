@@ -43,6 +43,7 @@ pub fn entry_facts(
         turn_end_word: None,
         imported_display: None,
         changed_by: Vec::new(),
+        reply_cleaning: None,
         runner_tag_base: None,
         legacy_view_seq: None,
         notices: Vec::new(),
@@ -96,7 +97,7 @@ fn highest_shown(conversation: &Conversation, facts: &EntryFacts) -> u64 {
             message
                 .content
                 .iter()
-                .map(|block| part_kind(message.role, block, false))
+                .map(|block| part_kind(message.role, block, None))
                 .collect(),
         ),
         _ => match conversation.window_message(facts.ordinal) {
@@ -104,7 +105,7 @@ fn highest_shown(conversation: &Conversation, facts: &EntryFacts) -> u64 {
                 window_numbered_parts(message),
                 message
                     .blocks()
-                    .map(|block| block.runner_kind(message.role(), false))
+                    .map(|block| block.runner_kind(message.role(), None))
                     .collect(),
             ),
             None => (0, Vec::new()),
@@ -215,6 +216,35 @@ pub fn lifetime_tag_high(
                 .as_ref()
                 .ok_or("entry facts: the newest message has none")?;
             highest_after(facts, || parts)
+        }
+        (None, _) => conversation
+            .marker
+            .as_ref()
+            .map_or(0, |marker| marker.checkpoint),
+    };
+    Ok(high.max(operations.tag_high_water))
+}
+
+/// The highest part number given before message `ordinal`, as [`lifetime_tag_high`] finds it for
+/// the end of the session. Every window message before it has its facts.
+pub(crate) fn tag_high_before(
+    conversation: &Conversation,
+    operations: &Operations,
+    ordinal: u64,
+) -> Result<u64, String> {
+    let previous = ordinal - 1;
+    let high = match (
+        conversation.window_message(previous),
+        operations.enrolled.as_ref(),
+    ) {
+        (_, Some(enrolled)) if previous <= enrolled.through_ordinal => enrolled.tag_high,
+        (Some(message), _) => {
+            let at = (previous - conversation.window_start()) as usize;
+            let facts = conversation.entries[at]
+                .facts
+                .as_ref()
+                .ok_or_else(|| format!("entry facts: message {previous} has none"))?;
+            highest_after(facts, || window_numbered_parts(message))
         }
         (None, _) => conversation
             .marker

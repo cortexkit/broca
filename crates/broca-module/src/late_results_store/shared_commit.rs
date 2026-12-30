@@ -11,10 +11,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use broca_core::tool_plane::LateResultRegistration;
+use broca_store::older_copy::CopyNumber;
 use rusqlite::{Connection, TransactionBehavior};
 use tokio::sync::oneshot;
 
-use super::{advance_unsent, delete_calls, delete_spent_calls, insert_calls, mark_registered};
+use super::{
+    advance_unsent, delete_calls, delete_spent_calls, insert_calls, mark_registered,
+    owe_after_scope_end,
+};
 
 /// `(module, call_key)` of each call.
 type Calls = Vec<(String, String)>;
@@ -24,6 +28,11 @@ pub(super) enum Change {
     AdvanceUnsent(Box<LateResultRegistration>, u64),
     Forget(Calls),
     ForgetSpent(Calls),
+    /// The withdrawal of this call is owed, because its run's scope ended.
+    OweAfterScopeEnd {
+        module: String,
+        call_key: String,
+    },
 }
 
 struct Waiting {
@@ -43,21 +52,41 @@ pub(super) struct SharedCommits {
     root: std::path::PathBuf,
     /// This process has kept the evidence that a call was registered (see [`mark_registered`]).
     marked: AtomicBool,
+    copy_number: CopyNumber,
+    /// This process has given the store a new number (see [`Self::renew_copy_number`]).
+    renewed: AtomicBool,
     queue: Mutex<Queue>,
     #[cfg(test)]
     commits: std::sync::atomic::AtomicUsize,
 }
 
 impl SharedCommits {
-    pub(super) fn new(connection: Arc<Mutex<Connection>>, root: std::path::PathBuf) -> Arc<Self> {
+    pub(super) fn new(
+        connection: Arc<Mutex<Connection>>,
+        root: std::path::PathBuf,
+        copy_number: CopyNumber,
+    ) -> Arc<Self> {
         Arc::new(Self {
             connection,
             root,
             marked: AtomicBool::new(false),
+            copy_number,
+            renewed: AtomicBool::new(false),
             queue: Mutex::default(),
             #[cfg(test)]
             commits: Default::default(),
         })
+    }
+
+    /// Gives the store, whose locked `connection` this is, a new copy number before this process
+    /// registers its first call, so that a copy made before now is known to lack that call. A start
+    /// that registers nothing writes nothing.
+    pub(super) fn renew_copy_number(&self, connection: &Connection) -> Result<(), String> {
+        if !self.renewed.load(Ordering::Acquire) {
+            self.copy_number.renew(connection)?;
+            self.renewed.store(true, Ordering::Release);
+        }
+        Ok(())
     }
 
     /// Returns once `change` is committed and synced, or refused. A caller that stops waiting
@@ -103,11 +132,15 @@ impl SharedCommits {
     /// Writes all changes in one transaction. A change that is refused leaves out only itself.
     fn write_all(&self, waiting: &[Waiting]) -> Result<Vec<Result<(), String>>, String> {
         let registers = |waiting: &Waiting| matches!(waiting.change, Change::Register(_));
-        if !self.marked.load(Ordering::Acquire) && waiting.iter().any(registers) {
+        let registers = waiting.iter().any(registers);
+        if !self.marked.load(Ordering::Acquire) && registers {
             mark_registered(&self.root)?;
             self.marked.store(true, Ordering::Release);
         }
         let mut connection = self.connection.lock().map_err(|error| error.to_string())?;
+        if registers {
+            self.renew_copy_number(&connection)?;
+        }
         let mut transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
@@ -119,6 +152,9 @@ impl SharedCommits {
                 Change::AdvanceUnsent(call, epoch) => advance_unsent(&own, call, *epoch),
                 Change::Forget(calls) => delete_calls(&own, calls),
                 Change::ForgetSpent(calls) => delete_spent_calls(&own, calls).map(|_| ()),
+                Change::OweAfterScopeEnd { module, call_key } => {
+                    owe_after_scope_end(&own, module, call_key)
+                }
             };
             // Dropping a savepoint undoes what was written since.
             if result.is_ok() {

@@ -226,6 +226,74 @@ async fn a_send_behind_an_unreadable_queued_send_runs_once_that_send_ends() {
     )));
 }
 
+/// A queued send keeps the plan it was admitted with as stored parts that only its record names. A
+/// backup can come back without them. The send then ends with a failure when its turn comes, no
+/// run starts for it, and the send behind it runs.
+#[tokio::test]
+async fn a_queued_send_whose_plan_is_missing_ends_and_the_next_one_runs() {
+    let parts = SharedParts::new(Box::new(MemoryParts::default()));
+    let (commands, served, backend) = actor_with(
+        executor(vec![text_step("a1", "hello")], None),
+        parts.clone(),
+    )
+    .await;
+    let sent = send_with(&commands, "r1", request("first"), SendKey::Minted).await;
+    assert!(matches!(sent, SendOutcome::Active { .. }), "{sent:?}");
+    idle(&commands).await;
+    drop(commands);
+    let mut session = served.await.unwrap();
+    let missing = serde_json::json!({"kind": "Plan", "digest": "ab".repeat(32)});
+    let plan = serde_json::json!({"parts": [missing], "rest": null});
+    for (submission, text, manifest) in [
+        ("sub-r2", "without its plan", Some(plan)),
+        ("sub-r3", "third", None),
+    ] {
+        let queued = queue::queued_send(
+            submission,
+            None,
+            &request(text),
+            &queue::Receipt {
+                manifest,
+                ..Default::default()
+            },
+            queue::Queued::default(),
+            None,
+            &mut parts.clone(),
+        )
+        .unwrap();
+        Writer::append(&mut session, &[Record::QueuedSend(queued)], true)
+            .await
+            .unwrap();
+    }
+    drop(session);
+
+    let (commands, served) = reopen(
+        backend,
+        Arc::new(executor(vec![text_step("a3", "third")], None)),
+        &parts,
+    )
+    .await;
+    idle(&commands).await;
+    drop(commands);
+    let session = served.await.unwrap();
+    assert!(session.operations.queue.is_empty());
+    assert_eq!(
+        run_story(&session).await,
+        [
+            "start r1",
+            "end r1 Completed",
+            "start r3",
+            "end r3 Completed"
+        ]
+    );
+    let records = session.open_log_records().await.unwrap();
+    assert!(records.iter().any(|(_, record)| matches!(
+        record,
+        Record::Retraction(retraction)
+            if retraction.submission_id == "sub-r2" && retraction.failure.is_some()
+    )));
+}
+
 /// An executor error after the start is admitted records a terminal instead of leaving an
 /// apparently active run that nothing serves. Retrying its send reads that recorded error.
 #[tokio::test]

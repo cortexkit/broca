@@ -25,6 +25,29 @@ use crate::executor::{
     RunExecutor, RunKind, StoreRunEnd, StoreRunError, StoreRunJob, StoreRunMode,
 };
 
+/// Copy a state root for restart, omitting only the top-level `leases` entry.
+/// Those leases belong to the old process, not the one opening the copy.
+pub(super) fn copy_state_without_leases(from: &std::path::Path, to: &std::path::Path) {
+    fn copy(from: &std::path::Path, to: &std::path::Path) {
+        if std::fs::metadata(from).unwrap().is_dir() {
+            std::fs::create_dir_all(to).unwrap();
+            for entry in std::fs::read_dir(from).unwrap() {
+                let entry = entry.unwrap();
+                copy(&entry.path(), &to.join(entry.file_name()));
+            }
+        } else {
+            std::fs::copy(from, to).unwrap();
+        }
+    }
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_name() != "leases" {
+            copy(&entry.path(), &to.join(entry.file_name()));
+        }
+    }
+}
+
 pub(super) fn text_step(id: &str, text: &str) -> Vec<NormalizedEvent> {
     vec![
         NormalizedEvent::Control(ProviderControl::AssistantMessage {
@@ -1069,20 +1092,22 @@ pub(super) async fn send_exactly(
     let (reply, answer) = oneshot::channel();
     commands
         .send(LineageCmd::Send {
-            list_wait: Default::default(),
-            session_class: session_class.map(str::to_owned),
-            retention: None,
-            stop_sequences_named: false,
-            conversation_key: None,
-            title: None,
-            run_id: Some(RunId(run_id.into())),
-            request: Box::new(request),
-            kind: RunKind::FreshOrResume,
-            key,
-            skip_materialization: false,
-            delivery,
-            plan: None,
-            order: None,
+            send: crate::session_cmd::ActorSend {
+                list_wait: Default::default(),
+                session_class: session_class.map(str::to_owned),
+                retention: None,
+                stop_sequences_named: false,
+                conversation_key: None,
+                title: None,
+                run_id: Some(RunId(run_id.into())),
+                request: Box::new(request),
+                kind: RunKind::FreshOrResume,
+                key,
+                skip_materialization: false,
+                delivery,
+                plan: None,
+                order: None,
+            },
             reply,
         })
         .unwrap();
@@ -1358,20 +1383,22 @@ async fn a_refused_send_writes_nothing() {
     refused.stop_when = vec![StopCondition::StepCount { n: 0 }];
     commands
         .send(LineageCmd::Send {
-            list_wait: Default::default(),
-            session_class: None,
-            retention: None,
-            stop_sequences_named: false,
-            conversation_key: None,
-            title: None,
-            run_id: Some(RunId("r1".into())),
-            request: Box::new(refused),
-            kind: RunKind::FreshOrResume,
-            key: SendKey::Minted,
-            skip_materialization: false,
-            delivery: broca_protocol::Delivery::Queue,
-            plan: None,
-            order: None,
+            send: crate::session_cmd::ActorSend {
+                list_wait: Default::default(),
+                session_class: None,
+                retention: None,
+                stop_sequences_named: false,
+                conversation_key: None,
+                title: None,
+                run_id: Some(RunId("r1".into())),
+                request: Box::new(refused),
+                kind: RunKind::FreshOrResume,
+                key: SendKey::Minted,
+                skip_materialization: false,
+                delivery: broca_protocol::Delivery::Queue,
+                plan: None,
+                order: None,
+            },
             reply,
         })
         .unwrap();
@@ -1397,20 +1424,22 @@ async fn a_retained_send_records_its_policy() {
     let (reply, answer) = oneshot::channel();
     commands
         .send(LineageCmd::Send {
-            list_wait: Default::default(),
-            session_class: None,
-            retention: Some(3_600),
-            stop_sequences_named: false,
-            conversation_key: None,
-            title: None,
-            run_id: Some(RunId("r1".into())),
-            request: Box::new(request("first")),
-            kind: RunKind::FreshOrResume,
-            key: SendKey::Minted,
-            skip_materialization: false,
-            delivery: broca_protocol::Delivery::Queue,
-            plan: None,
-            order: None,
+            send: crate::session_cmd::ActorSend {
+                list_wait: Default::default(),
+                session_class: None,
+                retention: Some(3_600),
+                stop_sequences_named: false,
+                conversation_key: None,
+                title: None,
+                run_id: Some(RunId("r1".into())),
+                request: Box::new(request("first")),
+                kind: RunKind::FreshOrResume,
+                key: SendKey::Minted,
+                skip_materialization: false,
+                delivery: broca_protocol::Delivery::Queue,
+                plan: None,
+                order: None,
+            },
             reply,
         })
         .unwrap();
@@ -1507,20 +1536,22 @@ async fn a_cancel_behind_a_send_lands_after_the_runs_start() {
     let (reply, sent) = oneshot::channel();
     commands
         .send(LineageCmd::Send {
-            list_wait: Default::default(),
-            session_class: None,
-            retention: None,
-            stop_sequences_named: false,
-            conversation_key: None,
-            title: None,
-            run_id: Some(RunId("r1".into())),
-            request: Box::new(request("first")),
-            kind: RunKind::FreshOrResume,
-            key: SendKey::Minted,
-            skip_materialization: false,
-            delivery: broca_protocol::Delivery::Queue,
-            plan: None,
-            order: None,
+            send: crate::session_cmd::ActorSend {
+                list_wait: Default::default(),
+                session_class: None,
+                retention: None,
+                stop_sequences_named: false,
+                conversation_key: None,
+                title: None,
+                run_id: Some(RunId("r1".into())),
+                request: Box::new(request("first")),
+                kind: RunKind::FreshOrResume,
+                key: SendKey::Minted,
+                skip_materialization: false,
+                delivery: broca_protocol::Delivery::Queue,
+                plan: None,
+                order: None,
+            },
             reply,
         })
         .unwrap();
@@ -2336,7 +2367,7 @@ async fn a_send_whose_start_write_fails_is_never_answered_active() {
     backend.crash_after(Some(2));
     let outcome = send(&commands, "r1", "first").await;
     assert!(
-        matches!(&outcome, SendOutcome::Error(error) if error == "broca could not start a run for your message. Retrying won't help."),
+        matches!(&outcome, SendOutcome::Transient(text) if text == "broca could not save your message. Try again."),
         "{outcome:?}"
     );
     drop(commands);
@@ -2673,24 +2704,26 @@ pub(super) async fn send_planned(
     let (reply, answer) = oneshot::channel();
     commands
         .send(LineageCmd::Send {
-            list_wait: Default::default(),
-            session_class: None,
-            retention: None,
-            stop_sequences_named: false,
-            conversation_key: None,
-            title: None,
-            run_id: Some(RunId(run_id.into())),
-            request: Box::new(request),
-            kind: RunKind::FreshOrResume,
-            key: SendKey::Minted,
-            skip_materialization: false,
-            delivery: broca_protocol::Delivery::Queue,
-            plan: Some(Box::new(crate::actor::SendPlan {
-                identity: identity.into(),
-                manifest: manifest.map(Arc::new),
-                model_check: None,
-            })),
-            order: None,
+            send: crate::session_cmd::ActorSend {
+                list_wait: Default::default(),
+                session_class: None,
+                retention: None,
+                stop_sequences_named: false,
+                conversation_key: None,
+                title: None,
+                run_id: Some(RunId(run_id.into())),
+                request: Box::new(request),
+                kind: RunKind::FreshOrResume,
+                key: SendKey::Minted,
+                skip_materialization: false,
+                delivery: broca_protocol::Delivery::Queue,
+                plan: Some(Box::new(crate::actor::SendPlan {
+                    identity: identity.into(),
+                    manifest: manifest.map(Arc::new),
+                    model_check: None,
+                })),
+                order: None,
+            },
             reply,
         })
         .unwrap();
@@ -2827,28 +2860,30 @@ fn send_ordered(
     let (reply, answer) = oneshot::channel();
     commands
         .send(LineageCmd::Send {
-            list_wait: Default::default(),
-            session_class: None,
-            retention: None,
-            stop_sequences_named: false,
-            conversation_key: None,
-            title: None,
-            run_id: Some(RunId(run_id.into())),
-            request: Box::new(request),
-            kind: RunKind::FreshOrResume,
-            key: SendKey::Minted,
-            skip_materialization: false,
-            delivery: broca_protocol::Delivery::Queue,
-            plan: manifest.map(|manifest| {
-                Box::new(crate::actor::SendPlan {
-                    identity: manifest.plan_identity.clone(),
-                    manifest: Some(Arc::new(manifest)),
-                    model_check: None,
-                })
-            }),
-            order: Some(Box::new(
-                serde_json::from_value(serde_json::json!({"modes": modes})).unwrap(),
-            )),
+            send: crate::session_cmd::ActorSend {
+                list_wait: Default::default(),
+                session_class: None,
+                retention: None,
+                stop_sequences_named: false,
+                conversation_key: None,
+                title: None,
+                run_id: Some(RunId(run_id.into())),
+                request: Box::new(request),
+                kind: RunKind::FreshOrResume,
+                key: SendKey::Minted,
+                skip_materialization: false,
+                delivery: broca_protocol::Delivery::Queue,
+                plan: manifest.map(|manifest| {
+                    Box::new(crate::actor::SendPlan {
+                        identity: manifest.plan_identity.clone(),
+                        manifest: Some(Arc::new(manifest)),
+                        model_check: None,
+                    })
+                }),
+                order: Some(Box::new(
+                    serde_json::from_value(serde_json::json!({"modes": modes})).unwrap(),
+                )),
+            },
             reply,
         })
         .unwrap();
@@ -3582,6 +3617,7 @@ async fn a_held_resume_meeting_a_closing_actor_reaches_the_next_one() {
 }
 
 mod decoded_parts;
+mod named_send;
 
 /// A fresh run refused before it exists, here because the session's recovery registration can't
 /// be written, lets go of the attachment bytes its send staged, as a send its transforms refuse
@@ -3645,7 +3681,7 @@ async fn a_run_refused_before_it_exists_lets_its_staged_media_go() {
         )
         .await;
     let refused = answer.await.unwrap();
-    assert!(matches!(refused, SendOutcome::Error(_)), "{refused:?}");
+    assert!(matches!(refused, SendOutcome::Transient(_)), "{refused:?}");
     assert!(actor.run.is_none(), "no run started");
     assert!(actor.held.is_empty(), "the staged media is still held");
 }

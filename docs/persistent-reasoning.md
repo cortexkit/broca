@@ -22,9 +22,13 @@ as usual, and a steer may name only the mode its run already has.
   tools `clock.curr_time` and `clock.sleep` (up to 12 hours) itself; they show as ordinary tool
   calls from a namespace no plan names, and run in the order the model asked for them: a sleep
   starts when the call before it ends, so two sleeps in one reply each sleep their full length.
+  Sleeps start once the reply's other calls have their results. While a tool's provider holds one of
+  them, the run pauses for that result, stores it as soon as it comes and sleeps afterwards.
   A sleeping run stays active. A sleep survives a restart: when the runner shuts down
   mid-sleep, the run pauses for the restart without answering the sleep, and the resumed run
-  waits only for the time that is left of the original deadline.
+  waits only for the time that is left of the original deadline. The same holds when the runner is
+  killed mid-sleep: the next start writes that pause. A call whose provider had not answered
+  when the runner was killed still ends the run, since it may have run.
 - **What ends a sleep early.** New input for the running run wakes it with Codex's "Sleep
   interrupted by new input." answer: a steer, an interrupting send, or an ordered send that can
   be delivered at a step boundary. A plain queued send waits for the run to end and doesn't wake

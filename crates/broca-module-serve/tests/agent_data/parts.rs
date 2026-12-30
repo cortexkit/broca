@@ -30,6 +30,9 @@ mod source;
 mod stream;
 #[path = "parts/whole.rs"]
 mod whole;
+// Uses the chats that the helpers here write.
+#[path = "release_moved.rs"]
+mod release_moved;
 
 /// The module that sent the chat's messages, and so owns its sessions.
 const OWNER: &str = "prefrontal-core";
@@ -64,7 +67,16 @@ async fn open(rig: &Rig, session: &BindIdentity) -> Session<LocalBackend> {
 /// A chat's first session, as the module's own run loop wrote it: a question with its answer, and
 /// a turn with a call of the tool `read`, whose result is "file contents" with a note on it.
 async fn begin(rig: &Rig, session: &BindIdentity) {
-    let mut seeded = recorded(include_str!("fixtures/tool_turn.json"));
+    begin_as(
+        rig,
+        session,
+        recorded(include_str!("fixtures/tool_turn.json")),
+    )
+    .await;
+}
+
+/// [`begin`], with the records of `seeded`.
+async fn begin_as(rig: &Rig, session: &BindIdentity, mut seeded: Seed) {
     let backend = store(rig);
     let runtime = rig.registry.store_runtime().unwrap();
     let deployment = runtime.deployment();
@@ -353,11 +365,16 @@ struct Switched {
 }
 
 async fn switched(tag: &str) -> Switched {
+    switched_after(tag, recorded(include_str!("fixtures/tool_turn.json"))).await
+}
+
+/// [`switched`], where the chat began with the records of `seeded`.
+async fn switched_after(tag: &str, seeded: Seed) -> Switched {
     let door = Arc::new(FakeDoor::default());
     let home = Rig::new(&format!("{tag}-home"), door.clone()).await;
     let away = Rig::new(&format!("{tag}-away"), door.clone()).await;
     let [lived, between, now] = ["lived", "between", "now"].map(|name| home.session(name));
-    begin(&home, &lived).await;
+    begin_as(&home, &lived, seeded).await;
     let start = first_start(&open(&home, &lived).await).await;
     say(&home, &lived, &start, "look at this", true).await;
     move_to(&home, &away, &lived).await;
@@ -548,6 +565,53 @@ async fn a_chat_comes_home_with_its_parts_one_of_them_the_session_it_lived_in() 
             numbered(&chat.away, &chat.now, tag, call_key).await,
         );
     }
+}
+
+/// The provider had signed a call of the chat. The computer it moved to compacted the chat, whose
+/// cut takes signatures out of old replies, and the copy that stayed at home still has this one.
+/// That says nothing about another chat, so the part takes the place of that copy.
+#[tokio::test]
+async fn a_chat_comes_home_after_a_cut_away_took_a_signature_out_of_it() {
+    let mut seeded = recorded(include_str!("fixtures/tool_turn.json"));
+    let mut signed = 0;
+    for record in &mut seeded.records {
+        let Record::Assistant(reply) = record else {
+            continue;
+        };
+        for block in &mut Arc::make_mut(&mut reply.message).content {
+            if let ContentBlock::ToolCall(call) = block {
+                call.thought_signature = Some("the provider's signature".into());
+                signed += 1;
+            }
+        }
+    }
+    assert_eq!(signed, 1);
+    let chat = switched_after("part-signature", seeded).await;
+    let runtime = chat.away.registry.store_runtime().unwrap();
+    let lived = Session::view(
+        store(&chat.away),
+        addr(&chat.lived),
+        &triple(&chat.lived),
+        runtime.deployment(),
+    )
+    .await
+    .unwrap();
+    let stored = lived.records_from(0).await.unwrap();
+    let taken = stored.iter().filter(
+        |(_, record)| matches!(record, Record::Assistant(reply) if !reply.pruned.is_empty()),
+    );
+    assert_eq!(taken.count(), 1, "the cut kept the signature");
+
+    let before = messages(&chat.away, &chat.now).await;
+    let params = chat.seal().await;
+    let mut to = Wire::new(&chat.home, entorhinal(), true).await;
+    assert_eq!(
+        to.call("diverged", params.clone()).await.unwrap(),
+        json!({"refs": [{"state": "at_cut"}, {"state": "at_cut"}, {"state": "at_cut"}]})
+    );
+    to.call("import", params.clone()).await.unwrap();
+    to.call("activate", params).await.unwrap();
+    assert_eq!(messages(&chat.home, &chat.now).await, before);
 }
 
 /// A part that is here already is taken again, and one that isn't what is here is refused before

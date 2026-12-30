@@ -44,7 +44,6 @@ fn served_apis_freeze_to_equivalent_full_request_urls() {
                     broca_provider::families::frozen_config_for_family(family, model);
                 candidate.base_url = Some(base);
                 let candidate_url = wire_family(family)
-                    .unwrap()
                     .endpoint(&candidate, &AuthHandle::None, Vec::new())
                     .url;
                 assert_eq!(candidate_url, expected, "{identity}: served full URL");
@@ -53,7 +52,6 @@ fn served_apis_freeze_to_equivalent_full_request_urls() {
                     broca_provider::families::frozen_config_for_family(pinned.wire_family, model);
                 held.base_url = Some(pinned.base_url);
                 let held_url = wire_family(held.family_id)
-                    .unwrap()
                     .endpoint(&held, &AuthHandle::None, Vec::new())
                     .url;
                 assert_eq!(held_url, expected, "{identity}: held full URL");
@@ -101,8 +99,7 @@ fn provider_without_endpoint_pin_uses_the_family_default_endpoint() {
     )
     .unwrap();
     assert_eq!(frozen.base_url, None);
-    let request = wire_family(WireFamilyId::OpenAiResponses)
-        .unwrap()
-        .endpoint(&frozen, &AuthHandle::None, Vec::new());
+    let request =
+        wire_family(WireFamilyId::OpenAiResponses).endpoint(&frozen, &AuthHandle::None, Vec::new());
     assert_eq!(request.url, "https://api.openai.com/v1/responses");
 }

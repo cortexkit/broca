@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::actor::CancelOutcome;
-use crate::held_withdrawals::{HeldWithdrawals, WithdrawTransport};
+use crate::held_withdrawals::{HeldWithdrawals, WithdrawTransport, Withdrawal};
 use crate::late_results_store::LateResultsStore;
 use broca_core::tool_plane::LateResultRegistration;
 use broca_protocol::PauseReason;
@@ -23,21 +23,27 @@ cipher_tests!(
     withdrawal_recovery_reads_an_encrypted_session_once_the_key_loads
 );
 
+/// The withdrawals asked for, and the codes that the next of them are refused with, the last one
+/// first. Every other one is granted.
 #[derive(Default)]
-pub(super) struct Withdrawals(pub(super) Mutex<Vec<(String, bool)>>);
+pub(super) struct Withdrawals(
+    pub(super) Mutex<Vec<(String, bool)>>,
+    pub(super) Mutex<Vec<&'static str>>,
+);
 
 #[async_trait]
 impl WithdrawTransport for Withdrawals {
-    async fn withdraw(
-        &self,
-        call: &LateResultRegistration,
-        identity: bool,
-    ) -> (WithdrawVerdict, Value) {
+    async fn withdraw(&self, call: &LateResultRegistration, identity: bool) -> Withdrawal {
         self.0
             .lock()
             .unwrap()
             .push((call.call_key.clone(), identity));
-        (WithdrawVerdict::NeverRan, json!({"answer": "never_ran"}))
+        if let Some(code) = self.1.lock().unwrap().pop() {
+            let error = subc_protocol::ErrorBody::new(code, "refused");
+            let raw = serde_json::to_value(&error).unwrap();
+            return Ok((WithdrawVerdict::Terminal(error), raw));
+        }
+        Ok((WithdrawVerdict::NeverRan, json!({"answer": "never_ran"})))
     }
 }
 
@@ -95,111 +101,108 @@ pub(super) async fn position(side: &Side) -> u64 {
 
 async fn a_parked_held_run_cancels_alike(cipher: Cipher) {
     for at in [RunCancelAt::Now, RunCancelAt::StepBoundary] {
-        let mut observations = Vec::new();
-        for store in [true] {
-            let side = Side::new(
-                store,
-                cipher,
-                vec![super::super::super::tests::read_step("m1")],
-            )
-            .await;
-            side.send().await;
-            side.idle().await;
-            let status = side.status().await;
-            assert_eq!(status["state"], "active");
-            let key = status["held_calls"][0]["call_key"]
-                .as_str()
-                .unwrap()
-                .to_owned();
-            let db = Arc::new(LateResultsStore::open(&side.dir.join("late-results.db")).unwrap());
-            let call = LateResultRegistration {
-                lineage: key.rsplit_once(':').unwrap().0.into(),
-                call_key: key.clone(),
-                module: "tools".into(),
-                bind: side.key.clone(),
-                scope: None,
-                routed: false,
-            };
-            db.register_calls(std::slice::from_ref(&call)).unwrap();
-            let transport = Arc::new(Withdrawals::default());
-            let withdrawals = HeldWithdrawals::new(db.clone(), transport.clone());
-            withdrawals.bind_stopping_signal(CancellationToken::new());
-            withdrawals.with_store_runtime(side.registry.store_runtime().unwrap());
-            if at == RunCancelAt::Now {
-                side.executor.slots.with_withdrawals(withdrawals.clone());
+        let side = Side::new(
+            true,
+            cipher,
+            vec![super::super::super::tests::read_step("m1")],
+        )
+        .await;
+        side.send().await;
+        side.idle().await;
+        let status = side.status().await;
+        assert_eq!(status["state"], "active");
+        let key = status["held_calls"][0]["call_key"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let db = Arc::new(LateResultsStore::open(&side.dir.join("late-results.db")).unwrap());
+        let call = LateResultRegistration {
+            lineage: key.rsplit_once(':').unwrap().0.into(),
+            call_key: key.clone(),
+            module: "tools".into(),
+            bind: side.key.clone(),
+            scope: None,
+            routed: false,
+        };
+        db.register_calls(std::slice::from_ref(&call)).unwrap();
+        let transport = Arc::new(Withdrawals::default());
+        let withdrawals = HeldWithdrawals::new(db.clone(), transport.clone());
+        withdrawals.bind_stopping_signal(CancellationToken::new());
+        withdrawals.with_store_runtime(side.registry.store_runtime().unwrap());
+        if at == RunCancelAt::Now {
+            side.executor.slots.with_withdrawals(withdrawals.clone());
+        }
+        let reply = side
+            .registry
+            .route_cancel_at(&side.key, RunId("r1".into()), at)
+            .await
+            .unwrap();
+        assert_eq!(reply, CancelOutcome::Ack, "at={at:?}");
+        cancelled(&side).await;
+        if at == RunCancelAt::StepBoundary {
+            // Recover the durable end-to-withdrawal gap without a live withdrawal hook.
+            withdrawals.recover().await.unwrap();
+        }
+        broca_test_support::wait_until("held withdrawal sent", || async {
+            if transport.0.lock().unwrap().len() == 1 {
+                Ok(())
+            } else {
+                Err(withdrawals.health().to_string())
             }
-            let reply = side
-                .registry
-                .route_cancel_at(&side.key, RunId("r1".into()), at)
-                .await
-                .unwrap();
-            assert_eq!(reply, CancelOutcome::Ack, "store={store}, at={at:?}");
-            cancelled(&side).await;
-            if at == RunCancelAt::StepBoundary {
-                // Recover the durable end-to-withdrawal gap without a live withdrawal hook.
-                withdrawals.recover().await.unwrap();
-            }
-            broca_test_support::wait_until("held withdrawal sent", || async {
-                if transport.0.lock().unwrap().len() == 1 {
-                    Ok(())
-                } else {
-                    Err(withdrawals.health().to_string())
-                }
-            })
-            .await;
-            assert_eq!(
-                transport.0.lock().unwrap().as_slice(),
-                [(key.clone(), false)]
-            );
-            assert_eq!(
-                db.withdrawal_state("tools", &key).unwrap(),
-                Some(("done".into(), 1))
-            );
-            // Withdrawal is not delivery: the registration stays after withdrawal.
-            assert!(db.registration("tools", &key).unwrap().is_some());
-            let before = (
+        })
+        .await;
+        assert_eq!(
+            transport.0.lock().unwrap().as_slice(),
+            [(key.clone(), false)]
+        );
+        assert_eq!(
+            db.withdrawal_state("tools", &key).unwrap(),
+            Some(("done".into(), 1))
+        );
+        // Withdrawal is not delivery: the registration stays after withdrawal.
+        assert!(db.registration("tools", &key).unwrap().is_some());
+        let before = (
+            side.status().await,
+            side.result().await,
+            terminal(&side).await,
+        );
+        assert_eq!(before.2 .0, "cancelled");
+        assert_eq!(
+            before.2 .1,
+            [json!({"outcome": "interrupted", "reason": "provider_held_cancelled"})]
+        );
+        assert!(side.executor.slots.is_empty());
+        let before_resume = position(&side).await;
+        side.registry
+            .resume_for_late_result(&side.key)
+            .await
+            .unwrap();
+        side.idle().await;
+        assert_eq!(
+            position(&side).await,
+            before_resume,
+            "late resume must append nothing"
+        );
+        assert_eq!(
+            (
                 side.status().await,
                 side.result().await,
-                terminal(&side).await,
-            );
-            assert_eq!(before.2 .0, "cancelled");
-            assert_eq!(
-                before.2 .1,
-                [json!({"outcome": "interrupted", "reason": "provider_held_cancelled"})]
-            );
-            assert!(side.executor.slots.is_empty());
-            let before_resume = position(&side).await;
+                terminal(&side).await
+            ),
+            before
+        );
+        assert_eq!(side.executor.tools.0.load(Ordering::SeqCst), 1);
+        assert_eq!(side.executor.provider.inner.calls().len(), 1);
+        assert_eq!(
             side.registry
-                .resume_for_late_result(&side.key)
+                .route_cancel(&side.key, RunId("r1".into()))
                 .await
-                .unwrap();
-            side.idle().await;
-            assert_eq!(
-                position(&side).await,
-                before_resume,
-                "late resume must append nothing"
-            );
-            assert_eq!(
-                (
-                    side.status().await,
-                    side.result().await,
-                    terminal(&side).await
-                ),
-                before
-            );
-            assert_eq!(side.executor.tools.0.load(Ordering::SeqCst), 1);
-            assert_eq!(side.executor.provider.inner.calls().len(), 1);
-            assert_eq!(
-                side.registry
-                    .route_cancel(&side.key, RunId("r1".into()))
-                    .await
-                    .unwrap(),
-                CancelOutcome::NotActive
-            );
-            observations.push((format!("{reply:?}"), before));
-            assert!(side.registry.stop_and_seal().await);
-        }
-        broca_test_support::pin!("alike", observations[0]);
+                .unwrap(),
+            CancelOutcome::NotActive
+        );
+        let observation = (format!("{reply:?}"), before);
+        assert!(side.registry.stop_and_seal().await);
+        broca_test_support::pin!("alike", observation);
     }
 }
 
@@ -287,46 +290,39 @@ async fn other_parked_pauses_cancel_alike(cipher: Cipher) {
         PauseReason::Restart,
     ] {
         for at in [RunCancelAt::Now, RunCancelAt::StepBoundary] {
-            let mut observations = Vec::new();
-            for store in [true] {
-                let side = Side::new(store, cipher, vec![auth_failure()]).await;
-                *side.executor.pause_as.lock().unwrap() = Some(reason);
-                side.send().await;
-                side.idle().await;
-                let status = side.status().await;
-                assert_eq!(status["state"], "paused");
-                assert_eq!(status["reason"], json!(reason));
-                assert_eq!(
-                    side.registry
-                        .route_cancel_at(&side.key, RunId("other".into()), at)
-                        .await
-                        .unwrap(),
-                    CancelOutcome::NotActive
-                );
-                let reply = side
-                    .registry
-                    .route_cancel_at(&side.key, RunId("r1".into()), at)
+            let side = Side::new(true, cipher, vec![auth_failure()]).await;
+            *side.executor.pause_as.lock().unwrap() = Some(reason);
+            side.send().await;
+            side.idle().await;
+            let status = side.status().await;
+            assert_eq!(status["state"], "paused");
+            assert_eq!(status["reason"], json!(reason));
+            assert_eq!(
+                side.registry
+                    .route_cancel_at(&side.key, RunId("other".into()), at)
                     .await
-                    .unwrap();
-                assert_eq!(
-                    reply,
-                    CancelOutcome::Ack,
-                    "store={store}, reason={reason:?}, at={at:?}"
-                );
-                cancelled(&side).await;
-                let end = terminal(&side).await;
-                assert_eq!(end.0, "cancelled");
-                assert!(end.1.is_empty());
-                assert_eq!(side.executor.provider.inner.calls().len(), 1);
-                observations.push((
-                    format!("{reply:?}"),
-                    side.status().await,
-                    side.result().await,
-                    end,
-                ));
-                assert!(side.registry.stop_and_seal().await);
-            }
-            broca_test_support::pin!(format!("reason={reason:?}, at={at:?}"), observations[0]);
+                    .unwrap(),
+                CancelOutcome::NotActive
+            );
+            let reply = side
+                .registry
+                .route_cancel_at(&side.key, RunId("r1".into()), at)
+                .await
+                .unwrap();
+            assert_eq!(reply, CancelOutcome::Ack, "reason={reason:?}, at={at:?}");
+            cancelled(&side).await;
+            let end = terminal(&side).await;
+            assert_eq!(end.0, "cancelled");
+            assert!(end.1.is_empty());
+            assert_eq!(side.executor.provider.inner.calls().len(), 1);
+            let observation = (
+                format!("{reply:?}"),
+                side.status().await,
+                side.result().await,
+                end,
+            );
+            assert!(side.registry.stop_and_seal().await);
+            broca_test_support::pin!(format!("reason={reason:?}, at={at:?}"), observation);
         }
     }
 }
@@ -409,6 +405,13 @@ impl crate::held_slots::HeldWithdrawal for LateLiveWithdrawal {
         self.entered.notify_one();
         self.release.notified().await;
         crate::held_slots::HeldWithdrawal::withdraw(self.inner.as_ref(), reply).await
+    }
+
+    async fn withdraw_after_scope_end(
+        &self,
+        _: &broca_core::tool_plane::ProviderHeldReply,
+    ) -> Result<(), String> {
+        unreachable!("these runs have no scope")
     }
 }
 
@@ -607,21 +610,24 @@ async fn a_boundary_cancel_before_a_held_call_closes_it_and_leaves_the_session_u
     again.tools = None;
     let next = side
         .registry
-        .route_submission_with_order(
+        .route_submission(
             &side.key,
-            RunId("r2".into()),
-            again,
-            RunKind::FreshOrResume,
-            SendKey::Minted,
-            false,
-            broca_protocol::Delivery::Queue,
-            None,
-            None,
-            None,
-            None,
-            None,
-            false,
-            None,
+            crate::session_cmd::ActorSend {
+                list_wait: Default::default(),
+                session_class: None,
+                retention: None,
+                stop_sequences_named: false,
+                conversation_key: None,
+                title: None,
+                run_id: Some(RunId("r2".into())),
+                request: Box::new(again),
+                kind: RunKind::FreshOrResume,
+                key: SendKey::Minted,
+                skip_materialization: false,
+                delivery: broca_protocol::Delivery::Queue,
+                plan: None,
+                order: None,
+            },
         )
         .await
         .unwrap();

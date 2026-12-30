@@ -140,7 +140,7 @@ fn pin_unsent_marker(end: CallOutcome) {
 
 /// One record of every kind, with optional members set, so a kind that fails to round-trip or
 /// is missing from this list shows up here.
-fn one_of_each() -> Vec<Record> {
+pub(super) fn one_of_each() -> Vec<Record> {
     let usage = Usage {
         input_tokens: Some(2),
         output_tokens: Some(0),
@@ -435,6 +435,9 @@ fn one_of_each() -> Vec<Record> {
             name: "run_paused".into(),
             run_id: Some("run-1".into()),
             body: Some(serde_json::json!({"reason": "restart"})),
+        }),
+        Record::RestoreBoundary(RestoreBoundary {
+            at_ms: 1_800_000_000_000,
         }),
     ]
 }

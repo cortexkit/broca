@@ -94,36 +94,11 @@ fn state_has_catalog_trust(state: &Operations) -> bool {
 }
 
 pub(super) fn record_has_routes(record: &Record) -> bool {
-    let parts = match record {
-        Record::RunStart(start) => &start.setup,
-        Record::SetupStub(stub) => &stub.parts,
-        Record::SessionRefresh(refresh) => &refresh.setup,
-        Record::SessionAdopted(adopted) => match &adopted.opening {
-            Some(opening) => &opening.setup,
-            None => return false,
-        },
-        Record::QueuedSend(queued) => {
-            if queued.receipt.as_ref().is_some_and(receipt_has_routes) {
-                return true;
-            }
-            &queued.setup
-        }
-        _ => return false,
-    };
-    parts
+    let named = record.setup_parts();
+    named
+        .refs()
         .iter()
         .any(|part| part.kind == crate::record::PartKind::RoutedPlan)
-}
-
-fn receipt_has_routes(receipt: &broca_protocol::json::Json) -> bool {
-    // Ordinary receipts have no plan manifest. Unicode escapes can spell the same key.
-    if !receipt.text().contains("\"manifest\"") && !receipt.text().contains("\\u") {
-        return false;
-    }
-    let receipt = receipt.parse();
-    receipt["manifest"]["parts"]
-        .as_array()
-        .is_some_and(|parts| parts.iter().any(|part| part["kind"] == "RoutedPlan"))
 }
 
 pub(super) fn state_has_routes(state: &Operations) -> bool {
@@ -265,6 +240,41 @@ impl<B: SessionBackend> Session<B> {
             self.require_record_feature(TOOL_REMOVALS_FEATURE).await?;
         }
         Ok(())
+    }
+
+    /// Return whether this batch needs the restore-boundary feature. Check every boundary before
+    /// changing the required reader version. Simulate earlier records in this batch on a copy:
+    /// they can end a run or drain the queue just in time, or leave work pending.
+    pub(super) fn check_restore_boundaries(
+        &self,
+        records: &[Record],
+    ) -> Result<bool, SessionError> {
+        let Some(last) = records
+            .iter()
+            .rposition(|r| matches!(r, Record::RestoreBoundary(_)))
+        else {
+            return Ok(false);
+        };
+        let refused = |error| match error {
+            crate::fold::operations::FoldError::RestoreBoundary(reason) => {
+                SessionError::RestoreBoundaryRefused(reason)
+            }
+            other => SessionError::Fold(format!("operations: {other:?}")),
+        };
+        if last == 0 {
+            self.operations.check_restore_boundary().map_err(refused)?;
+        } else {
+            let mut staged = self.operations.clone();
+            let first_seq = self.next_seq();
+            for (index, record) in records[..=last].iter().enumerate() {
+                if record.stream() == crate::record::Stream::Ledger {
+                    staged
+                        .apply_at(Some(first_seq + index as u64), record)
+                        .map_err(refused)?;
+                }
+            }
+        }
+        Ok(true)
     }
 
     /// Fence a run start whose frozen render config enables cycle guidance. Keep the floor

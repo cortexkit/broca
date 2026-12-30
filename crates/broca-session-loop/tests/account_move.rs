@@ -11,7 +11,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
-use broca_core::provider::{Provider, StepRuntime};
+use broca_core::provider::{AcceptedSendEvidence, Provider, StepRuntime};
 use broca_core::stub_plane::StubToolPlane;
 use broca_protocol::content::{AssistantMessage, ContentBlock, FinishReason, ToolCall};
 use broca_protocol::error::{AccountContinueAnswer, AccountLimitWindow, ProviderError};
@@ -66,13 +66,20 @@ async fn session(backend: &MemoryBackend) -> Session<&MemoryBackend> {
     .unwrap()
 }
 
+/// The provider account a request on `account` names. An API key, here a name that begins with
+/// "key", names none.
+fn named(account: &str) -> Option<String> {
+    (!account.starts_with("key")).then(|| account.into())
+}
+
 /// The selection routing gave the run for `account`, under the decision `decision`.
 fn routed(account: &str, decision: &str) -> broca_records::record::AuthSelection {
+    let named = named(account);
     serde_json::from_value(json!({
         "credential_id": format!("cred-{account}"),
-        "account_ref": account,
+        "account_ref": named,
         "resolved_credential_id": format!("cred-{account}"),
-        "auth_method": "oauth",
+        "auth_method": if named.is_some() { "oauth" } else { "apikey" },
         "account_decision": {
             "path": "routed",
             "admission_id": RUN,
@@ -127,6 +134,8 @@ struct Account {
     render_config: Value,
     /// When the account last accepted a request, which a timed pause on it weighs.
     accepted_at_ms: Option<u64>,
+    /// What the loop told the provider about accepted requests, by account or API key.
+    evidence: Mutex<HashMap<String, AcceptedSendEvidence>>,
     /// The output caps the provider allows, which let the loop lower a step's cap.
     output_limits: Option<broca_core::output_reservation::OutputLimits>,
 }
@@ -140,6 +149,7 @@ impl Account {
             log: Arc::clone(log),
             render_config: render_config(name),
             accepted_at_ms: None,
+            evidence: Default::default(),
             output_limits: None,
         }
     }
@@ -171,7 +181,7 @@ fn attempt(ordinal: u32, account: &str, failed: Option<AttemptAccountLimit>) -> 
         input_transformations: None,
         input_transformations_unmeasured: false,
         credential_refresh: None,
-        served_account_ref: Some(account.into()),
+        served_account_ref: named(account),
         stopped_usage: None,
         tier_observation: None,
         account_observation: Box::new(AttemptAccountObservation {
@@ -332,8 +342,24 @@ impl Provider for Account {
         self.output_limits
     }
 
-    fn last_accepted_at_ms(&self, _account: &str) -> Option<u64> {
-        self.accepted_at_ms
+    fn seed_accepted_send(&self, account: &str, evidence: AcceptedSendEvidence) {
+        let mut known = self.evidence.lock().unwrap();
+        known.insert(account.into(), evidence);
+    }
+
+    fn accepted_send_evidence(&self, account: &str) -> AcceptedSendEvidence {
+        let known = self.evidence.lock().unwrap();
+        *known
+            .get(account)
+            .unwrap_or(&AcceptedSendEvidence::NotLoaded)
+    }
+
+    /// Of the accounts, only an API key is weighed by what the loop said about it.
+    fn last_accepted_at_ms(&self, account: &str) -> Option<u64> {
+        if named(&self.name).is_some() {
+            return self.accepted_at_ms;
+        }
+        self.accepted_send_evidence(account).loaded_at_ms()?
     }
 
     fn bind_run_transport(&self, _session: &BindIdentity) {
@@ -958,6 +984,8 @@ struct Ran {
     adopted: Vec<broca_records::record::AuthSelection>,
     segments: Vec<broca_core::billing::SpendSegment>,
     operations: Operations,
+    /// What the session's records say each of the API keys `key-1` to `key-3` accepted.
+    accepted_by_key: Vec<AcceptedSendEvidence>,
 }
 
 fn request() -> broca_core::RunRequest {
@@ -1072,7 +1100,7 @@ async fn run_case(case: Case) -> Ran {
         admitted_context_limit: context_limit,
         manifest: compacted.then(|| compacted_manifest(&request.tools)),
         new_log_compaction_plan_version: compacted
-            .then_some(cortexkit_compaction_view::PLAN_VERSION),
+            .then_some(broca_core::compaction_v2::conditions::RECORDED_PLAN_VERSION),
         ..Default::default()
     };
     let time_passes = case.time_passes;
@@ -1126,6 +1154,14 @@ async fn run_case(case: Case) -> Ran {
         .unwrap();
     let segments =
         broca_core::billing::compute_segments_for_run(&rebuilt, &RunId(RUN.into()), "test-source");
+    let mut accepted_by_key = Vec::new();
+    for key in ["cred-key-1", "cred-key-2", "cred-key-3"] {
+        accepted_by_key.push(session.accepted_send(key, NOW).await.unwrap());
+        assert!(matches!(
+            session.accepted_send(key, NOW + 1).await.unwrap(),
+            AcceptedSendEvidence::None | AcceptedSendEvidence::NoneWithinWindow
+        ));
+    }
     let sent = sent.lock().unwrap().clone();
     let log = log.lock().unwrap().clone();
     Ran {
@@ -1136,6 +1172,7 @@ async fn run_case(case: Case) -> Ran {
         asked: routing.asked.into_inner().unwrap(),
         adopted: routing.adopted.into_inner().unwrap(),
         segments,
+        accepted_by_key,
         operations: Operations::clone(&session.operations),
     }
 }
@@ -1163,7 +1200,9 @@ async fn run_next(
         auth_selection: Some(selection.clone()),
         admitted_context_limit: Some(COMPACTED_LIMIT),
         manifest: Some(compacted_manifest(&request.tools)),
-        new_log_compaction_plan_version: Some(cortexkit_compaction_view::PLAN_VERSION),
+        new_log_compaction_plan_version: Some(
+            broca_core::compaction_v2::conditions::RECORDED_PLAN_VERSION,
+        ),
         ..Default::default()
     };
     let now = || NOW;
@@ -1900,6 +1939,74 @@ async fn a_wall_today_answers_with_a_timed_pause_pauses_and_does_not_ask() {
         !broca_session_loop::account_move::resume_can_record_account_change(
             ran.operations.run.as_ref().unwrap()
         )
+    );
+}
+
+/// A wall that resets in a minute.
+fn short_wall() -> Reply {
+    Reply::Wall {
+        window: "five_hour",
+        resets_at_ms: NOW + 60_000,
+    }
+}
+
+/// A run that consented to wait on its account, on API keys.
+fn waiting(accounts: Vec<(&'static str, Vec<Reply>)>, answers: Vec<Scripted>) -> Case {
+    Case {
+        account_limit_pause: true,
+        wait: broca_core::SameAccountWait::Minutes(15),
+        ..Case::new(accounts, answers)
+    }
+}
+
+/// An API key names no account, neither in its selection nor in its attempts. It is an account of
+/// its own: a wall that resets soon pauses the run on the key that accepted the step before.
+#[tokio::test]
+async fn a_short_wall_on_an_api_key_that_accepted_a_request_pauses_the_run() {
+    let ran = run_case(waiting(
+        vec![("key-1", vec![Reply::Tool, short_wall()])],
+        vec![],
+    ))
+    .await;
+    assert_eq!(
+        ran.finished.as_ref().unwrap().paused,
+        Some(broca_protocol::caller::PauseReason::AccountLimit)
+    );
+    assert!(ran.asked.is_empty());
+    let pause = ran.operations.run.as_ref().unwrap();
+    let pause = pause.account_limit_pause.as_ref().unwrap();
+    assert_eq!(pause["credential_id"], "cred-key-1");
+    assert_eq!(pause["account_ref"], Value::Null);
+    assert_eq!(ran.accepted_by_key[0], AcceptedSendEvidence::At(NOW));
+    assert_eq!(ran.accepted_by_key[1], AcceptedSendEvidence::None);
+    assert!(pause["resume_not_before_ms"].as_u64() >= Some(NOW + 60_000));
+}
+
+/// A key that accepted nothing has no prompt cache to wait for.
+#[tokio::test]
+async fn a_short_wall_on_an_api_key_that_accepted_nothing_does_not_pause() {
+    let mut case = waiting(vec![("key-1", vec![short_wall()])], vec![]);
+    case.can_ask = false;
+    let ran = run_case(case).await;
+    assert_eq!(ran.reason(), RunFinishReason::Error);
+}
+
+/// The session's records keep what each key accepted apart, although no attempt names its key:
+/// only the start of the run it belongs to does.
+#[tokio::test]
+async fn the_records_say_which_api_key_accepted_a_request() {
+    let mut case = waiting(vec![("key-1", vec![Reply::Answer])], vec![]);
+    case.compaction = Some(Arc::new(Compactor::default()));
+    case.next = Some("key-2");
+    let ran = run_case(case).await;
+    assert_eq!(ran.reason(), RunFinishReason::Completed);
+    assert_eq!(
+        ran.accepted_by_key,
+        [
+            AcceptedSendEvidence::At(NOW),
+            AcceptedSendEvidence::At(NOW),
+            AcceptedSendEvidence::None,
+        ]
     );
 }
 

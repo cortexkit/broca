@@ -23,6 +23,8 @@ mod exporting;
 mod formats;
 #[path = "leaving/kills.rs"]
 mod kills;
+#[path = "leaving/moved_away.rs"]
+mod moved_away;
 #[path = "leaving/moving_in.rs"]
 mod moving_in;
 #[path = "leaving/nothing_sealed.rs"]
@@ -31,6 +33,8 @@ mod nothing_sealed;
 mod parts;
 #[path = "leaving/refusals.rs"]
 mod refusals;
+#[path = "leaving/unreadable_setup.rs"]
+mod unreadable_setup;
 
 const MOVE: &str = "move-one";
 const CLASS: StorageClass = StorageClass::Durable;
@@ -114,6 +118,7 @@ pub(super) fn user_message(ordinal: u64, tag_base: u64) -> [Record; 2] {
             reply_method: None,
             imported_display: None,
             changed_by: Vec::new(),
+            reply_cleaning: None,
             turn_end_word: None,
             runner_tag_base: None,
             legacy_view_seq: None,
@@ -547,7 +552,8 @@ async fn a_queued_note_without_a_run_of_its_own_does_not_hold_the_leave() {
     assert_eq!(rig.files(), before);
 
     // A chat that moved as a whole copy releases its old session instead. Only a released
-    // session that is also frozen has lost its chat: any other still delivers what waits.
+    // session that is also frozen has lost its chat: in any other, a message still gets its turn
+    // after a run that waits for the person to sign in.
     records.push(Record::Retention(broca_session_store::record::Retention {
         event: broca_session_store::record::RetentionEvent::Released,
         at_ms: ENDED_MS,
@@ -564,7 +570,16 @@ async fn a_queued_note_without_a_run_of_its_own_does_not_hold_the_leave() {
         })
     ));
     let released = rig.key("released");
-    records.retain(|record| !matches!(record, Record::HarnessFrozen(_)));
+    records.retain(|record| {
+        !matches!(
+            record,
+            Record::HarnessFrozen(_) | Record::DeliveryOrdered(_)
+        )
+    });
+    // The run is paused instead of finished. Behind a finished one, the first look at the session
+    // would open it and start the message's own run.
+    let paused = store_paused_for("r1", ENDED_MS, PauseReason::AuthRequired);
+    records.splice(1..3, [paused]);
     rig.seed_in(CLASS, &released, &records, false).await;
     assert!(matches!(
         status_of(&rig, &released).await.unwrap().result,

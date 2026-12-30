@@ -64,7 +64,7 @@ struct Happened {
     projected: usize,
 }
 
-async fn mid(session: &Session<&MemoryBackend>, ordinal: u64) -> String {
+pub(super) async fn mid(session: &Session<&MemoryBackend>, ordinal: u64) -> String {
     let entry = session.entries(ordinal, 1).await.unwrap().remove(0);
     assert_eq!(entry.ordinal, ordinal);
     entry.state.facts.as_ref().unwrap().mid.clone()

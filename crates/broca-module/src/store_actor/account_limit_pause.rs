@@ -2,6 +2,10 @@ use super::*;
 use broca_protocol::{ErrorClass, PauseReason, ProviderError, RunFinishReason};
 use broca_session_store::fold::operations::Resolution;
 
+/// How long until a pause that couldn't be read just now is read again: as long as a spending pause
+/// waits between two looks at its limit.
+const READ_AGAIN_MS: u64 = 60_000;
+
 /// A rebuildable scheduling hint. Only the current durable pause authorizes a wake.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct TimedPause {
@@ -11,18 +15,17 @@ pub(super) struct TimedPause {
     sign_in: bool,
 }
 
-/// How long after its first try a wake that was refused for the moment is still tried again.
-const RETRY_FOR_MS: u64 = 10 * 60_000;
-const FIRST_RETRY_MS: u64 = 2_000;
-const LONGEST_RETRY_MS: u64 = 60_000;
-
 /// The tries of one pause's wake that were refused for the moment. A computer that slept past the
 /// wake asks before its network is back, when the vault can't renew an expired token yet.
 pub(super) struct WakeRetry {
     run_id: RunId,
-    first_ms: u64,
-    wait_ms: u64,
-    pub not_before_ms: u64,
+    helper: queued_send_wait::MissingHelper,
+}
+
+impl WakeRetry {
+    pub(super) fn not_before_ms(&self) -> u64 {
+        self.helper.ask_again_ms()
+    }
 }
 
 /// Routing's completed sign-in continuation answer and retry schedule for one durable pause.
@@ -64,7 +67,10 @@ impl SignInCheck {
 }
 
 impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
-    pub(super) async fn current_account_limit(&self) -> Result<Option<TimedPause>, String> {
+    /// The session's account-limit pause as its records hold it now. The error says whether the same
+    /// read can succeed later.
+    pub(super) async fn current_account_limit(&self) -> Result<Option<TimedPause>, PartReadError> {
+        let damaged = |why: &str| PartReadError::Damaged(why.to_owned());
         let Some(run) = self.session.operations().run.as_ref().filter(|run| {
             run.finished.is_none()
                 && run.cancel.is_none()
@@ -75,38 +81,40 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let pause: broca_records::record::AccountLimitPause = serde_json::from_value(
             run.account_limit_pause
                 .clone()
-                .ok_or("account-limit pause has no recovery evidence")?,
+                .ok_or_else(|| damaged("account-limit pause has no recovery evidence"))?,
         )
-        .map_err(|error| format!("account-limit pause recovery evidence: {error}"))?;
+        .map_err(|error| damaged(&format!("account-limit pause recovery evidence: {error}")))?;
         let selection: Option<broca_records::record::AuthSelection> = match &run.refrozen_auth {
             Some(selection) => {
                 Some(serde_json::from_value(selection.clone()).map_err(|error| {
-                    format!("account-limit pause credential selection: {error}")
+                    damaged(&format!(
+                        "account-limit pause credential selection: {error}"
+                    ))
                 })?)
             }
             None => self
                 .latest_admission()?
                 .and_then(|admission| admission.auth_selection),
         };
-        let selection =
-            selection.ok_or("account-limit pause has no frozen credential selection")?;
+        let selection = selection
+            .ok_or_else(|| damaged("account-limit pause has no frozen credential selection"))?;
         if selection.credential_id != pause.credential_id {
-            return Err(
-                "account-limit pause does not match the frozen credential selection".into(),
-            );
+            return Err(damaged(
+                "account-limit pause does not match the frozen credential selection",
+            ));
         }
         let (pause_seq, recorded) = self
             .session
             .newest_pause(&run.run_id)
             .await
-            .map_err(|error| format!("{error:?}"))?
-            .ok_or("account-limit pause has no recorded sequence")?;
+            .map_err(|error| PartReadError::session(&error))?
+            .ok_or_else(|| damaged("account-limit pause has no recorded sequence"))?;
         let error: Option<ProviderError> = recorded
             .error
             .as_ref()
             .map(|error| serde_json::from_value(error.parse()))
             .transpose()
-            .map_err(|error| format!("account-limit pause source error: {error}"))?;
+            .map_err(|error| damaged(&format!("account-limit pause source error: {error}")))?;
         if recorded.reason != PauseReason::AccountLimit
             || recorded
                 .account_limit
@@ -114,13 +122,17 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 .map(broca_protocol::json::Json::parse)
                 != run.account_limit_pause
         {
-            return Err("account-limit pause does not match its folded evidence".into());
+            return Err(damaged(
+                "account-limit pause does not match its folded evidence",
+            ));
         }
         if error
             .as_ref()
             .is_none_or(|error| error.class != ErrorClass::Transient)
         {
-            return Err("account-limit pause does not carry a transient source error".into());
+            return Err(damaged(
+                "account-limit pause does not carry a transient source error",
+            ));
         }
         let routing_wait = error.as_ref().is_some_and(|error| {
             error
@@ -143,9 +155,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     ) == Some(pause.resume_not_before_ms)
             })
         {
-            return Err(
-                "routing pause does not carry its classified quota error and bounded wake".into(),
-            );
+            return Err(damaged(
+                "routing pause does not carry its classified quota error and bounded wake",
+            ));
         }
         let failed = pause.failed_attempt_seq;
         // The failed attempt is one of the run's last records, so a run that paused in this
@@ -156,7 +168,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 .session
                 .records_between(failed, failed)
                 .await
-                .map_err(|error| format!("{error:?}"))?,
+                .map_err(|error| PartReadError::session(&error))?,
         };
         let matched_attempt = attempts.iter().any(|(seq, record)| {
             if *seq != failed || *seq >= pause_seq {
@@ -191,10 +203,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     .is_none_or(|id| Some(id.as_str()) == attempt.attempt_id.as_deref())
         });
         if !matched_attempt {
-            return Err(
-                "account-limit pause does not reference its source-classified failed attempt"
-                    .into(),
-            );
+            return Err(damaged(
+                "account-limit pause does not reference its source-classified failed attempt",
+            ));
         }
         Ok(Some(TimedPause {
             run_id: RunId(run.run_id.clone()),
@@ -212,7 +223,15 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         match self.current_account_limit().await {
             Ok(pause) => self.account_limit_timer = pause,
             Err(error) => {
-                tracing::warn!(target: "broca.store_actor", %error, "account-limit timer could not be rebuilt")
+                tracing::warn!(target: "broca.store_actor", %error, "account-limit timer could not be rebuilt");
+                let again = self.read_again_at(&error).zip(self.unfinished_run());
+                self.account_limit_timer = again.map(|(at, run)| TimedPause {
+                    run_id: RunId(run.run_id.clone()),
+                    // No pause has this position, so the next look only finds the real one.
+                    pause_seq: 0,
+                    resume_not_before_ms: at,
+                    sign_in: false,
+                });
             }
         }
         if self.account_limit_timer.is_none() {
@@ -223,37 +242,59 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 return;
             };
             let expected = check.pause.clone();
-            if let Ok(Some(mut current)) = self.current_sign_in().await {
-                if current.run_id == expected.run_id && current.pause_seq == expected.pause_seq {
-                    current.resume_not_before_ms = wake;
-                    self.account_limit_timer = Some(current);
+            match self.current_sign_in().await {
+                Ok(Some(mut current)) => {
+                    if current.run_id == expected.run_id && current.pause_seq == expected.pause_seq
+                    {
+                        current.resume_not_before_ms = wake;
+                        self.account_limit_timer = Some(current);
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(target: "broca.store_actor", %error, "sign-in timer could not be rebuilt");
+                    self.account_limit_timer = self.read_again_at(&error).map(|at| TimedPause {
+                        resume_not_before_ms: wake.max(at),
+                        ..expected
+                    });
                 }
             }
         }
     }
 
+    /// When a pause whose read failed with `error` is read again; `None` when that can't help.
+    fn read_again_at(&self, error: &PartReadError) -> Option<u64> {
+        matches!(error, PartReadError::Transient(_))
+            .then(|| (self.now_ms)().saturating_add(READ_AGAIN_MS))
+    }
+
+    /// Keeps a timer for `pause`, whose wake couldn't read what it needs, when a later try can. That
+    /// try reads everything again: the turn never goes on from this hint alone.
+    fn wake_again(&mut self, pause: TimedPause, error: PartReadError) -> String {
+        self.account_limit_timer = self.read_again_at(&error).map(|at| TimedPause {
+            resume_not_before_ms: at,
+            ..pause
+        });
+        error.into()
+    }
+
     /// Leaves the run `run_id`, whose wake was refused for the moment, paused for another try.
-    /// `false` when the tries went on for [`RETRY_FOR_MS`]: the refusal ends the run then.
+    /// `false` when the tries went on for as long as a missing helper is waited for, counted as
+    /// for a queued send: the refusal ends the run then.
     pub(super) fn retry_account_limit(&mut self, run_id: &RunId) -> bool {
-        let now = (self.now_ms)();
-        let retry = match self.account_limit_retry.take() {
-            Some(retry) if retry.run_id == *run_id => WakeRetry {
-                wait_ms: (retry.wait_ms * 2).min(LONGEST_RETRY_MS),
-                ..retry
-            },
-            _ => WakeRetry {
-                run_id: run_id.clone(),
-                first_ms: now,
-                wait_ms: FIRST_RETRY_MS,
-                not_before_ms: 0,
-            },
-        };
-        if now.saturating_sub(retry.first_ms) >= RETRY_FOR_MS {
+        let earlier = self
+            .account_limit_retry
+            .take()
+            .filter(|retry| retry.run_id == *run_id);
+        let earlier = earlier.as_ref().map(|retry| &retry.helper);
+        let next = queued_send_wait::MissingHelper::after(earlier, (self.now_ms)(), None);
+        let Some(helper) = next else {
             return false;
-        }
+        };
+        self.ask_for_network(&helper);
         self.account_limit_retry = Some(WakeRetry {
-            not_before_ms: now.saturating_add(retry.wait_ms),
-            ..retry
+            run_id: run_id.clone(),
+            helper,
         });
         true
     }
@@ -274,8 +315,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         }
         self.account_limit_timer = None;
         if expected.sign_in {
-            let Some(current) = self.current_sign_in().await? else {
-                return Ok(());
+            let current = match self.current_sign_in().await {
+                Ok(Some(current)) => current,
+                Ok(None) => return Ok(()),
+                Err(error) => return Err(self.wake_again(expected, error)),
             };
             if current.run_id != expected.run_id || current.pause_seq != expected.pause_seq {
                 return Ok(());
@@ -284,13 +327,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 self.account_limit_timer = Some(expected);
                 return Ok(());
             }
-            let start = self.recovery_start(
-                self.session
-                    .operations()
-                    .run
-                    .as_ref()
-                    .expect("current sign-in pause"),
-            )?;
+            let run = self.session.operations().run.as_ref();
+            let start = match self.recovery_start(run.expect("current sign-in pause")) {
+                Ok(start) => start,
+                Err(error) => return Err(self.wake_again(expected, error)),
+            };
             let mode = self.sign_in_recheck_mode().await;
             self.start_run(start, None, None, mode).await;
             if let Some(active) = self.run.as_mut() {
@@ -298,8 +339,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             }
             return Ok(());
         }
-        let Some(pause) = self.current_account_limit().await? else {
-            return Ok(());
+        let pause = match self.current_account_limit().await {
+            Ok(Some(pause)) => pause,
+            Ok(None) => return Ok(()),
+            Err(error) => return Err(self.wake_again(expected, error)),
         };
         if pause != expected
             || (self.now_ms)() < pause.resume_not_before_ms
@@ -318,25 +361,37 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .as_ref()
             .expect("the pause owns the latest run");
         // A resumed run's warming is read from its start, as for every resume.
-        let start = self.recovery_start(run);
-        match start {
-            Ok(start) => {
-                self.start_run(start, None, None, StoreRunMode::Resume)
-                    .await;
+        let resumed = match self.recovery_start(run) {
+            Ok(start) => self.resume_run(start).await,
+            Err(error) => Err(error),
+        };
+        let (class, message) = match resumed {
+            Ok(()) => {
                 if let Some(active) = self.run.as_mut() {
                     active.account_limit_resume = true;
                 }
+                return Ok(());
             }
-            Err(error) => {
-                self.refuse_account_limit_resume(&pause.run_id, ErrorClass::Permanent, error)
-                    .await?;
-                self.drain().await;
+            Err(PartReadError::Transient(error)) => {
+                if self.retry_account_limit(&pause.run_id) {
+                    self.account_limit_timer = Some(pause);
+                    return Ok(());
+                }
+                (ErrorClass::Transient, error)
             }
-        }
+            Err(PartReadError::Damaged(error)) => {
+                (ErrorClass::Permanent, run_start::cannot_go_on(&error))
+            }
+        };
+        self.refuse_account_limit_resume(&pause.run_id, class, message)
+            .await?;
+        self.drain().await;
         Ok(())
     }
 
-    pub(super) async fn current_sign_in(&self) -> Result<Option<TimedPause>, String> {
+    /// The session's sign-in pause as its records hold it now. The error says whether the same read
+    /// can succeed later.
+    pub(super) async fn current_sign_in(&self) -> Result<Option<TimedPause>, PartReadError> {
         let Some(run) = self.session.operations().run.as_ref().filter(|run| {
             run.finished.is_none()
                 && run.cancel.is_none()
@@ -348,7 +403,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .session
             .newest_pause(&run.run_id)
             .await
-            .map_err(|error| format!("{error:?}"))?;
+            .map_err(|error| PartReadError::session(&error))?;
         Ok(pause
             .filter(|(_, pause)| pause.reason == PauseReason::AuthRequired)
             .map(|(pause_seq, _)| TimedPause {
@@ -357,6 +412,61 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 resume_not_before_ms: 0,
                 sign_in: true,
             }))
+    }
+
+    /// Ends the session's run that has waited for a sign-in longer than one is waited for, as the
+    /// run loop ends it at a resume. `false` when it waits for none or may still wait.
+    pub(super) async fn end_stale_sign_in(&mut self) -> Result<bool, String> {
+        let Some(run) = self.session.operations().run.as_ref().filter(|run| {
+            run.finished.is_none()
+                && run.cancel.is_none()
+                && run.resolution() == Resolution::Paused(PauseReason::AuthRequired)
+        }) else {
+            return Ok(false);
+        };
+        let run_id = RunId(run.run_id.clone());
+        let now = (self.now_ms)();
+        let stale = self
+            .session
+            .newest_pause(&run_id.0)
+            .await
+            .map_err(|error| format!("{error:?}"))?
+            .filter(|(_, pause)| pause.reason == PauseReason::AuthRequired)
+            .and_then(|(_, pause)| pause.ts_ms)
+            .and_then(|paused_at| {
+                broca_session_loop::run::stale_sign_in_error(run, None, paused_at, now)
+            });
+        let Some((error, days)) = stale else {
+            return Ok(false);
+        };
+        let held = self.executor.provider_held_lifecycle();
+        let facts = broca_session_loop::run::open_run_facts(&self.session, &self.parts)
+            .await
+            .inspect_err(|error| {
+                tracing::warn!(run_id = %run_id.0, ?error, "read the paused run's facts");
+            })
+            .ok();
+        broca_session_loop::run::end_run_with_error(
+            &mut self.durable(),
+            facts,
+            &run_id.0,
+            RunFinishReason::Interrupted,
+            &error,
+            now,
+            held.as_deref(),
+        )
+        .await
+        .map_err(|error| format!("{error:?}"))?;
+        tracing::info!(
+            target: "accounts",
+            run_id = %run_id.0,
+            session = %self.key.session,
+            days,
+            "ended a sign-in pause older than 14 days when its session opened"
+        );
+        self.release_finished_budget(&run_id).await;
+        self.bill_owed().await;
+        Ok(true)
     }
 
     pub(super) async fn sign_in_recheck_mode(&mut self) -> StoreRunMode {
@@ -434,9 +544,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         }
     }
 
-    /// Reports the session's run to diagnostics when it opens paused for sign-in or an account
-    /// limit. Only here can a pause from before this process started be reported: its record
-    /// was written before this process began observing the session's records.
+    /// Reports the session's run to diagnostics when it opens in a pause that somebody can end.
+    /// Only here can a pause from before this process started be reported: its record was written
+    /// before this process began observing the session's records.
     pub(super) async fn report_open_pause(&self) {
         match crate::run_outcomes::paused_at_open(&self.session).await {
             Ok(Some(paused)) => crate::diagnostics::RUN_OUTCOMES.record(paused),
@@ -505,7 +615,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             return;
         }
         self.sign_in_open_owed = false;
-        self.sign_in_open_deadline = None;
+        let deadline = self.sign_in_open_deadline.take();
         let Some(run) =
             self.session.operations().run.as_ref().filter(|run| {
                 run.finished.is_none() && run.paused == Some(PauseReason::AuthRequired)
@@ -513,14 +623,30 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         else {
             return;
         };
-        let start = match self.recovery_start(run) {
+        // The pause stays in memory once it was read, so the question below finds it there.
+        let start = match self.current_sign_in().await {
+            Ok(_) => self.recovery_start(run),
+            Err(error) => Err(error),
+        };
+        let start = match start {
             Ok(start) => start,
+            Err(PartReadError::Transient(error)) => {
+                tracing::debug!(target: "broca.store_actor", %error, "sign-in probe waits for its turn to be readable");
+                self.sign_in_open_owed = true;
+                self.sign_in_open_deadline = deadline;
+                return;
+            }
             Err(error) => {
                 tracing::warn!(target: "broca.store_actor", %error, "sign-in probe could not read its frozen start");
                 return;
             }
         };
         let goes_on = self.is_kept_chat();
+        // Elsewhere only an account that routing chose can be moved off. It may not have been
+        // readable as the session opened, so this is checked here, too.
+        if !goes_on && !crate::store_open::recovery::sign_in_move_routed(run, &self.parts) {
+            return;
+        }
         let mode = match self.sign_in_recheck_mode().await {
             StoreRunMode::RecheckSignIn => StoreRunMode::ProbeSignIn { goes_on },
             // Routing isn't asked again yet, which leaves the run's own sign-in to look at.
@@ -623,16 +749,23 @@ mod tests {
         let clock = now.clone();
         actor.now_ms = Arc::new(move || clock.load(Ordering::SeqCst));
         let (first, second) = (RunId("r1".into()), RunId("r2".into()));
+        // Asks at the next time the run is to be tried again.
+        let try_again = |actor: &mut StoreActor<&'static MemoryBackend>, run: &RunId| {
+            let next = actor.account_limit_retry.as_ref().unwrap().not_before_ms();
+            now.store(next, Ordering::SeqCst);
+            actor.retry_account_limit(run)
+        };
         assert!(actor.retry_account_limit(&first));
-        now.store(1_000 + RETRY_FOR_MS - 1, Ordering::SeqCst);
-        assert!(actor.retry_account_limit(&first));
+        for _ in 0..10 {
+            assert!(try_again(&mut actor, &first));
+        }
 
-        let began = 1_000 + RETRY_FOR_MS;
-        now.store(began, Ordering::SeqCst);
+        let began = now.load(Ordering::SeqCst);
         assert!(actor.retry_account_limit(&second));
         let retry = actor.account_limit_retry.as_ref().unwrap();
-        assert_eq!(retry.not_before_ms, began + FIRST_RETRY_MS);
-        now.store(began + RETRY_FOR_MS, Ordering::SeqCst);
-        assert!(!actor.retry_account_limit(&second));
+        assert_eq!(retry.not_before_ms(), began + 2_000);
+        while try_again(&mut actor, &second) {}
+        // 62 seconds of short waits, then a minute each.
+        assert_eq!(now.load(Ordering::SeqCst), began + 602_000);
     }
 }

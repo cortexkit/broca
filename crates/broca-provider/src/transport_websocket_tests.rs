@@ -478,9 +478,12 @@ async fn codex_0179_sends_the_golden_body_over_https_and_websocket() {
         let mut provider = codex_provider(&mock);
         let frozen = Arc::make_mut(&mut provider.frozen);
         frozen.wire_model_id = "gpt-5.3-codex".into();
-        frozen.chatgpt_wire = Some(serde_json::from_str(include_str!(
-            "../tests/fixtures/chatgpt_codex_0_179_identity.json"
-        )).unwrap());
+        frozen.chatgpt_wire = Some(
+            serde_json::from_str(include_str!(
+                "../tests/fixtures/chatgpt_codex_0_179_identity.json"
+            ))
+            .unwrap(),
+        );
 
         let events = step(&provider, 1, &opts).await;
         assert_eq!(attempts(&events)[0].outcome, AttemptOutcome::Complete);
@@ -544,7 +547,10 @@ async fn https_routing_hints(tier: Option<&str>) -> Vec<String> {
     let [body] = seen.http_bodies.as_slice() else {
         panic!("expected one HTTPS request");
     };
-    assert_eq!(body, &crate::chatgpt_wire::request_bytes(&canonical).unwrap());
+    assert_eq!(
+        body,
+        &crate::chatgpt_wire::request_bytes(&canonical).unwrap()
+    );
     let parsed: Value = serde_json::from_slice(body).unwrap();
     assert_eq!(parsed["model"], "m");
     assert_eq!(parsed["service_tier"].as_str(), tier);
@@ -611,7 +617,10 @@ async fn check_websocket_routing_hint(
     second.bind_run_transport(&bind);
     let next = follow_up(opts(), &first_events, "Next");
     let second_events = step(&second, 1, &next).await;
-    assert_eq!(attempts(&second_events)[0].outcome, AttemptOutcome::Complete);
+    assert_eq!(
+        attempts(&second_events)[0].outcome,
+        AttemptOutcome::Complete
+    );
     second.complete_run_transport();
 
     let seen = mock.observed.lock().unwrap();
@@ -1142,14 +1151,19 @@ async fn codex_continuation_failed_stream_retires_socket_and_retry_is_full() {
     );
 }
 
+fn incomplete_events(reason: &str) -> Vec<Value> {
+    let mut events = text_events();
+    events[1]["type"] = serde_json::json!("response.incomplete");
+    events[1]["response"]["status"] = serde_json::json!("incomplete");
+    events[1]["response"]["incomplete_details"] = serde_json::json!({"reason":reason});
+    events
+}
+
 #[tokio::test]
 async fn codex_continuation_incomplete_consumes_receipt_without_seeding_another() {
     for reason in ["max_output_tokens", "interrupted", "content_filter"] {
-        let mut incomplete = text_events();
-        incomplete[1]["type"] = serde_json::json!("response.incomplete");
-        incomplete[1]["response"]["status"] = serde_json::json!("incomplete");
-        incomplete[1]["response"]["incomplete_details"] = serde_json::json!({"reason":reason});
-        let mock = Mock::start(vec![text_events(), incomplete, text_events()], false, false).await;
+        let script = vec![text_events(), incomplete_events(reason), text_events()];
+        let mock = Mock::start(script, false, false).await;
         let provider = codex_provider(&mock);
         let first = step(&provider, 1, &opts()).await;
         let next = follow_up(opts(), &first, "Next");
@@ -3001,7 +3015,10 @@ async fn websocket_strong_session_upgrade_403_does_not_fall_back() {
     let error = terminal_error(&events);
     assert_eq!(error.class, ErrorClass::Auth);
     assert_eq!(error.status, Some(403));
-    assert_eq!(error.provider_code.as_deref(), Some("daybreak_red_strong_session_required"));
+    assert_eq!(
+        error.provider_code.as_deref(),
+        Some("daybreak_red_strong_session_required")
+    );
     assert!(error.message.contains("passkey or SSO"));
     assert!(!error.message.contains("mock-token"));
 }
@@ -3019,9 +3036,16 @@ async fn chatgpt_strong_session_stream_error_is_terminal_over_sse_and_websocket(
         let provider = codex_provider(&mock);
         let events = step(&provider, 1, &opts()).await;
         let error = terminal_error(&events);
-        assert_eq!(error.class, ErrorClass::Auth, "force_https={force_https}, status={status:?}");
+        assert_eq!(
+            error.class,
+            ErrorClass::Auth,
+            "force_https={force_https}, status={status:?}"
+        );
         assert_eq!(error.status, status);
-        assert_eq!(error.provider_code.as_deref(), Some("daybreak_red_strong_session_required"));
+        assert_eq!(
+            error.provider_code.as_deref(),
+            Some("daybreak_red_strong_session_required")
+        );
         if force_https {
             assert_eq!(error.message, "Sign in again with your workspace SSO.");
         } else {
@@ -3445,6 +3469,33 @@ async fn websocket_over_age_socket_is_retired_before_the_next_send() {
     assert_eq!(seen.handshakes, 2);
     assert_eq!(seen.requests.len(), 3);
     assert!(seen.requests.iter().all(|body| body == &seen.requests[0]));
+}
+
+/// The laptop slept with a socket open that has just answered, for three minutes and for a night.
+/// The server has given it up by then without this computer hearing of it, so the first request
+/// after the wake goes over a new one with its whole input, and as one attempt.
+#[tokio::test]
+async fn codex_socket_from_before_a_sleep_is_not_used_again() {
+    for (slept, reason) in [
+        (Duration::from_secs(3 * 60), "new_connection_idle"),
+        (Duration::from_secs(8 * 60 * 60), "new_connection_age"),
+    ] {
+        let mock = Mock::start(vec![text_events(); 3], false, false).await;
+        let provider = codex_provider(&mock);
+        let first = step(&provider, 1, &opts()).await;
+        let next = follow_up(opts(), &first, "Next");
+        broca_core::clock::pretend_sleep(slept);
+        let second = step(&provider, 2, &next).await;
+        assert_eq!(attempts(&second).len(), 1, "{slept:?}");
+        assert_eq!(attempts(&second)[0].outcome, AttemptOutcome::Complete);
+        let codex = codex_trace(&second, 0);
+        assert!(!codex.continuation, "{slept:?}");
+        assert_eq!(codex.full_input_reason.as_deref(), Some(reason));
+        let seen = mock.observed.lock().unwrap();
+        assert_eq!((seen.handshakes, seen.requests.len()), (2, 2), "{slept:?}");
+        let frame: Value = serde_json::from_slice(&seen.requests[1]).unwrap();
+        assert!(frame.get("previous_response_id").is_none());
+    }
 }
 
 fn tool_run_request(bind: &BindIdentity) -> RunRequest {

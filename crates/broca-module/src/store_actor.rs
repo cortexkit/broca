@@ -55,7 +55,7 @@ use broca_core::request_shape::RequestShapeCache;
 use broca_core::{RunControl, RunRequest};
 use broca_protocol::{BindIdentity, RunId, SubmissionRequest};
 use broca_session_loop::durable::{PartStore, SetupParts};
-use broca_session_loop::parts::{Parts, SharedParts};
+use broca_session_loop::parts::{read_checked, PartReadError, Parts, SharedParts};
 use broca_session_loop::queue;
 use broca_session_loop::shared::{ActorWriter, RunLink};
 use broca_session_loop::writer::Writer;
@@ -86,6 +86,33 @@ const READ_PLAN_RETRY: &str = "broca could not read this session's plan. Try aga
 const READ_SEND_FAILED: &str = "broca could not read the record of this send. Retrying won't help.";
 const SAVE_SEND_FAILED: &str = "broca could not save your message. Retrying won't help.";
 const READ_RUN_FAILED: &str = "broca could not read this run's settings. Retrying won't help.";
+/// What [`read_failed`] says could not be read.
+const SEND_RECORD: &str = "the record of this send";
+const RUN_SETTINGS: &str = "this run's settings";
+
+/// The settings that a run's `start` froze. The error says whether the same read can succeed later.
+fn admission_checked(
+    start: &broca_session_store::record::RunStart,
+    parts: &dyn Parts,
+) -> Result<broca_session_loop::run::Admission, PartReadError> {
+    read_checked(parts, |parts| {
+        broca_session_loop::run::admission_of_start(start, parts)
+            .map_err(|error| format!("the run's start: {error:?}"))
+    })
+}
+
+/// The answer to a send for which `what` could not be read: the sender may try again only when the
+/// same read can succeed later.
+fn read_failed(error: &PartReadError, what: &str) -> SendOutcome {
+    match error {
+        PartReadError::Transient(_) => {
+            SendOutcome::Transient(format!("broca could not read {what}. Try again."))
+        }
+        PartReadError::Damaged(_) => {
+            SendOutcome::Error(format!("broca could not read {what}. Retrying won't help."))
+        }
+    }
+}
 
 // Reopening an idle session can still compare with a request the previous actor sent.
 static REQUEST_SHAPES: LazyLock<RequestShapeCache> = LazyLock::new(RequestShapeCache::default);
@@ -175,6 +202,9 @@ pub struct StoreActor<B: SessionBackend> {
     key: BindIdentity,
     session: Session<B>,
     deletion_generation: u64,
+    // Keep the address's own generation separate: an empty send key can't be found by key
+    // lookup and must remain derivable even after another address raises the root's counter.
+    forgotten_generation: Option<u64>,
     cache_evidence: Option<broca_core::provider::CacheEvidenceSource>,
     restart_shapes: Option<Arc<restart_shapes::RestartShapes>>,
     executor: Arc<dyn RunExecutor>,
@@ -213,6 +243,8 @@ pub struct StoreActor<B: SessionBackend> {
     account_limit_retry: Option<account_limit_pause::WakeRetry>,
     spend_limit_timer: Option<spend_limit_pause::Timer>,
     queued_send_wait: Option<queued_send_wait::QueuedSendWait>,
+    /// Changes when a storage key arrives. `None` for an actor whose keys can't arrive later.
+    keys_loaded: Option<tokio::sync::watch::Receiver<()>>,
     due_turn: Option<due_turn::DueTurn>,
     #[cfg(test)]
     due_request_probe: Option<oneshot::Sender<bool>>,
@@ -244,6 +276,9 @@ pub struct StoreActor<B: SessionBackend> {
     /// has the session open. Each stays owed, but isn't read again at every run's end: the
     /// records never change, and reading them reads the whole history after the run.
     unbillable: std::collections::HashSet<String>,
+    /// Whether the export may lack a cache warm recorded after its run was billed: from the open
+    /// until the records were looked through once, and again after an insert failed.
+    late_warms_owed: bool,
     /// The session's compaction state, kept for the actor's whole life and handed to every
     /// run. A run restores it from the session's records the first time; after that it
     /// carries what holds only for this actor's life, such as whether the compaction
@@ -542,6 +577,8 @@ enum Event {
     SpendLimit,
     /// The run of a queued send that waits is asked for again.
     QueuedSend,
+    /// A storage key arrived while a queued send waits for something that wasn't there.
+    KeyLoaded,
     /// The model list was checked for the queued send that starts next.
     ListChecked,
     /// A queued send waited for the credential vault as long as it may.
@@ -617,8 +654,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let exit = self
             .serve_until_exit(&mut commands, None, idle_ttl, None, None)
             .await;
-        self.finish_pending_warm().await;
+        if self.run.is_none() {
+            self.finish_pending_warm().await;
+        }
         self.stop_for_shutdown().await;
+        self.finish_pending_warm().await;
         self.collect_on_exit(&exit).await;
         if !self.session.unsynced() && !self.session.poisoned() {
             self.retire_recovery();
@@ -638,6 +678,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             key,
             session,
             deletion_generation: 0,
+            forgotten_generation: None,
             cache_evidence: None,
             restart_shapes: None,
             executor,
@@ -659,6 +700,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             account_limit_retry: None,
             spend_limit_timer: None,
             queued_send_wait: None,
+            keys_loaded: None,
             due_turn: None,
             #[cfg(test)]
             due_request_probe: None,
@@ -679,6 +721,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             billing: None,
             step_exports: None,
             unbillable: Default::default(),
+            late_warms_owed: true,
             compaction_session: Arc::default(),
             sealed_view_summaries: Arc::default(),
             pending_views: Vec::new(),
@@ -727,20 +770,19 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         }
     }
 
-    fn track_recovery(&mut self) -> Result<(), String> {
+    fn track_recovery(&mut self) -> std::io::Result<()> {
         if self.recovery_registered {
             return Ok(());
         }
         let Some(root) = &self.recovery_index else {
             return Ok(());
         };
-        // LocalBackend's barriers run inline on the owning actor task; registration follows
-        // the same ordering, once rather than adding a blocking-pool hop for each run.
+        // Registered once for all the runs of this actor, before the first record of one is
+        // written.
         crate::store_open::recovery_index::insert(
             root,
             &broca_session_store::backend::SessionAddr(broca_core::session_addr(&self.key)),
-        )
-        .map_err(|error| format!("cannot register session recovery: {error}"))?;
+        )?;
         self.recovery_registered = true;
         Ok(())
     }
@@ -856,11 +898,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .iter()
             .any(|record| matches!(record, Record::QueuedSend(_)))
         {
-            self.track_recovery().map_err(|error| {
-                SessionError::Backend(broca_session_store::backend::BackendError::Io(
-                    std::io::Error::other(error),
-                ))
-            })?;
+            self.track_recovery()
+                .map_err(|error| SessionError::Backend(error.into()))?;
         }
         let mut media = broca_session_loop::HeldInputMedia::default();
         for item in staged {
@@ -891,8 +930,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 Some((&life.registry, life.gen)),
             )
             .await;
-        // A session retention expired is deleted, so its pending warm is aborted below instead.
-        if !matches!(exit, Exit::Expired(_)) {
+        // A warm beside a run is awaited only once that run was stopped, which has little time.
+        if self.run.is_none() {
             self.finish_pending_warm().await;
         }
         let stop_reason = match &exit {
@@ -927,11 +966,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             }
         }
         self.stop_for_shutdown().await;
+        self.finish_pending_warm().await;
         if let Exit::Expired(deadline) = exit {
-            if let Some(pending) = self.warm.take() {
-                pending.task.abort();
-                let _ = pending.task.await;
-            }
             if let Some(fanout) = &mut self.fanout {
                 fanout.expire(deadline).await;
             }
@@ -1112,9 +1148,18 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     self.retention_clock.as_ref(),
                 )
                 .await;
-            if expiry_deadline.is_some_and(|deadline| deadline <= clock.now_ms()) {
-                return Exit::Expired(expiry_deadline.unwrap());
-            }
+            let next_look = match self.expires(expiry_deadline, &clock) {
+                Ok(deadline) => {
+                    // Closing waits for a cache refresh already sent: the provider bills it and
+                    // only this session can record the cost. The refresh has its own time limit.
+                    // Answer a release now, and serve no more commands.
+                    if self.warm.is_some() {
+                        self.release_reply(false);
+                    }
+                    return Exit::Expired(deadline);
+                }
+                Err(next_look) => next_look,
+            };
             // A release that isn't due yet is pending: work or a harness move holds it.
             self.release_reply(false);
             if let Some(gauge) = gauge {
@@ -1141,6 +1186,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             let spend_deadline = self.spend_deadline();
             let spend_due = spend_deadline.is_some_and(|deadline| deadline <= (self.now_ms)());
             let queued_send_deadline = self.queued_send_deadline();
+            let waits_for_helper = self.queued_send_waits_for_helper();
             let vault_deadline = self.vault_wait_deadline();
             let restart_retry_at = self.restart_retry.at();
             let wait_for_saved_readiness = self.saved_held_ready();
@@ -1177,7 +1223,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 let retry = self.account_limit_retry.as_ref();
                 pause
                     .resume_not_before_ms
-                    .max(retry.map_or(0, |retry| retry.not_before_ms))
+                    .max(retry.map_or(0, account_limit_pause::WakeRetry::not_before_ms))
             });
             let spend_waiting_for_startup = self.spend_limit_timer.is_some()
                 && self
@@ -1241,7 +1287,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                             None => std::future::pending().await,
                         }
                     } => continue,
-                    _ = expiry::wait(expiry_deadline, &clock) => continue,
+                    _ = next_look.wait(&clock) => continue,
                     result = warmed, if has_warm => Event::Warmed(result),
                     built = built => Event::MediaBuilt(built),
                     summarized = summarized => Event::SummaryBuilt(summarized),
@@ -1251,10 +1297,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     },
                     _ = expiry::wait(vault_deadline, &clock) => Event::VaultDeadline,
                     _ = expiry::wait(queued_send_deadline, &clock) => Event::QueuedSend,
+                    () = queued_send_wait::key_loaded(&mut self.keys_loaded), if waits_for_helper => {
+                        Event::KeyLoaded
+                    }
                     () = list_checked => Event::ListChecked,
                     _ = async {
                         match restart_retry_at {
-                            Some(at) => tokio::time::sleep_until(at).await,
+                            Some(at) => broca_core::clock::sleep_until(at).await,
                             None => std::future::pending().await,
                         }
                     } => Event::RestartRetry,
@@ -1271,12 +1320,16 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             };
             let event = match event {
                 Event::Command(Some(command)) if self.waits_for_due_start(&command) => {
-                    commands.deferred = Some(command);
+                    commands.deferred.push_front(command);
                     continue;
                 }
                 event => event,
             };
-            let worked = !matches!(event, Event::IdleDeadline | Event::Collect);
+            let worked = match &event {
+                Event::IdleDeadline | Event::Collect => false,
+                Event::Command(Some(command)) => commands::is_use(command),
+                _ => true,
+            };
             let hold = event
                 .hold_kind()
                 .map(|kind| (kind, tokio::time::Instant::now()));
@@ -1315,12 +1368,15 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 Event::SignInsChanged => self.owe_sign_in_look(),
                 Event::SpendLimit => self.wake_spend_limit().await,
                 Event::QueuedSend => self.wake_queued_send().await,
+                Event::KeyLoaded => self.key_loaded_for_queued_send().await,
                 Event::ListChecked => self.due_list_checked().await,
                 Event::VaultDeadline => self.vault_deadline_passed().await,
                 Event::RestartRetry => self.retry_restart_resume().await,
                 Event::Command(None) => return Exit::Closed,
                 Event::Command(Some(command)) => {
-                    idle_deadline = idle_after(tokio::time::Instant::now());
+                    if worked {
+                        idle_deadline = idle_after(tokio::time::Instant::now());
+                    }
                     answered |= commands::may_write(&command);
                     if let LineageCmd::CutLock { reply, mode } = command {
                         self.settle_views(commands).await;
@@ -1454,6 +1510,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 | Event::AccountLimit(_)
                 | Event::SpendLimit
                 | Event::QueuedSend
+                | Event::KeyLoaded
                 | Event::ListChecked
                 | Event::VaultDeadline
                 | Event::RestartRetry
@@ -1488,14 +1545,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         mailbox: Option<&mut Commands>,
         phases: &mut send_preview::SendPhases,
     ) -> bool {
-        if let LineageCmd::Send {
-            delivery, order, ..
-        } = &command
-        {
-            let delivery = if order.is_some() {
+        if let LineageCmd::Send { send, .. } = &command {
+            let delivery = if send.order.is_some() {
                 "ordered"
             } else {
-                delivery.as_str()
+                send.delivery.as_str()
             };
             phases.details.requested_delivery = Some(delivery);
             phases.details.delivery = Some(delivery);
@@ -1503,9 +1557,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         }
         let waits_for_probe = matches!(
             &command,
-            LineageCmd::Send { key, delivery, order, .. }
-                if key.is_keyed()
-                    || (order.is_none() && *delivery == broca_protocol::Delivery::Interrupt)
+            LineageCmd::Send { send, .. }
+                if send.key.is_keyed()
+                    || (send.order.is_none()
+                        && send.delivery == broca_protocol::Delivery::Interrupt)
         );
         let harness_frozen = self.harness_frozen();
         if waits_for_probe && !harness_frozen && self.sign_in_probing() {
@@ -1519,23 +1574,23 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 let _ = reply.send(outcome);
                 retire
             }
-            LineageCmd::Send {
-                list_wait,
-                session_class,
-                retention,
-                stop_sequences_named,
-                conversation_key,
-                title,
-                run_id: assigned,
-                request,
-                kind,
-                key,
-                skip_materialization,
-                delivery,
-                plan,
-                order,
-                mut reply,
-            } => {
+            LineageCmd::Send { send, mut reply } => {
+                let crate::session_cmd::ActorSend {
+                    list_wait,
+                    session_class,
+                    retention,
+                    stop_sequences_named,
+                    conversation_key,
+                    title,
+                    run_id: assigned,
+                    request,
+                    kind,
+                    key,
+                    skip_materialization,
+                    delivery,
+                    plan,
+                    order,
+                } = send;
                 if harness_frozen {
                     let proposed = plan.as_ref().and_then(|plan| plan.manifest.as_deref());
                     let admitted = Box::pin(self.admit_frozen_send(
@@ -1670,7 +1725,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     {
                         Ok(latest) => latest,
                         Err(error) => {
-                            let _ = reply.send(SendOutcome::Error(error));
+                            let _ = reply.send(read_failed(&error, RUN_SETTINGS));
                             return false;
                         }
                     };
@@ -1777,9 +1832,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                             &self.key,
                             Some(&run_id.0),
                             "resolve the sender's run id",
-                            error,
+                            &error,
                         );
-                        let _ = reply.send(SendOutcome::Error(READ_SEND_FAILED.into()));
+                        let _ = reply.send(read_failed(&error, SEND_RECORD));
                         return false;
                     }
                 };
@@ -1853,7 +1908,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         ) {
                             Ok(recorded) => recorded,
                             Err(error) => {
-                                let _ = reply.send(SendOutcome::Error(error));
+                                let operation = "look up an earlier send that named tools";
+                                warn_refusal(&self.key, Some(&run_id.0), operation, &error);
+                                let _ = reply.send(read_failed(&error, SEND_RECORD));
                                 return false;
                             }
                         },
@@ -2004,9 +2061,42 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                                 &self.key,
                                 Some(&run_id.0),
                                 "read an earlier send to answer a keyed retry",
-                                error,
+                                &error,
                             );
-                            let _ = reply.send(SendOutcome::Error(READ_SEND_FAILED.into()));
+                            let _ = reply.send(read_failed(&error, SEND_RECORD));
+                            return false;
+                        }
+                    }
+                }
+                // A send that still waits keeps its key: a repeat is answered here, before the key
+                // can also become a steer, start a run or end one. This comes before its model and
+                // plan are looked at, since the session's choice can be another by now. A repeated
+                // interrupt goes on with its answer while a run is paused, which it may still have
+                // to end. A run that is active was told to stop by the first one, or started later,
+                // so the interrupt isn't about it.
+                let ends_pause = interrupting && self.run.is_none();
+                let mut waiting = None;
+                let mut compare_filled = false;
+                if identity.is_some() {
+                    let repeat = queued::Repeat {
+                        run_id: &run_id,
+                        request: &request,
+                        message_marks: message_marks.as_ref(),
+                        identity: identity.as_deref(),
+                        conversation_key: conversation_key.as_deref(),
+                        delivery,
+                        order: order.as_ref(),
+                    };
+                    let answer =
+                        send_phase!(phases, QueueLookup, self.retry_of_queued_send(repeat).await);
+                    match answer {
+                        None => {}
+                        Some(answer) if queued::can_be_filled_in(&answer) => compare_filled = true,
+                        Some(answer) if ends_pause && queued::is_pending(&answer) => {
+                            waiting = Some(answer);
+                        }
+                        Some(answer) => {
+                            self.answer_repeat(answer, reply, mailbox, phases).await;
                             return false;
                         }
                     }
@@ -2132,11 +2222,36 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                                     return false;
                                 }
                                 Err(error) => {
-                                    let _ = reply.send(SendOutcome::Error(error));
+                                    let _ = reply.send(read_failed(&error, RUN_SETTINGS));
                                     return false;
                                 }
                             }
                         }
+                    }
+                }
+                // A repeat that differed in what the session fills in has it now, as the send that
+                // waits had it when it was queued.
+                if compare_filled {
+                    let repeat = queued::Repeat {
+                        run_id: &run_id,
+                        request: &request,
+                        message_marks: message_marks.as_ref(),
+                        identity: identity.as_deref(),
+                        conversation_key: conversation_key.as_deref(),
+                        delivery,
+                        order: order.as_ref(),
+                    };
+                    let answer =
+                        send_phase!(phases, QueueLookup, self.retry_of_queued_send(repeat).await);
+                    match answer {
+                        Some(answer) if ends_pause && queued::is_pending(&answer) => {
+                            waiting = Some(answer);
+                        }
+                        Some(answer) => {
+                            self.answer_repeat(answer, reply, mailbox, phases).await;
+                            return false;
+                        }
+                        None => {}
                     }
                 }
                 // A send that leaves its model to the session checks its plan's model-bearing
@@ -2144,7 +2259,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 // session runs on the run it joins, so its plan is checked against the latest
                 // run's frozen model and variant. Before any run there is no model to inherit,
                 // so the check is skipped and admission refuses the send for its missing model.
-                if let Some(plan) = &model_check {
+                if let Some(plan) = model_check.as_ref().filter(|_| waiting.is_none()) {
                     let checked = if !takes_choice && session_model::leaves_model(&request) {
                         match send_phase!(phases, FrozenSettings, self.latest_admission()) {
                             Ok(latest) => latest.map(|latest| {
@@ -2152,7 +2267,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                                 (latest.model, effort)
                             }),
                             Err(error) => {
-                                let _ = reply.send(SendOutcome::Transient(error));
+                                let _ = reply.send(SendOutcome::Transient(error.into()));
                                 return false;
                             }
                         }
@@ -2179,6 +2294,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 // whose sign-in probe is still deciding is paused all the same.
                 if self.run.is_none() || self.sign_in_probing() {
                     if let Some((paused, reason)) = self.paused() {
+                        let paused_run = paused.clone();
                         let starts_runs = order
                             .as_ref()
                             .is_none_or(broca_protocol::DeliveryOrder::starts_runs);
@@ -2212,13 +2328,29 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                             _ => None,
                         };
                         if let Some(refusal) = refusal {
-                            phases.details.branch = Some("paused_refusal");
-                            let _ = reply.send(refusal);
+                            // One that waits in the queue already was accepted before the pause.
+                            phases.details.branch = Some(match waiting {
+                                Some(_) => "queued_reply",
+                                None => "paused_refusal",
+                            });
+                            let _ = reply.send(waiting.unwrap_or(refusal));
+                            return false;
+                        }
+                        if let Some(busy) =
+                            self.adoption_waits_for_pause(&run_id, &paused_run, scope.as_ref())
+                        {
+                            phases.details.branch = Some("paused_scope_busy");
+                            let _ = reply.send(busy);
                             return false;
                         }
                     }
                 }
                 let order_ref = order.as_ref();
+                if let Some(busy) = self.adoption_needs_a_run(order_ref, scope.as_ref()) {
+                    phases.details.branch = Some("waiting_scope_busy");
+                    let _ = reply.send(busy);
+                    return false;
+                }
                 let list_wait = match self.check_send_list(&run_id, steering, order_ref, list_wait)
                 {
                     Ok(list_wait) => list_wait,
@@ -2355,7 +2487,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 false
             }
             LineageCmd::AcceptHeldResult { entry, reply } => {
-                let _ = reply.send(Box::pin(self.accept_held_result(*entry)).await);
+                let _ = reply.send(Box::pin(self.accept_held_result(*entry, mailbox)).await);
                 false
             }
             LineageCmd::SettleLateResult {
@@ -2363,7 +2495,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 result,
                 reply,
             } => {
-                let _ = reply.send(Box::pin(self.settle_late_result(&call_key, result)).await);
+                let _ =
+                    reply.send(Box::pin(self.settle_late_result(&call_key, result, mailbox)).await);
                 false
             }
             LineageCmd::HarnessMove {
@@ -2671,19 +2804,26 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// A run that can't be billed stays owed, and the next run's end or the next open tries
     /// again; billing never fails a run. A run whose own records can't build its facts is tried
     /// once per open of the session, not again at every later run's end.
+    ///
+    /// The `Billed` record also says that every cache warm before it is exported, so while an
+    /// earlier run's isn't, the run's own facts are inserted and it stays owed.
     async fn bill_owed(&mut self) {
         let Some(billing) = self.billing.clone() else {
             return;
         };
-        let owed = self.session.operations().billing_owed.clone();
+        let mut owed = self.session.operations().billing_owed.clone();
+        owed.retain(|run_id| !self.unbillable.contains(run_id));
+        if !owed.is_empty() && self.late_warms_owed {
+            self.bill_recorded_idle_warms().await;
+        }
         for run_id in owed {
-            if self.unbillable.contains(&run_id) {
-                continue;
-            }
             let inserted = billing
                 .insert(&self.session, &self.key, &self.parts, &run_id)
                 .await;
             let settled = match inserted {
+                Ok(()) if self.late_warms_owed => {
+                    Err("an earlier run's cache warm is not exported yet".to_owned())
+                }
                 Ok(()) => {
                     let record = Record::Billed(Billed {
                         run_id: run_id.clone(),
@@ -2726,13 +2866,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     fn recovery_start(
         &self,
         run: &broca_session_store::fold::operations::Run,
-    ) -> Result<Start, String> {
+    ) -> Result<Start, PartReadError> {
         let start = run
             .start
             .as_ref()
-            .ok_or_else(|| format!("the run {} has no start in the session", run.run_id))?;
-        let admission = broca_session_loop::run::admission_of_start(start, &self.parts)
-            .map_err(|error| format!("{error:?}"))?;
+            .ok_or_else(|| format!("the run {} has no start in the session", run.run_id))
+            .map_err(PartReadError::Damaged)?;
+        let admission = admission_checked(start, &self.parts)?;
         let request = serde_json::from_value(serde_json::json!({
             "model": admission.model,
             "input": [],
@@ -2744,7 +2884,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             "context_limit": admission.context_limit,
             "on_restart": admission.on_restart,
         }))
-        .map_err(|error| format!("the run's frozen request: {error}"))?;
+        .map_err(|error| PartReadError::Damaged(format!("the run's frozen request: {error}")))?;
         Ok(Start {
             conversation_key: None,
             run_id: RunId(run.run_id.clone()),
@@ -2754,7 +2894,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             send_id: None,
             identity: None,
             sent_by: None,
-            scope: self.ownership()?.scope,
+            scope: self.ownership().map_err(PartReadError::Damaged)?.scope,
             // The run renders from its own start, which recorded any manifest and label.
             manifest: None,
             session_class: None,
@@ -2814,7 +2954,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
 
     /// The session's latest run as its start froze it, read back from the setup parts it
     /// names; `None` before the session's first run.
-    fn latest_admission(&self) -> Result<Option<broca_session_loop::run::Admission>, String> {
+    fn latest_admission(
+        &self,
+    ) -> Result<Option<broca_session_loop::run::Admission>, PartReadError> {
         let Some(start) = self
             .session
             .operations()
@@ -2824,9 +2966,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         else {
             return Ok(None);
         };
-        broca_session_loop::run::admission_of_start(start, &self.parts)
-            .map(Some)
-            .map_err(|error| format!("the session's latest run start: {error:?}"))
+        admission_checked(start, &self.parts).map(Some)
     }
 
     /// The fetch plan's manifest the session's first run froze, read back from the setup parts
@@ -2936,7 +3076,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         // A latest run start that can't be read only loses this check: the run is then no
         // rebuild point for its effort.
         let latest = self.latest_admission().ok().flatten();
-        let listed = || crate::plan_change::listed_model(latest.as_ref(), model);
+        let listed = || {
+            let latest = latest.as_ref();
+            let latest = latest.map(|run| (&run.model, run.served_provider.as_deref()));
+            crate::plan_change::listed_model(latest, model)
+        };
         let effort_rebuild = crate::plan_change::effort_change_rebuilds(
             latest
                 .as_ref()
@@ -3267,7 +3411,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             start.request.tools.as_ref().is_some_and(Vec::is_empty);
         let owner = &self.session.operations().owner;
         let needs_admission = owner.needs_admission();
-        let first_run = needs_admission || owner.episodes == 0;
+        let first_run = owner.episodes == 0 || owner.has_import_seed();
         if !needs_admission {
             let (manifest, applies, rebuild_point, plan_notes, history_reconcile) = self
                 .run_plan(
@@ -3297,7 +3441,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 let latest = if first_run {
                     None
                 } else {
-                    self.latest_admission().map_err(SendOutcome::Transient)?
+                    self.latest_admission()
+                        .map_err(|error| SendOutcome::Transient(error.into()))?
                 };
                 // The latest run's own `tools: []` carries over to a send that leaves its tools
                 // out; a first run that runs with none because it named none doesn't.
@@ -3353,7 +3498,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// The scope a send's run would record is refused by the shared rule when the session's
     /// history refuses the send's principal or scope, and refused as busy when the send would
     /// freeze a scope while a run or another send queued to start a run holds the session,
-    /// since only a run's start can carry it. A send from broca itself
+    /// since only a run's start can carry it. Behind a paused run that is decided after the pause
+    /// itself refused what it refuses ([`Self::adoption_waits_for_pause`]). A send from broca itself
     /// (`SendScope::Internal`) carries the scope the session already froze. While the session
     /// has no run start, a caller's send also meets the scope reservation: only the scope that
     /// reserved the session's address may start it; an unreadable reservation refuses the send
@@ -3439,13 +3585,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// Whether the session recorded a send retried with the caller's `send_id` under run
     /// `run_id`: a run started as `run_id`, a send queued as it (including if retracted or ended),
     /// or a steer sent under `send_id`.
-    async fn recorded_send(&self, run_id: &RunId, send_id: &str) -> Result<bool, String> {
+    async fn recorded_send(&self, run_id: &RunId, send_id: &str) -> Result<bool, PartReadError> {
         let holds = |kind, id: String, wanted: fn(&Record) -> bool| async move {
             self.session
                 .find_id(kind, &id)
                 .await
                 .map(|found| found.iter().any(|(_, record)| wanted(record)))
-                .map_err(|error| format!("{error:?}"))
+                .map_err(|error| PartReadError::session(&error))
         };
         Ok(holds(IdKind::RunId, run_id.0.clone(), |record| {
             matches!(record, Record::RunStart(_))
@@ -3698,7 +3844,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         {
             let error = match error {
                 StoreRunError::Admission(error) => error.clone(),
-                StoreRunError::Loop(error) => broca_core::RunError::Config(format!("{error:?}")),
+                StoreRunError::Loop(error) => self.unstarted_run_refusal(error),
             };
             let settled = self
                 .settle_refused_send(submission, &active.run_id, error, active.start_by)
@@ -3766,11 +3912,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         &self.key,
                         Some(&active.run_id.0),
                         "the session loop failed before admission",
-                        error,
+                        &error,
                     );
-                    SendOutcome::Error(
-                        "broca could not start a run for your message. Retrying won't help.".into(),
-                    )
+                    queued::not_started(error, &self.key, &active.run_id)
                 }
             });
         } else if let Err(error) = result {
@@ -3871,6 +4015,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             if let Err(error) = self.resume_held().await {
                 tracing::error!(target: "broca.store_actor", %error, "could not resume a held run after its task parked");
             }
+        } else if refused_for_now {
+            // The run was let go on for a late result and couldn't: the vault was locked, say.
+            self.results_not_taken();
         }
         if drain {
             self.drain().await;
@@ -4070,10 +4217,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         }
         let first = match send_phase!(phases, DrainSelect, self.first_to_drain().await) {
             Ok(Some(first)) => first,
-            Ok(None) => return,
+            Ok(None) => return self.retract_undeliverable().await,
             Err((first, error)) => {
                 return self
-                    .end_unreadable_drain(first, error, waiting, mailbox, phases)
+                    .settle_unreadable_drain(first, error, waiting, mailbox, phases)
                     .await
             }
         };
@@ -4175,15 +4322,20 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         }
                     }
                     Err(outcome) => {
-                        // The send can't start under the session's class or plan: it ends with the refusal,
-                        // as a drained send refused at admission ends, and the next one is tried.
-                        let error = broca_core::RunError::Config(format!("{outcome:?}"));
+                        // The send can't start under the session's class or plan now. It waits, or
+                        // it ends as a drained send refused at admission ends and the next one is
+                        // tried.
                         match send_phase!(
                             phases,
                             DrainEnd,
-                            self.end_refused_drain(&drained.submission, &start.run_id, error)
-                                .await
+                            self.settle_unprepared_send(
+                                &drained.submission,
+                                &start.run_id,
+                                outcome
+                            )
+                            .await
                         ) {
+                            Ok(()) if self.is_queued(&drained.submission.0) => {}
                             Ok(()) => Box::pin(self.drain_once(waiting, mailbox, phases)).await,
                             Err(error) => tracing::error!(
                                 target: "broca.store_actor",
@@ -4197,130 +4349,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 }
             }
             Err(error) => {
-                self.end_unreadable_drain(first, error, waiting, mailbox, phases)
+                self.settle_unreadable_drain(first, error, waiting, mailbox, phases)
                     .await
             }
         }
-    }
-
-    /// The run a queued send drains into is built from its queued entry: the request it was
-    /// queued with, under the principal, sender, title and key its record kept. `own_admission`
-    /// says the send is drained by its own admission (an ordered send starting its run at
-    /// once), while the request is still as sent.
-    async fn drained_start(
-        &self,
-        submission_id: &str,
-        own_admission: bool,
-    ) -> Result<(Start, Drained), String> {
-        let send = self
-            .queued(submission_id)
-            .await?
-            .ok_or_else(|| format!("the queued send {submission_id} has no record"))?;
-        let principal = |name: &str| {
-            queue::receipt_field(&send, name)
-                .map(|value| serde_json::from_value(value.clone()))
-                .transpose()
-                .map_err(|error| format!("the queued send's {name}: {error}"))
-        };
-        let mut frozen_tier = queue::has_frozen_tier(&send);
-        let mut request = queue::request_of_for_idle(&send, &self.parts)?;
-        if session_model::leaves_model(&request) {
-            // Older versions saved the previous model's default. Only an explicit level
-            // follows the message to a different model.
-            request.service_tier_level = queue::service_tier_level(&send)?;
-            frozen_tier = request.service_tier_level.is_some();
-        }
-        request.principal = principal("principal")?;
-        // The send's marks, as its queued record kept them.
-        let message_marks: Option<broca_protocol::MessageMarks> = send
-            .message_marks
-            .as_ref()
-            .map(|marks| serde_json::from_value(marks.clone()))
-            .transpose()
-            .map_err(|error| format!("the queued send's marks: {error}"))?;
-        // A request's marks are left out of its stored bytes, so a queued request read back
-        // from the session store has no marks and a missing digest is computed without them.
-        // A send drained by its own admission still has the request as sent, including marks,
-        // and its digest is computed over them too.
-        if own_admission {
-            if let Some(serde_json::Value::Object(marks)) = &send.message_marks {
-                request.message_marks = marks.clone();
-            }
-        }
-        let identity = match queue::receipt_field(&send, "request_identity_digest") {
-            Some(serde_json::Value::String(digest)) => digest.clone(),
-            // A frozen idle selection is admission state, not part of the caller's identity.
-            _ if frozen_tier => {
-                let mut original = request.clone();
-                original.service_tier_level = queue::service_tier_level(&send)?;
-                broca_core::submission_identity_digest(&original)
-            }
-            // A send queued without a digest gets one computed from its request, as today.
-            _ => broca_core::submission_identity_digest(&request),
-        };
-        let submission = broca_protocol::SubmissionId(submission_id.to_owned());
-        let start = Start {
-            run_id: crate::actor::run_id_of_queued(&submission),
-            one_shot: self.one_shot_submissions.contains(&submission),
-            conversation_key: queue::receipt_field(&send, "conversation_key")
-                .as_ref()
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned),
-            title: queue::receipt_field(&send, "title")
-                .as_ref()
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned),
-            send_id: send.send_id.clone(),
-            identity: Some(identity),
-            sent_by: principal("sent_by")?,
-            request,
-            // A drained send is broca's own, so it carries the scope the session already
-            // froze (`SendScope::Internal`), or the one its admission froze or reopened, which
-            // its queued receipt keeps for ordered sends and sends deferred during a drain.
-            scope: match queue::receipt_field(&send, "scope") {
-                Some(scope) => Some(
-                    serde_json::from_value(scope)
-                        .map_err(|error| format!("the queued send's scope: {error}"))?,
-                ),
-                None => self.ownership()?.scope,
-            },
-            // The manifest an ordered send was admitted with before any run froze one.
-            manifest: match queue::queued_manifest(&send, &self.parts)? {
-                Some(manifest) => Some(manifest),
-                None => self.frozen_manifest()?,
-            },
-            session_class: queue::receipt_field(&send, "session_class")
-                .as_ref()
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned),
-            prepared: Prepared {
-                retention: queue::receipt_field(&send, "retention")
-                    .as_ref()
-                    .and_then(serde_json::Value::as_u64),
-                ..Prepared::default()
-            },
-            // The drained run's start records the queued send's message marks.
-            message_marks,
-        };
-        // The send's transforms ran when it was queued; its record keeps what they did, and
-        // their final value is the input the run sends.
-        let hooks = queue::receipt_field(&send, "hooks")
-            .map(|hooks| serde_json::from_value(hooks.clone()))
-            .transpose()
-            .map_err(|error| format!("the queued send's hooks: {error}"))?;
-        let written_at_ms = send.written_at_ms;
-        let mut media = broca_session_loop::HeldInputMedia::default();
-        media.hold_stored(&Record::QueuedSend(send));
-        Ok((
-            start,
-            Drained {
-                submission,
-                frozen_tier,
-                written_at_ms,
-                hooks,
-                media,
-            },
-        ))
     }
 
     /// Appends `record`, which this actor decided on its own, durable before it returns, and
@@ -4411,7 +4443,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         });
         if service_tier::manifest_has_tier(&manifest) {
             if let Err(error) = self.require_tier_floor().await {
-                return SessionRefreshOutcome::Error(error);
+                return SessionRefreshOutcome::Error(error.into());
             }
         }
         match self.append_own(record).await {
@@ -4517,7 +4549,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             };
             let start = match self.recovery_start(run) {
                 Ok(start) => start,
-                Err(error) => return CancelOutcome::Error(error),
+                Err(error) => return CancelOutcome::Error(error.into()),
             };
             let point = match at {
                 broca_records::record::RunCancelAt::Now => CancelPoint::Now,
@@ -4588,110 +4620,6 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         }
         self.close_releases_of_closing_run();
         CancelOutcome::Ack
-    }
-}
-
-/// A retry of a send still queued, compared with its record: the same payload is `pending`,
-/// and anything else is refused naming what differs. Its display marks, as admission
-/// normalized them, must be the ones the record kept; they are left out of the request's
-/// identity digest, so they're compared here. A retry that omits the routing decision or tier
-/// its first send fixed takes them from the record, when the two sends' identities are the
-/// same.
-#[allow(clippy::too_many_arguments)]
-fn retry_of_queued(
-    existing: &QueuedSend,
-    mut request: SubmissionRequest,
-    message_marks: Option<&broca_protocol::MessageMarks>,
-    identity: Option<&str>,
-    conversation_key: Option<&str>,
-    delivery: broca_protocol::Delivery,
-    parts: &dyn Parts,
-    submission_id: broca_protocol::SubmissionId,
-) -> SendOutcome {
-    let reuse = |differing| SendOutcome::SendIdReuse { differing };
-    let kept: Option<broca_protocol::MessageMarks> = match existing
-        .message_marks
-        .as_ref()
-        .map(|marks| serde_json::from_value(marks.clone()))
-        .transpose()
-    {
-        Ok(kept) => kept,
-        Err(error) => return SendOutcome::Error(format!("the queued send's marks: {error}")),
-    };
-    if kept.as_ref().and_then(|marks| marks.speaks_for.as_ref())
-        != message_marks.and_then(|marks| marks.speaks_for.as_ref())
-    {
-        return reuse("speaks_for");
-    }
-    if kept.as_ref().is_some_and(|marks| marks.notice)
-        != message_marks.is_some_and(|marks| marks.notice)
-    {
-        return reuse("notice");
-    }
-    if kept.as_ref().is_some_and(|marks| marks.keep)
-        != message_marks.is_some_and(|marks| marks.keep)
-    {
-        return reuse("keep");
-    }
-    if queue::receipt_field(existing, "conversation_key")
-        .as_ref()
-        .and_then(serde_json::Value::as_str)
-        != conversation_key
-    {
-        return reuse("conversation_key");
-    }
-    // A plain send's record names no mode, as `queue` writes it.
-    let mode = (delivery != broca_protocol::Delivery::Queue)
-        .then(|| serde_json::to_value(delivery).ok())
-        .flatten()
-        .and_then(|mode| mode.as_str().map(str::to_owned));
-    if existing.delivery != mode {
-        return reuse("delivery");
-    }
-    let stored = queue::receipt_field(existing, "request_identity_digest");
-    let stored = stored.as_ref().and_then(serde_json::Value::as_str);
-    // The queued request doesn't keep the client message id; the digest does.
-    if stored.and_then(broca_core::digest_client_message_id) != request.client_message_id {
-        return reuse("client_message_id");
-    }
-    let queued = match queue::request_of(existing, parts) {
-        Ok(queued) => queued,
-        Err(error) => return SendOutcome::Error(error),
-    };
-    let same_send = identity.is_some() && stored == identity;
-    // Both sends left the choice to the chat. The model and effort filled in at
-    // acceptance can change between attempts without changing the message.
-    if session_model::leaves_model(&queued) && session_model::leaves_model(&request) {
-        request.model.clone_from(&queued.model);
-        request.variant.clone_from(&queued.variant);
-    }
-    if same_send && request.route_decision_id.is_none() {
-        request
-            .route_decision_id
-            .clone_from(&queued.route_decision_id);
-    }
-    if same_send && request.service_tier_level.is_none() {
-        request
-            .service_tier_level
-            .clone_from(&queued.service_tier_level);
-    }
-    // The record may hold other words than the sender wrote (`SentWords`), so the digest decides.
-    let same_input = match same_send {
-        true => Some(true),
-        false => {
-            stored.and_then(|stored| broca_core::admission::digest_has_input(stored, &request))
-        }
-    };
-    if same_input == Some(true) {
-        request.input.clone_from(&queued.input);
-    }
-    match broca_core::submission_difference(&queued, &request) {
-        None if same_input == Some(false) => reuse("input"),
-        None => SendOutcome::Pending {
-            submission_id,
-            send_awaits: queue::send_awaits(existing).map(Box::new),
-        },
-        Some(differing) => reuse(differing),
     }
 }
 
@@ -4782,6 +4710,9 @@ mod plan_prefix;
 pub(crate) mod preview_warm;
 mod promote;
 mod queued;
+#[cfg(test)]
+pub(crate) use queued::unsaved;
+pub(crate) use queued::DISK_FULL;
 pub(crate) mod recorded_warm;
 mod recovery_decision;
 pub(crate) use recovery_decision::{pause_interrupt_waits, recovery_changes_reads, recovery_mode};
@@ -4865,7 +4796,11 @@ mod plan_view_tests;
 #[cfg(test)]
 mod promote_tests;
 #[cfg(test)]
+mod queued_repeat_tests;
+#[cfg(test)]
 mod queued_sign_in_tests;
+#[cfg(all(test, feature = "test-clock"))]
+mod queued_unreadable_tests;
 #[cfg(test)]
 mod read_cost;
 mod reads;
@@ -4897,6 +4832,8 @@ mod timing_tests;
 mod tool_calls_tests;
 #[cfg(test)]
 mod tool_changed_tests;
+#[cfg(all(test, feature = "test-clock"))]
+mod unreadable_resume_tests;
 #[cfg(all(test, feature = "test-clock"))]
 mod vault_wait_tests;
 

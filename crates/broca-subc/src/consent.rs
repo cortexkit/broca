@@ -68,6 +68,17 @@ impl ConsentError {
         }
     }
 
+    /// Whether the route was refused because its scope isn't live any more, or can't be shown to be.
+    pub fn is_for_the_scope(&self) -> bool {
+        matches!(self, Self::Refused { code, .. } if matches!(
+            code.as_str(),
+            crate::subc_plane::SCOPE_ENDED
+                | "scope_not_live"
+                | "scope_epoch_mismatch"
+                | "scope_unverifiable"
+        ))
+    }
+
     pub fn is_retryable(&self) -> bool {
         match self {
             Self::Transport(_) | Self::AcceptedFilingReplyUnreadable(_) => true,
@@ -184,8 +195,33 @@ impl ConsentClient {
         Ok(Self::on_route(conn, route, REPLY_TIMEOUT))
     }
 
+    /// Open a consent route without a scope, to read or take back a card whose scope has ended.
+    /// Approvals knows who raised a card by the calling module and the session of `identity`, so
+    /// `identity` must be the one the card was filed under. A new card needs [`Self::open`].
+    pub async fn open_unscoped(
+        conn: Arc<SubcConnection>,
+        identity: &BindIdentity,
+        retry: RouteOpenRetry,
+    ) -> Result<Self, ConsentError> {
+        let route = conn
+            .route_open_management_within(CONSENT_MODULE, identity, retry)
+            .await?;
+        Ok(Self::on_route(conn, route, REPLY_TIMEOUT))
+    }
+
     pub async fn request(&self, params: &Value) -> Result<FilingReply, ConsentError> {
         self.call("consent.request", params, self.reply_timeout)
+            .await
+    }
+
+    /// File a private-content card, in the form that the Approvals in the live `catalog` takes
+    /// ([`crate::consent_card::as_everyday`]).
+    pub async fn request_private_content(
+        &self,
+        body: &Value,
+        catalog: &[subc_control::CatalogEntry],
+    ) -> Result<FilingReply, ConsentError> {
+        self.request(&crate::consent_card::as_everyday(body, catalog))
             .await
     }
 
@@ -367,6 +403,60 @@ mod tests {
         );
         assert!(module.reply(&incoming, bytes(reply)));
     }
+    /// The card says that it is an everyday one only to a running Approvals that has the person's
+    /// setting for such cards. An older one refuses the mark, so it gets the card as before.
+    #[tokio::test]
+    async fn a_private_content_card_follows_the_persons_setting_where_approvals_has_it() {
+        let approvals = |provides: &[&str], state: &str| {
+            let mut entry = subc_control::CatalogEntry::new(CONSENT_MODULE, Vec::new(), Vec::new());
+            entry.capabilities =
+                Some(serde_json::from_value(json!({"provides": provides})).unwrap());
+            entry.state = Some(serde_json::from_value(json!(state)).unwrap());
+            entry
+        };
+        let mut other = approvals(&["card-check-setting/v1"], "running");
+        other.module_id = "another-module".into();
+        for project in ["", "-project"] {
+            let old = format!("broca/private-content-card{project}.json");
+            let everyday = format!("broca/private-content-card{project}-everyday.json");
+            for (catalog, sent) in [
+                (
+                    vec![approvals(
+                        &["consent-no-expiry/v1", "card-check-setting/v1"],
+                        "running",
+                    )],
+                    &everyday,
+                ),
+                (
+                    vec![
+                        approvals(&["consent-no-expiry/v1"], "running"),
+                        other.clone(),
+                    ],
+                    &old,
+                ),
+                (vec![approvals(&["card-check-setting/v1"], "stopped")], &old),
+                (Vec::new(), &old),
+            ] {
+                let (client, mut module) = client();
+                let body = fixture(&old);
+                let (reply, ()) =
+                    tokio::join!(client.request_private_content(&body, &catalog), async {
+                        let request = module.next_request().await;
+                        let request_body: Value = serde_json::from_slice(&request.body).unwrap();
+                        assert_eq!(
+                            request_body,
+                            json!({"method": "consent.request", "params": fixture(sent)})
+                        );
+                        assert!(module.reply(
+                            &request,
+                            br#"{"result":{"elicitation_id":"el_1"}}"#.to_vec()
+                        ));
+                    });
+                assert_eq!(reply.unwrap().elicitation_id, "el_1");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn consent_withdrawn_reply_for_another_card_is_not_acknowledged() {
         let (client, mut module) = client();
@@ -438,6 +528,54 @@ mod tests {
                 wire(&reply)
             );
         }
+    }
+
+    /// Reading a card after its scope ended: the route goes to the same module under the identity
+    /// the card was filed with, and names no scope.
+    #[tokio::test]
+    async fn an_unscoped_consent_route_keeps_the_identity_and_names_no_scope() {
+        let (conn, route, mut module) = SubcConnection::in_process_for_test(5, 3);
+        let identity = BindIdentity::new("project", "broca", "consent-session");
+        let (client, ()) = tokio::join!(
+            ConsentClient::open_unscoped(
+                Arc::new(conn),
+                &identity,
+                RouteOpenRetry::default_patience()
+            ),
+            async {
+                let open = module.next_request().await;
+                let sent: Value = serde_json::from_slice(&open.body).unwrap();
+                assert_eq!(sent.get("scope"), None, "{sent}");
+                let control: subc_control::ClientControlRequest =
+                    serde_json::from_slice(&open.body).unwrap();
+                let subc_control::ClientControlRequest::RouteOpen {
+                    target,
+                    identity: opened,
+                    ..
+                } = control
+                else {
+                    panic!("not a route open: {sent}")
+                };
+                assert_eq!(
+                    target,
+                    subc_protocol::RouteTarget::ManagementSurface {
+                        module_id: CONSENT_MODULE.into()
+                    }
+                );
+                assert_eq!(opened.session, "consent-session");
+                assert!(module.reply(
+                    &open,
+                    serde_json::to_vec(&subc_control::ClientControlResponse::RouteOpen {
+                        route_channel: route.channel,
+                        route_epoch: route.epoch,
+                        request_window: None,
+                        watch_window: None,
+                    })
+                    .unwrap()
+                ));
+            }
+        );
+        client.expect("the route opens");
     }
 
     #[tokio::test]

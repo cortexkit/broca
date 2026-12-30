@@ -225,7 +225,7 @@ async fn a_floorless_attempt_reopens_after_a_compaction_seal_without_stripping_i
     use broca_core::compaction_v2::received::ReceivedView;
     use cortexkit_role_compaction::view::{Edit, EditOp, View};
     let modern = route(OPUS, 4);
-    LAYOUT.scope(Some(cortexkit_compaction_view::PLAN_VERSION), COMPACTION.scope(Some(Arc::new(CompactionScript { context_limit: 100_000, rides: vec![] })), Box::pin(async {
+    LAYOUT.scope(Some(broca_core::compaction_v2::conditions::RECORDED_PLAN_VERSION), COMPACTION.scope(Some(Arc::new(CompactionScript { context_limit: 100_000, rides: vec![] })), Box::pin(async {
         let a = compacted_scenario(vec![attempted(text_step("a", "first"), vec![attempt(1, 200, "complete")])]);
         let a = ROUTE.scope(modern.clone(), Box::pin(new_source(&a, None, a.steps.clone()))).await;
         let through = a.records.iter().find_map(|record| match record { Record::EntryFacts(facts) if facts.ordinal == 2 => Some(facts.mid.clone()), _ => None }).unwrap();

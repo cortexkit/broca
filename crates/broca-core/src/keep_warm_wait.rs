@@ -2,6 +2,7 @@
 //! the timer and the provider future; when the tools finish, a warm already in flight finishes
 //! and records before the wait returns, and no further warm is sent.
 
+use crate::clock::{epoch_millis, sleep_until, SleepAwareInstant};
 use broca_protocol::RunId;
 use broca_records::record::RunConfig;
 use std::{future::Future, sync::Arc, time::Duration};
@@ -125,10 +126,21 @@ impl<C: ?Sized + Sync> WarmWait<'_, C> {
 }
 
 fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
+    epoch_millis().unwrap_or_default()
+}
+
+/// When a warm that is `delay` away is due. The provider's cache ages while the computer sleeps,
+/// so the wait for it counts the sleep.
+fn due_after(delay: Duration) -> SleepAwareInstant {
+    SleepAwareInstant::now() + delay
+}
+
+/// Whether the cache has run out by the time of day. A warm sent now would pay for writing the
+/// whole prefix again. The computer may have slept during this wait or before it began.
+fn cache_expired<C: ?Sized + Sync>(driver: &dyn KeepWarmDriver<C>, timing: WarmTiming) -> bool {
+    driver
+        .last_sent_at_ms()
+        .is_some_and(|sent| sent.saturating_add(timing.ttl_ms) <= now_ms())
 }
 
 fn delay<C: ?Sized + Sync>(driver: &dyn KeepWarmDriver<C>, timing: WarmTiming) -> Option<Duration> {
@@ -177,7 +189,7 @@ pub async fn wait_tools_with_spend<F: Future, C: ?Sized + Sync>(
         return tools.await;
     };
     tokio::pin!(tools);
-    let mut next = Some(tokio::time::Instant::now() + initial);
+    let mut next = Some(due_after(initial));
     let mut tick: Option<std::pin::Pin<Box<dyn Future<Output = WarmTick> + Send + '_>>> = None;
     let mut spent = initial_spend;
     let mut warms = warm.warms_before;
@@ -216,12 +228,12 @@ pub async fn wait_tools_with_spend<F: Future, C: ?Sized + Sync>(
                     WarmTick::Sent => {
                         warms += 1;
                         spent += tick_cost;
-                        next = delay(warm.driver.as_ref(), timing).map(|delay| tokio::time::Instant::now() + delay);
+                        next = delay(warm.driver.as_ref(), timing).map(due_after);
                     }
                     WarmTick::SentWithCost { cost } => {
                         warms += 1;
                         spent += cost;
-                        next = delay(warm.driver.as_ref(), timing).map(|delay| tokio::time::Instant::now() + delay);
+                        next = delay(warm.driver.as_ref(), timing).map(due_after);
                     }
                     WarmTick::ResponsesSent { usage, cost } => {
                         warms += 1;
@@ -234,11 +246,11 @@ pub async fn wait_tools_with_spend<F: Future, C: ?Sized + Sync>(
                             next = None;
                             log_keep_warm_missed_stop(cached, total, &warm.run_id.0, spent);
                         } else {
-                            next = delay(warm.driver.as_ref(), timing).map(|delay| tokio::time::Instant::now() + delay);
+                            next = delay(warm.driver.as_ref(), timing).map(due_after);
                         }
                     }
                     WarmTick::Skipped => {
-                        next = Some(tokio::time::Instant::now() + Duration::from_millis((timing.lead_ms / 10).clamp(1, 1000)));
+                        next = Some(due_after(Duration::from_millis((timing.lead_ms / 10).clamp(1, 1000))));
                     }
                     WarmTick::Stop { reason, detail } => {
                         warm.driver.note_stop(warm.run_id, &reason);
@@ -259,8 +271,14 @@ pub async fn wait_tools_with_spend<F: Future, C: ?Sized + Sync>(
                     }
                 }
             }
-            _ = async { match next { Some(deadline) => tokio::time::sleep_until(deadline).await, None => std::future::pending().await } }, if tick.is_none() && !stopped => {
+            _ = async { match next { Some(due) => sleep_until(due).await, None => std::future::pending().await } }, if tick.is_none() && !stopped => {
                 next = None;
+                if cache_expired(warm.driver.as_ref(), timing) {
+                    warm.driver.note_stop(warm.run_id, "unsupported");
+                    stopped = true;
+                    log_keep_warm_stop_detail("unsupported", &Some("cache_expired".into()));
+                    continue;
+                }
                 let costs = warm.driver.costs(warm.config);
                 match crate::keep_warm::allows_warm(warm.keep_warm, costs.clone(), spent, warms, now_ms()) {
                     Ok(()) => {
@@ -335,10 +353,12 @@ mod tests {
             })
         }
         fn last_sent_at_ms(&self) -> Option<u64> {
-            Some(0)
+            Some(now_ms())
         }
         fn costs(&self, _: &RunConfig) -> Result<crate::keep_warm::WarmCosts, String> {
-            if self.costs_called.fetch_add(1, Ordering::SeqCst) == 1 {
+            // No case here pays for a third warm. A wait that asks for a fourth decision has lost
+            // its spend, and would go on without an end.
+            if self.costs_called.fetch_add(1, Ordering::SeqCst) == 3 {
                 self.next_decision.notify_one();
             }
             Ok(crate::keep_warm::WarmCosts {
@@ -437,7 +457,7 @@ mod tests {
             })
         }
         fn last_sent_at_ms(&self) -> Option<u64> {
-            Some(0)
+            Some(now_ms())
         }
         fn costs(&self, _: &RunConfig) -> Result<crate::keep_warm::WarmCosts, String> {
             Ok(crate::keep_warm::WarmCosts {
@@ -452,6 +472,100 @@ mod tests {
             self.recorded.fetch_add(1, Ordering::SeqCst);
             WarmTick::Sent
         }
+    }
+
+    /// A driver of a Responses cache: thirty minutes long, warmed after twenty-five.
+    struct ResponsesDriver {
+        last_sent_at_ms: std::sync::Mutex<u64>,
+        warms: AtomicUsize,
+        stops: std::sync::Mutex<Vec<String>>,
+        decided: tokio::sync::Notify,
+    }
+    #[async_trait::async_trait]
+    impl KeepWarmDriver for ResponsesDriver {
+        fn note_stop(&self, _: &RunId, reason: &str) {
+            self.stops.lock().unwrap().push(reason.into());
+            self.decided.notify_one();
+        }
+        fn timing(&self, _: &RunConfig) -> Result<WarmTiming, String> {
+            Ok(WarmTiming::for_ttl(30 * 60 * 1000, Some(25 * 60 * 1000)))
+        }
+        fn last_sent_at_ms(&self) -> Option<u64> {
+            Some(*self.last_sent_at_ms.lock().unwrap())
+        }
+        fn costs(&self, _: &RunConfig) -> Result<crate::keep_warm::WarmCosts, String> {
+            Ok(crate::keep_warm::WarmCosts {
+                warm: 1.0,
+                bust: 1_000.0,
+            })
+        }
+        async fn warm(&self, _: &RunConfig, _: &RunId) -> WarmTick {
+            self.warms.fetch_add(1, Ordering::SeqCst);
+            *self.last_sent_at_ms.lock().unwrap() = now_ms();
+            self.decided.notify_one();
+            WarmTick::Sent
+        }
+    }
+
+    /// The computer sleeps while a tool is out, or after the model asked for the tool and before
+    /// the wait for it began. After 26 minutes the cache is still there and the warm goes out at
+    /// the wake. After a night it isn't, and nothing is sent.
+    #[tokio::test(start_paused = true)]
+    async fn a_warm_that_a_sleep_overtook_is_sent_only_while_the_cache_lives() {
+        let watcher = tokio::spawn(crate::clock::watch_for_wakes());
+        for (slept_minutes, before_the_wait, warms) in [
+            (26, false, 1),
+            (8 * 60, false, 0),
+            (26, true, 1),
+            (8 * 60, true, 0),
+        ] {
+            let driver = Arc::new(ResponsesDriver {
+                last_sent_at_ms: now_ms().into(),
+                warms: AtomicUsize::new(0),
+                stops: Default::default(),
+                decided: Default::default(),
+            });
+            let started = tokio::time::Instant::now();
+            let sleep = || crate::clock::pretend_sleep(Duration::from_secs(slept_minutes * 60));
+            if before_the_wait {
+                sleep();
+            }
+            let done = CancellationToken::new();
+            let task = {
+                let (driver, done) = (driver.clone(), done.clone());
+                tokio::spawn(async move {
+                    let driver: Arc<dyn KeepWarmDriver> = driver;
+                    let config = serde_json::from_value(serde_json::json!({
+                        "model": broca_protocol::request::ModelHandle::new("p", "m"), "tools": [],
+                        "tool_choice": broca_protocol::ToolChoice::Auto, "generation": broca_protocol::GenerationConfig::default(),
+                        "response_format": broca_protocol::request::ResponseFormat::default(), "context_epoch": 0, "renderer_version": 1,
+                    })).unwrap();
+                    let wait = WarmWait {
+                        driver: &driver,
+                        config: &config,
+                        run_id: &RunId("r".into()),
+                        cancel: None,
+                        unsupported_logged: &AtomicBool::new(false),
+                        warm_missed: &AtomicBool::new(false),
+                        keep_warm: &broca_protocol::request::KeepWarm::Auto,
+                        warms_before: 0,
+                    };
+                    wait_tools_with_spend(done.cancelled(), Some(wait), 0.0).await;
+                })
+            };
+            if !before_the_wait {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                sleep();
+            }
+            driver.decided.notified().await;
+            assert!(started.elapsed() < Duration::from_secs(30));
+            done.cancel();
+            task.await.unwrap();
+            assert_eq!(driver.warms.load(Ordering::SeqCst), warms);
+            let stops: &[&str] = if warms == 0 { &["unsupported"] } else { &[] };
+            assert_eq!(*driver.stops.lock().unwrap(), stops);
+        }
+        watcher.abort();
     }
 
     /// Runs a tool wait whose first warm is in flight when the run is cancelled (with `cancel`)

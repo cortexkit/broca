@@ -378,7 +378,9 @@ async fn unverified_entries_are_noops_or_blocked_during_rebuild() {
         rig.intake.set_rebuilding(true);
         rig.tick().await;
         assert_unacked(&rig);
-        assert_replay_receipts(&rig, &[None, None, None]);
+        // Only the entry that no registration names has to wait for the end of the rebuild.
+        let noop = Some(Disposition::NoOp);
+        assert_replay_receipts(&rig, &[noop, noop, None]);
         rig.intake.set_rebuilding(false);
         rig.feed.refuse_ack.store(true, Ordering::SeqCst);
         assert!(rig.intake.tick_for_test("tools").await.is_err());

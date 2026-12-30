@@ -49,10 +49,6 @@ pub enum Delivery {
     /// The subscriber could not replay the durable prefix; the serve adapter emits a typed
     /// stream Error frame instead of misreporting a clean empty stream.
     Error(String),
-    /// The subscriber's read access ended with a change the session accepted: a refresh that
-    /// dropped it, or an adoption that changed the owner. The stream ends with the refusal a new
-    /// subscribe would get, and no event recorded after the change is sent.
-    AccessEnded(Box<broca_core::ScopeRefusal>),
     Detached,
 }
 

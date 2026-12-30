@@ -19,6 +19,7 @@ mod route;
 #[cfg(test)]
 pub(crate) mod session_unverified_tests;
 pub(crate) mod spend;
+mod withdraw;
 
 pub use private_content::{Asks, SubcAsks};
 pub use route::{ConsumerFormat, LlmTools, NoPrivateContent, CLASSIFY_TOOL_NAME, TOOL_RESULT_V1};

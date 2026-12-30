@@ -120,7 +120,7 @@ fn production_renderers_keep_all_probe_images_and_caps() {
         ),
     ] {
         let route = Route::parse(name).unwrap();
-        let family = wire_family(route.family).unwrap();
+        let family = wire_family(route.family);
         let mut config = frozen(&route, model);
         config.media.as_mut().unwrap().image.max_count = Some(2);
         let (body, stats) = render(&*family, &config, ProbeCase::Count(None)).unwrap();
@@ -156,7 +156,7 @@ fn production_renderers_keep_all_probe_images_and_caps() {
 #[tokio::test]
 async fn local_mock_captures_http_and_stream_refusals_but_not_accepted_body() {
     let route = Route::parse("openai_responses").unwrap();
-    let family = wire_family(route.family).unwrap();
+    let family = wire_family(route.family);
     let client = build_single_attempt_http_client();
     for (index, (status, response, accepted)) in [
         ("413 Payload Too Large", b"{\"error\":\"image payload too large\"}\r\n\xff".as_slice(), false),

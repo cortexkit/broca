@@ -213,6 +213,78 @@ async fn shutdown_and_crash_never_redispatch_a_call_with_only_an_intent() {
     }
 }
 
+/// A `clock.sleep` is the runner's own wait, so a cut during it leaves no call that may have run.
+/// The next process, after a crash as after a stop, waits for what is left of the sleep, answers
+/// it once and asks the model. The second process here starts after the wake time.
+#[tokio::test]
+async fn crash_and_shutdown_leave_the_rest_of_a_sleep_to_the_next_process() {
+    use broca_provider::persistent_reasoning as persistent;
+    let mut frozen = broca_provider::families::openai_responses_chatgpt_frozen_config("m");
+    let mode = persistent::ChatgptPersistent {
+        instructions: "Track the requested duration.".into(),
+        turn_budget: persistent::TurnBudget {
+            instructions: "Check the clock.".into(),
+            deadline_template: "Finish by {{ deadline }}.".into(),
+            budget_seconds: 86_400,
+            refresh_interval_seconds: Some(43_200),
+        },
+        reminder_interval_seconds: 0,
+        budget_start_ms: crate::actor::epoch_ms(),
+    };
+    assert!(persistent::freeze(
+        &mut frozen,
+        persistent::PersistentReasoning::Chatgpt(mode)
+    ));
+    let config = serde_json::to_value(&frozen).unwrap();
+    let (dir, key) = subject();
+    let sleep = call("s1", persistent::SLEEP_TOOL, json!({"duration_ms": 4_000}));
+    let (mut executor, _) = instrumented(vec![tool_step(1, vec![sleep])]);
+    executor.provider.render_config = Some(config.clone());
+    let live = Rig::at_with_executor(dir, key, executor, None, CIPHER).await;
+    start(&live, request("wait a little")).await;
+    broca_test_support::wait_until("the run sleeps", || async {
+        let records = records(&live).await;
+        if records.iter().any(|r| matches!(r, Record::ToolIntent(_))) {
+            Ok(())
+        } else {
+            Err(format!("{records:?}"))
+        }
+    })
+    .await;
+    let crash = live.snapshot_dir(false);
+    live.stop().await;
+    for snapshot in [crash, live.snapshot_dir(false)] {
+        let (recovered, sent) = recover(snapshot, live.key.clone(), Some(config.clone())).await;
+        let records = records(&recovered).await;
+        let intents: Vec<_> = records
+            .iter()
+            .filter_map(|record| match record {
+                Record::ToolIntent(intent) => Some(intent),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(intents.len(), 1, "the sleep started again");
+        let answers: Vec<_> = records
+            .iter()
+            .filter_map(|record| match record {
+                Record::ToolReply(reply) => Some(reply),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(answers.len(), 1);
+        let text = answers[0].result.output.model_text();
+        assert!(text.ends_with("Sleep completed."), "{text}");
+        assert!(answers[0].finished_at_ms >= intents[0].wake_at_ms);
+        assert!(sent.lock().unwrap().is_empty());
+        assert_eq!(recovered.replies().await, ["after the cut"]);
+        assert_eq!(recovered.provider.sent().len(), 1);
+        let view = recovered.view().await;
+        let run = view.operations.run.as_ref().unwrap();
+        assert_eq!(run.finished, Some(RunFinishReason::Completed));
+        recovered.stop().await;
+    }
+}
+
 /// Keeps the encrypted log through the writer transaction ending the specified model step.
 /// A batch interleaving does not cut inside a writer transaction.
 fn cut_after_step(dir: &Path, key: &BindIdentity, step: u64) {

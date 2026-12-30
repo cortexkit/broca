@@ -119,6 +119,8 @@ fn running(steers: &[u64]) -> Operations {
             keep_warm: None,
             on_restart: None,
             start: None,
+            stop_met: false,
+            scope_given_up: false,
         }),
         ..Default::default()
     }

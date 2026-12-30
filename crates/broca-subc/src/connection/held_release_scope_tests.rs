@@ -430,12 +430,12 @@ async fn a_withdrawal_follows_an_ended_epoch_once() {
                 assert!(daemon.reply(&request, br#"{"answer":"withdrawn"}"#.to_vec()));
             }
         };
-        let ((verdict, answer), ()) =
-            tokio::time::timeout(broca_test_support::EVENT_HANG_GUARD, async {
-                tokio::join!(withdraw, served)
-            })
-            .await
-            .unwrap();
+        let (answered, ()) = tokio::time::timeout(broca_test_support::EVENT_HANG_GUARD, async {
+            tokio::join!(withdraw, served)
+        })
+        .await
+        .unwrap();
+        let (verdict, answer) = answered.expect("the withdrawal isn't to be sent again");
         assert_eq!(describer.calls.load(Ordering::SeqCst), 1);
         if comes_back {
             assert!(!matches!(verdict, WithdrawVerdict::Retry(_)), "{answer}");

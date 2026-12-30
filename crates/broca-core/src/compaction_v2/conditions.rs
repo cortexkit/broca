@@ -185,19 +185,16 @@ pub fn binds_reasoning(model: &str, frozen_render_config: &serde_json::Value) ->
         != cortexkit_role_compaction::rules::SignedParts::None
 }
 
-/// The plan version broca records on each new contract run: the view library's `PLAN_VERSION`.
-/// Runs recorded at 2, 3 or 4 keep checking and planning their views at 4, through the view
-/// library's `_at(4, ...)` forms (see [`ViewPlanVersion`]), so their requests keep their bytes.
-/// The release before broca started recording 5 already reads it, so a rollback by one release
-/// keeps working. A library that moves its `PLAN_VERSION` again fails the test that pins this
-/// constant, so the new version ships to readers first.
-pub const RECORDED_PLAN_VERSION: u32 = cortexkit_compaction_view::PLAN_VERSION;
+/// The plan version broca records on each new compaction run. The view library can read a newer
+/// version before broca records it, so a rollback by one release can still resume those runs.
+pub const RECORDED_PLAN_VERSION: u32 = 5;
 
 /// The plan version a run's views are checked and planned at, from the version the run
 /// recorded. Runs recorded at 2, 3 or 4 all plan at 4, as broca planned them before plan
 /// version 5 existed: at 4 an encrypted reasoning part (OpenAI Responses or ChatGPT) is never
 /// bound to the history before it. A run recorded at 5 plans at 5, where under `bound` rules it
-/// is. Build it only from a version [`check_plan_version`] accepted, or from none.
+/// is. A run recorded at 6 plans at 6. Build it only from a version [`check_plan_version`]
+/// accepted, or from none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ViewPlanVersion(u32);
 
@@ -219,6 +216,13 @@ impl ViewPlanVersion {
         self.0
     }
 
+    /// Transcript projections without a checked view place text delivered by the compaction
+    /// provider after the tool output it accompanied. Older runs already used that placement,
+    /// even though they still checked views at plan 4.
+    pub(super) fn transcript(self) -> u32 {
+        self.0.max(5)
+    }
+
     /// Whether a part with `seal` is bound to the history before it under `bound` rules at this
     /// version: a signed part always, an encrypted one from plan version 5 on.
     pub fn binds(self, seal: &cortexkit_role_compaction::part::Seal) -> bool {
@@ -234,16 +238,15 @@ impl ViewPlanVersion {
 /// A version change could change provider bytes on resume, even when the view
 /// records themselves still decode. Refuse by the field's name before rendering.
 ///
-/// Versions 3 and 4 resume as broca rendered them before: 3 and 4 differ only in reply
-/// cleaning, and broca cleans every reply as version 3 did until it freezes the cleaning per
-/// run. A run recorded at 2, 3 or 4 checks and plans its views at 4 ([`ViewPlanVersion`]).
+/// A run recorded at 2, 3 or 4 checks and plans its views at 4 ([`ViewPlanVersion`]). The
+/// cleaning rule for a stored reply is independent of the run's view plan.
 pub fn check_plan_version(recorded: u32) -> Result<(), String> {
     let supported = cortexkit_compaction_view::PLAN_VERSION;
-    if (2..=4).contains(&recorded) || recorded == supported {
+    if (2..=supported).contains(&recorded) {
         return Ok(());
     }
     Err(format!(
-        "compaction_plan_version {recorded} cannot resume; supported compaction plan version 2, 3, 4 or version {supported}"
+        "compaction_plan_version {recorded} cannot resume; supported from compaction plan version 2 through {supported}"
     ))
 }
 
@@ -419,9 +422,7 @@ mod reasoning_decision_tests {
     }
 }
 
-/// Broca records the view library's plan version on new runs, and each run's views plan at
-/// the version its record allows: 4 for every run recorded at 2 to 4, where an encrypted
-/// part never binds, and 5 for a run recorded at 5, where it does.
+/// The recorded version can lag the newest version that can resume without changing its views.
 #[cfg(test)]
 mod plan_version_tests {
     use super::{check_plan_version, ViewPlanVersion, RECORDED_PLAN_VERSION};
@@ -430,8 +431,8 @@ mod plan_version_tests {
     #[test]
     fn new_runs_record_5_and_every_recorded_version_plans_at_its_binding() {
         assert_eq!(RECORDED_PLAN_VERSION, 5);
-        assert_eq!(cortexkit_compaction_view::PLAN_VERSION, 5);
-        for recorded in [2, 3, 4, 5] {
+        assert_eq!(cortexkit_compaction_view::PLAN_VERSION, 6);
+        for recorded in [2, 3, 4, 5, 6] {
             assert!(check_plan_version(recorded).is_ok(), "{recorded}");
         }
         for recorded in [None, Some(2), Some(3), Some(4)] {
@@ -440,10 +441,12 @@ mod plan_version_tests {
             assert!(version.binds(&Seal::Signed));
             assert!(!version.binds(&Seal::Encrypted));
         }
-        let five = ViewPlanVersion::of_run(Some(5));
-        assert_eq!(five.get(), 5);
-        assert!(five.binds(&Seal::Signed));
-        assert!(five.binds(&Seal::Encrypted));
-        assert!(!five.binds(&Seal::None));
+        for recorded in [5, 6] {
+            let version = ViewPlanVersion::of_run(Some(recorded));
+            assert_eq!(version.get(), recorded);
+            assert!(version.binds(&Seal::Signed));
+            assert!(version.binds(&Seal::Encrypted));
+            assert!(!version.binds(&Seal::None));
+        }
     }
 }

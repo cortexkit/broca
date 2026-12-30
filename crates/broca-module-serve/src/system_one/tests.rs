@@ -130,6 +130,7 @@ impl ClassifierProvider for StandIn {
                 status: 429,
                 code: Some(3036),
                 retry_after_ms: Some(wait),
+                reported: None,
             },
             Some(Script::Attributed(body)) => ProviderReply::AttributedAnswer {
                 body: body.into_bytes(),

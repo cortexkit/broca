@@ -238,6 +238,24 @@ pub enum DrainResult {
     Retry,
 }
 
+/// Run events one barrier of a session made durable.
+#[derive(Debug, Clone)]
+pub struct RunEventBatch {
+    pub session: BindIdentity,
+    pub epoch: String,
+    pub events: Vec<RunEvent>,
+}
+
+/// What session writers have for the outbox, each kind oldest first.
+#[derive(Debug, Default)]
+pub struct OutboxBatches {
+    pub run_events: Vec<RunEventBatch>,
+    /// Send state notices, each with the module it is for.
+    pub send_states: Vec<Vec<(String, SendStateNotice)>>,
+    /// Route facts, each its event id and [`route_fact_body`].
+    pub route_facts: Vec<Vec<(String, Vec<u8>)>>,
+}
+
 /// Durable lifecycle publications waiting for the bus. A broker acknowledgement is required
 /// before a pending publication is retired.
 pub trait RunEventStore: Send + Sync {
@@ -262,32 +280,59 @@ pub trait RunEventStore: Send + Sync {
     ) -> Result<(), StoreError>;
     fn skip_stale_bus_events(&self, now_ms: u64) -> Result<SkipSummary, StoreError>;
     fn prune_bus_events(&self, now_ms: u64) -> Result<usize, StoreError>;
-    /// Records the run events a session derived from records a barrier made durable, as
-    /// lifecycle publications. `false`, recording nothing, until [`Self::enable_bus_events`]
-    /// has named the bus account, since each event's subject and id name it.
+    /// Records `batches`, which session writers derived from records a barrier made durable, in
+    /// one transaction, and takes the recorded ones out of `batches`. `false`, recording
+    /// nothing, until [`Self::enable_bus_events`] has named the bus account, since each subject
+    /// and id names it.
+    ///
+    /// A batch that can't be recorded stays in `batches`, with the later ones of its kind so
+    /// that they keep their order, and its error is returned once the others are committed.
+    fn record_batches(&self, batches: &mut OutboxBatches, now_ms: u64) -> Result<bool, StoreError>;
+    /// [`Self::record_batches`] for the run events of one barrier.
     fn record_run_events(
         &self,
         session: &BindIdentity,
         epoch: &str,
         events: &mut [RunEvent],
         now_ms: u64,
-    ) -> Result<bool, StoreError>;
-    /// Records send state notices, each with the module it is for, from records a barrier
-    /// made durable. `false`, recording nothing, until [`Self::enable_bus_events`] has named
-    /// the bus account.
+    ) -> Result<bool, StoreError> {
+        let batch = RunEventBatch {
+            session: session.clone(),
+            epoch: epoch.to_owned(),
+            events: events.to_vec(),
+        };
+        let mut batches = OutboxBatches {
+            run_events: vec![batch],
+            ..Default::default()
+        };
+        self.record_batches(&mut batches, now_ms)
+    }
+    /// [`Self::record_batches`] for the send state notices of one barrier. A notice over the size
+    /// limit or whose sender is no module id is refused with a warning and the rest are recorded.
     fn record_send_states(
         &self,
         changes: &[(String, SendStateNotice)],
         now_ms: u64,
-    ) -> Result<bool, StoreError>;
-    /// Stores route facts, each its event id and [`route_fact_body`], for the drain to publish
-    /// unless settled first (see [`ROUTE_FACT_GRACE_MS`]). Storing one twice adds nothing.
-    /// `false`, storing nothing, until [`Self::enable_bus_events`] has named the bus account.
+    ) -> Result<bool, StoreError> {
+        let mut batches = OutboxBatches {
+            send_states: vec![changes.to_vec()],
+            ..Default::default()
+        };
+        self.record_batches(&mut batches, now_ms)
+    }
+    /// [`Self::record_batches`] for route facts, for the drain to publish unless settled first
+    /// (see [`ROUTE_FACT_GRACE_MS`]). Storing one twice adds nothing.
     fn record_route_facts(
         &self,
         facts: &[(String, Vec<u8>)],
         now_ms: u64,
-    ) -> Result<bool, StoreError>;
+    ) -> Result<bool, StoreError> {
+        let mut batches = OutboxBatches {
+            route_facts: vec![facts.to_vec()],
+            ..Default::default()
+        };
+        self.record_batches(&mut batches, now_ms)
+    }
     /// Routing has the fact `fact_id` (its report got a reply, or its bus publish an
     /// acknowledgement): the stored copy, if any, is not published.
     fn settle_route_fact(&self, fact_id: &str, now_ms: u64) -> Result<(), StoreError>;
@@ -298,21 +343,29 @@ pub trait RunEventStore: Send + Sync {
     fn pending_findings_event(&self) -> Result<Option<Publication>, StoreError>;
 }
 
+/// The publication the drain sends next: run events and send states, then route facts past their
+/// grace, then findings.
+pub fn next_publication<S: RunEventStore + ?Sized>(
+    store: &S,
+    now_ms: u64,
+) -> Result<Option<Publication>, StoreError> {
+    if let Some(event) = store.pending_bus_event()? {
+        return Ok(Some(event));
+    }
+    if let Some(fact) = store.pending_route_fact(now_ms)? {
+        return Ok(Some(fact));
+    }
+    store.pending_findings_event()
+}
+
 /// Drain orchestration belongs to the publisher, not the object-safe storage port.
 pub async fn drain_bus_event<S: RunEventStore + ?Sized>(
     store: &S,
     publisher: &dyn BusPublisher,
     now_ms: u64,
 ) -> Result<DrainResult, StoreError> {
-    let event = match store.pending_bus_event()? {
-        Some(event) => event,
-        None => match store.pending_route_fact(now_ms)? {
-            Some(fact) => fact,
-            None => match store.pending_findings_event()? {
-                Some(findings) => findings,
-                None => return Ok(DrainResult::Empty),
-            },
-        },
+    let Some(event) = next_publication(store, now_ms)? else {
+        return Ok(DrainResult::Empty);
     };
     match publisher.publish(&event).await {
         Ok(receipt) => {
@@ -371,29 +424,8 @@ impl RunEventStore for SqliteStore {
     fn prune_bus_events(&self, now_ms: u64) -> Result<usize, StoreError> {
         self.prune_bus_events(now_ms)
     }
-    fn record_run_events(
-        &self,
-        session: &BindIdentity,
-        epoch: &str,
-        events: &mut [RunEvent],
-        now_ms: u64,
-    ) -> Result<bool, StoreError> {
-        self.event_store()
-            .record_run_events(session, epoch, events, now_ms)
-    }
-    fn record_send_states(
-        &self,
-        changes: &[(String, SendStateNotice)],
-        now_ms: u64,
-    ) -> Result<bool, StoreError> {
-        self.event_store().record_send_states(changes, now_ms)
-    }
-    fn record_route_facts(
-        &self,
-        facts: &[(String, Vec<u8>)],
-        now_ms: u64,
-    ) -> Result<bool, StoreError> {
-        self.event_store().record_route_facts(facts, now_ms)
+    fn record_batches(&self, batches: &mut OutboxBatches, now_ms: u64) -> Result<bool, StoreError> {
+        self.event_store().record_batches(batches, now_ms)
     }
     fn settle_route_fact(&self, fact_id: &str, now_ms: u64) -> Result<(), StoreError> {
         self.event_store().settle_route_fact(fact_id, now_ms)
@@ -587,119 +619,79 @@ impl EventStore<'_> {
         }))
     }
 
-    /// See [`RunEventStore::record_run_events`]. Each event gets its publication id, headers
-    /// and retention rules here, and recording one twice adds nothing.
-    pub fn record_run_events(
+    /// See [`RunEventStore::record_batches`]. Each event gets its publication id, headers and
+    /// retention rules here, and recording one twice adds nothing.
+    pub fn record_batches(
         &self,
-        session: &BindIdentity,
-        epoch: &str,
-        events: &mut [RunEvent],
+        batches: &mut OutboxBatches,
         now_ms: u64,
     ) -> Result<bool, StoreError> {
         let Some(account) = self.bus_events.account.lock().unwrap().clone() else {
             return Ok(false);
         };
-        let metrics = self.bus_metrics();
-        let (_, oversize, dropped) = self.write_with_locked_effect(true, |tx| {
-            let (mut inserted, mut oversize, mut dropped) = (0, 0, 0);
-            for event in events.iter_mut() {
-                match encode_lifecycle(event) {
-                    Ok(_)
-                        if event.at_ms != 0
-                            && event.at_ms.saturating_add(RETENTION_MS) < now_ms =>
-                    {
-                        dropped += 1;
-                    }
-                    Ok((bytes, omitted_session)) => {
-                        let (_, new_row) = insert_event(
-                            tx, &account, session, epoch, event, &bytes, now_ms, false,
-                        )?;
-                        inserted += u64::from(new_row);
-                        if omitted_session && new_row {
-                            oversize += 1;
-                            tracing::warn!(target: "bus", seq = event.seq, "omitting session name from oversize run.started body");
-                        }
-                    }
-                    Err(EncodeError::Oversize(_)) => {
-                        oversize += 1;
-                        tracing::warn!(target: "bus", seq = event.seq, "refusing oversize run lifecycle event");
-                    }
-                    Err(error) => return Err(StoreError::BusEvent(error.to_string())),
-                }
-            }
-            Ok((inserted, oversize, dropped))
-        }, |&(inserted, _, _)| {
-            // A drain can acknowledge the rows as soon as the connection is unlocked.
-            metrics.bus_outbox_depth.fetch_add(inserted, Ordering::Relaxed);
-        })?;
-        metrics
-            .bus_events_oversize
-            .fetch_add(oversize, Ordering::Relaxed);
-        if dropped > 0 {
-            metrics
-                .bus_outbox_dropped
-                .fetch_add(dropped, Ordering::Relaxed);
-            tracing::warn!(target: "bus", dropped, "dropping run events older than 24 hours");
-        }
-        Ok(true)
-    }
-
-    /// See [`RunEventStore::record_send_states`]. A notice over the size limit or whose sender
-    /// is no module id is refused with a warning and the rest are recorded.
-    pub fn record_send_states(
-        &self,
-        changes: &[(String, SendStateNotice)],
-        now_ms: u64,
-    ) -> Result<bool, StoreError> {
-        let Some(account) = self.bus_events.account.lock().unwrap().clone() else {
-            return Ok(false);
-        };
-        let refused = self.write(true, |tx| {
-            let mut refused = 0u64;
-            for (sender, notice) in changes {
-                let (Ok(subject), Ok(body)) = (notice.subject(&account, sender), notice.to_bytes())
-                else {
-                    refused += 1;
-                    continue;
-                };
-                tx.execute(
-                    "INSERT OR IGNORE INTO send_state_outbox(message_id,subject,session_ref,send_id,seq,body,at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7)",
-                    params![notice.message_id(), subject, notice.session_ref, notice.send_id, sqlite_integer(notice.seq)?, body, sqlite_integer(now_ms)?],
-                )?;
-            }
-            Ok(refused)
-        })?;
-        if refused > 0 {
-            self.bus_metrics()
-                .bus_events_oversize
-                .fetch_add(refused, Ordering::Relaxed);
-            tracing::warn!(target: "bus", refused, "refusing send state notices over the size limit or for a sender that is no module id");
-        }
-        Ok(true)
-    }
-
-    /// See [`RunEventStore::record_route_facts`].
-    pub fn record_route_facts(
-        &self,
-        facts: &[(String, Vec<u8>)],
-        now_ms: u64,
-    ) -> Result<bool, StoreError> {
-        let Some(account) = self.bus_events.account.lock().unwrap().clone() else {
-            return Ok(false);
-        };
-        let subject = account
+        let fact_subject = account
             .event_subject("broca", ROUTE_FACT_EVENT, ROUTE_FACT_VERSION)
             .map_err(|error| StoreError::BusEvent(error.to_string()))?;
-        self.write(true, |tx| {
-            for (fact_id, body) in facts {
-                tx.execute(
-                    "INSERT OR IGNORE INTO route_fact_outbox(fact_id,subject,body,at_ms) VALUES(?1,?2,?3,?4)",
-                    params![fact_id, subject, body, sqlite_integer(now_ms)?],
+        let metrics = self.bus_metrics();
+        let recorded = self.write_with_locked_effect(
+            true,
+            |tx| {
+                let mut recorded = Recorded::default();
+                recorded.run_events = record_each(
+                    tx,
+                    &mut recorded.error,
+                    &mut batches.run_events,
+                    |tx, batch| {
+                        let counts = insert_run_events(tx, &account, batch, now_ms)?;
+                        recorded.inserted += counts.inserted;
+                        recorded.oversize += counts.oversize;
+                        recorded.expired += counts.expired;
+                        Ok(())
+                    },
                 )?;
-            }
-            Ok(())
-        })?;
-        Ok(true)
+                recorded.send_states = record_each(
+                    tx,
+                    &mut recorded.error,
+                    &mut batches.send_states,
+                    |tx, changes| {
+                        recorded.refused += insert_send_states(tx, &account, changes, now_ms)?;
+                        Ok(())
+                    },
+                )?;
+                recorded.route_facts = record_each(
+                    tx,
+                    &mut recorded.error,
+                    &mut batches.route_facts,
+                    |tx, facts| insert_route_facts(tx, &fact_subject, facts, now_ms),
+                )?;
+                Ok(recorded)
+            },
+            |recorded| {
+                // A drain can acknowledge the rows as soon as the connection is unlocked.
+                metrics
+                    .bus_outbox_depth
+                    .fetch_add(recorded.inserted, Ordering::Relaxed);
+            },
+        )?;
+        batches.run_events.drain(..recorded.run_events);
+        batches.send_states.drain(..recorded.send_states);
+        batches.route_facts.drain(..recorded.route_facts);
+        metrics
+            .bus_events_oversize
+            .fetch_add(recorded.oversize + recorded.refused, Ordering::Relaxed);
+        if recorded.expired > 0 {
+            metrics
+                .bus_outbox_dropped
+                .fetch_add(recorded.expired, Ordering::Relaxed);
+            tracing::warn!(target: "bus", dropped = recorded.expired, "dropping run events older than 24 hours");
+        }
+        if recorded.refused > 0 {
+            tracing::warn!(target: "bus", refused = recorded.refused, "refusing send state notices over the size limit or for a sender that is no module id");
+        }
+        match recorded.error {
+            Some(error) => Err(error),
+            None => Ok(true),
+        }
     }
 
     /// See [`RunEventStore::settle_route_fact`].
@@ -1040,6 +1032,126 @@ impl EventStore<'_> {
             current = seen;
         }
     }
+}
+
+/// What one transaction recorded: how many batches of each kind, from the front, and what their
+/// run events and notices count as.
+#[derive(Default)]
+struct Recorded {
+    run_events: usize,
+    send_states: usize,
+    route_facts: usize,
+    inserted: u64,
+    oversize: u64,
+    expired: u64,
+    refused: u64,
+    /// The first refusal, which left its batch out.
+    error: Option<StoreError>,
+}
+
+/// Writes `batches` in order until one is refused, which leaves out only that one and those after
+/// it. Returns how many were written. An `Err` leaves out the whole transaction.
+fn record_each<T>(
+    tx: &Connection,
+    refused: &mut Option<StoreError>,
+    batches: &mut [T],
+    mut write: impl FnMut(&Connection, &mut T) -> Result<(), StoreError>,
+) -> Result<usize, StoreError> {
+    for (recorded, batch) in batches.iter_mut().enumerate() {
+        tx.execute_batch("SAVEPOINT outbox_batch")?;
+        if let Err(error) = write(tx, batch) {
+            tx.execute_batch("ROLLBACK TO outbox_batch; RELEASE outbox_batch")?;
+            refused.get_or_insert(error);
+            return Ok(recorded);
+        }
+        tx.execute_batch("RELEASE outbox_batch")?;
+    }
+    Ok(batches.len())
+}
+
+/// How the run events of a batch fared.
+#[derive(Default)]
+struct RunEventCounts {
+    inserted: u64,
+    oversize: u64,
+    /// Older than [`RETENTION_MS`], so not recorded.
+    expired: u64,
+}
+
+fn insert_run_events(
+    tx: &Connection,
+    account: &AccountNames,
+    batch: &mut RunEventBatch,
+    now_ms: u64,
+) -> Result<RunEventCounts, StoreError> {
+    let mut counts = RunEventCounts::default();
+    for event in &mut batch.events {
+        match encode_lifecycle(event) {
+            Ok(_) if event.at_ms != 0 && event.at_ms.saturating_add(RETENTION_MS) < now_ms => {
+                counts.expired += 1;
+            }
+            Ok((bytes, omitted_session)) => {
+                let (_, new_row) = insert_event(
+                    tx,
+                    account,
+                    &batch.session,
+                    &batch.epoch,
+                    event,
+                    &bytes,
+                    now_ms,
+                    false,
+                )?;
+                counts.inserted += u64::from(new_row);
+                if omitted_session && new_row {
+                    counts.oversize += 1;
+                    tracing::warn!(target: "bus", seq = event.seq, "omitting session name from oversize run.started body");
+                }
+            }
+            Err(EncodeError::Oversize(_)) => {
+                counts.oversize += 1;
+                tracing::warn!(target: "bus", seq = event.seq, "refusing oversize run lifecycle event");
+            }
+            Err(error) => return Err(StoreError::BusEvent(error.to_string())),
+        }
+    }
+    Ok(counts)
+}
+
+/// Inserts the notices of `changes` and returns how many it refused: those over the size limit or
+/// whose sender is no module id.
+fn insert_send_states(
+    tx: &Connection,
+    account: &AccountNames,
+    changes: &[(String, SendStateNotice)],
+    now_ms: u64,
+) -> Result<u64, StoreError> {
+    let mut refused = 0u64;
+    for (sender, notice) in changes {
+        let (Ok(subject), Ok(body)) = (notice.subject(account, sender), notice.to_bytes()) else {
+            refused += 1;
+            continue;
+        };
+        tx.execute(
+            "INSERT OR IGNORE INTO send_state_outbox(message_id,subject,session_ref,send_id,seq,body,at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![notice.message_id(), subject, notice.session_ref, notice.send_id, sqlite_integer(notice.seq)?, body, sqlite_integer(now_ms)?],
+        )?;
+    }
+    Ok(refused)
+}
+
+fn insert_route_facts(
+    tx: &Connection,
+    subject: &str,
+    facts: &[(String, Vec<u8>)],
+    now_ms: u64,
+) -> Result<(), StoreError> {
+    for (fact_id, body) in facts {
+        tx.execute(
+            "INSERT OR IGNORE INTO route_fact_outbox(fact_id,subject,body,at_ms) VALUES(?1,?2,?3,?4)",
+            params![fact_id, subject, body, sqlite_integer(now_ms)?],
+        )?;
+    }
+    Ok(())
 }
 
 /// Fit a lifecycle body to the cap, reporting whether just the session name was omitted.

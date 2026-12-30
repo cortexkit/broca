@@ -11,7 +11,7 @@ use broca_wire::import_list_sources::{Chat, ListSourcesReply, Subagent, Unsuppor
 use ck_session_import::head::omp;
 use sha2::{Digest, Sha256};
 
-use crate::store_import::OmpAgentFolders;
+use crate::store_import::{OmpAgentFolders, OmpAgentSnapshot};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Stamp {
@@ -46,8 +46,9 @@ pub fn list_sources(
     limit: usize,
     session: Option<&str>,
 ) -> ListSourcesReply {
+    let snapshot = folders.snapshot();
     let mut chats: Vec<Chat> = Vec::new();
-    for (path, blobs) in candidates(folders, after, session) {
+    for (path, blobs) in candidates(&snapshot, after, session) {
         let row = match inspect(&path, &blobs, session) {
             Ok(Some(row)) => row,
             Ok(None) => continue,
@@ -76,12 +77,12 @@ pub fn list_sources(
 }
 
 fn candidates(
-    folders: &OmpAgentFolders,
+    snapshot: &OmpAgentSnapshot,
     after: Option<&str>,
     session: Option<&str>,
 ) -> BTreeMap<String, PathBuf> {
     let mut paths = BTreeMap::new();
-    for folder in folders.paths() {
+    for folder in snapshot.paths() {
         let sessions = folder.join("sessions");
         if !fs::symlink_metadata(&sessions).is_ok_and(|metadata| metadata.is_dir()) {
             continue;
@@ -102,7 +103,7 @@ fn candidates(
                 {
                     continue;
                 }
-                let (canonical, agent) = match folders.admit_session(&path) {
+                let (canonical, agent) = match snapshot.admit_session(&path) {
                     Ok(admitted) => admitted,
                     Err(error) => {
                         tracing::debug!(

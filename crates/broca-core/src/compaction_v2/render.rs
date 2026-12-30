@@ -33,10 +33,12 @@ pub fn prompt_with_rides(
     entries: &[Entry],
     rides: &super::entries::RideEnvelopes,
     edits: &[Edit],
+    plan_version: super::conditions::ViewPlanVersion,
     image: impl FnMut(&InsertedImage) -> Result<MediaRef, String>,
 ) -> Result<Vec<Message>, String> {
     let edits = render::edits_for_transcript(entries, edits);
-    let plan = render::plan(entries, &edits)
+    let plan = render::plan_at(plan_version.transcript(), entries, &edits)
+        .expect("a run's view plan version is supported")
         .map_err(|error| format!("compaction render plan refused: {error:?}"))?;
     render_planned(stored, entries, rides, &edits, plan, image, None)
 }
@@ -70,7 +72,8 @@ pub fn plan_for_render(
 ) -> Result<(Vec<Edit>, render::RenderPlan), String> {
     let Some(view) = view else {
         let edits = render::edits_for_transcript(entries, &[]);
-        let plan = render::plan(entries, &edits)
+        let plan = render::plan_at(plan_version.transcript(), entries, &edits)
+            .expect("a run's view plan version is supported")
             .map_err(|error| format!("compaction render plan refused: {error:?}"))?;
         return Ok((edits, plan));
     };
@@ -694,12 +697,9 @@ fn remap_cache_prefix(original: &Message, kept: &[usize]) -> Option<u32> {
 
 fn numbered_reply(original: &str, neutral: &str, tag: u64, assistant: bool) -> String {
     if assistant {
-        // Pinned to plan version 3's cleaning: broca's request rendering must keep the cleaning a
-        // run was recorded with, and moving to the newer rule is a separate change that freezes the
-        // cleaning per run.
-        let cleaned = clean::clean_reply_for_plan(3, original)
-            .expect("the view library cleans as plan version 3 did");
-        if cleaned.model_tag == Some(tag) {
+        // The text is already cleaned by the stored reply's rule in the neutral projection.
+        // Only the leading number is needed to tell whether the model wrote this exact prefix.
+        if clean::split_leading(original).0 == Some(tag) {
             let after_open = original.strip_prefix('§').unwrap_or_default();
             if let Some((_, remainder)) = after_open.split_once('§') {
                 if !remainder.contains('§') {

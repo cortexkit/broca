@@ -169,21 +169,23 @@ impl ConsentIo for Io {
         }
         Ok("card".into())
     }
-    async fn answers(&self, _: &SessionScope, _: u64) -> Result<AnswersPage, ConsentError> {
+    async fn answers(&self, _: Option<&SessionScope>, _: u64) -> Result<AnswersPage, ConsentError> {
         Ok(AnswersPage {
             records: std::mem::take(&mut *self.feed.lock().unwrap()),
             cursor: 1,
             continuation: None,
         })
     }
-    async fn wait(&self, _: &SessionScope, _: &str) -> Result<ConsentRecord, ConsentError> {
+    async fn wait(&self, _: Option<&SessionScope>, _: &str) -> Result<ConsentRecord, ConsentError> {
         let answer = self.answer.lock().unwrap().take();
         match answer {
             Some(answer) => Ok(answer),
             None => std::future::pending().await,
         }
     }
-    async fn withdraw(&self, _: &SessionScope, _: &str) {}
+    async fn withdraw(&self, _: Option<&SessionScope>, _: &str) -> Result<bool, ConsentError> {
+        Ok(true)
+    }
     async fn run_live(&self, _: &SessionScope) -> RunLiveness {
         *self.live.lock().unwrap()
     }
@@ -369,6 +371,68 @@ impl Rig {
 }
 
 #[tokio::test]
+async fn damaged_decision_store_refuses_new_tools_and_settles_an_open_approval_without_spend() {
+    let healthy = Rig::new(HELD_IMAGE_MAX_BYTES);
+    assert!(healthy.call("already-open").await.unwrap()["held"].is_object());
+    let original = healthy.row("already-open");
+    assert_eq!(healthy.io.requests.load(Ordering::SeqCst), 1);
+    let clock = healthy.clock.clone();
+    let now = clock.clone();
+    let system = Arc::new(
+        SystemOne::new(
+            None,
+            "damaged-restart",
+            Arc::new(Catalog),
+            vec![ModelPin::clef(healthy.provider.clone())],
+            Config::default(),
+            Arc::default(),
+        )
+        .with_store_role(LLM_CLASSIFY_STORE_ROLE)
+        .with_clock(Arc::new(move || now.load(Ordering::SeqCst))),
+    );
+    let restarted = Rig::with_store(
+        system,
+        healthy.source.clone(),
+        healthy.provider.clone(),
+        clock,
+        healthy.held.store.clone(),
+        HELD_IMAGE_MAX_BYTES,
+    );
+    restarted.tools.recover_authorized().unwrap();
+    assert_eq!(restarted.row("already-open").state, HeldState::Held);
+    let refused = restarted.call("new").await.unwrap_err();
+    assert_eq!(refused["code"], "store_damaged");
+    assert_eq!(refused["detail"]["class"], "permanent");
+    assert_eq!(refused["detail"]["retryable"], false);
+    assert_eq!(refused["detail"]["no_spend"], true);
+    assert_eq!(restarted.io.requests.load(Ordering::SeqCst), 0);
+
+    restarted.approve("already-open").await;
+    let result = restarted
+        .execute_authorized("already-open")
+        .await
+        .final_result
+        .unwrap();
+    assert!(result.is_error);
+    assert_eq!(result.kind, broca_store::grants::FinalKind::Result);
+    assert_eq!(
+        serde_json::from_str::<Value>(&result.body).unwrap(),
+        refused
+    );
+    assert_eq!(
+        restarted
+            .held
+            .store
+            .card(&original.dedup_key)
+            .unwrap()
+            .unwrap()
+            .state,
+        broca_store::grants::CardState::Allowed
+    );
+    assert!(restarted.provider.0.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn held_image_approval_uses_original_snapshot_after_source_forgets_handle() {
     let rig = Rig::new(HELD_IMAGE_MAX_BYTES);
     assert!(rig.call("first").await.unwrap().get("held").is_some());
@@ -523,6 +587,7 @@ fn admission(row: &HeldCall) -> super::admission::Admission {
     super::admission::Admission {
         scope: row.batch_scope.clone(),
         batch_id: row.batch_id.clone(),
+        earlier_batch_id: None,
         args_digest: row.args_digest.clone(),
         params: row.request.clone().expect("held request"),
         routing_consumer: None,

@@ -79,133 +79,126 @@ pub(super) fn sample(name: &str, body: &[u8]) {
 }
 
 async fn scenario(cipher: Cipher, with_bus: bool, fail: bool, interrupted: bool) {
-    let mut bodies = Vec::new();
-    for new_storage in [true] {
-        let (calls, mut inbox) = mpsc::unbounded_channel();
-        let events =
-            with_bus.then(|| Arc::new(StepEvents::start_on_bus(Arc::new(Capture { calls, fail }))));
-        let module = module_step_events(script(interrupted), Some(cipher), events.clone()).await;
-        let outcome = module.send("step-run", "hello", None).await;
-        assert!(matches!(outcome, SendOutcome::Active { .. }), "{outcome:?}");
-        broca_test_support::wait_until("the scripted run is idle", || async {
-            match module.registry.route_status(&module.key).await {
-                Ok(LineageStatus::Idle) => Ok(()),
-                other => Err(format!("{other:?}")),
-            }
+    let (calls, mut inbox) = mpsc::unbounded_channel();
+    let events =
+        with_bus.then(|| Arc::new(StepEvents::start_on_bus(Arc::new(Capture { calls, fail }))));
+    let module = module_step_events(script(interrupted), Some(cipher), events.clone()).await;
+    let outcome = module.send("step-run", "hello", None).await;
+    assert!(matches!(outcome, SendOutcome::Active { .. }), "{outcome:?}");
+    broca_test_support::wait_until("the scripted run is idle", || async {
+        match module.registry.route_status(&module.key).await {
+            Ok(LineageStatus::Idle) => Ok(()),
+            other => Err(format!("{other:?}")),
+        }
+    })
+    .await;
+    assert!(module.registry.stop_and_seal().await);
+    if !with_bus {
+        assert!(inbox.try_recv().is_err());
+        return;
+    }
+    let (subject, body) =
+        broca_test_support::wait_for("durable step publication", inbox.recv(), || {
+            format!("interrupted={interrupted}")
         })
-        .await;
-        assert!(module.registry.stop_and_seal().await);
-        if !with_bus {
-            assert!(inbox.try_recv().is_err());
-            continue;
+        .await
+        .unwrap();
+    assert_eq!(subject, "ck.fixture.live.broca.step.finished.v1");
+    let event =
+        cortexkit_role_llm_runner::step_events::decode_step_finished(&subject, &body).unwrap();
+    assert_eq!(event.runner, "broca");
+    assert_eq!(event.harness, module.key.harness);
+    assert_eq!(event.session, module.key.session);
+    assert_eq!(
+        event.session_ref,
+        broca_core::agent_session_ref(&module.key)
+    );
+    assert_eq!(event.started_at_ms, 1000);
+    assert_eq!(event.finished_at_ms, 1100);
+    assert!(serde_json::from_slice::<Value>(&body)
+        .unwrap()
+        .get("harness_step_ref")
+        .is_none());
+    if interrupted {
+        assert_eq!(event.terminal_status, "interrupted");
+        for key in [
+            "input_tokens",
+            "cached_input_tokens",
+            "cache_write_tokens",
+            "output_tokens",
+            "reasoning_tokens",
+            "cache_write_5m_tokens",
+            "cache_write_1h_tokens",
+        ] {
+            assert!(
+                serde_json::from_slice::<Value>(&body)
+                    .unwrap()
+                    .get(key)
+                    .is_none(),
+                "{key}"
+            );
         }
-        let (subject, body) =
-            broca_test_support::wait_for("durable step publication", inbox.recv(), || {
-                format!("new={new_storage} interrupted={interrupted}")
-            })
-            .await
+    } else {
+        assert_eq!(event.input_tokens, Some(100));
+        assert_eq!(event.output_tokens, Some(20));
+    }
+    let session = module.load().await;
+    if !interrupted {
+        let entries = session.entries(1, 100).await.unwrap();
+        let assistant = entries
+            .iter()
+            .find(|entry| entry.message.role == broca_protocol::content::Role::Assistant)
             .unwrap();
-        assert_eq!(subject, "ck.fixture.live.broca.step.finished.v1");
-        let event =
-            cortexkit_role_llm_runner::step_events::decode_step_finished(&subject, &body).unwrap();
-        assert_eq!(event.runner, "broca");
-        assert_eq!(event.harness, module.key.harness);
-        assert_eq!(event.session, module.key.session);
         assert_eq!(
-            event.session_ref,
-            broca_core::agent_session_ref(&module.key)
+            event.message_id.as_deref(),
+            Some(assistant.state.facts.as_ref().unwrap().mid.as_str())
         );
-        assert_eq!(event.started_at_ms, 1000);
-        assert_eq!(event.finished_at_ms, 1100);
-        assert!(serde_json::from_slice::<Value>(&body)
-            .unwrap()
-            .get("harness_step_ref")
-            .is_none());
-        if interrupted {
-            assert_eq!(event.terminal_status, "interrupted");
-            for key in [
-                "input_tokens",
-                "cached_input_tokens",
-                "cache_write_tokens",
-                "output_tokens",
-                "reasoning_tokens",
-                "cache_write_5m_tokens",
-                "cache_write_1h_tokens",
-            ] {
-                assert!(
-                    serde_json::from_slice::<Value>(&body)
-                        .unwrap()
-                        .get(key)
-                        .is_none(),
-                    "{key}"
-                );
-            }
-        } else {
-            assert_eq!(event.input_tokens, Some(100));
-            assert_eq!(event.output_tokens, Some(20));
-        }
-        if new_storage {
-            let session = module.load().await;
-            if !interrupted {
-                let entries = session.entries(1, 100).await.unwrap();
-                let assistant = entries
-                    .iter()
-                    .find(|entry| entry.message.role == broca_protocol::content::Role::Assistant)
-                    .unwrap();
-                assert_eq!(
-                    event.message_id.as_deref(),
-                    Some(assistant.state.facts.as_ref().unwrap().mid.as_str())
-                );
-            } else {
-                assert_eq!(event.message_id, None);
-            }
-            let records = session.open_log_records().await.unwrap();
-            assert!(records.iter().any(|(_, record)| matches!(record,
-                broca_session_store::record::Record::RunEnd(end) if end.reason == broca_protocol::RunFinishReason::Completed)));
-            let attempts: Vec<_> = records
-                .into_iter()
-                .filter_map(|(seq, record)| match record {
-                    broca_session_store::record::Record::Attempt(attempt) => Some((seq, attempt)),
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(attempts.len(), 1);
-            assert_eq!(event.seq, attempts[0].0);
-            assert_eq!(event.attempt_id, attempts[0].1.attempt_id);
-            let incarnation: String = session
-                .head()
-                .incarnation
-                .0
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect();
-            assert_eq!(event.log_incarnation, incarnation);
-        }
-        tokio::task::yield_now().await;
-        assert!(inbox.try_recv().is_err(), "an attempt published twice");
-        if fail {
-            assert_eq!(events.as_ref().unwrap().dropped(), 1);
-        }
-        let storage = if new_storage { "store" } else { "today" };
-        let mode = if cipher == Cipher::None {
-            "plain"
-        } else {
-            "encrypted"
-        };
-        let status = if interrupted {
-            "interrupted"
-        } else {
-            "completed"
-        };
-        sample(&format!("{status}-{storage}-{mode}.json"), &body);
-        bodies.push(body);
+    } else {
+        assert_eq!(event.message_id, None);
     }
-    if with_bus {
-        // The session store's attempt records no physical request length, so the event leaves
-        // `request_body_bytes` out rather than stand a canonical length in for it.
-        assert!(normalized(&bodies[0]).get("request_body_bytes").is_none());
-        broca_test_support::pin!("the step event", normalized(&bodies[0]));
+    let records = session.open_log_records().await.unwrap();
+    assert!(records.iter().any(|(_, record)| matches!(record,
+        broca_session_store::record::Record::RunEnd(end) if end.reason == broca_protocol::RunFinishReason::Completed)));
+    let attempts: Vec<_> = records
+        .into_iter()
+        .filter_map(|(seq, record)| match record {
+            broca_session_store::record::Record::Attempt(attempt) => Some((seq, attempt)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(event.seq, attempts[0].0);
+    assert_eq!(event.attempt_id, attempts[0].1.attempt_id);
+    let incarnation: String = session
+        .head()
+        .incarnation
+        .0
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(event.log_incarnation, incarnation);
+    drop(session);
+    tokio::task::yield_now().await;
+    assert!(inbox.try_recv().is_err(), "an attempt published twice");
+    if fail {
+        assert_eq!(events.as_ref().unwrap().dropped(), 1);
     }
+    let mode = if cipher == Cipher::None {
+        "plain"
+    } else {
+        "encrypted"
+    };
+    let status = if interrupted {
+        "interrupted"
+    } else {
+        "completed"
+    };
+    sample(&format!("{status}-store-{mode}.json"), &body);
+    // The session store's attempt records no physical request length, so the event leaves
+    // `request_body_bytes` out rather than stand a canonical length in for it.
+    let body = normalized(&body);
+    assert!(body.get("request_body_bytes").is_none());
+    broca_test_support::pin!("the step event", body);
 }
 
 async fn durable_step_events_match(cipher: Cipher) {
@@ -307,56 +300,51 @@ async fn a_model_attempt_without_send_time_emits_no_step_event(cipher: Cipher) {
 }
 
 async fn cached_anthropic_auto_step_events_match(cipher: Cipher) {
-    let mut bodies = Vec::new();
-    for new_storage in [true] {
-        let (calls, mut inbox) = mpsc::unbounded_channel();
-        let events = Arc::new(StepEvents::start_on_bus(Arc::new(Capture {
-            calls,
-            fail: false,
-        })));
-        let module = module_options_with_render(
-            script(false),
-            Some(cipher),
-            Some(events),
-            IDLE,
-            None,
-            Some(serde_json::to_value(super::warm::warmable()).unwrap()),
-        )
-        .await;
-        let mut request = request("hello");
-        request.model.provider_module_id = "anthropic".into();
-        request.model.model_id = "claude-opus-4-8".into();
-        request.cache =
-            Some(serde_json::from_value(serde_json::json!({"keep_warm": "auto"})).unwrap());
-        assert!(matches!(
-            module.send_request("cached-step", request, None).await,
-            SendOutcome::Active { .. }
-        ));
-        broca_test_support::wait_until("the cached run is idle", || async {
-            match module.registry.route_status(&module.key).await {
-                Ok(LineageStatus::Idle) => Ok(()),
-                other => Err(format!("{other:?}")),
-            }
+    let (calls, mut inbox) = mpsc::unbounded_channel();
+    let events = Arc::new(StepEvents::start_on_bus(Arc::new(Capture {
+        calls,
+        fail: false,
+    })));
+    let module = module_options_with_render(
+        script(false),
+        Some(cipher),
+        Some(events),
+        IDLE,
+        None,
+        Some(serde_json::to_value(super::warm::warmable()).unwrap()),
+    )
+    .await;
+    let mut request = request("hello");
+    request.model.provider_module_id = "anthropic".into();
+    request.model.model_id = "claude-opus-4-8".into();
+    request.cache = Some(serde_json::from_value(serde_json::json!({"keep_warm": "auto"})).unwrap());
+    assert!(matches!(
+        module.send_request("cached-step", request, None).await,
+        SendOutcome::Active { .. }
+    ));
+    broca_test_support::wait_until("the cached run is idle", || async {
+        match module.registry.route_status(&module.key).await {
+            Ok(LineageStatus::Idle) => Ok(()),
+            other => Err(format!("{other:?}")),
+        }
+    })
+    .await;
+    assert!(module.registry.stop_and_seal().await);
+    let (subject, body) =
+        broca_test_support::wait_for("cached step publication", inbox.recv(), || {
+            "waiting for the run's cached step".to_owned()
         })
-        .await;
-        assert!(module.registry.stop_and_seal().await);
-        let (subject, body) =
-            broca_test_support::wait_for("cached step publication", inbox.recv(), || {
-                format!("new={new_storage}")
-            })
-            .await
-            .unwrap();
-        let event =
-            cortexkit_role_llm_runner::step_events::decode_step_finished(&subject, &body).unwrap();
-        assert_eq!(
-            serde_json::to_value(event.cache).unwrap(),
-            json!({"ttl_ms":3_600_000, "warming":{"on":true}})
-        );
-        let mut body = normalized(&body);
-        body.as_object_mut().unwrap().remove("request_body_bytes");
-        bodies.push(body);
-    }
-    broca_test_support::pin!("alike", bodies[0]);
+        .await
+        .unwrap();
+    let event =
+        cortexkit_role_llm_runner::step_events::decode_step_finished(&subject, &body).unwrap();
+    assert_eq!(
+        serde_json::to_value(event.cache).unwrap(),
+        json!({"ttl_ms":3_600_000, "warming":{"on":true}})
+    );
+    let mut body = normalized(&body);
+    body.as_object_mut().unwrap().remove("request_body_bytes");
+    broca_test_support::pin!("alike", body);
 }
 
 cipher_tests! { durable_step_events_match, no_bus_publishes_no_step_events, run_publishes_step_events_without_configuration, failing_step_publisher_does_not_fail_runs, a_model_attempt_without_send_time_emits_no_step_event, cached_anthropic_auto_step_events_match }

@@ -79,7 +79,11 @@ model step is still in flight at the drain's deadline is cut and sealed as on an
 ordinary drain (below). A natural ending or a caller's cancellation still wins. An unanswered tool turn
 in a restart pause dispatches after restart, not during the drain. A run parked
 on a provider-held call stays parked. Sessionless model calls continue to be
-served and broca waits for those in flight.
+served and broca waits for those in flight. So is `llm_complete`, whose caller waits
+for its answer: the session broca makes for each call starts its run during this
+phase. A call still running when the budget ends is paused like any other run. Its
+caller gets a transient refusal, and a repeat of its `call_key` after the restart
+gets the run's answer.
 
 When the work has finished, broca sends one channel-0 `module.drain_ready`
 request and waits for its echo. After the echo, refusal or timeout, or if the
@@ -136,13 +140,15 @@ path. A daemon shutdown can also take over an accepting drain this way.
     recorded as an `Attempt` with outcome `sealed_in_flight` just ahead of the pause.
     Provider-reported usage is kept; after the first streamed response event, the runner estimates
     missing counters from the request and from visible text, reasoning and tool arguments. A transport
-    that does not hand over its attempt in time leaves no such record. On hard-crash recovery,
-    a model-step boundary that will be re-sent is treated as a likely send: if its request can
+    that does not hand over its attempt in time leaves no such record. The pause then follows a
+    resume entry, as after a crash; a pause right after the step's start means that the step sent
+    nothing. On hard-crash recovery, a model-step boundary that will be re-sent is treated as a likely send: if its request can
     be rebuilt, the cut attempt records estimated input only, with no claimed send time.
     These attempts are priced separately from the later send, which numbers its tries after
     them. A step is sent again after at most
    two consecutive cuts; the third ends the run `interrupted` with reason `restart_loop`. A pause
    of a step whose newest attempt never connected isn't counted as a cut. A run
+   that waits in its own `clock.sleep` pauses for the restart too. Any other run
    with an open tool batch is sealed as before: unresolved tool calls record
    `outcome_unknown` and `Interrupted`, never a resumable restart pause. Crash
    recovery at the next start applies the same rule to a run a crash left running.

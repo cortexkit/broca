@@ -6,6 +6,7 @@ use broca_core::provider::BeforeAttempt;
 use broca_protocol::spend_budget::{CardPolicy, SpendLimit, Verdict, VerdictRequest};
 use broca_protocol::LogicalServiceTier::{self, Fast, Standard};
 use broca_provider::spec::CostSchedule;
+use broca_provider::wire::CacheTtl;
 use broca_records::record::AuthSelection;
 use broca_session_loop::account_move::{AccountContinue, Answer, Sending, Wall};
 use broca_session_loop::spend_limit::{BudgetOwner, BudgetReply, Question, RunBudget};
@@ -26,6 +27,7 @@ struct Owner {
     unpriced: Vec<&'static str>,
     /// What the run's own model charges, when not the price [`price`] gives it.
     own_price: Option<f64>,
+    missing_write: Option<&'static str>,
     requests: Mutex<Vec<VerdictRequest>>,
 }
 
@@ -87,7 +89,11 @@ impl BudgetOwner for Owner {
         true
     }
     fn rates(&self, _: &str, model: &str) -> Option<CostSchedule> {
-        self.price(model).map(schedule)
+        let mut rates = schedule(self.price(model)?);
+        if self.missing_write == Some(model) {
+            rates.cache_write = None;
+        }
+        Some(rates)
     }
     fn accelerated_rates(
         &self,
@@ -215,13 +221,21 @@ pub(in super::super) fn selection() -> Option<AuthSelection> {
 }
 
 /// The run's render with its two fallback targets, or, in the older mode, with [`FIRST`] as its
-/// only one. Each is frozen at `level`, or as runs recorded before they stored a level.
-fn frozen_at(level: Option<LogicalServiceTier>, single: bool) -> Value {
+/// only one. Each is frozen at `level`, or as runs recorded before they stored a level, and asks
+/// for its cache to be kept for `cache`.
+fn frozen_at(level: Option<LogicalServiceTier>, single: bool, cache: Option<CacheTtl>) -> Value {
     let mut frozen = planned_frozen();
     let mark = |frozen: &mut broca_provider::wire::FrozenRenderConfig| {
         frozen.service_tier_requested = level;
         frozen.service_tier_applied = level;
         frozen.speed = (level == Some(Fast)).then(|| "fast".into());
+        frozen.cache = cache.map(|kept| {
+            let mut policy = cached_config().cache.unwrap();
+            if let broca_provider::wire::CacheClass::Markers { ttl, .. } = &mut policy.class {
+                *ttl = kept;
+            }
+            policy
+        });
     };
     mark(&mut frozen);
     for target in &mut frozen.refusal_fallback_plan.as_mut().unwrap().targets {
@@ -239,11 +253,14 @@ struct Case {
     level: Option<LogicalServiceTier>,
     /// The run froze one fallback and no plan, as runs did before client mode.
     single: bool,
+    /// How long the run's cache markers ask for, when it froze any.
+    cache: Option<CacheTtl>,
     refuses_fallbacks: bool,
     refuses: Option<&'static str>,
     absent: bool,
     unpriced: Vec<&'static str>,
     own_price: Option<f64>,
+    missing_write: Option<&'static str>,
     gone: Vec<&'static str>,
     gone_later: bool,
     not_loaded: bool,
@@ -275,6 +292,7 @@ async fn spend_from(
         absent: case.absent,
         unpriced: case.unpriced,
         own_price: case.own_price,
+        missing_write: case.missing_write,
         requests: Default::default(),
     });
     let spending = Arc::new(Spending {
@@ -292,7 +310,7 @@ async fn spend_from(
     };
     let source = FROZEN
         .scope(
-            frozen_at(case.level, case.single),
+            frozen_at(case.level, case.single, case.cache),
             SPENDING.scope(spending, async {
                 let run = async { new_source(&scenario(steps.clone()), start, steps).await };
                 if case.single {
@@ -484,6 +502,99 @@ async fn the_first_step_of_a_round_reserves_an_unseen_prompt() {
     assert_eq!(asked.last().unwrap(), &("step-2".to_owned(), expected));
 }
 
+/// An hour in the cache costs twice the input price, and five minutes the catalog's price for a
+/// cache write. A step after one that wrote for an hour is reserved at the hour's price, by the
+/// run's own model as by a round's model that has not seen the prompt.
+#[tokio::test]
+async fn a_step_after_one_hour_cache_writes_reserves_their_price() {
+    let read = || vec![call("c1", "read", json!({"path": "a"}))];
+    let own = 100 * 10_000 + 900 * 1_000 + 200 * 12_500 + 800 * 20_000 + 50 * 10_000;
+    let round = 2_000 * 40_000 + 50 * 20_000;
+    for (mut calls, expected) in [
+        (answer("a0", read(), FinishReason::ToolCalls), own),
+        (refused("a0", read(), Some("cyber"), false), round),
+    ] {
+        let NormalizedEvent::Control(ProviderControl::Finished { usage, .. }) =
+            calls.last_mut().unwrap()
+        else {
+            panic!("a step ends with its usage")
+        };
+        *usage = broca_protocol::Usage {
+            input_tokens: Some(100),
+            cached_input_tokens: Some(900),
+            cache_write_tokens: Some(1_000),
+            cache_write_5m_tokens: Some(200),
+            cache_write_1h_tokens: Some(800),
+            output_tokens: Some(50),
+            ..Default::default()
+        };
+        let steps = vec![attempted(calls, complete()), answered("a1")];
+        let (_, _, asked) = spend(at(Standard), steps).await;
+        assert_eq!(asked.last().unwrap(), &("step-2".to_owned(), expected));
+    }
+}
+
+/// A refusal can come with a credit, for which the provider bills the fallback's prompt as a cache
+/// read. Without one, the fallback pays for writing the whole prompt into its cache. Until a step
+/// has written to the cache, the chat's own cache setting says for how long, and so at what price.
+#[tokio::test]
+async fn a_first_fallback_is_reserved_at_the_price_of_the_chats_cache_setting() {
+    let refusal = || attempted(refused("a1", Vec::new(), Some("cyber"), false), complete());
+    for (cache, write_price) in [
+        (None, 25_000),
+        (Some(CacheTtl::FiveMinutes), 25_000),
+        (Some(CacheTtl::OneHour), 40_000),
+    ] {
+        for single in [false, true] {
+            let mut case = at(Standard);
+            (case.cache, case.single) = (cache, single);
+            let (_, _, asked) = spend(case, vec![refusal(), answered("a2")]).await;
+            let expected = 100 * write_price + 4_096 * 20_000;
+            assert_eq!(
+                asked[1],
+                ("step-1:fallback-1".to_owned(), expected),
+                "{cache:?} {single}"
+            );
+        }
+    }
+
+    let input = broca_protocol::Usage {
+        input_tokens: Some(100),
+        output_tokens: Some(50),
+        ..Default::default()
+    };
+    let only_read = broca_protocol::Usage {
+        cached_input_tokens: Some(900),
+        ..input
+    };
+    let wrote_for_five_minutes = broca_protocol::Usage {
+        cache_write_tokens: Some(900),
+        cache_write_5m_tokens: Some(900),
+        cache_write_1h_tokens: Some(0),
+        ..input
+    };
+    for (reported, write_price) in [(only_read, 40_000), (wrote_for_five_minutes, 25_000)] {
+        let content = vec![call("c1", "read", json!({"path": "a"}))];
+        let mut calls = answer("a0", content, FinishReason::ToolCalls);
+        let NormalizedEvent::Control(ProviderControl::Finished { usage, .. }) =
+            calls.last_mut().unwrap()
+        else {
+            panic!("a step ends with its usage")
+        };
+        *usage = reported;
+        let mut case = at(Standard);
+        case.cache = Some(CacheTtl::OneHour);
+        let steps = vec![attempted(calls, complete()), refusal(), answered("a2")];
+        let (_, _, asked) = spend(case, steps).await;
+        let expected = 100 * write_price + 50 * 20_000;
+        assert_eq!(
+            asked.last().unwrap(),
+            &("step-2:fallback-1".to_owned(), expected),
+            "{reported:?}"
+        );
+    }
+}
+
 /// Runs recorded before they stored a level send their fallbacks as they always did.
 #[tokio::test]
 async fn an_old_render_sends_its_fallback_without_a_new_question() {
@@ -548,8 +659,8 @@ async fn after_a_restart_the_next_fallback_send_counts_on() {
     }
 }
 
-/// A run waits at a spending limit, and the catalog stops selling its level. The run then ends
-/// with that reason. While the catalog isn't loaded, nothing says so yet, and the run waits on.
+/// A lost price keeps the request paused. Once it has a price again, the
+/// frozen route must still be usable before asking for money or sending.
 #[tokio::test]
 async fn a_waiting_run_ends_once_its_level_is_gone_for_good() {
     let mut case = at(Fast);
@@ -566,6 +677,23 @@ async fn a_waiting_run_ends_once_its_level_is_gone_for_good() {
         let (source, _, asked) = spend_from(case, Some(start), vec![answered("unused")]).await;
         assert!(source.outcome.requests.is_empty(), "nothing is sent");
         assert!(asked.is_empty(), "nothing is reserved: {asked:?}");
+        assert!(source
+            .records
+            .iter()
+            .all(|r| !matches!(r, Record::RunEnd(_) | Record::Resumed(_))));
+        let mut priced = at(Fast);
+        priced.gone = vec!["m"];
+        priced.not_loaded = not_loaded;
+        let start = source.cut(source.records.len());
+        let (source, _, asked) = spend_from(priced, Some(start), vec![answered("unused")]).await;
+        assert!(
+            source.outcome.requests.is_empty(),
+            "no request on a lost route"
+        );
+        assert!(
+            asked.is_empty(),
+            "no reservation on a lost route: {asked:?}"
+        );
         let end = source.records.iter().find_map(|record| match record {
             Record::RunEnd(end) => Some(end.error.as_ref().expect("the end has a reason").parse()),
             _ => None,
@@ -578,6 +706,12 @@ async fn a_waiting_run_ends_once_its_level_is_gone_for_good() {
             assert_eq!(end["class"], "permanent");
         }
     }
+    let start = paused.cut(paused.records.len());
+    let (source, _, asked) = spend_from(at(Fast), Some(start), vec![answered("available")]).await;
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].0, "step-1");
+    assert!(asked[0].1 > 0);
+    assert_eq!(source.outcome.requests.len(), 1);
 }
 
 /// A run waits at a spending limit in the middle of a refusal round. Its next step can still go
@@ -610,6 +744,47 @@ async fn a_wake_during_a_round_reserves_for_the_dearer_model() {
                 "{level:?} {own_price}"
             );
             assert_eq!(source.outcome.requests.len(), 1);
+        }
+    }
+}
+
+/// A tool result is waiting for the first request to the fallback. The original model
+/// read a cached prompt; the fallback has to pay to write the same prompt.
+#[tokio::test]
+async fn a_paused_fallback_waits_for_its_write_price_not_the_original_models() {
+    let read = vec![call("c1", "read", json!({"path":"a"}))];
+    let mut calls = refused("a0", read, Some("cyber"), false);
+    let NormalizedEvent::Control(ProviderControl::Finished { usage, .. }) =
+        calls.last_mut().unwrap()
+    else {
+        panic!("a step ends with its usage");
+    };
+    *usage = broca_protocol::Usage {
+        cached_input_tokens: Some(900),
+        output_tokens: Some(50),
+        ..Default::default()
+    };
+    let mut first = at(Standard);
+    first.refuses = Some("step-2");
+    let (paused, _, asked) = spend(first, vec![attempted(calls, complete())]).await;
+    let quoted = ("step-2".to_owned(), 900 * 25_000 + 50 * 20_000);
+    assert_eq!(asked.last(), Some(&quoted));
+    assert_eq!(named(&paused.outcome.records, "Pause").len(), 1);
+    for missing in [None, Some("m"), Some(FIRST)] {
+        let mut case = at(Standard);
+        case.missing_write = missing;
+        let start = paused.cut(paused.records.len());
+        let (source, _, asked) = spend_from(case, Some(start), vec![answered("a2")]).await;
+        if missing == Some(FIRST) {
+            assert!(
+                asked.is_empty(),
+                "the fallback lost its write price: {asked:?}"
+            );
+            assert!(source.outcome.requests.is_empty());
+        } else {
+            assert_eq!(asked.as_slice(), std::slice::from_ref(&quoted));
+            assert_eq!(source.outcome.requests.len(), 1);
+            assert_eq!(routed(&source.outcome.requests[0])["routed"], "Fallback");
         }
     }
 }

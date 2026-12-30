@@ -1,9 +1,11 @@
 //! Timed account pauses through both lease-owning actors, with a shared controllable clock.
+use super::super::queued_unreadable_tests::Interrupted;
 use super::*;
 use crate::serve::ServeHandler;
 use broca_core::{Clock, Provider, StubToolPlane};
 use broca_protocol::{error::AccountContinueAnswer, provider::ProviderControl, StepId};
 use broca_session_loop::account_move::{AccountContinue, Answer, Move, Wall};
+use broca_session_loop::parts::SharedParts;
 use broca_session_loop::writer::Writer;
 use broca_session_store::keys::{Cipher, DeploymentKey};
 use serde_json::{json, Value};
@@ -22,41 +24,33 @@ mod harness_freeze;
 
 #[tokio::test]
 async fn run_awaits_account_pause_keeps_the_future_floor_on_all_surfaces() {
-    for store in [true] {
-        let side = Side::new(store).await;
-        let now = crate::store_awaits::now_ms();
-        side.set_time(now);
-        side.executor
-            .provider
-            .reset_at
-            .store(now + 60_000, Ordering::SeqCst);
-        side.executor
-            .provider
-            .accepted_at
-            .store(now, Ordering::SeqCst);
-        assert!(matches!(
-            side.send("r1", broca_protocol::Delivery::Queue).await,
-            SendOutcome::Active { .. }
-        ));
-        side.executor.provider.release_limit.notify_one();
-        side.idle().await;
-        let body = crate::store_actor::awaits_tests::prove(
-            &side.registry,
-            &side.key,
-            if store {
-                "account-limit.after"
-            } else {
-                "account-limit.before"
-            },
-            store.then_some(("paused", "runner", Some("account_limit"))),
-        )
-        .await;
-        if store {
-            assert_eq!(body["awaits"]["next_ms"], body["resume_not_before_ms"]);
-            assert!(body["awaits"]["next_ms"].as_u64().unwrap() > now);
-        }
-        side.stop().await;
-    }
+    let side = Side::new(true).await;
+    let now = crate::store_awaits::now_ms();
+    side.set_time(now);
+    side.executor
+        .provider
+        .reset_at
+        .store(now + 60_000, Ordering::SeqCst);
+    side.executor
+        .provider
+        .accepted_at
+        .store(now, Ordering::SeqCst);
+    assert!(matches!(
+        side.send("r1", broca_protocol::Delivery::Queue).await,
+        SendOutcome::Active { .. }
+    ));
+    side.executor.provider.release_limit.notify_one();
+    side.idle().await;
+    let body = crate::store_actor::awaits_tests::prove(
+        &side.registry,
+        &side.key,
+        "account-limit.after",
+        Some(("paused", "runner", Some("account_limit"))),
+    )
+    .await;
+    assert_eq!(body["awaits"]["next_ms"], body["resume_not_before_ms"]);
+    assert!(body["awaits"]["next_ms"].as_u64().unwrap() > now);
+    side.stop().await;
 }
 
 struct Limited {
@@ -206,6 +200,7 @@ struct Executor {
     refuse: AtomicBool,
     /// Refuses the next run's admission with a dependency that is only briefly unavailable.
     refuse_transient: AtomicBool,
+    network: Arc<AtomicBool>,
     signed_out: AtomicBool,
     requests: std::sync::Mutex<Vec<FrozenRequest>>,
     routing: std::sync::Mutex<std::collections::VecDeque<RouteReply>>,
@@ -256,6 +251,11 @@ impl AccountContinue<Limited> for Executor {
 
 #[async_trait]
 impl RunExecutor for Executor {
+    fn network_check(&self) -> Option<Arc<dyn broca_core::network::NetworkCheck>> {
+        use super::super::saved_reset_wait_tests::Switched;
+        Some(Arc::new(Switched(Arc::clone(&self.network))))
+    }
+
     async fn execute_on_store(
         &self,
         job: crate::executor::StoreRunJob,
@@ -389,6 +389,7 @@ impl Side {
             provider: Limited::new(service.clock.clone(), first_call),
             refuse: AtomicBool::new(false),
             refuse_transient: AtomicBool::new(false),
+            network: Arc::new(true.into()),
             signed_out: AtomicBool::new(false),
             requests: Default::default(),
             routing: Default::default(),
@@ -459,21 +460,24 @@ impl Side {
         request.policy_allowed.clear();
         request.on_restart = Some(broca_protocol::request::OnRestart::Resume);
         self.registry
-            .route_submission_with_order(
+            .route_submission(
                 &self.key,
-                RunId(run.into()),
-                request,
-                RunKind::FreshOrResume,
-                SendKey::SendId(run.into()),
-                false,
-                delivery,
-                None,
-                None,
-                None,
-                None,
-                None,
-                false,
-                order,
+                crate::session_cmd::ActorSend {
+                    list_wait: Default::default(),
+                    session_class: None,
+                    retention: None,
+                    stop_sequences_named: false,
+                    conversation_key: None,
+                    title: None,
+                    run_id: Some(RunId(run.into())),
+                    request: Box::new(request),
+                    kind: RunKind::FreshOrResume,
+                    key: SendKey::SendId(run.into()),
+                    skip_materialization: false,
+                    delivery,
+                    plan: None,
+                    order: order.map(Box::new),
+                },
             )
             .await
             .unwrap()
@@ -827,15 +831,14 @@ async fn account_limit_armed_store_actor_does_not_idle_close() {
     side.stop().await;
 }
 
-#[tokio::test]
-async fn account_limit_timer_requires_the_durable_source_evidence() {
-    use broca_session_store::{
-        backend::{LocalBackend, SessionAddr},
-        record::Record,
-    };
-    let side = Side::new(true).await;
-    side.paused().await;
-    side.stop().await;
+/// The closed chat of `side` with its parts, for a test that drives its actor by hand.
+async fn stored(
+    side: &Side,
+) -> (
+    Session<broca_session_store::backend::LocalBackend>,
+    SharedParts,
+) {
+    use broca_session_store::backend::{LocalBackend, SessionAddr};
     let runtime = side.registry.store_runtime().unwrap();
     let class = runtime.class_of(&side.key).unwrap().unwrap();
     let session = Session::load(
@@ -846,6 +849,66 @@ async fn account_limit_timer_requires_the_durable_source_evidence() {
     )
     .await
     .unwrap();
+    (session, runtime.parts_for(class, Cipher::None).clone())
+}
+
+/// What a paused turn names can't be read for a moment, at the time its limit opens again or when the
+/// timer for that time is set. The turn is looked at again and goes on without anybody opening the
+/// chat, but only once its pause was read: the time that was noted before isn't enough.
+#[tokio::test]
+async fn an_account_pause_that_cannot_be_read_for_a_moment_is_looked_at_again() {
+    for at_wake in [true, false] {
+        let side = Side::new(true).await;
+        side.paused().await;
+        side.stop().await;
+        let (session, parts) = stored(&side).await;
+        let (parts, failing) = Interrupted::over(parts);
+        let mut actor = super::super::StoreActor::new(
+            side.key.clone(),
+            session,
+            side.executor.clone(),
+            Box::new(parts),
+        )
+        .with_retention_clock(side.executor.provider.clock.clone());
+        let noted = actor.current_account_limit().await.unwrap().unwrap();
+        side.set_time(RESET);
+        failing.store(true, Ordering::SeqCst);
+        if at_wake {
+            let error = actor.wake_account_limit(noted).await.unwrap_err();
+            assert!(error.contains("too many open files"), "{error}");
+        } else {
+            actor.arm_account_limit().await;
+        }
+        assert!(actor.run.is_none());
+        let again = actor.account_limit_timer.clone();
+        let again = again.expect("the pause is read again later");
+        assert!(again.resume_not_before_ms > RESET, "not at once");
+
+        failing.store(false, Ordering::SeqCst);
+        side.set_time(again.resume_not_before_ms);
+        actor.wake_account_limit(again).await.unwrap();
+        assert!(actor.run.is_none(), "an unread pause wakes nothing");
+        let read = actor.account_limit_timer.clone().unwrap();
+        assert_eq!(read.resume_not_before_ms, RESET);
+        actor.wake_account_limit(read).await.unwrap();
+        side.executor.provider.release_success.notify_one();
+        actor.run_current_to_end().await;
+        let run = actor.session.operations.run.as_ref().unwrap();
+        assert_eq!(
+            run.finished,
+            Some(broca_protocol::RunFinishReason::Completed),
+            "at the wake: {at_wake}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn account_limit_timer_requires_the_durable_source_evidence() {
+    use broca_session_store::record::Record;
+    let side = Side::new(true).await;
+    side.paused().await;
+    side.stop().await;
+    let (session, parts) = stored(&side).await;
     let records = session.records_from(0).await.unwrap();
     let pause = records
         .iter()
@@ -865,7 +928,7 @@ async fn account_limit_timer_requires_the_durable_source_evidence() {
         side.key.clone(),
         session,
         side.executor.clone(),
-        Box::new(runtime.parts_for(class, Cipher::None).clone()),
+        Box::new(parts),
     )
     .with_retention_clock(side.executor.provider.clock.clone());
     let original = actor.current_account_limit().await.unwrap().unwrap();
@@ -917,6 +980,7 @@ async fn account_limit_timer_requires_the_durable_source_evidence() {
         .current_account_limit()
         .await
         .unwrap_err()
+        .to_string()
         .contains("no recovery evidence"));
     let mut permanent = pause.clone();
     let mut error = permanent.error.as_ref().unwrap().parse();
@@ -927,6 +991,7 @@ async fn account_limit_timer_requires_the_durable_source_evidence() {
         .current_account_limit()
         .await
         .unwrap_err()
+        .to_string()
         .contains("transient source error"));
     let mut unclassified = attempt;
     unclassified.billing = None;
@@ -944,6 +1009,7 @@ async fn account_limit_timer_requires_the_durable_source_evidence() {
         .current_account_limit()
         .await
         .unwrap_err()
+        .to_string()
         .contains("source-classified failed attempt"));
     actor.append_own(Record::Pause(pause)).await.unwrap();
     side.set_time(RESET);
@@ -975,45 +1041,41 @@ fn normalized_pause(pause: Option<Value>) -> Option<Value> {
 
 #[tokio::test]
 async fn account_limit_timer_waits_then_resumes_the_same_run_alike() {
-    let mut histories = Vec::new();
-    for store in [true] {
-        let side = Side::new(store).await;
-        side.paused().await;
-        side.set_time(RESET - 1);
-        side.idle().await;
-        assert_eq!(side.executor.provider.calls.load(Ordering::SeqCst), 1);
-        assert!(side
-            .registry
-            .idle_holds(&side.key)
-            .contains(&"account_limit_pause"));
-        assert!(matches!(
-            side.send("r1", broca_protocol::Delivery::Queue).await,
-            SendOutcome::Paused { .. }
-        ));
-        assert_eq!(side.executor.provider.calls.load(Ordering::SeqCst), 1);
-        side.set_time(RESET);
-        side.calls(2).await;
-        assert_eq!(side.state("r1").await["state"], "active");
-        let requests = side.executor.requests.lock().unwrap().clone();
-        assert_eq!(requests.len(), 2);
-        broca_test_support::pin!(
-            "the timer restores the run id and recorded policies",
-            requests[1]
-        );
-        assert_eq!(
-            requests[1], requests[0],
-            "the timer restores the run id and recorded policies"
-        );
-        let sent = side.executor.provider.sent.lock().unwrap().clone();
-        broca_test_support::pin!("the frozen request is sent again", sent[1].1);
-        assert_eq!(sent[1], sent[0], "the frozen request is sent again");
-        side.executor.provider.release_success.notify_one();
-        side.wait_state("r1", "completed").await;
-        side.idle().await;
-        side.stop().await;
-        histories.push(side.records().await);
-    }
-    broca_test_support::pin!("alike", histories[0]);
+    let side = Side::new(true).await;
+    side.paused().await;
+    side.set_time(RESET - 1);
+    side.idle().await;
+    assert_eq!(side.executor.provider.calls.load(Ordering::SeqCst), 1);
+    assert!(side
+        .registry
+        .idle_holds(&side.key)
+        .contains(&"account_limit_pause"));
+    assert!(matches!(
+        side.send("r1", broca_protocol::Delivery::Queue).await,
+        SendOutcome::Paused { .. }
+    ));
+    assert_eq!(side.executor.provider.calls.load(Ordering::SeqCst), 1);
+    side.set_time(RESET);
+    side.calls(2).await;
+    assert_eq!(side.state("r1").await["state"], "active");
+    let requests = side.executor.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 2);
+    broca_test_support::pin!(
+        "the timer restores the run id and recorded policies",
+        requests[1]
+    );
+    assert_eq!(
+        requests[1], requests[0],
+        "the timer restores the run id and recorded policies"
+    );
+    let sent = side.executor.provider.sent.lock().unwrap().clone();
+    broca_test_support::pin!("the frozen request is sent again", sent[1].1);
+    assert_eq!(sent[1], sent[0], "the frozen request is sent again");
+    side.executor.provider.release_success.notify_one();
+    side.wait_state("r1", "completed").await;
+    side.idle().await;
+    side.stop().await;
+    broca_test_support::pin!("alike", side.records().await);
 }
 
 #[tokio::test]
@@ -1169,141 +1231,123 @@ async fn account_limit_terminal_status_lists_steers_no_step_delivered() {
 
 #[tokio::test]
 async fn account_limit_timer_rebuilds_when_the_actor_reopens_alike() {
-    let mut histories = Vec::new();
-    for store in [true] {
-        let side = Side::new(store).await;
-        side.paused().await;
-        side.stop().await;
-        let reopened = Side::open(side.dir.clone(), side.key.clone(), store, 1).await;
-        reopened.registry.actor_for(&reopened.key).await.unwrap();
-        reopened.idle().await;
-        reopened.set_time(RESET - 1);
-        reopened.idle().await;
-        assert_eq!(reopened.executor.provider.calls.load(Ordering::SeqCst), 1);
-        reopened.set_time(RESET);
-        reopened.calls(2).await;
-        reopened.executor.provider.release_success.notify_one();
-        reopened.wait_state("r1", "completed").await;
-        reopened.idle().await;
-        reopened.stop().await;
-        histories.push(reopened.records().await);
-    }
-    broca_test_support::pin!("alike", histories[0]);
+    let side = Side::new(true).await;
+    side.paused().await;
+    side.stop().await;
+    let reopened = Side::open(side.dir.clone(), side.key.clone(), true, 1).await;
+    reopened.registry.actor_for(&reopened.key).await.unwrap();
+    reopened.idle().await;
+    reopened.set_time(RESET - 1);
+    reopened.idle().await;
+    assert_eq!(reopened.executor.provider.calls.load(Ordering::SeqCst), 1);
+    reopened.set_time(RESET);
+    reopened.calls(2).await;
+    reopened.executor.provider.release_success.notify_one();
+    reopened.wait_state("r1", "completed").await;
+    reopened.idle().await;
+    reopened.stop().await;
+    broca_test_support::pin!("alike", reopened.records().await);
 }
 
 #[tokio::test]
 async fn account_limit_cancel_disarms_the_timer_alike() {
-    let mut histories = Vec::new();
-    for store in [true] {
-        let side = Side::new(store).await;
-        side.paused().await;
-        assert_eq!(
-            side.registry
-                .route_cancel(&side.key, RunId("r1".into()))
-                .await
-                .unwrap(),
-            crate::actor::CancelOutcome::Ack
-        );
-        side.wait_state("r1", "cancelled").await;
-        side.idle().await;
-        side.set_time(RESET);
-        side.idle().await;
-        assert_eq!(side.executor.provider.calls.load(Ordering::SeqCst), 1);
-        assert!(!side
-            .registry
-            .idle_holds(&side.key)
-            .contains(&"account_limit_pause"));
-        side.stop().await;
-        histories.push(side.records().await);
-    }
-    broca_test_support::pin!("alike", histories[0]);
+    let side = Side::new(true).await;
+    side.paused().await;
+    assert_eq!(
+        side.registry
+            .route_cancel(&side.key, RunId("r1".into()))
+            .await
+            .unwrap(),
+        crate::actor::CancelOutcome::Ack
+    );
+    side.wait_state("r1", "cancelled").await;
+    side.idle().await;
+    side.set_time(RESET);
+    side.idle().await;
+    assert_eq!(side.executor.provider.calls.load(Ordering::SeqCst), 1);
+    assert!(!side
+        .registry
+        .idle_holds(&side.key)
+        .contains(&"account_limit_pause"));
+    side.stop().await;
+    broca_test_support::pin!("alike", side.records().await);
 }
 
 #[tokio::test]
 async fn account_limit_refused_resume_seals_and_drains_alike() {
-    let mut histories = Vec::new();
-    let mut reads = Vec::new();
-    let mut terminals = Vec::new();
-    for store in [true] {
-        let side = Side::new(store).await;
-        assert!(matches!(
-            side.send("r1", broca_protocol::Delivery::Queue).await,
-            SendOutcome::Active { .. }
-        ));
-        side.calls(1).await;
-        let queued = side.send("r2", broca_protocol::Delivery::Queue).await;
-        let SendOutcome::Pending { submission_id, .. } = queued else {
-            panic!("{queued:?}");
-        };
-        side.executor.provider.release_limit.notify_one();
-        side.wait_state("r1", "paused").await;
-        side.idle().await;
-        let (sink, mut deliveries) = mpsc::channel(4096);
-        assert_eq!(
-            side.registry
-                .route_subscribe(&side.key, crate::fanout::FromCursor::Start, sink)
-                .await
-                .unwrap(),
-            crate::actor::SubscribeOutcome::Attached
-        );
-        side.executor.refuse.store(true, Ordering::SeqCst);
-        side.set_time(RESET);
-        let state = side.wait_state("r1", "interrupted").await;
-        assert_eq!(state["error"]["class"], "permanent");
-        assert_eq!(
-            state["error"]["provider_code"],
-            "account_limit_resume_refused"
-        );
-        assert_eq!(state["reason"], "runner_crash");
-        let result = serde_json::to_value(
-            side.registry
-                .run_result(&side.key, RunId("r1".into()))
-                .await
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(result["reason"], "runner_crash");
-        reads.push((without_error_message(state), without_error_message(result)));
-        let terminal = broca_test_support::wait_until("refused resume control terminal", || {
-            let mut found = None;
-            while let Ok(delivery) = deliveries.try_recv() {
-                if let crate::fanout::Delivery::Control(event) = delivery {
-                    if matches!(&event.1, Some(broca_protocol::caller::ControlUnit::RunFinished { run_id: Some(id), .. }) if id.0 == "r1") {
-                        found = Some(without_error_message(serde_json::to_value(&event.1).unwrap()));
-                        break;
-                    }
+    let side = Side::new(true).await;
+    assert!(matches!(
+        side.send("r1", broca_protocol::Delivery::Queue).await,
+        SendOutcome::Active { .. }
+    ));
+    side.calls(1).await;
+    let queued = side.send("r2", broca_protocol::Delivery::Queue).await;
+    let SendOutcome::Pending { submission_id, .. } = queued else {
+        panic!("{queued:?}");
+    };
+    side.executor.provider.release_limit.notify_one();
+    side.wait_state("r1", "paused").await;
+    side.idle().await;
+    let (sink, mut deliveries) = mpsc::channel(4096);
+    assert_eq!(
+        side.registry
+            .route_subscribe(&side.key, crate::fanout::FromCursor::Start, sink)
+            .await
+            .unwrap(),
+        crate::actor::SubscribeOutcome::Attached
+    );
+    side.executor.refuse.store(true, Ordering::SeqCst);
+    side.set_time(RESET);
+    let state = side.wait_state("r1", "interrupted").await;
+    assert_eq!(state["error"]["class"], "permanent");
+    assert_eq!(
+        state["error"]["provider_code"],
+        "account_limit_resume_refused"
+    );
+    assert_eq!(state["reason"], "runner_crash");
+    let result = serde_json::to_value(
+        side.registry
+            .run_result(&side.key, RunId("r1".into()))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(result["reason"], "runner_crash");
+    let reads = (without_error_message(state), without_error_message(result));
+    let terminal = broca_test_support::wait_until("refused resume control terminal", || {
+        let mut found = None;
+        while let Ok(delivery) = deliveries.try_recv() {
+            if let crate::fanout::Delivery::Control(event) = delivery {
+                if matches!(&event.1, Some(broca_protocol::caller::ControlUnit::RunFinished { run_id: Some(id), .. }) if id.0 == "r1") {
+                    found = Some(without_error_message(serde_json::to_value(&event.1).unwrap()));
+                    break;
                 }
             }
-            async move { found.ok_or_else(|| "no terminal delivered".to_owned()) }
-        }).await;
-        terminals.push(terminal);
-        side.calls(2).await;
-        let next = crate::actor::run_id_of_queued(&submission_id);
-        assert_eq!(side.state(&next.0).await["state"], "active");
-        side.executor.provider.release_success.notify_one();
-        side.wait_state(&next.0, "completed").await;
-        side.idle().await;
-        side.stop().await;
-        let records = side.records().await;
-        // The old seal also writes a resume record before the interrupted end. The session store
-        // writes only the end because the refused resume ran no step. Compare the end and caller
-        // reads instead of requiring a resume record for work that never resumed.
-        histories.push(
-            records
-                .into_iter()
-                .filter(|record| record[0] != "resume")
-                .map(|mut record| {
-                    if record[1] == next.0 {
-                        record[1] = json!("queued");
-                    }
-                    record
-                })
-                .collect::<Vec<_>>(),
-        );
-    }
-    broca_test_support::pin!("alike", histories[0]);
-    broca_test_support::pin!("alike", reads[0]);
-    broca_test_support::pin!("alike", terminals[0]);
+        }
+        async move { found.ok_or_else(|| "no terminal delivered".to_owned()) }
+    }).await;
+    side.calls(2).await;
+    let next = crate::actor::run_id_of_queued(&submission_id);
+    assert_eq!(side.state(&next.0).await["state"], "active");
+    side.executor.provider.release_success.notify_one();
+    side.wait_state(&next.0, "completed").await;
+    side.idle().await;
+    side.stop().await;
+    let records = side.records().await;
+    // Pin the end and caller reads, not a resume record for work that never resumed.
+    let history: Vec<_> = records
+        .into_iter()
+        .filter(|record| record[0] != "resume")
+        .map(|mut record| {
+            if record[1] == next.0 {
+                record[1] = json!("queued");
+            }
+            record
+        })
+        .collect();
+    broca_test_support::pin!("alike", history);
+    broca_test_support::pin!("alike", reads);
+    broca_test_support::pin!("alike", terminal);
 }
 
 impl Side {
@@ -1319,6 +1363,24 @@ impl Side {
         .await;
         self.idle().await;
     }
+
+    /// Moves the clock to `now` and refuses the wake that comes then. The run stays paused.
+    async fn refused_at(&self, now: u64) {
+        self.executor.refuse_transient.store(true, Ordering::SeqCst);
+        self.set_time(now);
+        self.refused_once().await;
+        assert_eq!(self.state("r1").await["state"], "paused");
+        assert_eq!(self.executor.provider.calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// Moves the clock to `now` and lets the wake that comes then go on to the run's end.
+    async fn resumes_at(&self, now: u64) {
+        self.set_time(now);
+        self.calls(2).await;
+        self.executor.provider.release_success.notify_one();
+        self.wait_state("r1", "completed").await;
+        self.idle().await;
+    }
 }
 
 /// A computer that slept past the wake asks before its network is back, and the vault can't renew
@@ -1327,16 +1389,87 @@ impl Side {
 async fn account_limit_resume_refused_for_the_moment_is_tried_again() {
     let side = Side::new(true).await;
     side.paused().await;
-    side.executor.refuse_transient.store(true, Ordering::SeqCst);
-    side.set_time(RESET);
-    side.refused_once().await;
-    assert_eq!(side.state("r1").await["state"], "paused");
-    assert_eq!(side.executor.provider.calls.load(Ordering::SeqCst), 1);
-    side.set_time(RESET + 2_000);
-    side.calls(2).await;
-    side.executor.provider.release_success.notify_one();
-    side.wait_state("r1", "completed").await;
+    side.refused_at(RESET).await;
+    side.resumes_at(RESET + 2_000).await;
+    side.stop().await;
+}
+
+/// The computer wakes for a moment, its wake is refused, and it sleeps on for hours. The vault had
+/// no time to come back meanwhile, so another refusal in the morning doesn't end the run.
+#[tokio::test]
+async fn account_limit_wake_is_still_tried_after_a_night_asleep() {
+    let side = Side::new(true).await;
+    side.paused().await;
+    side.refused_at(RESET).await;
+    let morning = RESET + 8 * 60 * 60_000;
+    side.refused_at(morning).await;
+    side.resumes_at(morning + 4_000).await;
+    side.stop().await;
+}
+
+/// Without a network the vault can't renew the sign-in, however long the computer is awake.
+#[tokio::test]
+async fn account_limit_wake_is_still_tried_after_ten_minutes_without_a_network() {
+    let side = Side::new(true).await;
+    side.paused().await;
+    side.executor.network.store(false, Ordering::SeqCst);
+    let mut now = RESET;
+    side.refused_at(now).await;
+    for delay in [2, 4, 8, 16, 32].into_iter().chain([60; 11]) {
+        now += delay * 1_000;
+        side.refused_at(now).await;
+    }
+    side.executor.network.store(true, Ordering::SeqCst);
+    side.resumes_at(now + 60_000).await;
+    side.stop().await;
+}
+
+/// The folders under `folder` that register the chats to recover.
+fn recovery_registers(folder: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        if path.ends_with("recovery-candidates") {
+            found.push(path);
+        } else if path.is_dir() {
+            found.extend(recovery_registers(&path));
+        }
+    }
+    found
+}
+
+/// The limit opens again while the register of chats to recover can't be written. The turn stays
+/// paused and is tried again, so it goes on without anybody opening the chat.
+#[tokio::test]
+async fn account_limit_wake_is_tried_again_when_the_recovery_register_fails() {
+    let first = Side::new(true).await;
+    first.paused().await;
+    first.stop().await;
+    // Only the first run or resume of an actor registers its chat.
+    let side = Side::open(first.dir.clone(), first.key.clone(), true, 1).await;
+    side.registry.actor_for(&side.key).await.unwrap();
     side.idle().await;
+    let registers = recovery_registers(&side.dir);
+    assert!(!registers.is_empty());
+    for register in &registers {
+        std::fs::remove_dir_all(register).unwrap();
+    }
+    let refused = broca_test_support::LogCapture::observe(|event| {
+        event.message() == "run refused before its preparation finished"
+    });
+    side.set_time(RESET);
+    broca_test_support::wait_until("the wake is refused", || {
+        let refused = !refused.events().is_empty();
+        std::future::ready(refused.then_some(()).ok_or("no wake came yet".to_owned()))
+    })
+    .await;
+    side.idle().await;
+    assert_eq!(side.state("r1").await["state"], "paused");
+
+    for register in &registers {
+        std::fs::create_dir_all(register).unwrap();
+    }
+    side.resumes_at(RESET + 2_000).await;
     side.stop().await;
 }
 
@@ -1346,11 +1479,14 @@ async fn account_limit_resume_refused_for_the_moment_is_tried_again() {
 async fn account_limit_resume_refused_transiently_keeps_the_transient_class() {
     let side = Side::new(true).await;
     side.paused().await;
+    let mut now = RESET;
+    side.refused_at(now).await;
+    for delay in [2, 4, 8, 16, 32].into_iter().chain([60; 8]) {
+        now += delay * 1_000;
+        side.refused_at(now).await;
+    }
     side.executor.refuse_transient.store(true, Ordering::SeqCst);
-    side.set_time(RESET);
-    side.refused_once().await;
-    side.executor.refuse_transient.store(true, Ordering::SeqCst);
-    side.set_time(RESET + 10 * 60_000);
+    side.set_time(now + 60_000);
     let state = side.wait_state("r1", "interrupted").await;
     assert_eq!(state["error"]["class"], "transient", "{state}");
     assert_eq!(
@@ -1419,76 +1555,69 @@ impl Executor {
 
 #[tokio::test]
 async fn account_limit_wake_pauses_for_sign_in_alike() {
-    let mut histories = Vec::new();
-    for store in [true] {
-        let side = Side::new(store).await;
-        side.paused().await;
-        side.executor.signed_out.store(true, Ordering::SeqCst);
-        side.set_time(RESET);
-        broca_test_support::wait_until("account wake needs sign-in", || async {
-            let status = side.state("r1").await;
-            if status["reason"] == "auth_required" {
-                Ok(())
-            } else {
-                Err(format!("{status}"))
-            }
-        })
-        .await;
-        side.idle().await;
-        assert_eq!(side.executor.provider.calls.load(Ordering::SeqCst), 1);
-        assert!(!side
-            .registry
-            .idle_holds(&side.key)
-            .contains(&"account_limit_pause"));
-        side.executor.signed_out.store(false, Ordering::SeqCst);
-        assert!(matches!(
-            side.send("r1", broca_protocol::Delivery::Queue).await,
-            SendOutcome::Active { .. }
-        ));
-        side.calls(2).await;
-        let sent = side.executor.provider.sent.lock().unwrap().clone();
-        broca_test_support::pin!("alike", sent[1].1);
-        assert_eq!(sent[1], sent[0]);
-        side.executor.provider.release_success.notify_one();
-        side.wait_state("r1", "completed").await;
-        side.idle().await;
-        side.stop().await;
-        histories.push(side.records().await);
-    }
-    broca_test_support::pin!("alike", histories[0]);
+    let side = Side::new(true).await;
+    side.paused().await;
+    side.executor.signed_out.store(true, Ordering::SeqCst);
+    side.set_time(RESET);
+    broca_test_support::wait_until("account wake needs sign-in", || async {
+        let status = side.state("r1").await;
+        if status["reason"] == "auth_required" {
+            Ok(())
+        } else {
+            Err(format!("{status}"))
+        }
+    })
+    .await;
+    side.idle().await;
+    assert_eq!(side.executor.provider.calls.load(Ordering::SeqCst), 1);
+    assert!(!side
+        .registry
+        .idle_holds(&side.key)
+        .contains(&"account_limit_pause"));
+    side.executor.signed_out.store(false, Ordering::SeqCst);
+    assert!(matches!(
+        side.send("r1", broca_protocol::Delivery::Queue).await,
+        SendOutcome::Active { .. }
+    ));
+    side.calls(2).await;
+    let sent = side.executor.provider.sent.lock().unwrap().clone();
+    broca_test_support::pin!("alike", sent[1].1);
+    assert_eq!(sent[1], sent[0]);
+    side.executor.provider.release_success.notify_one();
+    side.wait_state("r1", "completed").await;
+    side.idle().await;
+    side.stop().await;
+    broca_test_support::pin!("alike", side.records().await);
 }
 
 #[tokio::test]
 async fn account_limit_pause_uses_bound_session_evidence_on_both_storages() {
-    let mut pauses = Vec::new();
-    for store in [true] {
-        let side = Side::new(store).await;
-        side.executor
-            .provider
-            .require_bind
-            .store(true, Ordering::SeqCst);
-        assert!(matches!(
-            side.send("r1", broca_protocol::Delivery::Queue).await,
-            SendOutcome::Active { .. }
-        ));
-        side.executor.provider.release_limit.notify_one();
-        let state = broca_test_support::wait_until("account limit outcome", || async {
-            let state = side.state("r1").await;
-            if state["state"] == "active" {
-                Err("run is still active".to_owned())
-            } else {
-                Ok(state)
-            }
-        })
-        .await;
-        assert_eq!(state["state"], "paused", "store={store}: {state}");
-        assert_eq!(state["reason"], "account_limit");
-        assert_eq!(state["resume_not_before_ms"], RESET);
-        pauses.push((
-            state["reason"].clone(),
-            state["resume_not_before_ms"].clone(),
-        ));
-        side.stop().await;
-    }
-    broca_test_support::pin!("alike", pauses[0]);
+    let side = Side::new(true).await;
+    side.executor
+        .provider
+        .require_bind
+        .store(true, Ordering::SeqCst);
+    assert!(matches!(
+        side.send("r1", broca_protocol::Delivery::Queue).await,
+        SendOutcome::Active { .. }
+    ));
+    side.executor.provider.release_limit.notify_one();
+    let state = broca_test_support::wait_until("account limit outcome", || async {
+        let state = side.state("r1").await;
+        if state["state"] == "active" {
+            Err("run is still active".to_owned())
+        } else {
+            Ok(state)
+        }
+    })
+    .await;
+    assert_eq!(state["state"], "paused", "{state}");
+    assert_eq!(state["reason"], "account_limit");
+    assert_eq!(state["resume_not_before_ms"], RESET);
+    let pause = (
+        state["reason"].clone(),
+        state["resume_not_before_ms"].clone(),
+    );
+    side.stop().await;
+    broca_test_support::pin!("alike", pause);
 }

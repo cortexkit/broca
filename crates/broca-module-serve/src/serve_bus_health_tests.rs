@@ -50,7 +50,8 @@ async fn reply(
 }
 
 /// Without a key for new chats, the health reply carries the sentence for a person two minutes
-/// after the vault connected, and loses it when the vault goes away or no key is needed.
+/// after the vault connected. When the vault goes away, the reply says that instead, and it says
+/// nothing when no key is needed.
 #[tokio::test(start_paused = true)]
 async fn the_health_reply_says_that_new_chats_have_no_key() {
     use crate::store_key::{KeyMissing, NO_KEY, TEST_SLOT, VAULT_LOCKED};
@@ -73,7 +74,7 @@ async fn the_health_reply_says_that_new_chats_have_no_key() {
     assert!(says_no_key(&detail), "{detail:?}");
 
     let (_, _, summary) = reply(None, &VaultGauge::disconnected()).await;
-    assert_eq!(summary, None, "the vault itself is away");
+    assert_eq!(summary.as_deref(), Some(health_reasons::VAULT_AWAY));
 
     let locked = slot();
     locked.set_vault_locked(true);
@@ -82,7 +83,7 @@ async fn the_health_reply_says_that_new_chats_have_no_key() {
     assert_eq!(status, HealthStatus::Degraded);
     assert_eq!(summary.as_deref(), Some(VAULT_LOCKED), "at once");
     let (_, _, summary) = reply(None, &VaultGauge::disconnected()).await;
-    assert_eq!(summary, None, "the vault itself is away");
+    assert_eq!(summary.as_deref(), Some(health_reasons::VAULT_AWAY));
 
     let plain = slot().creating(broca_session_store::keys::Cipher::None);
     TEST_SLOT.set(Some((plain, KeyMissing::default())));

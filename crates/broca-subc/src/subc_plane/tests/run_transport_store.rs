@@ -246,25 +246,30 @@ async fn send_from(
         parent_state: None,
     });
     let outcome = registry
-        .route_submission_with_order(
+        .route_submission(
             bind,
-            RunId(run.into()),
-            request,
-            RunKind::FreshOrResume,
-            SendKey::Minted,
-            false,
-            broca_protocol::Delivery::Queue,
-            plan.map(|manifest| SendPlan {
-                identity: manifest.plan_identity.clone(),
-                manifest: Some(Arc::new(manifest)),
-                model_check: None,
-            }),
-            None,
-            None,
-            None,
-            None,
-            false,
-            None,
+            broca_module::session_cmd::ActorSend {
+                list_wait: Default::default(),
+                session_class: None,
+                retention: None,
+                stop_sequences_named: false,
+                conversation_key: None,
+                title: None,
+                run_id: Some(RunId(run.into())),
+                request: Box::new(request),
+                kind: RunKind::FreshOrResume,
+                key: SendKey::Minted,
+                skip_materialization: false,
+                delivery: broca_protocol::Delivery::Queue,
+                plan: plan
+                    .map(|manifest| SendPlan {
+                        identity: manifest.plan_identity.clone(),
+                        manifest: Some(Arc::new(manifest)),
+                        model_check: None,
+                    })
+                    .map(Box::new),
+                order: None,
+            },
         )
         .await
         .unwrap();

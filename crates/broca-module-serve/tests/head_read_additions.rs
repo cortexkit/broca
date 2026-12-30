@@ -447,7 +447,63 @@ async fn repeated_session_release_survives_a_windows_head_lookup_error() {
 }
 
 #[tokio::test]
-async fn session_release_still_refuses_a_moved_session() {
+async fn a_bound_wire_channel_reuses_its_address_only_when_no_new_bind_won_it() {
+    use subc_protocol::FrameType;
+
+    for competing_bind in [false, true] {
+        let mut rig = Rig::start_with_address_forgetting(if competing_bind {
+            "new-bind"
+        } else {
+            "no-new-bind"
+        })
+        .await;
+        let address = broca_core::session_addr(&rig.session);
+        rig.script.push(&[Step::Text("first")]);
+        assert_eq!(
+            rig.send("first", "before release", None).await.header.ty,
+            FrameType::Response
+        );
+        rig.wait_idle().await;
+        let reply = rig
+            .request(7, json!({"method":"session.release", "params":{}}))
+            .await;
+        assert_eq!(result(&reply), json!({"state":"deleted"}));
+        let index = broca_store::SessionInventory::open(rig.dir.join("run-index.db")).unwrap();
+        assert!(index.identity_at(&address).unwrap().is_none());
+
+        if competing_bind {
+            rig.bind_as(8, None).await;
+            let current = rig
+                .store
+                .resolve_session_address(&rig.session, None, None)
+                .unwrap();
+            assert_ne!(current, rig.session);
+            let refused = rig.send("second", "old route", None).await;
+            assert_eq!(refused.header.ty, FrameType::Error);
+            let error: serde_json::Value = serde_json::from_slice(&refused.body).unwrap();
+            assert_eq!(error["code"], "session_address_ambiguous", "{error}");
+            assert_eq!(error["detail"]["class"], "permanent");
+            assert!(index.identity_at(&address).unwrap().is_none());
+            assert!(rig.records().await.is_empty());
+        } else {
+            rig.script.push(&[Step::Text("second")]);
+            assert_eq!(
+                rig.send("second", "still bound", None).await.header.ty,
+                FrameType::Response
+            );
+            assert_eq!(
+                index.identity_at(&address).unwrap(),
+                Some(rig.session.clone())
+            );
+            rig.wait_idle().await;
+        }
+        drop(index);
+        rig.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn session_release_refuses_a_session_that_its_fence_alone_says_moved() {
     use broca_records::move_fence::{atomic_json, Moved};
 
     let mut rig = Rig::start_with_retention("release-moved").await;
@@ -467,6 +523,7 @@ async fn session_release_still_refuses_a_moved_session() {
             cut_id: "cut".into(),
             holder: "destination".into(),
             lineage_id: "lineage".into(),
+            holder_box: None,
         },
     )
     .unwrap();

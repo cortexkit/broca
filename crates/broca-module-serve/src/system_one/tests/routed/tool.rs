@@ -474,6 +474,133 @@ async fn classify_tool_failure_after_a_sent_attempt_ends_the_call() {
     assert_eq!(rig.provider.calls("sample"), 1);
 }
 
+/// Routing chose the model, and its answer can't be used. The caller and routing both get the cost
+/// the provider metered.
+#[tokio::test]
+async fn classify_tool_unusable_routed_answer_keeps_its_measured_cost() {
+    let rig = ToolRig::new(Arc::new(Unmarked));
+    let scope = stamp();
+    rig.provider
+        .script("sample", vec![Script::Attributed(unusable(19))]);
+    let refused = rig.call(&scope, "unusable", None).await.unwrap_err();
+    let refusal = refusal_of(&refused);
+    assert_eq!(refusal["code"], "provider_error");
+    // 19 tokens at 0.042 USD per million.
+    assert_eq!(refusal["detail"]["cost_usd"], json!(0.000000798));
+    assert!(refusal["detail"].get("cost_unknown").is_none());
+    let report = &rig.router.bodies("route.report")[0];
+    assert_eq!(report["usage"]["input_tokens"], 19, "{report}");
+    assert_eq!(
+        rig.call(&scope, "unusable", None).await.unwrap_err(),
+        refused
+    );
+    assert_eq!(rig.provider.calls("sample"), 1);
+}
+
+/// The disk stops taking writes once the request is out. The call can't be recorded, and its answer
+/// must still say that it may have cost money, however often the caller repeats it.
+#[tokio::test]
+async fn classify_tool_store_failure_after_a_sent_attempt_leaves_its_cost_unknown() {
+    use cortexkit_llm_tools::errors::RefusalSpend;
+
+    let root = broca_test_support::scratch_root().join(format!(
+        "classify-tool-store-failure-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("system-one.db");
+    let rig = ToolRig::with_stores(
+        Arc::new(Unmarked),
+        SystemOneStore::open(&path).unwrap(),
+        GrantsStore::open_in_memory().unwrap(),
+    );
+    let database = rusqlite::Connection::open(&path).unwrap();
+    let scope = stamp();
+    let spend = |bytes: &[u8]| {
+        let refusal: cortexkit_role_classifier::errors::Refusal =
+            serde_json::from_slice(bytes).unwrap();
+        cortexkit_llm_tools::errors::refusal_spend(&refusal).unwrap()
+    };
+
+    // Before anything is sent, the same failure is free, and the key can be called again.
+    database
+        .execute_batch(
+            "CREATE TRIGGER store_full BEFORE UPDATE OF routing_runs ON batch \
+             BEGIN SELECT RAISE(ABORT, 'the disk is full'); END;",
+        )
+        .unwrap();
+    let refused = rig.call(&scope, "full", None).await.unwrap_err();
+    assert_eq!(spend(&refused), RefusalSpend::NoSpend);
+    assert_eq!(rig.provider.calls("sample"), 0);
+
+    // This trigger lets the write through that says a request is about to leave, and no later one.
+    database
+        .execute_batch(
+            "DROP TRIGGER store_full; \
+             CREATE TRIGGER store_full BEFORE UPDATE OF routing_runs ON batch \
+             WHEN json_extract(OLD.routing_runs, '$.runs[0].dispatched') = 1 \
+             BEGIN SELECT RAISE(ABORT, 'the disk is full'); END;",
+        )
+        .unwrap();
+    for attempt in ["the call that sent", "a repeat"] {
+        let refused = rig.call(&scope, "full", None).await.unwrap_err();
+        assert_eq!(spend(&refused), RefusalSpend::ChargeCeiling, "{attempt}");
+        assert_eq!(refusal_of(&refused)["detail"]["class"], "transient");
+        assert_eq!(rig.provider.calls("sample"), 1, "{attempt}");
+    }
+
+    database.execute_batch("DROP TRIGGER store_full;").unwrap();
+    let settled = rig.call(&scope, "full", None).await.unwrap_err();
+    assert_eq!(spend(&settled), RefusalSpend::ChargeCeiling);
+    assert_eq!(rig.call(&scope, "full", None).await.unwrap_err(), settled);
+    assert_eq!(rig.provider.calls("sample"), 1);
+}
+
+/// The disk refuses only the write that says a request is about to leave, so the request stays
+/// here. The refusal says that nothing was spent, and the same key can be called again.
+#[tokio::test]
+async fn classify_tool_unannounced_request_is_free_and_leaves_the_key_open() {
+    let root = broca_test_support::scratch_root().join(format!(
+        "classify-tool-unannounced-request-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("system-one.db");
+    let rig = ToolRig::with_stores(
+        Arc::new(Unmarked),
+        SystemOneStore::open(&path).unwrap(),
+        GrantsStore::open_in_memory().unwrap(),
+    );
+    let database = rusqlite::Connection::open(&path).unwrap();
+    // The writes that end the refused call are let through: they store what the call believes.
+    database
+        .execute_batch(
+            "CREATE TRIGGER store_full BEFORE UPDATE OF routing_runs ON batch \
+             WHEN json_extract(OLD.routing_runs, '$.runs[0].dispatched') = 0 \
+             AND json_extract(NEW.routing_runs, '$.runs[0].dispatched') = 1 \
+             AND NOT json_extract(NEW.routing_runs, '$.runs[0].finished') \
+             BEGIN SELECT RAISE(ABORT, 'the disk is full'); END;",
+        )
+        .unwrap();
+    let scope = stamp();
+    let refused = refusal_of(&rig.call(&scope, "unsent", None).await.unwrap_err());
+    assert_eq!(refused["code"], "internal_error", "{refused}");
+    assert_eq!(refused["detail"]["no_spend"], true, "{refused}");
+    assert_eq!(rig.provider.calls("sample"), 0);
+
+    database.execute_batch("DROP TRIGGER store_full;").unwrap();
+    let answer = rig.call(&scope, "unsent", None).await.unwrap();
+    assert_eq!(
+        rig.call(&scope, "unsent", None).await.unwrap().get(),
+        answer.get()
+    );
+    assert_eq!(rig.provider.calls("sample"), 1);
+    drop((database, rig));
+    broca_test_support::remove_rig_dir(root);
+}
+
 #[tokio::test]
 async fn classify_tool_routing_refusal_keeps_detail_and_replays_no_spend() {
     let rig = ToolRig::new(Arc::new(Unmarked));

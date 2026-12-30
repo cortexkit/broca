@@ -766,6 +766,12 @@ async fn an_unstamped_change_is_compared_by_its_settings_and_never_acknowledged(
             json!(["/storage_sync/full_flush"]),
             json!("/providers"),
         ),
+        // Back to the settings broca runs on: the note about the refused ones is cleared.
+        (
+            edited.clone(),
+            json!(["/storage_sync/full_flush"]),
+            json!(null),
+        ),
         // Back to the settings it started from: nothing waits any more.
         (started.clone(), json!([]), json!(null)),
     ] {

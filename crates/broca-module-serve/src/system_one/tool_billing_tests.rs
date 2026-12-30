@@ -436,3 +436,41 @@ async fn the_ceiling_and_price_refusals_stand_beside_the_sign_in_rule() {
     assert!(message.contains("per-token input price"), "{message}");
     assert_eq!((rig.sends(), rig.charges()), (0, 0));
 }
+
+/// An answer the tool can't use was billed all the same. When the provider metered it, the refusal,
+/// each repeat of the key and the usage export carry that cost; otherwise the cost stays unknown.
+#[tokio::test]
+async fn an_unusable_answer_is_refused_with_its_measured_cost() {
+    let billing = Billing::metered(&[ROW]);
+    for (usage, spend, charges) in [
+        (
+            r#","usage":{"input_tokens":100}"#,
+            RefusalSpend::Measured(0.000024),
+            1,
+        ),
+        ("", RefusalSpend::ChargeCeiling, 0),
+    ] {
+        let rig = serving(key(), Some(&billing)).await;
+        rig.cloudflare.script(
+            STATE,
+            vec![Answer::Result(format!(
+                r#"{{"model":"clef","answers":[]{usage}}}"#
+            ))],
+        );
+        let body = rig.call("unusable", arguments(1.0)).await.unwrap_err();
+        let (code, stated, message) = refused(&body);
+        assert_eq!((code.as_str(), stated), ("provider_error", spend));
+        assert!(message.contains("no answers object"), "{message}");
+        assert_eq!(
+            rig.call("unusable", arguments(1.0)).await.unwrap_err(),
+            body
+        );
+        assert_eq!((rig.sends(), rig.charges()), (1, charges));
+        for fact in rig.export.read_export_page(None, 100).unwrap().facts {
+            let fact = serde_json::to_value(&fact.segment).unwrap();
+            assert_eq!(fact["provider"], "cloudflare-workers-ai");
+            assert_eq!(fact["usage"], json!({"input_tokens":100}));
+            assert!(fact.get("error").is_none(), "{fact}");
+        }
+    }
+}

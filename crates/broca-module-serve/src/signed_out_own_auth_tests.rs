@@ -17,20 +17,22 @@ async fn send_naming(commands: &Commands, auth: Option<&Value>) -> SendOutcome {
     }
     commands
         .send(LineageCmd::Send {
-            list_wait: Default::default(),
-            session_class: None,
-            retention: None,
-            stop_sequences_named: false,
-            conversation_key: Some("broca-session:signed-out".into()),
-            title: None,
-            run_id: Some(broca_protocol::RunId("signed-out-run".into())),
-            request: Box::new(serde_json::from_value(request).unwrap()),
-            kind: broca_module::executor::RunKind::FreshOrResume,
-            key: SendKey::SendId("signed-out-send".into()),
-            skip_materialization: false,
-            delivery: broca_protocol::Delivery::Queue,
-            plan: None,
-            order: None,
+            send: broca_module::session_cmd::ActorSend {
+                list_wait: Default::default(),
+                session_class: None,
+                retention: None,
+                stop_sequences_named: false,
+                conversation_key: Some("broca-session:signed-out".into()),
+                title: None,
+                run_id: Some(broca_protocol::RunId("signed-out-run".into())),
+                request: Box::new(serde_json::from_value(request).unwrap()),
+                kind: broca_module::executor::RunKind::FreshOrResume,
+                key: SendKey::SendId("signed-out-send".into()),
+                skip_materialization: false,
+                delivery: broca_protocol::Delivery::Queue,
+                plan: None,
+                order: None,
+            },
             reply,
         })
         .unwrap();

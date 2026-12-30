@@ -7,6 +7,8 @@ use broca_session_store::{
     session::{moves, Session},
 };
 
+#[path = "store_moves/adopted.rs"]
+mod adopted;
 #[path = "store_moves/harness_freeze.rs"]
 mod harness_freeze;
 #[path = "store_moves/sealed_history.rs"]
@@ -579,7 +581,7 @@ async fn import_refuses_an_unsupported_store_inner_format() {
 }
 
 #[tokio::test]
-async fn store_missing_key_refusal_names_transfer_and_local_grant_before_staging() {
+async fn store_missing_key_refusal_names_the_command_that_shares_the_key_before_staging() {
     let door = Arc::new(FakeDoor::default());
     let source = rig(
         root("store-key-source"),
@@ -602,13 +604,15 @@ async fn store_missing_key_refusal_names_transfer_and_local_grant_before_staging
     door.seal(CUT);
     let mut to = Wire::new(&receiver, entorhinal(), true).await;
     let refusal = assert_code(to.call("import", params).await, "unavailable");
-    let message = refusal.to_string();
+    assert_eq!(
+        refusal["detail"],
+        json!({"reason": "deployment_key_missing", "key_id": 7})
+    );
+    let message = refusal["message"].as_str().unwrap();
     for word in [
-        "deployment_key_missing",
-        "opaque:broca-deployment:7",
-        "reserved:broca",
-        "exact read",
-        "grants do not travel",
+        "storage key 7",
+        "`ck setup share-keys --with <paired-computer>`",
+        "each of the two computers",
     ] {
         assert!(message.contains(word), "{message}");
     }

@@ -149,8 +149,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 Ok(marks) => marks,
                 Err(_) => return false,
             };
-            // Neither send receipt records urgency. Don't infer it from the sender: an ordinary
-            // notice from a sender with urgent-yield authority still must not release a hold.
+            // An urgent notice asked for the release itself, right after it was stored, so only a
+            // person's message asks again. Nor does its sender say that a notice was urgent: an
+            // ordinary one from a sender with that authority must not release a hold.
             self.steer_yield(false, sender, marks.as_ref()) == Some(SteerYield::PersonMessage)
         };
         let from_person = |sender: &Option<String>, marks: &Option<serde_json::Value>| {

@@ -73,6 +73,7 @@ impl LiveLoopExecutor {
                     mismatch.map(|mismatch| ForkCallRefusal::AccountHeld {
                         routing_code: None,
                         mismatch: Some(mismatch.into()),
+                        retry_after_s: None,
                     })
                 }
                 AccountForOutcome::Refused(refusal) => {
@@ -80,6 +81,7 @@ impl LiveLoopExecutor {
                         ForkCallRefusal::AccountHeld {
                             routing_code: Some(refusal.routing_code),
                             mismatch: None,
+                            retry_after_s: refusal.retry_after_s,
                         }
                     } else {
                         ForkCallRefusal::AccountBlocked {
@@ -106,6 +108,7 @@ impl LiveLoopExecutor {
                     Some(ForkCallRefusal::AccountHeld {
                         routing_code: None,
                         mismatch: None,
+                        retry_after_s: None,
                     })
                 }
                 AccountForOutcome::Unreachable(_) | AccountForOutcome::NoDecisionWithinBudget => {
@@ -118,6 +121,7 @@ impl LiveLoopExecutor {
                     Some(ForkCallRefusal::AccountHeld {
                         routing_code: None,
                         mismatch: None,
+                        retry_after_s: None,
                     })
                 }
             };
@@ -314,6 +318,7 @@ impl LiveLoopExecutor {
                                 broca_protocol::spend_budget::SPEND_LIMIT_REACHED.into(),
                             ),
                             mismatch: None,
+                            retry_after_s: None,
                         })
                     }
                     // A side question follows the same outage rule as a normal model step.

@@ -2,35 +2,27 @@ use super::*;
 
 #[tokio::test]
 async fn run_awaits_sign_in_names_only_the_frozen_account_label() {
-    for store in [true] {
-        let side = Side::new(
-            store,
-            Cipher::None,
-            vec![super::super::super::tests::text_step("m1", "done")],
-        )
-        .await;
-        side.executor.sign_in_fixture.store(true, Ordering::SeqCst);
-        side.executor.signed_out.store(true, Ordering::SeqCst);
-        retry(&side).await;
-        let body = crate::store_actor::awaits_tests::prove(
-            &side.registry,
-            &side.key,
-            if store {
-                "auth-required.after"
-            } else {
-                "auth-required.before"
-            },
-            store.then_some(("paused", "person", Some("auth_required"))),
-        )
-        .await;
-        if store {
-            assert_eq!(
-                body["awaits"]["person"],
-                json!({"action":"sign_in", "on":"synthetic"})
-            );
-        }
-        assert!(side.registry.stop_and_seal().await);
-    }
+    let side = Side::new(
+        true,
+        Cipher::None,
+        vec![super::super::super::tests::text_step("m1", "done")],
+    )
+    .await;
+    side.executor.sign_in_fixture.store(true, Ordering::SeqCst);
+    side.executor.signed_out.store(true, Ordering::SeqCst);
+    retry(&side).await;
+    let body = crate::store_actor::awaits_tests::prove(
+        &side.registry,
+        &side.key,
+        "auth-required.after",
+        Some(("paused", "person", Some("auth_required"))),
+    )
+    .await;
+    assert_eq!(
+        body["awaits"]["person"],
+        json!({"action":"sign_in", "on":"synthetic"})
+    );
+    assert!(side.registry.stop_and_seal().await);
 }
 
 pub(super) fn selection() -> broca_records::record::AuthSelection {
@@ -85,21 +77,24 @@ async fn retry_send(side: &Side) -> SendOutcome {
     let mut req = request("hello");
     req.on_restart = Some(broca_protocol::request::OnRestart::Resume);
     side.registry
-        .route_submission_with_order(
+        .route_submission(
             &side.key,
-            RunId("r1".into()),
-            req,
-            RunKind::FreshOrResume,
-            SendKey::SendId("sign-in-send".into()),
-            false,
-            broca_protocol::Delivery::Queue,
-            None,
-            None,
-            None,
-            None,
-            None,
-            false,
-            None,
+            crate::session_cmd::ActorSend {
+                list_wait: Default::default(),
+                session_class: None,
+                retention: None,
+                stop_sequences_named: false,
+                conversation_key: None,
+                title: None,
+                run_id: Some(RunId("r1".into())),
+                request: Box::new(req),
+                kind: RunKind::FreshOrResume,
+                key: SendKey::SendId("sign-in-send".into()),
+                skip_materialization: false,
+                delivery: broca_protocol::Delivery::Queue,
+                plan: None,
+                order: None,
+            },
         )
         .await
         .unwrap()
@@ -193,125 +188,116 @@ cipher_tests!(
 );
 
 async fn a_run_starts_paused_for_sign_in(cipher: Cipher) {
-    let mut sides = Vec::new();
-    for store in [true] {
-        let side = Side::new(
-            store,
-            cipher,
-            vec![super::super::super::tests::text_step("m1", "done")],
-        )
-        .await;
-        side.executor.sign_in_fixture.store(true, Ordering::SeqCst);
-        side.executor.signed_out.store(true, Ordering::SeqCst);
-        retry(&side).await;
-        assert_paused(&side, 0).await;
-        // An unresolved retry must not call the provider or append another pause/resume.
-        retry(&side).await;
-        assert_paused(&side, 0).await;
-        sides.push(side);
-    }
-    compare_reads(&sides).await;
-    continue_after_sign_in(&sides, 0).await;
+    let side = Side::new(
+        true,
+        cipher,
+        vec![super::super::super::tests::text_step("m1", "done")],
+    )
+    .await;
+    side.executor.sign_in_fixture.store(true, Ordering::SeqCst);
+    side.executor.signed_out.store(true, Ordering::SeqCst);
+    retry(&side).await;
+    assert_paused(&side, 0).await;
+    // An unresolved retry must not call the provider or append another pause/resume.
+    retry(&side).await;
+    assert_paused(&side, 0).await;
+    let sides = std::slice::from_ref(&side);
+    compare_reads(sides).await;
+    continue_after_sign_in(sides, 0).await;
 }
 
 async fn a_held_resume_pauses_for_sign_in(cipher: Cipher) {
-    let mut sides = Vec::new();
-    for store in [true] {
-        let initial = Side::new(
-            store,
-            cipher,
-            vec![super::super::super::tests::read_step("m1")],
-        )
-        .await;
-        initial
-            .executor
-            .sign_in_fixture
-            .store(true, Ordering::SeqCst);
-        retry(&initial).await;
-        let side = initial.restarted().await;
-        side.executor.sign_in_fixture.store(true, Ordering::SeqCst);
-        side.executor.signed_out.store(true, Ordering::SeqCst);
-        let status = side.status().await;
-        let key = status["held_calls"][0]["call_key"].as_str().unwrap();
-        let synced = side.executor.slots.deposit(
-            &side.key,
-            &ToolCallId("c1".into()),
-            key,
-            ToolResult {
-                tool_call_id: ToolCallId("c1".into()),
-                output: ToolOutput::Text {
-                    text: "late answer".into(),
-                },
-                cut: None,
-                provider_error_code: None,
-                refused: false,
-                is_error: false,
+    let initial = Side::new(
+        true,
+        cipher,
+        vec![super::super::super::tests::read_step("m1")],
+    )
+    .await;
+    initial
+        .executor
+        .sign_in_fixture
+        .store(true, Ordering::SeqCst);
+    retry(&initial).await;
+    let side = initial.restarted().await;
+    side.executor.sign_in_fixture.store(true, Ordering::SeqCst);
+    side.executor.signed_out.store(true, Ordering::SeqCst);
+    let status = side.status().await;
+    let key = status["held_calls"][0]["call_key"].as_str().unwrap();
+    let synced = side.executor.slots.deposit(
+        &side.key,
+        &ToolCallId("c1".into()),
+        key,
+        ToolResult {
+            tool_call_id: ToolCallId("c1".into()),
+            output: ToolOutput::Text {
+                text: "late answer".into(),
             },
-        );
-        side.registry
-            .resume_for_late_result(&side.key)
-            .await
-            .unwrap();
-        broca_test_support::wait_for("signed-out held result durable", synced, || {
-            "late result not synced".into()
-        })
+            cut: None,
+            provider_error_code: None,
+            refused: false,
+            is_error: false,
+        },
+    );
+    side.registry
+        .resume_for_late_result(&side.key)
         .await
         .unwrap();
-        side.idle().await;
-        assert_paused(&side, 0).await;
-        assert_eq!(side.executor.tools.0.load(Ordering::SeqCst), 1);
-        assert!(side.status().await["held_calls"]
-            .as_array()
-            .is_none_or(Vec::is_empty));
-        assert!(initial.registry.stop_and_seal().await);
-        sides.push(side);
-    }
-    compare_reads(&sides).await;
-    continue_after_sign_in(&sides, 0).await;
-    for side in &sides {
-        let calls = side.executor.provider.inner.calls();
-        assert!(serde_json::to_string(&calls[0])
-            .unwrap()
-            .contains("late answer"));
-        assert_eq!(side.executor.tools.0.load(Ordering::SeqCst), 1);
-    }
+    broca_test_support::wait_for("signed-out held result durable", synced, || {
+        "late result not synced".into()
+    })
+    .await
+    .unwrap();
+    side.idle().await;
+    assert_paused(&side, 0).await;
+    assert_eq!(side.executor.tools.0.load(Ordering::SeqCst), 1);
+    assert!(side.status().await["held_calls"]
+        .as_array()
+        .is_none_or(Vec::is_empty));
+    assert!(initial.registry.stop_and_seal().await);
+    drop(initial);
+    let sides = std::slice::from_ref(&side);
+    compare_reads(sides).await;
+    continue_after_sign_in(sides, 0).await;
+    let calls = side.executor.provider.inner.calls();
+    assert!(serde_json::to_string(&calls[0])
+        .unwrap()
+        .contains("late answer"));
+    assert_eq!(side.executor.tools.0.load(Ordering::SeqCst), 1);
 }
 
 #[cfg(feature = "test-clock")]
 #[tokio::test]
 async fn a_restart_resume_pauses_for_sign_in() {
-    let mut sides = Vec::new();
-    for store in [true] {
-        let initial = Side::new(
-            store,
-            Cipher::None,
-            vec![super::super::super::tests::auth_failure()],
-        )
-        .await;
-        initial
-            .executor
-            .sign_in_fixture
-            .store(true, Ordering::SeqCst);
-        *initial.executor.pause_as.lock().unwrap() = Some(broca_protocol::PauseReason::Restart);
-        retry(&initial).await;
-        let side = initial.restarted().await;
-        side.executor.sign_in_fixture.store(true, Ordering::SeqCst);
-        side.executor.signed_out.store(true, Ordering::SeqCst);
-        side.registry.handle().enable_restart_resumes_for_test();
-        let actor = side.registry.actor_for(&side.key).await.unwrap();
-        let (reply, answer) = tokio::sync::oneshot::channel();
-        assert!(actor
-            .send(crate::actor::LineageCmd::ResumeRestart { reply })
-            .await
-            .is_ok());
-        answer.await.unwrap().unwrap();
-        side.idle().await;
-        assert_paused(&side, 0).await;
-        assert!(initial.registry.stop_and_seal().await);
-        sides.push(side);
-    }
-    compare_reads(&sides).await;
-    continue_after_sign_in(&sides, 0).await;
+    let initial = Side::new(
+        true,
+        Cipher::None,
+        vec![super::super::super::tests::auth_failure()],
+    )
+    .await;
+    initial
+        .executor
+        .sign_in_fixture
+        .store(true, Ordering::SeqCst);
+    *initial.executor.pause_as.lock().unwrap() = Some(broca_protocol::PauseReason::Restart);
+    retry(&initial).await;
+    let side = initial.restarted().await;
+    side.executor.sign_in_fixture.store(true, Ordering::SeqCst);
+    side.executor.signed_out.store(true, Ordering::SeqCst);
+    side.registry.handle().enable_restart_resumes_for_test();
+    let actor = side.registry.actor_for(&side.key).await.unwrap();
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    assert!(actor
+        .send(crate::actor::LineageCmd::ResumeRestart { reply })
+        .await
+        .is_ok());
+    answer.await.unwrap().unwrap();
+    side.idle().await;
+    assert_paused(&side, 0).await;
+    assert!(initial.registry.stop_and_seal().await);
+    drop(initial);
+    let sides = std::slice::from_ref(&side);
+    compare_reads(sides).await;
+    continue_after_sign_in(sides, 0).await;
 }
 
 async fn record_meaning(side: &Side) -> Vec<Value> {

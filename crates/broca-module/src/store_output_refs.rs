@@ -19,7 +19,7 @@ use broca_session_store::session::{PageDirection, Session, SessionError, StoredE
 use crate::chat_parts::{closed_rows, Earlier, PartRows, Rows};
 use crate::serve::ServeError;
 use crate::store_open::StoreRuntime;
-use crate::store_reads::{mismatched, StoreReadReply, StoreReadRequest};
+use crate::store_reads::query;
 use crate::{LineageKey, LineageRegistry};
 
 /// The type name a first-protocol compaction view keeps as a ledger event on a session converted
@@ -292,11 +292,8 @@ pub(crate) async fn locate(
     tag: u64,
 ) -> Result<broca_core::TagLocation, ServeError> {
     if let Some(store) = registry.store_holding(key)? {
-        let request = StoreReadRequest::TagLocation(tag);
-        match store.read(registry, key, request).await? {
-            Some(StoreReadReply::TagLocation(location)) => return location,
-            Some(_) => return Err(mismatched()),
-            None => {}
+        if let Some(location) = store.read(registry, key, query::TagLocation(tag)).await? {
+            return location;
         }
     }
     Ok(broca_core::TagLocation {
@@ -315,12 +312,10 @@ pub(crate) async fn showed(
     let Some(store) = registry.store_holding(key)? else {
         return Ok(false);
     };
-    let request = StoreReadRequest::RequestShowed { reply, tag };
-    match store.read(registry, key, request).await? {
-        Some(StoreReadReply::RequestShowed(showed)) => showed,
-        Some(_) => Err(mismatched()),
-        None => Ok(false),
-    }
+    store
+        .read(registry, key, query::RequestShowed { reply, tag })
+        .await?
+        .unwrap_or(Ok(false))
 }
 
 /// Where part number `tag` sits as the run that numbered it showed it: the message whose
@@ -609,8 +604,13 @@ where
     };
     let mut message = broca_protocol::Message::clone(&entry.message);
     let mut high = base;
-    broca_protocol::tags::number_message(&mut message, rules, &mut high)
-        .map_err(|_| format!("message {}'s part numbers overflow", entry.ordinal))?;
+    broca_protocol::tags::number_message_with_rule(
+        &mut message,
+        rules,
+        facts.reply_cleaning.unwrap_or_default(),
+        &mut high,
+    )
+    .map_err(|_| format!("message {}'s part numbers overflow", entry.ordinal))?;
     location.found = message.part_tags().and_then(|tags| {
         let index = tags.parts.iter().position(|number| *number == Some(tag))?;
         Some((entry.ordinal - 1, index))
@@ -686,10 +686,10 @@ async fn view_written_under(
 mod view_tests;
 
 #[cfg(test)]
-mod block_order_tests {
+pub(crate) mod block_order_tests {
     use super::*;
 
-    fn start(run: &str) -> broca_session_store::record::RunStart {
+    pub(crate) fn start(run: &str) -> broca_session_store::record::RunStart {
         broca_session_store::record::RunStart {
             imported_ids: None,
             render_identity: None,

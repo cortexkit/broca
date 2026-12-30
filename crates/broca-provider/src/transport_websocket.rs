@@ -8,6 +8,7 @@
 use super::http_error_body::chatgpt_strong_session_refusal;
 use super::*;
 use crate::chatgpt_error::{STRONG_SESSION_GUIDANCE, STRONG_SESSION_REQUIRED};
+use broca_core::clock::SleepAwareInstant;
 use futures::SinkExt;
 use std::borrow::Cow;
 use std::collections::{hash_map::RandomState, HashSet};
@@ -84,7 +85,9 @@ struct FrameCounts {
     pings_received: AtomicU64,
     pongs_received: AtomicU64,
     closes_received: AtomicU64,
-    last_received_at: Mutex<Option<Instant>>,
+    /// When the last frame came: for an attempt's own patience, which a sleep of the computer
+    /// doesn't use up, and for whether the server still keeps the socket, which a sleep does.
+    last_received_at: Mutex<Option<(Instant, SleepAwareInstant)>>,
 }
 
 impl FrameCounts {
@@ -101,7 +104,7 @@ impl FrameCounts {
         .map(|count| count.load(Ordering::Relaxed))
     }
 
-    fn last_received_at(&self) -> Option<Instant> {
+    fn last_received_at(&self) -> Option<(Instant, SleepAwareInstant)> {
         *self.last_received_at.lock().unwrap()
     }
 
@@ -111,7 +114,8 @@ impl FrameCounts {
             tokio::time::sleep_until(deadline).await;
             // Read the pump's timestamp, not the normalizer's progress: frames may
             // have arrived while the attempt was busy processing earlier ones.
-            let last = self.last_received_at().unwrap_or(sent_at).max(sent_at);
+            let last = self.last_received_at().map_or(sent_at, |(at, _)| at);
+            let last = last.max(sent_at);
             deadline = last + SOCKET_SILENCE_TIMEOUT;
             if Instant::now() >= deadline {
                 return;
@@ -538,8 +542,8 @@ impl Session {
         Some(state)
     }
 
-    fn now(&self) -> Instant {
-        let now = Instant::now();
+    fn now(&self) -> SleepAwareInstant {
+        let now = SleepAwareInstant::now();
         #[cfg(test)]
         let now = now + self.state.lock().unwrap().clock_offset;
         now
@@ -614,7 +618,7 @@ impl Session {
                 let silent = socket
                     .frames
                     .last_received_at()
-                    .is_some_and(|last| last.elapsed() > SOCKET_SILENCE_TIMEOUT);
+                    .is_some_and(|(_, last)| last.elapsed() > SOCKET_SILENCE_TIMEOUT);
                 if open && !auth_changed && age < MAX_SOCKET_AGE && !silent {
                     return Ok((Arc::clone(socket), true));
                 }
@@ -736,7 +740,7 @@ impl Session {
     }
 }
 
-fn age_retirement(socket: &Socket, now: Instant) -> Option<MissingReceipt> {
+fn age_retirement(socket: &Socket, now: SleepAwareInstant) -> Option<MissingReceipt> {
     (!socket.closed.load(Ordering::Acquire)
         && !socket.shutdown.is_cancelled()
         && now.saturating_duration_since(socket.established_at) >= MAX_SOCKET_AGE)
@@ -773,8 +777,8 @@ struct Socket {
     frames: Arc<FrameCounts>,
     headers: Vec<(String, String)>,
     generation: u64,
-    established_at: Instant,
-    last_completed_at: Mutex<Option<Instant>>,
+    established_at: SleepAwareInstant,
+    last_completed_at: Mutex<Option<SleepAwareInstant>>,
     attempt_active: tokio::sync::watch::Sender<bool>,
 }
 
@@ -889,9 +893,9 @@ impl Drop for ContinuationAttempt<'_> {
 async fn connect(
     request: &PreparedHttpRequest,
     generation: u64,
-    established_at: Instant,
+    established_at: SleepAwareInstant,
 ) -> Result<(Arc<Socket>, Option<String>), tungstenite::Error> {
-    let connecting_at = Instant::now();
+    let connecting_at = SleepAwareInstant::now();
     let mut url = reqwest::Url::parse(&request.url)
         .map_err(|_| std::io::Error::other("invalid Responses socket URL"))?;
     let scheme = match url.scheme() {
@@ -1006,7 +1010,9 @@ async fn connect(
 pub(super) async fn connect_for_tls_test(
     request: &PreparedHttpRequest,
 ) -> Result<(), tungstenite::Error> {
-    connect(request, 1, Instant::now()).await.map(|_| ())
+    connect(request, 1, SleepAwareInstant::now())
+        .await
+        .map(|_| ())
 }
 
 fn spawn_pump<S>(
@@ -1069,7 +1075,7 @@ where
                 };
                 // Idle keepalives are dropped below, but still prove the socket is live.
                 if message.as_ref().is_some_and(Result::is_ok) {
-                    *frames.last_received_at.lock().unwrap() = Some(Instant::now());
+                    *frames.last_received_at.lock().unwrap() = Some((Instant::now(), SleepAwareInstant::now()));
                 }
                 let record = match message {
                     Some(Ok(Message::Text(text))) => {
@@ -2342,7 +2348,7 @@ mod pump_tests {
             frames: Arc::new(FrameCounts::default()),
             headers: Vec::new(),
             generation: 1,
-            established_at: Instant::now(),
+            established_at: SleepAwareInstant::now(),
             last_completed_at: Mutex::new(None),
             attempt_active,
         });
@@ -2566,7 +2572,7 @@ async fn codex_failed_send_retires_socket_and_consumes_receipt() {
         frames: Arc::new(FrameCounts::default()),
         headers: vec![],
         generation: 1,
-        established_at: Instant::now(),
+        established_at: SleepAwareInstant::now(),
         last_completed_at: Mutex::new(None),
         attempt_active,
     });
@@ -2712,7 +2718,7 @@ async fn codex_completed_write_is_counted_when_cancelled_before_acknowledgement(
         frames: Arc::new(FrameCounts::default()),
         headers: vec![],
         generation: 1,
-        established_at: Instant::now(),
+        established_at: SleepAwareInstant::now(),
         last_completed_at: Mutex::new(None),
         attempt_active,
     });
@@ -2779,7 +2785,7 @@ fn credential_identity_ignores_header_name_case_and_order() {
         close_code: Arc::new(AtomicU16::new(0)),
         frames: Arc::default(),
         generation: 1,
-        established_at: Instant::now(),
+        established_at: SleepAwareInstant::now(),
         last_completed_at: Mutex::new(None),
         attempt_active: tokio::sync::watch::channel(false).0,
     };
@@ -2845,7 +2851,9 @@ async fn quota_websocket_handshake_and_raw_frame_are_tapped_at_receipt() {
     });
     request.quota_observer = Some(capture.clone());
     let before = super::now_millis();
-    let (socket, _) = connect(&request, 1, Instant::now()).await.unwrap();
+    let (socket, _) = connect(&request, 1, SleepAwareInstant::now())
+        .await
+        .unwrap();
     // The receive pump taps before handing a frame to the attempt's bounded channel.
     let record = tokio::time::timeout(Duration::from_secs(5), socket.recv.lock().await.recv())
         .await
@@ -2897,7 +2905,9 @@ async fn quota_websocket_reuse_updates_or_removes_run_attribution() {
         body: b"{}".to_vec(),
     });
     request.quota_observer = Some(first.clone());
-    let (socket, _) = connect(&request, 1, Instant::now()).await.unwrap();
+    let (socket, _) = connect(&request, 1, SleepAwareInstant::now())
+        .await
+        .unwrap();
     let observers: [Option<Arc<dyn crate::quota::QuotaObserver>>; 3] =
         [Some(first.clone()), Some(second.clone()), None];
     for observer in observers {

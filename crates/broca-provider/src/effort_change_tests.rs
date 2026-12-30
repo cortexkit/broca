@@ -1,9 +1,9 @@
 use super::*;
 use crate::families::anthropic_apikey_frozen_config;
 use crate::families::anthropic_messages::AnthropicMessages;
-use crate::wire::{AuthHandle, WireFamily};
+use crate::wire::{AuthHandle, ClaudeCodePersona, WireFamily};
 use broca_protocol::content::ContentBlock;
-use broca_protocol::request::{CallOptions, EpisodeRenderInput};
+use broca_protocol::request::{CallOptions, EpisodeRenderInput, ModelHandle};
 use broca_protocol::{Message, Role};
 use serde_json::{json, Value};
 
@@ -38,7 +38,7 @@ fn request(configs: &[FrozenRenderConfig]) -> CallOptions {
         episodes.push(EpisodeRenderInput {
             prompt_start: prompt.len(),
             first_user: Some(prompt.len()),
-            frozen_config: serde_json::to_value(config).unwrap(),
+            frozen_config: serde_json::to_value(config).unwrap().into(),
         });
         prompt.push(text(Role::User, &format!("question {}", index + 1)));
     }
@@ -432,6 +432,25 @@ fn responses_keeps_a_native_addition_next_to_an_actual_configuration_update() {
     assert_eq!(input[2]["type"], "configuration_update");
 }
 
+/// Runs that froze the same settings share them, so planning a history decodes each distinct
+/// config once, and the plan is the one separate copies give.
+#[test]
+fn a_plan_decodes_each_distinct_config_once() {
+    let (high, low) = (opus("high"), opus("low"));
+    let mut opts = request(&[high.clone(), high.clone(), low, high.clone()]);
+    let of_copies = anthropic_plan(&high, &opts).expect("the effort changed twice");
+    assert_eq!(of_copies.messages.len(), 2);
+
+    let history = Arc::make_mut(&mut opts.render_episodes);
+    let shared = Arc::clone(&history.episodes[0].frozen_config);
+    for at in [1, 3] {
+        history.episodes[at].frozen_config = Arc::clone(&shared);
+    }
+    CONFIGS_DECODED.with(|count| count.set(0));
+    assert_eq!(anthropic_plan(&high, &opts), Some(of_copies));
+    assert_eq!(CONFIGS_DECODED.with(std::cell::Cell::get), 2);
+}
+
 /// A Claude sign-in run on `model` that follows the catalog, under adaptive thinking.
 fn catalog_run(model: &str, effort: Option<&str>) -> FrozenRenderConfig {
     let mut frozen = crate::families::anthropic_frozen_config(model);
@@ -486,10 +505,14 @@ fn the_first_catalog_run_keeps_what_an_older_run_sent() {
             &catalog_run(model, Some(effort))
         ));
     }
-    // Two older runs keep the rule they were sent under: a changed effort is not a prefix.
+    // Two older runs keep the rule they were sent under: neither a changed effort nor a first
+    // one is a prefix.
     let mut older_high = older.clone();
     older_high.variant = catalog_run(model, Some("high")).variant;
     assert!(!anthropic_keeps_effort_prefix(&older, &older_high));
+    let mut older_unnamed = older;
+    older_unnamed.variant = catalog_run(model, None).variant;
+    assert!(!anthropic_keeps_effort_prefix(&older_unnamed, &older_high));
 }
 
 /// A chat that named no effort and then names one keeps a top level without an effort.
@@ -506,4 +529,79 @@ fn naming_an_effort_after_the_default_leaves_the_top_level_without_one() {
         &catalog_run(model, Some("high")),
         &catalog_run(model, None)
     ));
+}
+
+/// A run that follows the catalog binds the signed reasoning it sends back when the catalog says
+/// that the model keeps it, whatever the model is called.
+#[test]
+fn a_catalog_run_binds_signed_reasoning_by_the_fact_and_not_by_the_name() {
+    for model in ["claude-opus-5-5", "claude-opus-5-6"] {
+        let mut answer = Message::new(
+            Role::Assistant,
+            vec![
+                ContentBlock::Reasoning {
+                    text: "earlier thought".to_owned().into(),
+                    signature: Some("signed".to_owned().into()),
+                },
+                ContentBlock::Text {
+                    text: "earlier answer".to_owned().into(),
+                },
+            ],
+        );
+        answer.origin = Some(ModelHandle::new("anthropic", model));
+        let opts = CallOptions::new(vec![
+            text(Role::User, "question 1"),
+            answer,
+            text(Role::User, "question 2"),
+        ]);
+        for (fact, bound) in [(Some(true), true), (Some(false), false), (None, false)] {
+            let mut run = catalog_run(model, Some("high"));
+            run.preserved_reasoning = fact;
+            let body: Value =
+                serde_json::from_slice(&AnthropicMessages.render(&run, &opts)).unwrap();
+            assert!(body["messages"].to_string().contains("signed"), "{body}");
+            assert_eq!(
+                body["thinking"]["block_binding"]
+                    == json!({"prefix_mismatch_behavior": "drop_block"}),
+                bound,
+                "{model} with {fact:?}"
+            );
+        }
+    }
+}
+
+/// On a Claude sign-in, the beta for a per-message effort goes with the catalog's fact. The
+/// persona's own list decides only for a run recorded earlier.
+#[test]
+fn a_catalog_sign_in_run_names_the_effort_beta_by_the_fact() {
+    let beta = |run: &FrozenRenderConfig| {
+        AnthropicMessages
+            .endpoint(run, &AuthHandle::None, b"{}".to_vec())
+            .headers
+            .into_iter()
+            .find(|(name, _)| name == "anthropic-beta")
+            .map(|(_, value)| value)
+            .expect("a sign-in request names its betas")
+    };
+    // The list names Opus 5.5 and not Sonnet 5.6; the facts here say the opposite of each.
+    for (model, listed) in [("claude-opus-5-5", true), ("claude-sonnet-5-6", false)] {
+        let mut run = catalog_run(model, Some("high"));
+        run.claude_code_persona = Some(ClaudeCodePersona {
+            version: ClaudeCodePersona::CURRENT_VERSION.to_string(),
+            device_id: "d".repeat(64),
+            account_uuid: Some("account".into()),
+            session_id: "00000000-0000-4000-8000-000000000001".into(),
+            prompt_id: Some("00000000-0000-4000-8000-000000000002".into()),
+            cc_version_suffix: None,
+            prompt_ordinal: Some(1),
+        });
+        run.effort_change_cache = !listed;
+        assert_eq!(beta(&run).contains("per-turn-control"), !listed, "{model}");
+        run.renderer_version = crate::families::ANTHROPIC_RENDERER_VERSION;
+        assert_eq!(
+            beta(&run).contains("per-turn-control"),
+            listed,
+            "{model}: recorded earlier"
+        );
+    }
 }

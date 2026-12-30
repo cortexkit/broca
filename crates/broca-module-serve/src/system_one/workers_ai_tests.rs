@@ -787,6 +787,63 @@ async fn workers_ai_metering_uses_the_attempts_resolved_credential_and_only_meas
     );
 }
 
+/// A batch item whose answer can't be used is charged what Cloudflare metered, so it can be asked
+/// again within the ceiling; one without usage holds the whole ceiling. The second state's envelope
+/// misses its `success` member, the first one's answers have the wrong shape.
+#[tokio::test]
+async fn an_unusable_answer_charges_the_batch_its_measured_cost() {
+    let rig = rig().await;
+    let usage = r#""usage":{"input_tokens":1000000,"output_tokens":3}"#;
+    let good = Answer::Result(result("clef", "0.5", Some(r#"{"input_tokens":7}"#)));
+    let request = |batch: &str, state: &str| {
+        let mut request: Value = serde_json::from_str(&params(batch, CLEF, &[state])).unwrap();
+        request["max_cost_usd"] = json!(1.0);
+        request.to_string()
+    };
+    for (state, unusable, measured) in [
+        (
+            "shape",
+            Answer::Result(format!(r#"{{"model":"clef","answers":[],{usage}}}"#)),
+            true,
+        ),
+        (
+            "envelope",
+            Answer::Raw(
+                200,
+                format!(r#"{{"result":{{"answers":{{}},{usage}}},"errors":[]}}"#),
+            ),
+            true,
+        ),
+        (
+            "unmetered",
+            Answer::Result(r#"{"model":"clef","answers":[]}"#.into()),
+            false,
+        ),
+    ] {
+        rig.cloudflare.script(state, vec![unusable, good.clone()]);
+        let facts = rig.export.read_export_page(None, 100).unwrap().facts.len();
+        let first = admitted(&rig, request(state, state)).await;
+        assert_eq!(items(&first)[0]["error"]["code"], "provider_error");
+        let stored = rig.store.lookup(STORE_ROLE, state).unwrap().unwrap();
+        // One million tokens at 0.24 USD, or the whole ceiling of 1 USD.
+        assert_eq!(
+            stored.spent_nanos,
+            if measured { 240_000_000 } else { 1_000_000_000 },
+            "{state}"
+        );
+        assert_eq!(
+            stored.outcomes[0].input_tokens,
+            measured.then_some(1_000_000)
+        );
+        // The item has one usage fact, which its last answer writes.
+        let exported = || rig.export.read_export_page(None, 100).unwrap().facts.len();
+        assert_eq!(exported(), facts, "{state}");
+        let again = admitted(&rig, request(state, state)).await;
+        assert_eq!(items(&again)[0]["answers"].is_object(), measured, "{again}");
+        assert_eq!(exported(), facts + usize::from(measured), "{state}");
+    }
+}
+
 /// The exact text of item `i`'s answers.
 fn answers_text(reply: &str, i: usize) -> String {
     #[derive(serde::Deserialize)]

@@ -9,7 +9,9 @@ before any declaration or hook is sent.
 
 Scoped sessions open under the same frozen `(owner, ref, epoch)` selector as tool
 routes, including admission's declaration and every hook phase. Unscoped sessions
-omit the selector as before. A scoped-open refusal is returned without falling
+omit the selector as before. A send that adopts a scope for its session, or reopens it at a
+later epoch, has its `pre_user` hooks asked under that scope, which its run then records,
+however the send is delivered. A scoped-open refusal is returned without falling
 back to an unscoped route. Compaction uses the same scope selection and role-route
 machinery for discovery, Setup, `view.get` and ride, but keeps the session's real
 harness rather than translating it to `runner`.
@@ -92,8 +94,8 @@ anywhere:
   `Hooks::original` keeps the text as the last module with a grant left it, never an earlier form.
 - `SentWords::keep_only` then overwrites the send itself. So the record of a queued, ordered or
   steered message has the new text as its input, the same as the start of a run.
-- An app often makes a title from the first words of a message. When one of the title's words is
-  gone from the message, the title is dropped, too.
+- An app often makes a title from the first words of a message, shortened or tidied up. So a send
+  whose message was changed loses the title it came with, whatever the title says.
 - Broca makes the text of a send with a template from the values in its slots. When a module changed
   that text, the stored order holds a digest of the values in their place
   (`admission::digest_slots`). Nothing reads the values after the text is made, except to compare a
@@ -123,7 +125,9 @@ return, for every answer of a provider:
 - the late result of a held call, whose provider answers it when a person or another service has,
   also when the run takes it after a restart or before it pauses for a sign-in;
 - a late result that is saved because the chat is frozen for a move. The hooks run before it is
-  written, in the session's actor, and the thaw takes it without asking them again;
+  written, in the session's actor, and the thaw takes it without asking them again. One with a
+  picture or another file isn't saved: it stays with its provider, and the hooks are asked after the
+  thaw;
 - the final result of a call that was handed back, before broca builds the notice that brings it
   into the chat. The notice has no place for the hooks' trace.
 

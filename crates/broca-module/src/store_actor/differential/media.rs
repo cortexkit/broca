@@ -231,21 +231,24 @@ impl Side {
         delivery: broca_protocol::Delivery,
     ) -> SendOutcome {
         self.registry
-            .route_submission_with_order(
+            .route_submission(
                 &self.key,
-                RunId(run_id.into()),
-                self.caller.shape(run_id, &SendKey::Minted, request),
-                RunKind::FreshOrResume,
-                SendKey::Minted,
-                false,
-                delivery,
-                None,
-                None,
-                None,
-                None,
-                None,
-                false,
-                None,
+                crate::session_cmd::ActorSend {
+                    list_wait: Default::default(),
+                    session_class: None,
+                    retention: None,
+                    stop_sequences_named: false,
+                    conversation_key: None,
+                    title: None,
+                    run_id: Some(RunId(run_id.into())),
+                    request: Box::new(self.caller.shape(run_id, &SendKey::Minted, request)),
+                    kind: RunKind::FreshOrResume,
+                    key: SendKey::Minted,
+                    skip_materialization: false,
+                    delivery,
+                    plan: None,
+                    order: None,
+                },
             )
             .await
             .expect("the session opens")

@@ -91,7 +91,7 @@ fn current_reference(bind: &BindIdentity, supplied: &str) -> Result<String, Comp
 }
 
 /// Routes are isolated by caller session, provider and frozen scope. Discovery, queueing and the RPC all
-/// consume the call's budget; failed calls invalidate the route before another request uses it.
+/// consume the call's time; failed calls invalidate the route before another request uses it.
 pub struct SubcCompactionPlane {
     route: RoleRoute,
     v2_route: RoleRoute,
@@ -146,7 +146,7 @@ impl SubcCompactionPlane {
                 bind,
                 scope,
                 &OpRequest::new(ops::COMPACTION_SETUP, &request),
-                bounded(deadline),
+                deadline,
                 false,
             )
             .await
@@ -205,7 +205,7 @@ pub(crate) fn describe_refusal_may_clear(code: &str) -> bool {
     use subc_protocol::error_codes as subc;
     KnownCode::from_code(code).is_some_and(KnownCode::retryable)
         || subc::is_retryable_route_open(code)
-        || matches!(code, subc::UNKNOWN_CHANNEL | subc::STALE_ROUTE_EPOCH)
+        || crate::connection::refused_before_delivery(code)
 }
 
 /// Whether a refusal of `role.describe` is the subc daemon reporting that the module is not
@@ -243,8 +243,9 @@ fn log_unanswered(provider: &str, method: &str, error: &FetchError) {
     );
 }
 
-fn bounded(deadline: Instant) -> Instant {
-    deadline.min(Instant::now() + Duration::from_millis(COMPACTION_CALL_BUDGET_MS))
+/// When a call that starts now gives up, for the calls whose callers name no time of their own.
+fn call_budget() -> Instant {
+    Instant::now() + Duration::from_millis(COMPACTION_CALL_BUDGET_MS)
 }
 
 #[async_trait]
@@ -258,6 +259,8 @@ impl CompactionPlane for SubcCompactionPlane {
             .await
     }
 
+    /// One call on the session's compaction route, waiting as long as `deadline_ms` says. A ride's
+    /// request tells the provider the same time, so an answer the provider sends in time is used.
     async fn call_v2(
         &self,
         provider: &str,
@@ -275,7 +278,7 @@ impl CompactionPlane for SubcCompactionPlane {
                 bind,
                 scope,
                 &serde_json::json!({"method": method, "params": params}),
-                bounded(Instant::now() + Duration::from_millis(deadline_ms)),
+                Instant::now() + Duration::from_millis(deadline_ms),
                 false,
             )
             .await
@@ -300,14 +303,8 @@ impl CompactionPlane for SubcCompactionPlane {
         scope: Option<&SessionScope>,
         request: SetupRequest,
     ) -> Result<SetupAnswer, CompactionUnavailable> {
-        self.setup_with_deadline(
-            provider,
-            bind,
-            scope,
-            request,
-            bounded(Instant::now() + Duration::from_millis(COMPACTION_CALL_BUDGET_MS)),
-        )
-        .await
+        self.setup_with_deadline(provider, bind, scope, request, call_budget())
+            .await
     }
 
     /// `view.get` on the session's compaction route, within the call budget. A request for a
@@ -326,16 +323,15 @@ impl CompactionPlane for SubcCompactionPlane {
                 bind,
                 scope,
                 &OpRequest::new(ops::VIEW_GET, &request),
-                bounded(Instant::now() + Duration::from_millis(COMPACTION_CALL_BUDGET_MS)),
+                call_budget(),
                 false,
             )
             .await
             .map_err(|_| CompactionUnavailable)
     }
 
-    /// `compaction.ride` on the session's compaction route, waiting no longer than the
-    /// request's own `deadline_ms` (nor the call budget). A request for a session other than
-    /// the caller's is never sent.
+    /// `compaction.ride` on the session's compaction route, waiting as long as the request's own
+    /// `deadline_ms`. A request for a session other than the caller's is never sent.
     async fn ride(
         &self,
         provider: &str,
@@ -351,7 +347,7 @@ impl CompactionPlane for SubcCompactionPlane {
                 bind,
                 scope,
                 &OpRequest::new(ops::COMPACTION_RIDE, &request),
-                bounded(ride_deadline),
+                ride_deadline,
                 false,
             )
             .await
@@ -565,5 +561,104 @@ mod unanswered_log_tests {
                 ("magic-context".into(), "lost".into(), "timed out".into()),
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod restarting_provider_tests {
+    use super::*;
+    use crate::connection::InProcessModuleEnd;
+    use broca_core::compaction_v2::runtime::CallError;
+
+    /// Opens every route it is asked for. The requests on them are refused with `refusals` in
+    /// turn, whose last one repeats when `always` is set, and then answered.
+    async fn provide(
+        conn: &SubcConnection,
+        provider: &mut InProcessModuleEnd,
+        refusals: &[&str],
+        always: bool,
+        seen: &mut Vec<String>,
+    ) {
+        let (mut channel, mut refused) = (7, 0);
+        loop {
+            let request = provider.next_request().await;
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            if body["op"] == "route.open" {
+                seen.push("route.open".into());
+                channel += 1;
+                conn.allow_test_route(channel, 1);
+                let opened = subc_control::ClientControlResponse::RouteOpen {
+                    route_channel: channel,
+                    route_epoch: 1,
+                    request_window: None,
+                    watch_window: None,
+                };
+                assert!(provider.reply(&request, serde_json::to_vec(&opened).unwrap()));
+                continue;
+            }
+            seen.push(body["method"].as_str().unwrap().into());
+            let refusal = match always {
+                true => refusals.last(),
+                false => refusals.get(refused),
+            };
+            refused += 1;
+            match refusal {
+                Some(code) => assert!(provider.refuse(&request, code)),
+                None => assert!(provider.reply(&request, br#"{"ok":true}"#.to_vec())),
+            }
+        }
+    }
+
+    /// One `compaction.setup` with five seconds to spare: its answer, and what the daemon was
+    /// asked meanwhile.
+    async fn setup(refusals: &[&str], always: bool) -> (Result<String, CallError>, Vec<String>) {
+        let (conn, _, mut provider) = SubcConnection::in_process_for_test(5, 3);
+        let conn = Arc::new(conn);
+        let plane = SubcCompactionPlane::new(conn.clone());
+        let bind = BindIdentity::new("/project", "broca", "restarting-provider");
+        let params = serde_json::json!({});
+        let mut seen = Vec::new();
+        let answered = tokio::select! {
+            answered = plane.call_v2("magic", &bind, None, ops::COMPACTION_SETUP, params, 5_000) => {
+                answered
+            }
+            () = provide(&conn, &mut provider, refusals, always, &mut seen) => {
+                unreachable!("the provider serves until the call ends")
+            }
+        };
+        (answered.map(|answer| answer.get().to_owned()), seen)
+    }
+
+    /// The daemon answers for a provider that is being restarted, or whose route is gone, that the
+    /// request never reached it. A chat's setup then asks again on a new route, instead of ending
+    /// the turn as if the provider had said no.
+    #[tokio::test(start_paused = true)]
+    async fn a_setup_the_provider_never_got_is_sent_again_on_a_new_route() {
+        for code in ["module_reloading", "unknown_channel", "stale_route_epoch"] {
+            let (answered, seen) = setup(&[code, code], false).await;
+            assert_eq!(answered.unwrap(), r#"{"ok":true}"#, "{code}");
+            assert_eq!(
+                seen,
+                ["route.open", ops::COMPACTION_SETUP].repeat(3),
+                "{code}"
+            );
+        }
+    }
+
+    /// A provider still restarting at the call's deadline gave no answer, which the runtime waits
+    /// out. A refusal of its own is its answer.
+    #[tokio::test(start_paused = true)]
+    async fn only_a_refusal_of_the_providers_own_is_its_answer() {
+        let started = Instant::now();
+        let (unanswered, _) = setup(&["module_reloading"], true).await;
+        assert!(
+            matches!(unanswered, Err(CallError::Unavailable)),
+            "{unanswered:?}"
+        );
+        assert_eq!(started.elapsed(), Duration::from_secs(5));
+
+        let (refused, seen) = setup(&["misconfigured"], false).await;
+        assert!(matches!(refused, Err(CallError::Refused(_))), "{refused:?}");
+        assert_eq!(seen, ["route.open", ops::COMPACTION_SETUP]);
     }
 }

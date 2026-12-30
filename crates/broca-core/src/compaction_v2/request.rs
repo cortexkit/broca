@@ -8,16 +8,18 @@ use cortexkit_role_compaction::{
     ride::{RideCause, RideRequest},
     view::{AppliedView, InsertedImage, View},
 };
+use tokio_util::sync::CancellationToken;
 
 use super::{
     conditions::{self, SendContext},
+    received::ReceivedView,
     render,
-    runtime::{Plane, RideReply, Runtime, CALL_DEADLINE, COLD_RIDE_DEADLINE},
+    runtime::{Plane, RideReply, Runtime, COLD_RIDE_DEADLINE, RIDE_DEADLINE},
     state::{Boundary, Journal, State},
     views,
 };
 
-/// Work still allowed after a durable mid-run surface change.
+/// What a step that a restart cut may still ask its compaction provider for.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum AfterApply {
     #[default]
@@ -27,6 +29,9 @@ pub enum AfterApply {
     /// The post-refresh view is applied. An unsent request can get an over-limit opportunity
     /// if rendering that view shows it is still too large.
     OverLimit,
+    /// The log proves that the step sent nothing before the restart: it asks for everything a new
+    /// step asks for, also when a view is applied.
+    Unsent,
 }
 
 #[derive(Clone, Copy)]
@@ -67,9 +72,32 @@ pub struct At<'a> {
     pub media_reentry: bool,
     /// The run loop is replaying a durable step, not reentering a live step for a media ride.
     pub media_replay: bool,
+    /// What ends the wait for the provider's answer to a ride or to Setup before that answer or
+    /// its deadline; `None` waits for those.
+    pub stops: Option<Stops<'a>>,
+}
+
+/// The signals that end a run's wait for its compaction provider at once.
+#[derive(Clone, Copy)]
+pub struct Stops<'a> {
+    /// The run is cancelled: a person stopped it, or a message interrupts it.
+    pub cancel: &'a CancellationToken,
+    /// The process stops.
+    pub stop: &'a CancellationToken,
 }
 
 impl<'a> At<'a> {
+    /// Resolves once the run no longer waits for its compaction provider.
+    async fn stopped(&self) {
+        let Some(stops) = self.stops else {
+            return std::future::pending().await;
+        };
+        tokio::select! {
+            () = stops.cancel.cancelled() => {}
+            () = stops.stop.cancelled() => {}
+        }
+    }
+
     /// This step with the longer transcript of `reached` in place of its own. The conditions stay
     /// the step's: those of `reached` hold only once the view it was read for is applied.
     fn over(&self, reached: &'a Reached) -> Self {
@@ -126,6 +154,9 @@ pub enum Prepared {
     },
     CompactionUnavailable,
     OverflowRideUnanswered,
+    /// The run was cancelled, or the process stops, while it waited for the provider's answer to
+    /// a ride or to Setup ([`At::stops`]). There is no request to send.
+    Stopped,
     ContextCeiling {
         request_tokens: u64,
         usable_window: u64,
@@ -243,12 +274,14 @@ pub async fn prepare_reading_back(
     mut estimate: impl FnMut(&[Message]) -> Result<u64, String>,
 ) -> Result<Prepared, String> {
     let mut restored = Vec::new();
-    let (mut view, frozen, own) = {
+    let (mut view, frozen, own, accepted) = {
         let mut state = state.lock().await;
-        let frozen = state.step_is_frozen(at.step);
+        // A step that was started before, and may have sent its request, keeps the view it had.
+        let frozen = state.step_is_frozen(at.step) && at.after_apply != AfterApply::Unsent;
         state.start_step(at.step);
         let own = state.own_entries(at.entries);
-        (state.shared_view_for_step(at.step), frozen, own)
+        let accepted = state.latest().map(|view| view.version);
+        (state.shared_view_for_step(at.step), frozen, own, accepted)
     };
     let mut setup = conditions::setup_request(
         at.preset,
@@ -262,11 +295,35 @@ pub async fn prepare_reading_back(
     runtime.observe(own);
     // With no view to fall back on, an unanswered Setup is waited out for a bounded time before
     // the run ends; a refused one ends it at once.
-    if !runtime.ensure_setup(plane, &setup).await
-        && view.is_none()
-        && !runtime.wait_out_unanswered_setup(plane, &setup).await
-    {
-        return Ok(Prepared::CompactionUnavailable);
+    let Some(ready) = set_up(runtime, plane, &setup, &at).await else {
+        return Ok(Prepared::Stopped);
+    };
+    if !ready && view.is_none() {
+        let ready = tokio::select! {
+            biased;
+            () = at.stopped() => return Ok(Prepared::Stopped),
+            ready = runtime.wait_out_unanswered_setup(plane, &setup) => ready,
+        };
+        if !ready {
+            return Ok(Prepared::CompactionUnavailable);
+        }
+    }
+    let mut at = at;
+    // A provider may hand over a session's first view while it answers Setup, which comes after
+    // the step's boundary. The step has sent nothing yet, so its request can still start with
+    // that view. Left for the next boundary, the view would come after a reply that was made
+    // without it, and a model whose reasoning is bound to what came before it would refuse it.
+    let mut given = None;
+    if view.is_none() && !frozen {
+        given = first_view(
+            state, runtime, journal, &mut setup, &at, accepted, read_back,
+        )
+        .await?;
+        view = state.lock().await.shared_view_for_step(at.step);
+    }
+    if let Some(reached) = &given {
+        at = at.over(reached);
+        at.conditions = &reached.applied;
     }
     // Ordinarily, a resumed step with an applied view keeps exactly the bytes it may have sent.
     // A durable surface change can authorize another opportunity when the step has not sent.
@@ -324,7 +381,6 @@ pub async fn prepare_reading_back(
     // The transcript a ride's view brought, once it applied. Every later part of the step reads
     // that one, and what was read back so far names positions in the one before it.
     let (mut first, mut second) = (None, None);
-    let mut at = at;
     let usable = conditions::usable_window(at.conditions);
     let mut rode_over_limit = causes.contains(&RideCause::OverLimit);
     if !causes.is_empty() {
@@ -339,6 +395,9 @@ pub async fn prepare_reading_back(
             read_back,
         )
         .await?;
+        if outcome == RideOutcome::Stopped {
+            return Ok(Prepared::Stopped);
+        }
         first = reached;
         if let Some(reached) = &first {
             at = at.over(reached);
@@ -359,7 +418,7 @@ pub async fn prepare_reading_back(
     // A cache-rewrite ride can return a larger view. It still owes an over-limit
     // opportunity before refusal, just as a request initially over the limit does.
     if over_limit_ride_needed(tokens, usable, rode_over_limit, frozen, at.after_apply) {
-        let (_, reached) = ride(
+        let (outcome, reached) = ride(
             state,
             runtime,
             journal,
@@ -370,6 +429,9 @@ pub async fn prepare_reading_back(
             read_back,
         )
         .await?;
+        if outcome == RideOutcome::Stopped {
+            return Ok(Prepared::Stopped);
+        }
         second = reached;
         if let Some(reached) = &second {
             at = at.over(reached);
@@ -381,6 +443,10 @@ pub async fn prepare_reading_back(
         (prompt, releasable) =
             render_reading_back(&at, view.as_deref(), &mut restored, &mut image, read_back).await?;
         tokens = estimate(&prompt)?;
+    }
+    // A ride can find that the provider lost the session, which sends Setup again.
+    if set_up(runtime, plane, &setup, &at).await.is_none() {
+        return Ok(Prepared::Stopped);
     }
     runtime
         .flush(
@@ -417,6 +483,24 @@ pub async fn prepare_reading_back(
     })
 }
 
+/// Whether the provider is ready, after sending it Setup when it needs one. `None` once the run
+/// stopped waiting for the answer ([`At::stops`]): the provider still counts as needing Setup, so
+/// the session's next request sends it again.
+async fn set_up(
+    runtime: &Runtime,
+    plane: &dyn Plane,
+    setup: &cortexkit_role_compaction::setup::SetupRequest,
+    at: &At<'_>,
+) -> Option<bool> {
+    tokio::select! {
+        // A provider that is ready already is never waited for, so a stop doesn't change what
+        // follows.
+        biased;
+        ready = runtime.ensure_setup(plane, setup) => Some(ready),
+        () = at.stopped() => None,
+    }
+}
+
 fn over_limit_ride_needed(
     tokens: u64,
     usable: u64,
@@ -434,6 +518,40 @@ enum RideOutcome {
     Applied,
     NoView,
     Unanswered,
+    /// The run stopped waiting for the answer ([`At::stops`]).
+    Stopped,
+}
+
+/// Applies the view that the session accepted since this step's boundary, when its version isn't
+/// `before`, the newest one accepted until then. Returns the transcript the view needs when that
+/// is more than the step's own.
+async fn first_view(
+    state: &tokio::sync::Mutex<State>,
+    runtime: &Runtime,
+    journal: &impl Journal,
+    setup: &mut cortexkit_role_compaction::setup::SetupRequest,
+    at: &At<'_>,
+    before: Option<u64>,
+    read_back: &impl ReadBack,
+) -> Result<Option<Reached>, String> {
+    let accepted = state
+        .lock()
+        .await
+        .latest_received()
+        .map(ReceivedView::shared_view);
+    let Some(accepted) = accepted.filter(|view| Some(view.version) != before) else {
+        return Ok(None);
+    };
+    let reached = read_back.reach(&accepted).await?;
+    let over = reached.as_ref().map_or(*at, |reached| at.over(reached));
+    let mut state = state.lock().await;
+    apply_ride_answer(&mut state, runtime, journal, setup, &over).await?;
+    // A view that the boundary refused leaves the step on its own transcript.
+    Ok(reached.filter(|reached| {
+        state
+            .applied_identity()
+            .is_some_and(|applied| applied.version == reached.view)
+    }))
 }
 
 /// The ride's outcome, with the transcript its view brought when it applied one that needs more
@@ -453,7 +571,7 @@ async fn ride(
     let deadline = if causes.contains(&RideCause::CacheExpired) {
         COLD_RIDE_DEADLINE
     } else {
-        CALL_DEADLINE
+        RIDE_DEADLINE
     };
     let mut request = RideRequest::new(causes, deadline.as_millis() as u64, at.conditions.clone());
     request.applied_view = state.lock().await.view_for_step(at.step).map(View::applied);
@@ -463,7 +581,14 @@ async fn ride(
     request.media_over = media_over
         .filter(|over| !over.is_empty())
         .map(<[MediaOver]>::to_vec);
-    let received = match runtime.ride(plane, setup, &request).await {
+    // Nothing from the ride is kept until its answer arrives, so dropping the wait leaves the views
+    // as they were. It also lets the session's next call to the provider go out.
+    let reply = tokio::select! {
+        biased;
+        () = at.stopped() => return Ok((RideOutcome::Stopped, None)),
+        reply = runtime.ride(plane, setup, &request) => reply,
+    };
+    let received = match reply {
         RideReply::View(received) => received,
         RideReply::NoView => return Ok((RideOutcome::NoView, None)),
         RideReply::Unanswered => return Ok((RideOutcome::Unanswered, None)),
@@ -514,7 +639,7 @@ async fn ride(
     Ok((RideOutcome::Applied, reached))
 }
 
-/// Apply the view a ride answered with at this step's boundary.
+/// Applies at this step's boundary the view a ride answered with, or one that came with Setup.
 async fn apply_ride_answer(
     state: &mut State,
     runtime: &Runtime,

@@ -5,7 +5,7 @@
 
 use broca_core::compaction_v2::systems::is_global_role;
 use broca_protocol::ids::ToolCallId;
-use broca_protocol::tags::{cleans, number_kinds, ComputedRules, NumberingOverflow};
+use broca_protocol::tags::{cleans, number_kinds, ComputedRules, NumberingOverflow, ReplyCleaning};
 use broca_session_store::fold::conversation::{BlockKind, WindowMessage};
 
 pub(crate) use broca_session_store::placement::window_numbered_parts as numbered_parts;
@@ -39,9 +39,10 @@ pub(crate) fn call_at(message: &WindowMessage, part: usize) -> Option<&ToolCallI
 pub(crate) fn runner_high(
     message: &WindowMessage,
     rules: ComputedRules,
+    reply_cleaning: ReplyCleaning,
     high: u64,
 ) -> Result<u64, NumberingOverflow> {
-    let clean = cleans(rules, message.role());
+    let clean = cleans(rules, message.role()).then_some(reply_cleaning);
     let kinds = message
         .blocks()
         .map(|block| block.runner_kind(message.role(), clean));

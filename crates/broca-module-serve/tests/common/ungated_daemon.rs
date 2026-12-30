@@ -8,6 +8,8 @@ use std::future::Future;
 use std::path::Path;
 
 use subc_protocol::FrameType;
+use tokio::net::TcpStream;
+use tokio::sync::oneshot;
 
 /// Writes `connection_file` naming a fresh listener and serves every connection made to it.
 /// Abort the returned task to stop listening.
@@ -24,6 +26,37 @@ pub async fn spawn(connection_file: &Path) -> tokio::task::JoinHandle<()> {
 pub async fn spawn_with_requests<F, Reply>(
     connection_file: &Path,
     answer_request: F,
+) -> tokio::task::JoinHandle<()>
+where
+    F: Fn(u16, Vec<u8>) -> Reply + Clone + Send + 'static,
+    Reply: Future<Output = (FrameType, Vec<u8>)> + Send + 'static,
+{
+    listen(connection_file, answer_request, None).await
+}
+
+/// Hand the test the module's first wire, after completing the normal authentication and HELLO.
+pub async fn spawn_with_control(
+    connection_file: &Path,
+) -> (tokio::task::JoinHandle<()>, oneshot::Receiver<TcpStream>) {
+    let (send, receive) = oneshot::channel();
+    let listener = listen(
+        connection_file,
+        |_, _| async {
+            (
+                FrameType::Error,
+                br#"{"code":"unknown_method","message":"no services in the stand-in"}"#.to_vec(),
+            )
+        },
+        Some(send),
+    )
+    .await;
+    (listener, receive)
+}
+
+async fn listen<F, Reply>(
+    connection_file: &Path,
+    answer_request: F,
+    mut first_wire: Option<oneshot::Sender<TcpStream>>,
 ) -> tokio::task::JoinHandle<()>
 where
     F: Fn(u16, Vec<u8>) -> Reply + Clone + Send + 'static,
@@ -55,6 +88,7 @@ where
                 key.clone(),
                 daemon_id,
                 answer_request.clone(),
+                first_wire.take(),
             ));
         }
     })
@@ -65,6 +99,7 @@ async fn serve<F, Reply>(
     key: Vec<u8>,
     daemon_id: [u8; 16],
     answer_request: F,
+    mut first_wire: Option<oneshot::Sender<TcpStream>>,
 ) where
     F: Fn(u16, Vec<u8>) -> Reply,
     Reply: Future<Output = (FrameType, Vec<u8>)>,
@@ -114,6 +149,12 @@ async fn serve<F, Reply>(
             .is_err()
         {
             break;
+        }
+        if ty == FrameType::HelloAck {
+            if let Some(wire) = first_wire.take() {
+                let _ = wire.send(stream);
+                return;
+            }
         }
     }
 }

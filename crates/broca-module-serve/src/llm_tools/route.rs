@@ -47,8 +47,19 @@ impl super::Asks for NoPrivateContent {
 
 type Answer = Result<Box<RawValue>, Vec<u8>>;
 
+pub(super) fn store_damaged_body() -> Vec<u8> {
+    Spend::Nothing.mark_body(crate::system_one::store_damaged_body())
+}
+
 /// How many grants the release log remembers; see `LlmTools::released_grants`.
 const RELEASED_GRANTS_KEPT: usize = 256;
+
+/// How long a card's watcher rests between two looks at its card.
+const WATCH_PAUSE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The longest rest of a watcher whose card is answered while nobody can say whether its run still
+/// goes on. The rest doubles up to this, since such a card answers every wait at once.
+const LONGEST_WATCH_PAUSE: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// tool-provider 0.13's name for the opt-in reply format that 0.10 called `content/v1`. The
 /// rename changed nothing else: the reply shapes, held replies and late results are identical,
@@ -150,10 +161,6 @@ pub struct LlmTools {
     released_grants: Mutex<std::collections::VecDeque<String>>,
     /// `llm.complete/v1`, when this broca serves it: listed in the catalog and answered only then.
     complete: Option<Arc<super::complete::Complete>>,
-    /// The daemon stamp of each completion held for consent in this process, by held-call key,
-    /// so its approved run is charged to the caller's run or flow. A stored row can't carry a
-    /// stamp; a hold that outlived a restart runs without one.
-    completion_stamps: Mutex<HashMap<String, (i64, BindScope)>>,
 }
 
 impl LlmTools {
@@ -187,7 +194,6 @@ impl LlmTools {
             reconciled: std::sync::atomic::AtomicU64::new(0),
             released_grants: Mutex::new(std::collections::VecDeque::new()),
             complete: None,
-            completion_stamps: Mutex::new(HashMap::new()),
             held: Arc::new(super::held::HeldCalls::new(
                 Arc::new(GrantsStore::open_in_memory().expect("in-memory grants store opens")),
                 crate::serve::process_launch_id().into(),
@@ -320,6 +326,7 @@ impl LlmTools {
                 let Some(consent) = &service.consent else {
                     return;
                 };
+                let mut pause = WATCH_PAUSE;
                 loop {
                     service.reconcile(consent).await;
                     let now = service.system.tool_now();
@@ -347,8 +354,15 @@ impl LlmTools {
                         if !waiting {
                             return;
                         }
-                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                        tokio::time::sleep(WATCH_PAUSE).await;
                         continue;
+                    }
+                    match consent.take_back_unwanted(&key).await {
+                        Ok(true) => continue,
+                        Ok(false) => (),
+                        Err(error) => {
+                            tracing::warn!(%error, "an unwanted approval card could not be read")
+                        }
                     }
                     if card.state == broca_store::grants::CardState::Filing {
                         if let Err(error) = consent.recover(&key, now).await {
@@ -358,7 +372,17 @@ impl LlmTools {
                         match consent.wait_once(&key, now).await {
                             Ok(false) => {
                                 service.reconcile(consent).await;
-                                return;
+                                let now = service.system.tool_now();
+                                // The card may have been taken back, and a later call may have
+                                // filed the next one while this watcher still looked at it.
+                                let another_card = consent.store.card(&key).is_ok_and(|now| {
+                                    now.is_some_and(|now| now.card_id != card.card_id)
+                                });
+                                if !another_card
+                                    && !consent.allowed_calls_wait(&key, now).unwrap_or(false)
+                                {
+                                    return;
+                                }
                             }
                             Ok(true) => (),
                             Err(error) => {
@@ -366,7 +390,12 @@ impl LlmTools {
                             }
                         }
                     }
-                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    pause = if consent.take_undecided(&key) {
+                        (pause * 2).min(LONGEST_WATCH_PAUSE)
+                    } else {
+                        WATCH_PAUSE
+                    };
+                    tokio::time::sleep(pause).await;
                 }
             };
             tokio::select! { _ = service.consent_stop.cancelled() => (), _ = work => () }
@@ -375,6 +404,27 @@ impl LlmTools {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .remove(&key);
+        });
+    }
+
+    /// Take back the card `key`, whose callers took back every call that waited on it. The answer to
+    /// the withdrawal doesn't wait for this. The card's watcher tries again when it fails.
+    fn take_back_card(self: &Arc<Self>, key: String) {
+        let service = self.clone();
+        tokio::spawn(async move {
+            let work = async {
+                let Some(consent) = &service.consent else {
+                    return;
+                };
+                match consent.take_back_unwanted(&key).await {
+                    Ok(true) => {}
+                    Ok(false) => service.watch_consent(key.clone()),
+                    Err(error) => {
+                        tracing::warn!(%error, "an unwanted approval card could not be read")
+                    }
+                }
+            };
+            tokio::select! { _ = service.consent_stop.cancelled() => (), _ = work => () }
         });
     }
 
@@ -425,6 +475,16 @@ impl LlmTools {
     fn dispatch_authorized(self: &Arc<Self>) -> Result<(), broca_store::grants::GrantsError> {
         let now = self.system.tool_now();
         for row in self.held.store.calls_in_state(HeldState::Authorized, now)? {
+            if self.system.store_damaged() {
+                // Consent was recorded in the grants store. Settle the call without dispatching
+                // it, so its caller does not wait for a restart that might never happen.
+                let refusal = store_damaged_body();
+                let body = std::str::from_utf8(&refusal).expect("the refusal is JSON text");
+                self.held
+                    .store
+                    .complete_authorized_error(&row.batch_id, body, now)?;
+                continue;
+            }
             if !self.held.start_attempt(&row, now) {
                 continue;
             }
@@ -445,6 +505,7 @@ impl LlmTools {
                 let admission = Admission {
                     scope: row.batch_scope.clone(),
                     batch_id: row.batch_id.clone(),
+                    earlier_batch_id: None,
                     args_digest: row.args_digest.clone(),
                     routing_consumer: None,
                     params,
@@ -519,11 +580,12 @@ impl LlmTools {
         }
         match call.name.as_str() {
             // Refusals of model tool calls, an unknown tool name included, state spend; the
-            // provider's own operations (`role.describe`, `tool.catalog`, late results) do not.
+            // provider's own operations (`role.describe`, `tool.catalog`, late results,
+            // withdrawals) do not.
             "role.describe" => raw(
                 None,
                 json!({
-                    "majors": [{"version":"tool-provider/v1", "ops":["role.describe", "tool.catalog", "late_results", "late_results.ack"], "stability":"alpha"}],
+                    "majors": [{"version":"tool-provider/v1", "ops":["role.describe", "tool.catalog", "late_results", "late_results.ack", cortexkit_role_tool_provider::ops::TOOL_WITHDRAW], "stability":"alpha"}],
                     "implementation_version": env!("CARGO_PKG_VERSION"),
                     "capabilities": [
                         cortexkit_role_tool_provider::CATALOG_DIRECT,
@@ -537,14 +599,26 @@ impl LlmTools {
                 .held
                 .read(&call.arguments, principal, self.system.tool_now()),
             "late_results.ack" => self.held.acknowledge(&call.arguments, principal),
+            cortexkit_role_tool_provider::ops::TOOL_WITHDRAW => {
+                let withdrawn =
+                    self.held
+                        .withdraw(&call, principal, scope, self.system.tool_now())?;
+                if let Some(card) = withdrawn.unwanted_card {
+                    self.take_back_card(card);
+                }
+                Ok(withdrawn.answer)
+            }
             CLASSIFY_TOOL_NAME | extract::NAME
                 if call.name == CLASSIFY_TOOL_NAME || self.system.tool_extractor().is_some() =>
             {
+                if self.system.store_damaged() {
+                    return Err(store_damaged_body());
+                }
                 let envelope: RawEnvelope<'_> = serde_json::from_slice(body)
                     .map_err(|e| unspent(Refusal::invalid_params("arguments", e.to_string())))?;
                 let is_extract = call.name == extract::NAME;
                 let admit = if is_extract { extract::admit } else { admit };
-                let admission = admit(
+                let mut admission = admit(
                     principal,
                     scope,
                     envelope.arguments,
@@ -557,6 +631,11 @@ impl LlmTools {
                     classify::input_schema_with_image_references()
                 };
                 self.check_pin(&call, &schema)?;
+                if let Some(earlier) = admission.earlier_batch_id.take() {
+                    if self.is_recorded(&earlier).await? {
+                        admission.continue_as(earlier);
+                    }
+                }
                 // Serialize repeats before the held and batch lookups, so overlapping calls
                 // cannot both select or skip a hold one of them is still filing.
                 let _routing_call = if admission.routing_consumer.is_some()
@@ -612,6 +691,9 @@ impl LlmTools {
                 }
             }
             super::complete::COMPLETE_TOOL_NAME if self.complete.is_some() => {
+                if self.system.store_damaged() {
+                    return Err(store_damaged_body());
+                }
                 let complete = self.complete.as_ref().expect("checked above");
                 let envelope: RawEnvelope<'_> = serde_json::from_slice(body)
                     .map_err(|e| unspent(Refusal::invalid_params("arguments", e.to_string())))?;
@@ -1247,6 +1329,28 @@ impl LlmTools {
         answer
     }
 
+    /// Whether a batch is recorded under `batch_id`, answered or not, and not yet past its
+    /// retention.
+    async fn is_recorded(&self, batch_id: &str) -> Result<bool, Vec<u8>> {
+        let system = if extract::is_key(batch_id) {
+            let Some(extractor) = self.system.tool_extractor() else {
+                return Ok(false);
+            };
+            &extractor.service
+        } else {
+            &self.system
+        };
+        let stored = system.stored_batch(batch_id).await.map_err(|_| {
+            unspent(crate::system_one::internal_refusal(
+                "batch replay is unavailable",
+            ))
+        })?;
+        Ok(stored.is_some_and(|stored| {
+            self.system.tool_now().saturating_sub(stored.admitted_at_ms)
+                < broca_store::system_one::RETENTION_MS
+        }))
+    }
+
     /// Whether the batch has a recorded outcome, which is final for its call key.
     async fn recorded(&self, batch_id: &str) -> bool {
         let system = if extract::is_key(batch_id) {
@@ -1329,7 +1433,7 @@ struct CompletionConsent<'a> {
 
 #[async_trait::async_trait]
 impl super::complete::Consent for CompletionConsent<'_> {
-    fn held(&self, batch_id: &str) -> Option<Answer> {
+    fn held(&self, batch_id: &str, batch_scope: &BatchScope, args_digest: &str) -> Option<Answer> {
         let now = self.tools.system.tool_now();
         let row = match self.tools.held.store.lookup(batch_id, now) {
             Ok(row) => row?,
@@ -1341,6 +1445,11 @@ impl super::complete::Consent for CompletionConsent<'_> {
                 ))))
             }
         };
+        // The key alone doesn't name the call: a repeat with other arguments, or from another
+        // run or flow of the same scope, must not get this call's answer.
+        if row.args_digest != args_digest || row.batch_scope != *batch_scope {
+            return Some(Err(super::complete::key_reused()));
+        }
         Some(match row.state {
             HeldState::Final => super::held::HeldCalls::final_reply(&row),
             // Waiting for the person, or approved and running: its answer comes as a late result.
@@ -1368,10 +1477,8 @@ impl super::complete::Consent for CompletionConsent<'_> {
         };
         let retain = |row: &HeldCall, bind: &BindScope| {
             self.tools
-                .completion_stamps
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .insert(row.batch_id.clone(), (row.admitted_at_ms, bind.clone()));
+                .held
+                .keep_stamp(row, bind, self.tools.system.tool_now());
         };
         match self
             .tools
@@ -1401,19 +1508,16 @@ impl LlmTools {
                 "an approved completion waits: this broca serves no completions");
             return;
         };
-        let stamp = self
-            .completion_stamps
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&row.batch_id)
-            .filter(|(admitted_at, _)| *admitted_at == row.admitted_at_ms)
-            .map(|(_, stamp)| stamp);
-        let scope = stamp.map_or(SendScope::Internal, SendScope::Stamped);
-        let principal = serde_json::from_value::<BindPrincipal>(json!(row.principal)).ok();
+        // The stamp stays until the call ends: this attempt may start no run, and the next one is
+        // charged to the caller's run or flow too.
+        let scope = self
+            .held
+            .stamp(&row)
+            .map_or(SendScope::Internal, SendScope::Stamped);
         let approved = super::complete::Approved {
             batch_id: row.batch_id.clone(),
             batch_scope: row.batch_scope.clone(),
-            principal,
+            principal: Some(BindPrincipal::from_owner_string(&row.principal)),
             request: row.request.clone().unwrap_or_default(),
             args_digest: row.args_digest.clone(),
             frozen_row: row.frozen_row.clone(),
@@ -1556,11 +1660,18 @@ impl LlmTools {
             Ok(sources) => sources,
             Err(refusal) => return refused(refusal),
         };
-        let (dedup_key, card_guard) = match consent
-            .lock_admission_card(agent, call.provider, &identity, now, bypass_settled_allow)
+        // Everything above may have waited, so the hold begins at the time its card was chosen.
+        let (dedup_key, card_guard, now) = match consent
+            .lock_admission_card(
+                agent,
+                call.provider,
+                &identity,
+                || self.system.tool_now(),
+                bypass_settled_allow,
+            )
             .await
         {
-            Ok(key_and_guard) => key_and_guard,
+            Ok(locked) => locked,
             Err(error) => return refused(self.consent_unavailable(error)),
         };
         let body = match broca_subc::consent_card::private_content_card_for_project(

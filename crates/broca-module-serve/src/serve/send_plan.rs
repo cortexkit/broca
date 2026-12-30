@@ -80,11 +80,8 @@ impl SendPlanRefusal {
 }
 
 pub(super) fn worker_scope_error() -> ErrorBody {
-    ErrorBody::new(
-        "scope_required",
-        "a plan with a worker tool preset requires a daemon-attested session scope",
-    )
-    .with_detail(serde_json::json!({
+    let (code, message) = broca_module::serve::admission_refusal::SCOPE_REQUIRED;
+    ErrorBody::new(code, message).with_detail(serde_json::json!({
         "field": "plan.tool_items",
         "preset": broca_fetch_plan::CONFINED_TOOL_PRESET,
     }))

@@ -41,7 +41,8 @@ pub struct KeptPrompt(Option<Kept>, Option<KeptEpisodes>);
 /// The episode list a compacted run's requests carry: the run's list, moved past the global
 /// system messages an enrollment suppressed, read as raw ordinals, as rendering a view reads it
 /// (`render::options`). Kept while the run's list and the enrollment stay the same, so each
-/// request shares it rather than copying it.
+/// request shares it rather than copying it. Its render configs are the ones the run's list holds:
+/// only the runs' positions and the list's own flags are a second copy.
 struct KeptEpisodes {
     of: Arc<RenderHistory>,
     enrolled_through: Option<u64>,

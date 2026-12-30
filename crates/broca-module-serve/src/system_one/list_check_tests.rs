@@ -266,7 +266,7 @@ async fn blocked_item_spend(kind: Kind) {
         );
         let spent =
             |store: &SystemOneStore| store.lookup(role, "blocked").unwrap().unwrap().spent_nanos;
-        assert_eq!(spent(&process.store), 1_100);
+        assert_eq!(spent(process.store()), 1_100);
         drop(process);
 
         rig.turn(CatalogTrust {
@@ -279,7 +279,7 @@ async fn blocked_item_spend(kind: Kind) {
         assert_eq!(replay[0], paid);
         assert_blocked(&replay[1]);
         assert_eq!(rig.sent(), 2 + sends);
-        assert_eq!(spent(&reopened.store), 1_100);
+        assert_eq!(spent(reopened.store()), 1_100);
         drop(reopened);
         rig.remove().await;
     }

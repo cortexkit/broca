@@ -197,7 +197,9 @@ fn routing_admission_schema_errors_remain_readable_with_no_fallback() {
         ("/params/requested_account", Value::Null),
         ("/params/requested_account", json!(["credit-z"])),
         ("/params/service_tier", Value::Null),
-        ("/params/service_tier", json!("priority")),
+        ("/params/service_tier", json!("Priority")),
+        ("/params/service_tier", json!("default")),
+        ("/params/service_tier", json!("future-level")),
         ("/auth_method", json!(PRIVATE)),
         ("/conversation_key_source", json!("unknown")),
         ("/base_wire_model_id", Value::Null),
@@ -249,6 +251,21 @@ fn routing_admission_schema_errors_remain_readable_with_no_fallback() {
             "saved routing admission could not be validated"
         );
         assert_eq!(event.fields.len(), 1);
+    }
+}
+
+#[test]
+fn saved_exact_levels_reopen_but_are_not_written_yet() {
+    let (legacy, mut saved) = golden_fields();
+    for level in ["priority", "flex", "spot"] {
+        saved["params"]["service_tier"] = json!(level);
+        let mut bytes = legacy.clone();
+        put_one(&mut bytes, 7, true, &saved);
+        let read = pause(&bytes);
+        assert!(RoutingAdmission::from_json(saved.clone(), &read.run_id, true).is_err());
+        let admission = read.validated_routing_admission(true).unwrap().unwrap();
+        assert_eq!(admission.params_json(), saved["params"]);
+        assert_eq!(Record::Pause(read).encode_body(), bytes);
     }
 }
 

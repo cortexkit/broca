@@ -367,6 +367,11 @@ pub(crate) fn management_operations() -> Vec<ManagementOperation> {
             description: Some("Acknowledge the stamped caller's late model-tool results.".into()),
         },
         ManagementOperation {
+            name: cortexkit_role_tool_provider::ops::TOOL_WITHDRAW.into(),
+            kind: ManagementOperationKind::Mutate,
+            description: Some("Take back a model-tool call that still waits for approval.".into()),
+        },
+        ManagementOperation {
             name: "permissions.list".into(),
             kind: ManagementOperationKind::Query,
             description: Some("Permissions routes only: list private-content grants for the operator.".into()),

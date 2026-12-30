@@ -293,9 +293,12 @@ impl Path {
     async fn scope<F: std::future::Future>(self, body: F) -> F::Output {
         let (layout, script) = match self {
             Path::Plain => (None, None),
-            Path::Contract => (Some(cortexkit_compaction_view::PLAN_VERSION), None),
+            Path::Contract => (
+                Some(broca_core::compaction_v2::conditions::RECORDED_PLAN_VERSION),
+                None,
+            ),
             Path::Compacted => (
-                Some(cortexkit_compaction_view::PLAN_VERSION),
+                Some(broca_core::compaction_v2::conditions::RECORDED_PLAN_VERSION),
                 Some(Arc::new(CompactionScript {
                     context_limit: 100_000,
                     rides: Vec::new(),

@@ -183,7 +183,12 @@ fn interrupted(run: &str, at_ms: i64, reason: Option<&str>) -> RunOutcome {
     )
 }
 fn paused(run: &str, at_ms: i64, reason: PauseReason) -> RunOutcome {
-    outcome(run, at_ms, Some("openai"), OutcomeKind::Paused { reason })
+    let asked_at_ms = None;
+    let kind = OutcomeKind::Paused {
+        reason,
+        asked_at_ms,
+    };
+    outcome(run, at_ms, Some("openai"), kind)
 }
 
 fn metadata_scope_listing() -> broca_subc::vault::ScopedList {
@@ -274,6 +279,32 @@ fn diagnostics_auth_pauses_escalate_after_a_day_and_clear_on_resume() {
         assert_eq!(pause.severity, severity);
         assert_eq!(pause.samples[0]["run_id"], "auth-pause");
     }
+}
+
+/// A run that waits for the answer to a card is a finding only after an hour, and one that a
+/// spending limit simply stopped is one at once. The hour counts from the asking, and the watch
+/// that publishes changes finds it by looking again with the same outcomes.
+#[test]
+fn a_pause_that_asks_a_person_counts_after_an_hour() {
+    const HOUR: i64 = 60 * 60 * 1000;
+    let findings = |reason, asked_at_ms, now| {
+        let mut run = paused("run", NOW - 10, reason);
+        run.kind = OutcomeKind::Paused {
+            reason,
+            asked_at_ms,
+        };
+        let evidence = healthy().with_outcomes(0, vec![run]);
+        let found = report(evidence, now, DEFAULT_WINDOW_MS).findings;
+        let ours = found.iter().filter(|found| found.check == "paused_runs");
+        ours.count()
+    };
+    let asked = NOW - 1_000;
+    for reason in [PauseReason::ToolHeld, PauseReason::SpendLimit] {
+        assert_eq!(findings(reason, Some(asked), NOW), 0);
+        assert_eq!(findings(reason, Some(asked), asked + HOUR - 1), 0);
+        assert_eq!(findings(reason, Some(asked), asked + HOUR), 1);
+    }
+    assert_eq!(findings(PauseReason::SpendLimit, None, NOW), 1);
 }
 
 #[test]

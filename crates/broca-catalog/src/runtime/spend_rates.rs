@@ -16,6 +16,7 @@ pub(super) struct ModeCost {
     cache_read: Option<f64>,
     cache_write: Option<f64>,
     combined: Vec<CostTier>,
+    reasoning: ReasoningPrices,
 }
 
 pub(super) fn mode_costs(facts: &BTreeMap<String, Value>, priced_modes: &[String]) -> ModeCosts {
@@ -34,6 +35,93 @@ fn usd_rate(value: Option<&Value>) -> Option<f64> {
         return None;
     }
     warm_rate(value)
+}
+
+/// A separate reasoning count is priced only by a quote or an explicit link to
+/// output. Keep its thresholds out of the other roles' cache and context bands.
+#[derive(Clone, Debug, Default)]
+pub(super) struct ReasoningPrices {
+    base: Option<f64>,
+    bands: Box<[(u64, Option<f64>)]>,
+}
+
+impl ReasoningPrices {
+    pub(super) fn at(&self, context: u64) -> Option<f64> {
+        self.bands
+            .iter()
+            .rev()
+            .find(|(above, _)| context > *above)
+            .map_or(self.base, |(_, price)| *price)
+    }
+
+    pub(super) fn read(facts: &BTreeMap<String, Value>, mode: Option<&str>) -> Self {
+        const REASONING: &str = "rate.reasoning";
+        const OUTPUT: &str = "rate.output";
+        let linked = |value: &Value| value["state"] == "billed_as" && value["key"] == OUTPUT;
+        let base_link = facts.get(REASONING).is_some_and(linked);
+        let at = |role: &str, above: Option<u64>| match (above, mode) {
+            (None, None) => facts.get(role),
+            (None, Some(m)) => facts.get(&format!("{role}.mode.{m}")),
+            (Some(n), None) => facts.get(&format!("{role}.above_context.{n}")),
+            (Some(n), Some(m)) => facts
+                .get(&format!("{role}.above_context.{n}.mode.{m}"))
+                .or_else(|| facts.get(&format!("{role}.mode.{m}.above_context.{n}"))),
+        };
+        let price = |reasoning_band, output_band| match at(REASONING, reasoning_band) {
+            // An explicit refusal beats the base link. Without a joint quote
+            // neither a mode-only nor a context-only amount may substitute.
+            Some(value) if !linked(value) => usd_rate(Some(value)),
+            None if !base_link => None,
+            _ => usd_rate(at(OUTPUT, output_band)),
+        };
+        let mut changes = BTreeMap::<u64, (bool, bool)>::new();
+        for key in facts.keys() {
+            let (suffix, reasoning) = if let Some(s) = key.strip_prefix(REASONING) {
+                (s, true)
+            } else if let Some(s) = key.strip_prefix(OUTPUT) {
+                (s, false)
+            } else {
+                continue;
+            };
+            let Some(n) = threshold(suffix, mode) else {
+                continue;
+            };
+            let change = changes.entry(n).or_default();
+            change.0 |= reasoning;
+            change.1 |= !reasoning;
+        }
+        let (mut reasoning, mut output) = (None, None);
+        let bands = changes
+            .into_iter()
+            .map(|(n, (r, o))| {
+                if r {
+                    reasoning = Some(n);
+                }
+                if o {
+                    output = Some(n);
+                }
+                (n, price(reasoning, output))
+            })
+            .collect();
+        Self {
+            base: price(None, None),
+            bands,
+        }
+    }
+}
+
+fn threshold(suffix: &str, mode: Option<&str>) -> Option<u64> {
+    if let Some(tail) = suffix.strip_prefix(".above_context.") {
+        return match tail.split_once(".mode.") {
+            Some((n, m)) if Some(m) == mode => n.parse().ok(),
+            Some(_) => None,
+            None => tail.parse().ok(),
+        };
+    }
+    let (m, n) = suffix
+        .strip_prefix(".mode.")?
+        .split_once(".above_context.")?;
+    (Some(m) == mode).then(|| n.parse().ok())?
 }
 
 impl ModeCost {
@@ -77,6 +165,7 @@ impl ModeCost {
             cache_read,
             cache_write,
             combined,
+            reasoning: ReasoningPrices::read(facts, Some(mode)),
         })
     }
 
@@ -106,6 +195,7 @@ impl ModeCost {
         CostSchedule {
             input: Some(input),
             output: Some(price(self.output, |tier| tier.output)),
+            reasoning: self.reasoning.at(context),
             cache_read: Some(price(self.cache_read.unwrap_or(input), |tier| {
                 tier.cache_read
             })),

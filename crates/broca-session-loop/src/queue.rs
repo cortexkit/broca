@@ -8,12 +8,13 @@
 //! sent it, its title and its identity digest.
 
 use broca_protocol::request::SubmissionRequest;
-use broca_session_store::record::{PartKind, PartRef, QueuedSend, Steer};
+use broca_session_store::fold::operations::ManifestRef;
+use broca_session_store::record::{PartKind, QueuedSend, Steer};
 use cortexkit_role_llm_runner::awaits::RunAwaits;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::parts::Parts;
+use crate::parts::{read_checked, PartReadError, Parts};
 
 const SERVICE_TIER_LEVEL: &str = "service_tier_level";
 const IDLE_SERVICE_TIER_LEVEL: &str = "idle_service_tier_level";
@@ -189,11 +190,17 @@ pub fn service_tier_level(send: &QueuedSend) -> Result<Option<String>, String> {
         .map_err(|error| format!("the queued send's service tier: {error}"))
 }
 
-/// The request `send` was queued with: its messages and its tool list back in place.
-pub fn request_of(send: &QueuedSend, parts: &dyn Parts) -> Result<SubmissionRequest, String> {
-    let mut request = queued_request_fields(send)?;
-    request.remove(IDLE_SERVICE_TIER_LEVEL);
-    rebuild_request(send, parts, request)
+/// The request `send` was queued with: its messages and its tool list back in place. The error
+/// says whether the record can never be read again or its tool list only couldn't be read just now.
+pub fn request_of(
+    send: &QueuedSend,
+    parts: &dyn Parts,
+) -> Result<SubmissionRequest, PartReadError> {
+    read_checked(parts, |parts| {
+        let mut request = queued_request_fields(send)?;
+        request.remove(IDLE_SERVICE_TIER_LEVEL);
+        rebuild_request(send, parts, request)
+    })
 }
 
 /// Rebuild the request for a new run. Only this path uses a mixed delivery send's
@@ -201,12 +208,14 @@ pub fn request_of(send: &QueuedSend, parts: &dyn Parts) -> Result<SubmissionRequ
 pub fn request_of_for_idle(
     send: &QueuedSend,
     parts: &dyn Parts,
-) -> Result<SubmissionRequest, String> {
-    let mut request = queued_request_fields(send)?;
-    if let Some(level) = request.remove(IDLE_SERVICE_TIER_LEVEL) {
-        request.insert(SERVICE_TIER_LEVEL.into(), level);
-    }
-    rebuild_request(send, parts, request)
+) -> Result<SubmissionRequest, PartReadError> {
+    read_checked(parts, |parts| {
+        let mut request = queued_request_fields(send)?;
+        if let Some(level) = request.remove(IDLE_SERVICE_TIER_LEVEL) {
+            request.insert(SERVICE_TIER_LEVEL.into(), level);
+        }
+        rebuild_request(send, parts, request)
+    })
 }
 
 fn queued_request_fields(send: &QueuedSend) -> Result<serde_json::Map<String, Value>, String> {
@@ -327,14 +336,17 @@ pub fn receipt_manifest(
 }
 
 /// The manifest `send` was admitted with, as its receipt keeps it ([`receipt_manifest`]),
-/// rebuilt from its setup parts in `parts`; `None` when its receipt keeps none.
+/// rebuilt from its setup parts in `parts`; `None` when its receipt keeps none. The error tells
+/// apart what [`request_of`]'s does.
 pub fn queued_manifest(
     send: &QueuedSend,
     parts: &dyn Parts,
-) -> Result<Option<std::sync::Arc<broca_records::record::PlanManifest>>, String> {
-    receipt_field(send, "manifest")
-        .map(|kept| kept_manifest(&kept, parts))
-        .transpose()
+) -> Result<Option<std::sync::Arc<broca_records::record::PlanManifest>>, PartReadError> {
+    read_checked(parts, |parts| {
+        let kept = send.manifest();
+        kept.and_then(|kept| kept.map(|kept| read_manifest(&kept, parts)).transpose())
+            .map_err(|error| format!("a queued send: {error}"))
+    })
 }
 
 /// The manifest that [`receipt_manifest`] stored as `kept`.
@@ -342,55 +354,14 @@ pub(crate) fn kept_manifest(
     kept: &Value,
     parts: &dyn Parts,
 ) -> Result<std::sync::Arc<broca_records::record::PlanManifest>, String> {
-    let refs = kept
-        .get("parts")
-        .and_then(Value::as_array)
-        .ok_or("a queued send's manifest names no parts")?
-        .iter()
-        .map(part_ref)
-        .collect::<Result<Vec<_>, _>>()?;
-    let manifest = broca_session_store::fold::operations::ManifestRef {
-        parts: refs,
-        rest: kept.get("rest").filter(|rest| !rest.is_null()).cloned(),
-    };
-    crate::run::stored_manifest(&manifest, parts)
-        .map_err(|error| format!("a queued send's manifest: {error:?}"))
+    read_manifest(&ManifestRef::of_kept(kept)?, parts)
 }
 
-/// A setup part's reference as [`receipt_manifest`] writes it: its kind as the kind serializes,
-/// and its digest in hex.
-fn part_ref(value: &Value) -> Result<PartRef, String> {
-    let unnamed = || format!("a queued send's manifest names the part {value}");
-    let kind = [
-        PartKind::Tools,
-        PartKind::ProviderAnswer,
-        PartKind::SystemText,
-        PartKind::Plan,
-        PartKind::RoutedPlan,
-        PartKind::Declarations,
-        PartKind::ResponseFormat,
-        PartKind::GlobalSystem,
-        PartKind::RenderConfig,
-    ]
-    .into_iter()
-    .find(|kind| serde_json::to_value(kind).ok().as_ref() == value.get("kind"))
-    .ok_or_else(unnamed)?;
-    let hex = value
-        .get("digest")
-        .and_then(Value::as_str)
-        .filter(|hex| hex.len() == 64)
-        .ok_or_else(unnamed)?;
-    let mut digest = [0; 32];
-    for (byte, pair) in digest.iter_mut().zip(hex.as_bytes().chunks(2)) {
-        *byte = std::str::from_utf8(pair)
-            .ok()
-            .and_then(|pair| u8::from_str_radix(pair, 16).ok())
-            .ok_or_else(unnamed)?;
-    }
-    Ok(PartRef {
-        kind,
-        digest: broca_session_store::codec::Digest(digest),
-    })
+fn read_manifest(
+    kept: &ManifestRef,
+    parts: &dyn Parts,
+) -> Result<std::sync::Arc<broca_records::record::PlanManifest>, String> {
+    crate::run::stored_manifest(kept, parts).map_err(|error| format!("a kept manifest: {error:?}"))
 }
 
 #[cfg(test)]

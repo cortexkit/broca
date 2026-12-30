@@ -762,12 +762,12 @@ mod tests {
     use std::path::PathBuf;
 
     use crate::MAX_JSONL_LINE_BYTES;
-    use broca_module_serve::wire::{ImportOriginKind, ImportOriginParams, ImportParams};
     use broca_protocol::{CallOptions, ContentBlock, Role, ToolOutput, ToolResult};
     use broca_provider::{
         families::{anthropic_frozen_config, AnthropicMessages},
         wire::WireFamily,
     };
+    use broca_wire::{ImportOriginKind, ImportOriginParams, ImportParams};
     use serde_json::{json, Value};
 
     use super::{

@@ -14,7 +14,7 @@ fn served_role_description_pins_the_complete_writer_reply() {
     let mut reply = with_account_service_tiers(broca_wire::broca_role_describe_with_writers(
         "0.0.0-writer-golden",
         true,
-        crate::RETENTION_WRITER_ENABLED,
+        true,
         true,
     ));
     reply.role = stores().declare(reply.role);
@@ -33,7 +33,7 @@ fn the_offer_to_move_chats_adds_only_its_two_groups() {
     let base = with_account_service_tiers(broca_wire::broca_role_describe_with_writers(
         "0.0.0-writer-golden",
         true,
-        crate::RETENTION_WRITER_ENABLED,
+        true,
         true,
     ));
     let today = serde_json::to_value(base).unwrap();
@@ -108,12 +108,7 @@ fn only_a_missing_provider_map_falls_back_to_the_older_speeds() {
 #[test]
 fn the_provider_map_is_all_the_tier_declaration_adds() {
     let served = serde_json::to_string(&with_account_service_tiers(
-        broca_wire::broca_role_describe_with_writers(
-            "0.0.0-writer-golden",
-            true,
-            crate::RETENTION_WRITER_ENABLED,
-            true,
-        ),
+        broca_wire::broca_role_describe_with_writers("0.0.0-writer-golden", true, true, true),
     ))
     .unwrap();
     let older = include_str!("../../../broca-wire/tests/golden/role_describe.json");

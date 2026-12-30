@@ -196,9 +196,9 @@ async fn closed_chat_refuses_a_send() {
     assert_eq!(refused_send_class(&ServeError::SessionLeft), "permanent");
     // Its bytes belong to a chat that goes on elsewhere. They are whole, so an operator's restore
     // leaves them as they are.
-    let restore = crate::store_restore::StoreRestore::new((*registry).clone(), &root, slot, leases);
+    let restore = crate::store_restore::StoreRestore::new(&root, slot, leases);
     let report = broca_module::registry::store_restore::StoreRestorer::restore_from_backup(
-        &restore, &key, false,
+        &restore, &registry, &key, false,
     )
     .await
     .unwrap();

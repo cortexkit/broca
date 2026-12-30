@@ -5,6 +5,9 @@ use crate::retention::RetentionService;
 use crate::serve::{ServeError, ServeHandler, SessionReadRequest};
 use broca_session_store::keys::{Cipher, DeploymentKey};
 
+mod generation;
+mod pacing;
+
 const NOW: u64 = 1_700_000_000_000;
 const SECONDS: u64 = 60;
 const TTL: Duration = Duration::from_secs(600);
@@ -37,20 +40,31 @@ async fn retained_at(
     gate: Option<Arc<Notify>>,
     runs: usize,
 ) -> Retained {
+    let steps = (0..runs).flat_map(|_| hello()).collect();
+    retained_with(dir, cipher, idle, Arc::new(executor(steps, gate)), None).await
+}
+
+async fn retained_with(
+    dir: std::path::PathBuf,
+    cipher: Cipher,
+    idle: Duration,
+    executor: Arc<dyn RunExecutor>,
+    billing: Option<crate::store_billing::StoreBilling>,
+) -> Retained {
     let leases = Arc::new(FileLeaseStore::new(dir.join("leases")));
     let service = Arc::new(RetentionService::new(&dir, leases.clone()).unwrap());
-    let steps = (0..runs).flat_map(|_| hello()).collect();
-    let executor: Arc<dyn RunExecutor> = Arc::new(executor(steps, gate));
-    let runtime = Arc::new(
-        crate::store_open::StoreRuntime::open(
-            &dir,
-            DeploymentKey::new(1, &[7; 32]).creating(cipher),
-            executor.clone(),
-            idle,
-        )
-        .await
-        .unwrap(),
-    );
+    let runtime = crate::store_open::StoreRuntime::open(
+        &dir,
+        DeploymentKey::new(1, &[7; 32]).creating(cipher),
+        executor.clone(),
+        idle,
+    )
+    .await
+    .unwrap();
+    let runtime = Arc::new(match billing {
+        Some(billing) => runtime.with_billing(billing),
+        None => runtime,
+    });
     let registry = LineageRegistry::new(Arc::new(
         crate::opener::DefaultOpener::new(
             leases,
@@ -99,21 +113,28 @@ impl Retained {
     ) -> Result<SendOutcome, crate::registry::OpenError> {
         self.module
             .registry
-            .route_submission_with_retention(
+            .route_submission(
                 &self.module.key,
-                RunId(run.into()),
-                self.module
-                    .caller
-                    .shape(run, &SendKey::Minted, request("hello")),
-                RunKind::FreshOrResume,
-                SendKey::Minted,
-                false,
-                broca_protocol::Delivery::Queue,
-                plan,
-                None,
-                None,
-                retention,
-                false,
+                crate::session_cmd::ActorSend {
+                    list_wait: Default::default(),
+                    session_class: None,
+                    retention,
+                    stop_sequences_named: false,
+                    conversation_key: None,
+                    title: None,
+                    run_id: Some(RunId(run.into())),
+                    request: Box::new(self.module.caller.shape(
+                        run,
+                        &SendKey::Minted,
+                        request("hello"),
+                    )),
+                    kind: RunKind::FreshOrResume,
+                    key: SendKey::Minted,
+                    skip_materialization: false,
+                    delivery: broca_protocol::Delivery::Queue,
+                    plan: plan.map(Box::new),
+                    order: None,
+                },
             )
             .await
     }
@@ -645,19 +666,24 @@ impl Retained {
     ) -> Result<SendOutcome, crate::registry::OpenError> {
         self.module
             .registry
-            .route_submission_with_retention(
+            .route_submission(
                 &self.module.key,
-                RunId(run.into()),
-                self.module.caller.shape(run, &SendKey::Minted, request),
-                RunKind::FreshOrResume,
-                SendKey::Minted,
-                false,
-                broca_protocol::Delivery::Queue,
-                None,
-                None,
-                None,
-                retention,
-                false,
+                crate::session_cmd::ActorSend {
+                    list_wait: Default::default(),
+                    session_class: None,
+                    retention,
+                    stop_sequences_named: false,
+                    conversation_key: None,
+                    title: None,
+                    run_id: Some(RunId(run.into())),
+                    request: Box::new(self.module.caller.shape(run, &SendKey::Minted, request)),
+                    kind: RunKind::FreshOrResume,
+                    key: SendKey::Minted,
+                    skip_materialization: false,
+                    delivery: broca_protocol::Delivery::Queue,
+                    plan: None,
+                    order: None,
+                },
             )
             .await
     }
@@ -732,6 +758,140 @@ async fn a_released_idle_session_is_deleted_at_once(cipher: Cipher) {
     ));
     assert!(new.runtime.holds(&new.module.key).unwrap());
     new.stop().await;
+}
+
+/// A first message after forgetting must not reuse the previous chat's id, even though its
+/// ordinal and part count start over.
+async fn forgetting_a_release_restarts_counts_with_a_fresh_first_message_id(cipher: Cipher) {
+    use broca_core::SessionRefIndex;
+    use cortexkit_role_llm_runner::session_retention::{Keep, ReleaseState};
+    let rig = retained(cipher, TTL, None).await;
+    let db = rig.module.dir.join("run-index.db");
+    let store = broca_store::SqliteStore::open(&db).unwrap();
+    let key = &rig.module.key;
+    let address = broca_core::session_addr(key);
+    store.record_session(&address, key).unwrap();
+    rig.module.registry.complete_part_names().await;
+    let first = |rig: &Retained| {
+        let runtime = rig.runtime.clone();
+        let key = rig.module.key.clone();
+        async move {
+            let view = runtime.current_view(&key).await.unwrap().unwrap();
+            view.records_from(0)
+                .await
+                .unwrap()
+                .into_iter()
+                .find_map(|(_, record)| match record {
+                    broca_session_store::record::Record::EntryFacts(facts) => {
+                        Some((facts.ordinal, facts.tag_base, facts.mid.clone()))
+                    }
+                    _ => None,
+                })
+                .expect("the first message has durable entry facts")
+        }
+    };
+    rig.send_kept("r1", Keep::forever(), Some(owner())).await;
+    rig.idle().await;
+    let before = first(&rig).await;
+    rig.caught_up();
+    assert_eq!(
+        rig.release(Some(owner())).await,
+        released(ReleaseState::deleted())
+    );
+    let index = broca_store::SessionInventory::open(&db).unwrap();
+    assert!(index.identity_at(&address).unwrap().is_none());
+    assert!(rig.runtime.expiry_markers(key).unwrap().is_empty());
+    let read = rig
+        .module
+        .registry
+        .read(SessionReadRequest::new(key.clone(), None, None))
+        .await
+        .unwrap();
+    assert_eq!(read.incarnation, "unwritten");
+    assert!(read.messages.is_empty());
+    rig.send_kept("r2", Keep::forever(), Some(owner())).await;
+    rig.idle().await;
+    let after = first(&rig).await;
+    assert_eq!(before.0, 1);
+    assert_eq!((after.0, after.1), (before.0, before.1));
+    let prefix = |mid: &str| {
+        let (prefix, seq) = mid.split_once('.').unwrap();
+        assert_eq!(prefix.len(), 17);
+        assert!(prefix.starts_with('g'));
+        assert!(prefix[1..]
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        seq.parse::<u64>().unwrap();
+        prefix.to_owned()
+    };
+    assert_ne!(prefix(&before.2), prefix(&after.2));
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn a_still_bound_creating_send_after_forgetting_uses_only_the_current_reserved_address() {
+    use broca_store::{
+        session_address::SessionAddressError,
+        session_refs::{migrate, StoredSessions},
+    };
+    use cortexkit_role_llm_runner::session_retention::{Keep, ReleaseState};
+    for competing_bind in [false, true] {
+        let rig = retained(Cipher::None, TTL, None).await;
+        let db = rig.module.dir.join("run-index.db");
+        let store = Arc::new(broca_store::SqliteStore::open(&db).unwrap());
+        migrate(&db, &StoredSessions::new(&rig.module.dir)).unwrap();
+        let registry = &rig.module.registry;
+        registry.set_session_address_inventory(store);
+        registry.complete_part_names().await;
+        // An open channel keeps the identity returned by route.bind for its later commands.
+        let bound = registry
+            .resolve_session_address(&rig.module.key, Some(&rig.module.key.project_root), None)
+            .await
+            .unwrap();
+        assert_eq!(bound, rig.module.key);
+        rig.send_kept("r1", Keep::forever(), Some(owner())).await;
+        rig.idle().await;
+        rig.caught_up();
+        assert_eq!(
+            rig.release(Some(owner())).await,
+            released(ReleaseState::deleted())
+        );
+        let index = broca_store::SessionInventory::open(&db).unwrap();
+        let address = broca_core::session_addr(&bound);
+        assert!(index.identity_at(&address).unwrap().is_none());
+
+        if competing_bind {
+            let other = rig.module.dir.join("new workdir");
+            let rebound = registry
+                .resolve_session_address(&bound, Some(&other), None)
+                .await
+                .unwrap();
+            assert_ne!(bound, rebound);
+            assert!(matches!(
+                rig.send("r2", None).await,
+                Err(crate::registry::OpenError::SessionAddress(
+                    SessionAddressError::Ambiguous
+                ))
+            ));
+            assert!(!rig.runtime.holds(&bound).unwrap());
+            assert!(index.identity_at(&address).unwrap().is_none());
+            assert_eq!(
+                index
+                    .identity_at(&broca_core::session_addr(&rebound))
+                    .unwrap(),
+                Some(rebound)
+            );
+        } else {
+            assert!(matches!(
+                rig.send("r2", None).await.unwrap(),
+                SendOutcome::Active { .. }
+            ));
+            assert!(rig.runtime.holds(&bound).unwrap());
+            assert_eq!(index.identity_at(&address).unwrap(), Some(bound));
+            rig.idle().await;
+        }
+        rig.stop().await;
+    }
 }
 
 /// Only the principal of the session's first send releases it: another principal, or a caller
@@ -1026,6 +1186,7 @@ cipher_tests!(
     a_notice_never_creates_a_session,
     a_send_queued_before_a_release_still_runs,
     a_released_idle_session_is_deleted_at_once,
+    forgetting_a_release_restarts_counts_with_a_fresh_first_message_id,
     only_the_first_sender_releases_a_session,
     a_release_during_a_run_deletes_once_it_ends,
     a_later_send_shortens_the_retention,

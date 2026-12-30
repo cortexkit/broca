@@ -227,6 +227,17 @@ async fn reopened(
     executor: Arc<Warming>,
 ) -> StoreActor<LocalBackend> {
     let root = side.dir.join("resumed-store");
+    reopened_in(root, side, converted, cipher, executor).await
+}
+
+/// [`reopened`], with the session in the store root `root`.
+async fn reopened_in(
+    root: std::path::PathBuf,
+    side: &super::Side,
+    converted: Converted,
+    cipher: Cipher,
+    executor: Arc<Warming>,
+) -> StoreActor<LocalBackend> {
     let addr = SessionAddr(broca_core::session_addr(&bind()));
     let triple = SessionTriple {
         project_root: "/project".into(),

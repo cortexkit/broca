@@ -109,6 +109,7 @@ impl TestTrust {
             },
             opening.is_some(),
         );
+        *reader.run_patience.lock().unwrap() = Some(SAVE_BUDGET);
         let clock_hold = reader.clock_hold();
         Self {
             reader,
@@ -120,6 +121,14 @@ impl TestTrust {
             writes,
             before_write,
         }
+    }
+
+    /// Has runs wait for an answer as long as the served program does. Otherwise a test's runs
+    /// give up as early as a new send.
+    #[cfg(test)]
+    pub(super) fn with_full_patience(self) -> Self {
+        *self.reader.run_patience.lock().unwrap() = None;
+        self
     }
 
     /// Holds the clock where it stands, so that a check only times out when

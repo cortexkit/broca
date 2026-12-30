@@ -264,6 +264,7 @@ pub(crate) struct TierRefusalTarget {
 #[derive(Clone)]
 enum TierRefusalMatcher {
     Body(TierMapping),
+    #[cfg(feature = "live")]
     Twin(String),
 }
 
@@ -276,6 +277,7 @@ impl TierRefusalTarget {
         })
     }
 
+    #[cfg(feature = "live")]
     pub(crate) fn from_frozen(frozen: &FrozenRenderConfig) -> Option<Self> {
         use levels::{frozen_body_level, frozen_twin_level, TierRoute};
         use WireFamilyId::*;
@@ -330,6 +332,7 @@ impl TierRefusalTarget {
             TierRefusalMatcher::Body(TierMapping::Anthropic) => anthropic_tier_refusal(&parsed),
             TierRefusalMatcher::Body(TierMapping::Gemini) => gemini_tier_refusal(&parsed),
             TierRefusalMatcher::Body(TierMapping::Xai) => xai_tier_refusal(&parsed),
+            #[cfg(feature = "live")]
             TierRefusalMatcher::Twin(id) => twin_tier_refusal(&parsed, id),
         };
         let Some(provider_message) = refused else {
@@ -404,6 +407,7 @@ fn openai_tier_refusal(body: &Value, ultrafast: bool) -> Option<String> {
 
 // For a twin the choice is sent as the model, not as a service_tier parameter. Require the
 // error to name the dispatched twin and to identify the model parameter or model-not-found code.
+#[cfg(feature = "live")]
 fn twin_tier_refusal(body: &Value, id: &str) -> Option<String> {
     let error = error_object(body)?;
     let message = str_field(error, "message")?;

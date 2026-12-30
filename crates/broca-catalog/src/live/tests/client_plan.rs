@@ -22,8 +22,22 @@ pub(super) fn with_thinking_catalog(default: Option<&str>, test: impl FnOnce()) 
     }
     let models: std::collections::BTreeMap<_, _> = ADAPTIVE_ONLY_MODELS
         .into_iter()
-        .chain(["claude-opus-5"])
-        .map(|wire_model| (format!("anthropic/{wire_model}"), row.clone()))
+        .chain(["claude-opus-5", "claude-opus-4-5"])
+        .flat_map(|wire_model| {
+            let mut row = row.clone();
+            row["capability.preserved_reasoning"] =
+                json!(ADAPTIVE_ONLY_MODELS.contains(&wire_model));
+            row["capability.adaptive_thinking"] = json!(wire_model != "claude-opus-4-5");
+            let mut resold = row.clone();
+            resold["model.canonical_id"] = json!(format!("anthropic/{wire_model}"));
+            let facts = resold.as_object_mut().unwrap();
+            facts.remove("capability.reasoning_default");
+            facts.remove("capability.adaptive_thinking");
+            [
+                (format!("anthropic/{wire_model}"), row),
+                (format!("claude-reseller/{wire_model}"), resold),
+            ]
+        })
         .collect();
     let response = serde_json::from_value(json!({
         "source": "models.dev", "resolved_at_ms": 100, "catalog_version": 100,
@@ -67,47 +81,78 @@ pub(super) fn resolve_thinking_episode(
     )
 }
 
-fn assert_omitted_effort_uses_adaptive(wire_model: &str) {
-    let admitted = resolve_thinking_episode(wire_model, AuthMethod::Oauth, None, None).unwrap();
+/// The fresh run and its resume of a sign-in episode that names no effort.
+fn omitted_effort_body(model: &str) -> Value {
+    let admitted = resolve_thinking_episode(model, AuthMethod::Oauth, None, None).unwrap();
     let bytes = admitted.provider.render_request(&anthropic_options());
-    let body: Value = serde_json::from_slice(&bytes).unwrap();
-    let thinking = json!({"type": "adaptive", "display": "summarized"});
-    assert_eq!(body["thinking"], thinking, "{wire_model}");
-    assert!(body.get("output_config").is_none(), "{wire_model}");
     let blob = admitted.provider.render_config_blob();
-    assert_eq!(
-        blob["variant"],
-        json!({"name": "adaptive", "request": {"kind": "anthropic", "thinking": thinking}}),
-        "{wire_model}"
-    );
-
     let recorded = serde_json::from_value(blob.clone()).unwrap();
     let resumed =
-        resolve_thinking_episode(wire_model, AuthMethod::Oauth, None, Some(&recorded)).unwrap();
-    assert_eq!(resumed.provider.render_config_blob(), blob, "{wire_model}");
+        resolve_thinking_episode(model, AuthMethod::Oauth, None, Some(&recorded)).unwrap();
+    assert_eq!(resumed.provider.render_config_blob(), blob, "{model}");
     assert_eq!(
         resumed.provider.render_request(&anthropic_options()),
         bytes,
-        "{wire_model}"
+        "{model}"
     );
+    let mut body: Value = serde_json::from_slice(&bytes).unwrap();
+    body["variant"] = blob["variant"].clone();
+    body
 }
 
 #[test]
-fn claude_opus_56_oauth_omitted_effort_freezes_adaptive() {
-    for default in [None, Some("high")] {
-        with_thinking_catalog(default, || {
-            assert_omitted_effort_uses_adaptive("claude-opus-5-6");
+fn claude_sign_in_without_an_effort_sends_the_catalog_default() {
+    let thinking = json!({"type": "adaptive", "display": "summarized"});
+    for default in ["medium", "high"] {
+        with_thinking_catalog(Some(default), || {
+            for model in ADAPTIVE_ONLY_MODELS.into_iter().chain(["claude-opus-5"]) {
+                let body = omitted_effort_body(model);
+                assert_eq!(body["thinking"], thinking, "{model}");
+                assert_eq!(body["output_config"], json!({"effort": default}), "{model}");
+                assert_eq!(
+                    body["variant"],
+                    json!({"name": default, "request": {
+                        "kind": "anthropic", "thinking": thinking, "effort": default
+                    }}),
+                    "{model}"
+                );
+            }
         });
     }
 }
 
+/// Without a default in the catalog a run keeps the family's fixed budget, and so does a model
+/// that takes no adaptive thinking: its effort variant would send no `thinking` at all.
 #[test]
-fn claude_sonnet_56_oauth_omitted_effort_freezes_adaptive() {
-    for default in [None, Some("high")] {
+fn claude_sign_in_keeps_the_fixed_budget_without_a_usable_default() {
+    let manual = json!({"type": "enabled", "budget_tokens": 1024});
+    for (default, model) in [(None, "claude-opus-5"), (Some("high"), "claude-opus-4-5")] {
         with_thinking_catalog(default, || {
-            assert_omitted_effort_uses_adaptive("claude-sonnet-5-6");
+            let body = omitted_effort_body(model);
+            assert_eq!(body["thinking"], manual, "{model}");
+            assert!(body.get("output_config").is_none(), "{model}");
+            assert!(body["variant"].is_null(), "{model}");
         });
     }
+}
+
+/// A reseller's row rarely states a default. Over Anthropic Messages the model is the maker's
+/// own, so its maker's default counts.
+#[test]
+fn a_reseller_of_a_claude_model_reads_its_makers_default() {
+    with_thinking_catalog(Some("medium"), || {
+        let catalog = crate::catalog().unwrap();
+        let default =
+            |model, family| catalog.makers_claude_default_effort("claude-reseller", model, family);
+        for model in ADAPTIVE_ONLY_MODELS {
+            assert_eq!(
+                default(model, WireFamilyId::AnthropicMessages),
+                Some("medium")
+            );
+            assert_eq!(default(model, WireFamilyId::OpenAiChat), None);
+        }
+        assert_eq!(default("unknown", WireFamilyId::AnthropicMessages), None);
+    });
 }
 
 #[test]
@@ -158,21 +203,6 @@ fn claude_56_api_key_omitted_effort_still_sends_no_thinking() {
                 "{wire_model}"
             );
         }
-    });
-}
-
-#[test]
-fn claude_5_oauth_omitted_effort_still_sends_manual_thinking() {
-    with_thinking_catalog(Some("high"), || {
-        let resolved =
-            resolve_thinking_episode("claude-opus-5", AuthMethod::Oauth, None, None).unwrap();
-        let bytes = resolved.provider.render_request(&anthropic_options());
-        let body: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(
-            body["thinking"],
-            json!({"type": "enabled", "budget_tokens": 1024})
-        );
-        assert!(body.get("output_config").is_none());
     });
 }
 

@@ -204,6 +204,32 @@ async fn a_listing_answers_for_sixty_seconds_from_its_start_and_is_due_again_at_
     );
 }
 
+/// A listing from before a sleep, and one whose answer arrives after it, are as old as the clock on
+/// the wall says: neither says how a sign-in is billed. Account routing keeps the rows and asks for
+/// new ones, and the refresher is asked at once.
+#[cfg(feature = "test-clock")]
+#[tokio::test(start_paused = true)]
+async fn a_listing_from_before_a_sleep_says_nothing_about_billing() {
+    let night = Duration::from_secs(8 * 60 * 60);
+    let cache = ListingCache::default();
+    listed(&cache, sample_listing("saved_copy"));
+    let straddling = cache.list_ticket();
+    assert_eq!(cache.charge_basis(PLAN), Some(SubscriptionIncluded));
+
+    broca_core::clock::pretend_sleep(night);
+    assert_eq!(cache.charge_basis(PLAN), None);
+    assert!(cache.get().is_some_and(|(_, stale)| stale));
+    assert_eq!(cache.refresh_due_in(), Duration::ZERO);
+    tokio::time::timeout(Duration::from_secs(1), cache.listing_wanted())
+        .await
+        .expect("the refresher is woken");
+
+    cache.store_listed(straddling, sample_listing("saved_copy"));
+    assert_eq!(cache.charge_basis(PLAN), None);
+    listed(&cache, sample_listing("saved_copy"));
+    assert_eq!(cache.charge_basis(PLAN), Some(SubscriptionIncluded));
+}
+
 /// The watch's first notice, a change with the same keys, a newer listing than the notice, and
 /// a sequence gap or a new epoch.
 #[tokio::test(start_paused = true)]

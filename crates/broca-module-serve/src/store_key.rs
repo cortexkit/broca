@@ -116,6 +116,11 @@ pub trait DeploymentKeySource: Send + Sync {
     async fn list(&self) -> Result<broca_subc::vault::ScopedList, broca_subc::VaultError> {
         Err(broca_subc::VaultError::NotFound)
     }
+
+    /// Resolves when a vault that refused as locked may be open.
+    async fn unlocked(&self) {
+        std::future::pending().await
+    }
 }
 
 #[async_trait]
@@ -127,6 +132,10 @@ impl DeploymentKeySource for broca_subc::VaultClient {
 
     async fn list(&self) -> Result<broca_subc::vault::ScopedList, broca_subc::VaultError> {
         self.list_scoped().await
+    }
+
+    async fn unlocked(&self) {
+        broca_subc::VaultClient::unlocked(self).await
     }
 }
 

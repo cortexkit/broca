@@ -698,11 +698,11 @@ async fn a_closed_read_probes_the_session_once() {
         runtime.read(
             &registry,
             &key,
-            crate::store_reads::StoreReadRequest::Page(Default::default()),
+            crate::store_reads::query::Page(Default::default()),
         )
     };
     // The first page loads the view, which the rest are served from.
-    page().await.unwrap().unwrap();
+    page().await.unwrap().unwrap().expect("first page");
     let probes = || {
         (
             runtime.class_probes.swap(0, Ordering::Relaxed),
@@ -710,7 +710,7 @@ async fn a_closed_read_probes_the_session_once() {
         )
     };
     probes();
-    page().await.unwrap().unwrap();
+    page().await.unwrap().unwrap().expect("cached page");
     assert_eq!(probes(), (1, 1), "a page of a closed session");
     let scope = broca_protocol::SendScope::default();
     let head = || crate::store_head::serve_head(&registry, &runtime, &key, None, &scope);
@@ -871,7 +871,7 @@ async fn paused_closed_read_fixture_until(
 #[cfg(feature = "test-clock")]
 #[tokio::test]
 async fn repeated_closed_paused_heads_load_no_view_and_match_fresh_bytes() {
-    use crate::store_reads::{StoreReadReply, StoreReadRequest};
+    use crate::store_reads::query;
     use std::sync::atomic::Ordering;
 
     for (name, resume_ms, next_ms) in [
@@ -911,11 +911,7 @@ async fn repeated_closed_paused_heads_load_no_view_and_match_fresh_bytes() {
             "{name}: repeated heads loaded the whole view"
         );
         assert_eq!(runtime.log_reads.load(Ordering::Relaxed), log_reads);
-        let Some(StoreReadReply::Head(Ok(fresh))) = runtime
-            .read(&registry, &key, StoreReadRequest::Head)
-            .await
-            .unwrap()
-        else {
+        let Some(Ok(fresh)) = runtime.read(&registry, &key, query::Head).await.unwrap() else {
             panic!("{name}: a fresh view must answer");
         };
         assert!(

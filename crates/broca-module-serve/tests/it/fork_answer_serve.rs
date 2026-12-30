@@ -20,11 +20,15 @@ use broca_module::executor::{
     StoreRunEnd, StoreRunError, StoreRunJob, StoreRunMode,
 };
 use broca_module::{DefaultOpener, LineageRegistry};
-use broca_module_serve::{serve_connection, ServeEnd};
+use broca_module_serve::serve::{serve_connection_with_services, VaultGauge};
+use broca_module_serve::start_databases::{StartDatabases, DECISION_DB};
+use broca_module_serve::system_one::{Config, LiveCatalog, SystemOne};
+use broca_module_serve::ServeEnd;
 use broca_protocol::content::{AssistantMessage, ContentBlock, FinishReason};
 use broca_protocol::{
     BindIdentity, MessageId, NormalizedEvent, ProviderControl, RunId, SubmissionRequest, Usage,
 };
+use broca_provider::wire::FrozenRenderConfig;
 use cortexkit_role_llm_runner::fork_answer::{ForkAskReply, ForkAskRequest};
 use cortexkit_role_llm_runner::usage::RunUsage;
 use serde_json::{json, Value};
@@ -195,17 +199,35 @@ impl broca_core::CompactionPlane for CountingCompaction {
 
 /// A scripted provider whose every step reports the attempt a transport would: one whose request
 /// digest is that of the bytes the provider renders, so a fork can check its rebuilt base.
-struct Attempting(broca_core::provider::StubProvider);
+struct Attempting {
+    script: broca_core::provider::StubProvider,
+    frozen: Option<FrozenRenderConfig>,
+}
 
 #[async_trait]
 impl broca_core::Provider for Attempting {
+    fn render_config_blob(&self) -> Value {
+        match &self.frozen {
+            Some(frozen) => serde_json::to_value(frozen).unwrap(),
+            None => json!({"render_config": "stateless"}),
+        }
+    }
+
+    fn render_request(&self, opts: &broca_protocol::CallOptions) -> Vec<u8> {
+        match &self.frozen {
+            Some(frozen) => broca_provider::registry::wire_family(frozen.family_id)
+                .render_with_provenance(&frozen.for_step(opts), opts, None),
+            None => broca_core::render::canonical_request_bytes(opts),
+        }
+    }
+
     async fn step(
         &self,
         step_id: broca_protocol::StepId,
         opts: &broca_protocol::request::CallOptions,
     ) -> mpsc::Receiver<NormalizedEvent> {
         let digest = broca_core::render::request_digest_hex(&self.render_request(opts));
-        let mut inner = self.0.step(step_id, opts).await;
+        let mut inner = self.script.step(step_id, opts).await;
         let (tx, rx) = mpsc::channel(64);
         tokio::spawn(async move {
             // A scripted step that fails is an attempt the provider didn't serve.
@@ -457,7 +479,10 @@ fn request(text: &str) -> SubmissionRequest {
 
 /// A plan whose `fork_callers` are `callers`.
 fn plan(identity: &str, callers: Value) -> SendPlan {
-    let plan = json!({ "fork_callers": callers });
+    send_plan(identity, json!({ "fork_callers": callers }))
+}
+
+fn send_plan(identity: &str, plan: Value) -> SendPlan {
     SendPlan {
         identity: identity.into(),
         manifest: Some(Arc::new(manifest(identity, plan))),
@@ -535,9 +560,22 @@ impl Rig {
         forks: Arc<ForkScript>,
         owns_dir: bool,
     ) -> Self {
+        Self::open_with_render_config(dir, steps, forks, owns_dir, None).await
+    }
+
+    async fn open_with_render_config(
+        dir: PathBuf,
+        steps: Vec<Vec<NormalizedEvent>>,
+        forks: Arc<ForkScript>,
+        owns_dir: bool,
+        frozen: Option<FrozenRenderConfig>,
+    ) -> Self {
         let compaction = Arc::new(CountingCompaction::default());
         let executor: Arc<dyn RunExecutor> = Arc::new(StoreLoop {
-            provider: Attempting(broca_core::provider::StubProvider::new(steps)),
+            provider: Attempting {
+                script: broca_core::provider::StubProvider::new(steps),
+                frozen,
+            },
             compaction: Arc::clone(&compaction),
             forks: Arc::clone(&forks),
         });
@@ -579,14 +617,38 @@ impl Rig {
         let (mut reader, mut writer) = tokio::io::split(client);
         let (server_read, server_write) = tokio::io::split(server);
         let served = registry.clone();
+        let decision_path = dir.join(DECISION_DB);
+        let decisions = decision_path.exists().then(|| {
+            let store = StartDatabases::begin(Duration::ZERO)
+                .open_decision_store(&decision_path, |path| {
+                    broca_store::SystemOneStore::open(path)
+                })
+                .unwrap()
+                .map(Arc::new);
+            Arc::new(SystemOne::new(
+                store,
+                "fork-test",
+                Arc::new(LiveCatalog),
+                vec![],
+                Config::default(),
+                Arc::default(),
+            ))
+        });
         let serve = tokio::spawn(async move {
-            serve_connection(
+            serve_connection_with_services(
                 server_read,
                 server_write,
                 "broca",
                 served.clone(),
                 served,
-                broca_module_serve::serve::VaultGauge::not_in_use(),
+                VaultGauge::not_in_use(),
+                None,
+                Default::default(),
+                None,
+                None,
+                None,
+                None,
+                decisions,
             )
             .await
         });
@@ -630,21 +692,24 @@ impl Rig {
     async fn send(&self, run_id: &str, text: &str, plan: Option<SendPlan>) {
         let outcome = self
             .registry
-            .route_submission_with_order(
+            .route_submission(
                 &self.key,
-                RunId(run_id.into()),
-                request(text),
-                RunKind::FreshOrResume,
-                SendKey::Minted,
-                false,
-                broca_protocol::Delivery::Queue,
-                plan,
-                None,
-                None,
-                None,
-                None,
-                false,
-                None,
+                broca_module::session_cmd::ActorSend {
+                    list_wait: Default::default(),
+                    session_class: None,
+                    retention: None,
+                    stop_sequences_named: false,
+                    conversation_key: None,
+                    title: None,
+                    run_id: Some(RunId(run_id.into())),
+                    request: Box::new(request(text)),
+                    kind: RunKind::FreshOrResume,
+                    key: SendKey::Minted,
+                    skip_materialization: false,
+                    delivery: broca_protocol::Delivery::Queue,
+                    plan: plan.map(Box::new),
+                    order: None,
+                },
             )
             .await
             .expect("the session opens");
@@ -685,6 +750,29 @@ impl Rig {
         rig.bind(1, asker()).await;
         rig.bind(2, stranger()).await;
         rig.bind(3, owner()).await;
+        rig
+    }
+
+    async fn numbered_head(tag: &str, frozen: Option<FrozenRenderConfig>) -> Self {
+        let reply = if frozen.is_some() {
+            r#"{"answer":"head reply"}"#
+        } else {
+            "head reply"
+        };
+        let mut rig = Self::open_with_render_config(
+            scratch(tag),
+            vec![text_step("a", reply)],
+            Arc::default(),
+            true,
+            frozen,
+        )
+        .await;
+        let plan = send_plan(
+            "numbered",
+            json!({"fork_callers": [ASKER], "render_tags": true}),
+        );
+        rig.send("r1", "hello", Some(plan)).await;
+        rig.bind(1, asker()).await;
         rig
     }
 
@@ -859,6 +947,42 @@ impl Rig {
             .await
     }
 
+    /// Asks `fork` the question `cut`, waits until its usage is durable, and returns a state root
+    /// named `image` that holds what a crash at that moment leaves on disk.
+    async fn cut_ask(&mut self, fork: &str, image: &str) -> PathBuf {
+        let (arrival, _release) = self.forks.hold_next().await;
+        let _cut = self
+            .send_request(1, ask_params(fork, "cut", "cut question"))
+            .await;
+        arrival.await.unwrap();
+        let runtime = self.registry.store_runtime().unwrap();
+        let fork_key = broca_module::fork_answer::fork_session(&self.key, fork);
+        broca_test_support::wait_until("the cut attempt's usage is recorded", || {
+            let runtime = Arc::clone(&runtime);
+            let fork_key = fork_key.clone();
+            async move {
+                let view = runtime
+                    .current_view(&fork_key)
+                    .await
+                    .map_err(|error| format!("{error:?}"))?
+                    .ok_or("no fork session")?;
+                let records = view.records_from(0).await.map_err(|e| format!("{e:?}"))?;
+                records
+                    .iter()
+                    .any(|(_, record)| {
+                        matches!(record, broca_session_store::record::Record::Fork(fork)
+                            if fork.event == broca_session_store::record::ForkEvent::AskUsage)
+                    })
+                    .then_some(())
+                    .ok_or_else(|| "no usage yet".to_owned())
+            }
+        })
+        .await;
+        let image = scratch(image);
+        crash_image(&self.dir, &image);
+        image
+    }
+
     fn acquire_fork_lease(
         &self,
         fork: &str,
@@ -895,6 +1019,144 @@ fn texts(opts: &broca_protocol::request::CallOptions) -> Vec<String> {
             _ => None,
         })
         .collect()
+}
+
+const NUMBERED_ANSWER: &str = "§57481§ Yes, §3§ it does.";
+
+#[tokio::test]
+async fn a_numbered_fork_serves_the_cleaned_answer_and_replays_it_after_restart() {
+    let mut rig = Rig::numbered_head("clean-replay", None).await;
+    let fork = rig.prepare(1).await.unwrap();
+    rig.forks.answer(answered(NUMBERED_ANSWER));
+
+    let first = rig.ask(1, &fork, "one", "Does it?").await.unwrap();
+    assert!(texts(&rig.forks.calls()[0].base)
+        .iter()
+        .any(|text| text == "§1§ hello"));
+    assert_eq!(first["answer"], "Yes,  it does.");
+    assert_eq!(first["finish"], "end_turn");
+    assert_eq!(rig.ask(1, &fork, "one", "Does it?").await.unwrap(), first);
+    assert_eq!(rig.forks.calls().len(), 1);
+
+    let dir = rig.dir.clone();
+    rig.owns_dir = false;
+    rig.serve.abort();
+    assert!((&mut rig.serve).await.unwrap_err().is_cancelled());
+    drop(rig);
+    let mut restarted = Rig::open(dir, vec![], Arc::default(), true).await;
+    restarted.bind(1, asker()).await;
+    assert_eq!(
+        restarted.ask(1, &fork, "one", "Does it?").await.unwrap(),
+        first
+    );
+    assert!(restarted.forks.calls().is_empty());
+}
+
+#[tokio::test]
+async fn a_numbered_fork_carries_the_model_text_into_its_next_request() {
+    let mut rig = Rig::numbered_head("clean-carry", None).await;
+    let fork = rig.prepare(1).await.unwrap();
+    rig.forks.answer(answered(NUMBERED_ANSWER));
+    rig.ask(1, &fork, "one", "Does it?").await.unwrap();
+    rig.forks.answer(answered("More detail"));
+    rig.ask(1, &fork, "two", "How?").await.unwrap();
+
+    let calls = rig.forks.calls();
+    let request = texts(&calls[1].request);
+    assert_eq!(
+        &request[request.len() - 3..],
+        ["Does it?", NUMBERED_ANSWER, "How?"]
+    );
+}
+
+#[tokio::test]
+async fn an_unnumbered_fork_leaves_the_answer_as_written() {
+    let mut rig = Rig::head("no-clean", vec![text_step("a", "head reply")]).await;
+    let fork = rig.prepare(1).await.unwrap();
+    rig.forks.answer(answered(NUMBERED_ANSWER));
+    let reply = rig.ask(1, &fork, "one", "Does it?").await.unwrap();
+    assert_eq!(reply["answer"], NUMBERED_ANSWER);
+    assert_eq!(rig.ask(1, &fork, "one", "Does it?").await.unwrap(), reply);
+}
+
+#[tokio::test]
+async fn a_numbered_fork_preserves_final_text_structured_output() {
+    use broca_protocol::structured_output::{FrozenStructuredOutput, Mode, SchemaDelivery};
+
+    let mut frozen = broca_provider::families::openai_responses_frozen_config("gpt-4.1");
+    frozen.structured_output = Some(FrozenStructuredOutput {
+        mode: Mode::FinalText,
+        name: "result".into(),
+        schema_jcs: r#"{"type":"object"}"#.into(),
+        enforcement: "best_effort".into(),
+        reason: None,
+        profile: None,
+        delivery: SchemaDelivery::Unconstrained,
+        instructions_paragraph_break: true,
+    });
+    let mut rig = Rig::numbered_head("no-clean-final-text", Some(frozen)).await;
+    let fork = rig.prepare(1).await.unwrap();
+    let answer = r#"{"answer":"§57481§ Yes, §3§ it does."}"#;
+    rig.forks.answer(answered(answer));
+    let reply = rig.ask(1, &fork, "one", "Does it?").await.unwrap();
+    assert!(texts(&rig.forks.calls()[0].base)
+        .iter()
+        .any(|text| text == "§1§ hello"));
+    assert_eq!(reply["answer"], answer);
+    assert_eq!(rig.ask(1, &fork, "one", "Does it?").await.unwrap(), reply);
+}
+
+#[tokio::test]
+async fn a_numbered_fork_cleans_tag_only_and_tool_refused_answers_without_changing_finish() {
+    let mut rig = Rig::numbered_head("clean-finishes", None).await;
+    let fork = rig.prepare(1).await.unwrap();
+    for (ask_id, answer, expected, finish) in [
+        ("one", "§57481§", "", "end_turn"),
+        (
+            "two",
+            NUMBERED_ANSWER,
+            "Yes,  it does.",
+            "tool_call_refused",
+        ),
+    ] {
+        rig.forks.answer(ForkCallOutcome::Answered {
+            answer: answer.into(),
+            finish: finish.into(),
+            usage: usage(17, 3, 11),
+        });
+        let reply = rig.ask(1, &fork, ask_id, "Does it?").await.unwrap();
+        assert_eq!(reply["answer"], expected);
+        assert_eq!(reply["finish"], finish);
+        assert_eq!(rig.ask(1, &fork, ask_id, "Does it?").await.unwrap(), reply);
+    }
+}
+
+#[tokio::test]
+async fn damaged_decision_store_does_not_block_chat_or_a_side_question() {
+    let dir = scratch("damaged-decisions");
+    let path = dir.join(DECISION_DB);
+    let damaged = vec![0x5a; 8192];
+    std::fs::write(&path, &damaged).unwrap();
+    let mut rig = Rig::open(
+        dir,
+        vec![text_step("a", "head reply")],
+        Arc::default(),
+        true,
+    )
+    .await;
+    rig.send("r1", "hello", Some(plan("plan-1", json!([ASKER]))))
+        .await;
+    rig.bind(1, asker()).await;
+    let fork = rig.prepare(1).await.unwrap();
+    rig.forks.answer(answered("The title changed."));
+    assert_eq!(
+        rig.ask(1, &fork, "one", "What changed?").await.unwrap()["answer"],
+        "The title changed."
+    );
+    rig.bind(3, owner()).await;
+    let (_, read) = rig.head_state().await;
+    assert!(read.to_string().contains("head reply"), "{read}");
+    assert_eq!(std::fs::read(path).unwrap(), damaged);
 }
 
 #[tokio::test]
@@ -1257,11 +1519,13 @@ async fn refusals_before_a_model_call_store_nothing_and_each_retry_is_a_new_atte
         .answer(ForkCallOutcome::Refused(ForkCallRefusal::AccountHeld {
             routing_code: Some("account_hold".into()),
             mismatch: None,
+            retry_after_s: None,
         }));
     rig.forks
         .answer(ForkCallOutcome::Refused(ForkCallRefusal::AccountHeld {
             routing_code: None,
             mismatch: Some("credential".into()),
+            retry_after_s: None,
         }));
     rig.forks
         .answer(ForkCallOutcome::Refused(ForkCallRefusal::AccountBlocked {
@@ -1756,37 +2020,7 @@ async fn an_ask_cut_by_a_crash_is_stored_as_a_model_error_with_its_usage_and_rel
         .await
         .unwrap();
     *rig.forks.report.lock().unwrap() = Some(usage(9, 1, 0));
-    let (arrival, _release) = rig.forks.hold_next().await;
-    let _cut = rig
-        .send_request(1, ask_params(&fork, "cut", "cut question"))
-        .await;
-    arrival.await.unwrap();
-    // Wait until the attempt's usage is durable, then take what is on disk as the crash left it.
-    let runtime = rig.registry.store_runtime().unwrap();
-    let fork_key = broca_module::fork_answer::fork_session(&rig.key, &fork);
-    broca_test_support::wait_until("the cut attempt's usage is recorded", || {
-        let runtime = Arc::clone(&runtime);
-        let fork_key = fork_key.clone();
-        async move {
-            let view = runtime
-                .current_view(&fork_key)
-                .await
-                .map_err(|error| format!("{error:?}"))?
-                .ok_or("no fork session")?;
-            let records = view.records_from(0).await.map_err(|e| format!("{e:?}"))?;
-            records
-                .iter()
-                .any(|(_, record)| {
-                    matches!(record, broca_session_store::record::Record::Fork(fork)
-                        if fork.event == broca_session_store::record::ForkEvent::AskUsage)
-                })
-                .then_some(())
-                .ok_or_else(|| "no usage yet".to_owned())
-        }
-    })
-    .await;
-    let image = scratch("crash-image");
-    crash_image(&rig.dir, &image);
+    let image = rig.cut_ask(&fork, "crash-image").await;
 
     let forks = Arc::new(ForkScript::default());
     let mut restarted = Rig::open(image, vec![], Arc::clone(&forks), true).await;
@@ -1839,6 +2073,39 @@ async fn an_ask_cut_by_a_crash_is_stored_as_a_model_error_with_its_usage_and_rel
         .collect();
     assert_eq!(facts.len(), 1, "{facts:?}");
     assert_eq!(facts[0].usage.input_tokens, Some(9));
+}
+
+/// A caller rarely uses a fork again after a restart cut its question off. The next retention pass
+/// writes what the question spent to the usage export and gives routing its admission back, also
+/// when the fork is due by then, and only a later pass deletes the fork.
+#[tokio::test]
+async fn a_cut_ask_nobody_repeats_is_billed_before_its_fork_is_deleted() {
+    use broca_module::fork_answer::{fork_session, FORK_IDLE_MS, FORK_RETAIN_MS};
+    let mut rig = Rig::head("cut-retention", vec![text_step("a", "head reply")]).await;
+    let fork = rig.prepare(1).await.unwrap();
+    *rig.forks.report.lock().unwrap() = Some(usage(9, 1, 0));
+    let image = rig.cut_ask(&fork, "cut-retention-image").await;
+
+    let forks = Arc::new(ForkScript::default());
+    let restarted = Rig::open(image, vec![], Arc::clone(&forks), true).await;
+    let leases = Arc::new(FileLeaseStore::new(restarted.dir.join("leases")));
+    restarted.registry.set_retention_service(Arc::new(
+        broca_module::retention::RetentionService::new(&restarted.dir, leases).unwrap(),
+    ));
+    let runtime = restarted.registry.store_runtime().unwrap();
+    let fork_key = fork_session(&restarted.key, &fork);
+    let due = broca_core::clock::epoch_millis().unwrap() + FORK_IDLE_MS + FORK_RETAIN_MS + 600_000;
+    let cut = broca_module::executor::fork_admission_id(&fork, "cut", 1);
+    for deleted in [0, 1] {
+        assert_eq!(restarted.registry.sweep_once(due).await.unwrap(), deleted);
+        let facts = restarted.fork_facts();
+        assert_eq!(facts.len(), 1, "{facts:?}");
+        assert_eq!(facts[0].run_id.0, cut);
+        assert_eq!(facts[0].usage.input_tokens, Some(9));
+        assert_eq!(*forks.released.lock().unwrap(), std::slice::from_ref(&cut));
+        let kept = runtime.current_view(&fork_key).await.unwrap().is_some();
+        assert_eq!(kept, deleted == 0);
+    }
 }
 
 /// Moves the daemon's test clock to `now_ms`, as the conformance kit's clock hook does.

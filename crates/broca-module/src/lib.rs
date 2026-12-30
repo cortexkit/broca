@@ -7,6 +7,9 @@
 //! backpressure. The `session.*`/`run.*` handlers live here; subc owns the wire mechanics (see
 //! `docs/session-actors.md`).
 #![forbid(unsafe_code)]
+// A session actor's future holds the futures of all it awaits, deeper than the compiler follows by
+// default when it checks that the actor may move between threads.
+#![recursion_limit = "256"]
 
 // The memory budget tests count what their thread allocates (see `broca_test_support::alloc`).
 // Only the test binary installs the counting allocator.
@@ -27,6 +30,7 @@ pub mod chat_parts;
 mod chat_start;
 pub mod claude_code_identity;
 mod closed_view_load;
+pub mod completion_session;
 pub mod diagnostics;
 pub mod executor;
 pub mod fanout;

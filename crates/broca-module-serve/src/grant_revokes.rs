@@ -43,10 +43,12 @@ struct Revoke {
     revoke_id: String,
     module: String,
     grant_id: String,
-    // Informational only: the decision uses requested_at_ms, not the last listed grant time.
+    // The two times are informational. The grant's id alone says what is taken back: no other
+    // grant ever has it, and the clocks behind the times may have been wrong.
     #[serde(rename = "granted_at_ms")]
     _granted_at_ms: Option<i64>,
-    requested_at_ms: i64,
+    #[serde(rename = "requested_at_ms")]
+    _requested_at_ms: i64,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,7 +126,7 @@ async fn poll(
         }
     };
     let outcome = store
-        .apply_revoke(&event.grant_id, event.requested_at_ms, clock())
+        .apply_revoke(&event.grant_id, clock())
         .map_err(|error| error.to_string())?;
     inbox
         .confirm(&Applied {
@@ -182,7 +184,7 @@ mod tests {
         assert_eq!(revoke.module, "broca");
         assert_eq!(revoke.grant_id, "grt_02");
         assert_eq!(revoke._granted_at_ms, Some(1_000_000));
-        assert_eq!(revoke.requested_at_ms, 1_500_000);
+        assert_eq!(revoke._requested_at_ms, 1_500_000);
         let missing: Revoke = serde_json::from_str(
             r#"{"revoke_id":"rvk_42","module":"broca","grant_id":"grt_02","requested_at_ms":1500000}"#,
         ).unwrap();
@@ -268,6 +270,11 @@ mod tests {
     }
 
     fn store_with_grant() -> GrantsStore {
+        // Later than granted_at_ms, but still before requested_at_ms.
+        store_with_grant_at(1_200_000)
+    }
+
+    fn store_with_grant_at(answered_ms: i64) -> GrantsStore {
         let store = GrantsStore::open_in_memory().unwrap();
         let scope = ScopeIdentity {
             owner: "direct".into(),
@@ -294,10 +301,11 @@ mod tests {
                     card_id: "grt_02".into(),
                     decision: Decision::AllowAlways,
                     run_live: true,
+                    answered_at_ms: None,
                 },
-                1_200_000,
+                answered_ms,
             )
-            .unwrap(); // Later than granted_at_ms, but still before requested_at_ms.
+            .unwrap();
         store
     }
 
@@ -359,6 +367,26 @@ mod tests {
         assert!(store.grants().unwrap().is_empty());
         poll(&inbox, &store, &drain, &clock).await.unwrap();
         assert!(drain.is_complete());
+    }
+
+    /// The clock was ahead when the permission was given and right when the person took it back, so
+    /// the permission looks newer than the request. It goes all the same.
+    #[tokio::test]
+    async fn a_permission_given_while_the_clock_was_ahead_can_be_taken_back() {
+        let store = store_with_grant_at(1_000_000_000);
+        let broker = Arc::new(Mutex::new(Broker {
+            events: vec![],
+            waiting: [REVOKE].into(),
+            deliverable: true,
+            publishing: true,
+            online: true,
+        }));
+        let drain = InitialDrain::default();
+        poll(&FakeInbox(broker.clone()), &store, &drain, &|| 1_500_200)
+            .await
+            .unwrap();
+        assert!(store.grants().unwrap().is_empty());
+        assert_eq!(broker.lock().unwrap().events, ["deliver", CONFIRMED, "ack"]);
     }
 
     #[tokio::test(start_paused = true)]

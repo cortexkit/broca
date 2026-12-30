@@ -199,7 +199,8 @@ pub struct StorePage {
     pub numbering: BTreeMap<u64, (String, u64)>,
     /// The zero-based ordinals of the page's assistant messages that a served read shows cleaned
     /// (`crate::store_exposure::clean_entry`).
-    pub clean_replies: std::collections::BTreeSet<u64>,
+    pub reply_cleaning:
+        std::collections::BTreeMap<u64, (broca_protocol::tags::ReplyCleaning, bool)>,
     /// The page's messages as another module's rows are served, when they are such rows.
     pub(crate) closed: Vec<crate::chat_parts::closed_rows::ClosedMessage>,
 }
@@ -212,7 +213,7 @@ pub async fn read_page<B: SessionBackend>(
     from_ordinal: Option<u64>,
     limit: Option<u64>,
 ) -> Result<StorePage, StoreReadError> {
-    read_page_with_facts(&PageSource::Folded(session), from_ordinal, limit).await
+    read_page_with_facts(&PageSource::Folded(session), from_ordinal, limit, None).await
 }
 
 /// The positions a page covers, the first and one past the last. A position is a message's number
@@ -239,6 +240,7 @@ async fn read_page_with_facts<B: SessionBackend>(
     source: &PageSource<'_, B>,
     from_ordinal: Option<u64>,
     limit: Option<u64>,
+    page_from: Option<u64>,
 ) -> Result<StorePage, StoreReadError> {
     let served_range = source.served();
     let (start, end) = page_bounds(served_range, from_ordinal, limit);
@@ -262,7 +264,7 @@ async fn read_page_with_facts<B: SessionBackend>(
     let mut reply_models = BTreeMap::new();
     let mut numbering = BTreeMap::new();
     let clean_imports = source.cleans_imported_rows();
-    let mut clean_replies = std::collections::BTreeSet::new();
+    let mut reply_cleaning = std::collections::BTreeMap::new();
     for (index, entry) in entries.iter().enumerate() {
         let next = entries.get(index + 1).or(after.as_ref());
         let next_run = match next {
@@ -305,10 +307,14 @@ async fn read_page_with_facts<B: SessionBackend>(
             if let (Some(run), Some(base)) = (&facts.run_id, facts.runner_tag_base) {
                 numbering.insert(entry.ordinal - 1, (run.to_string(), base));
             }
-            if entry.message.role == Role::Assistant
-                && crate::store_exposure::clean_entry(facts, clean_imports)
-            {
-                clean_replies.insert(entry.ordinal - 1);
+            if entry.message.role == Role::Assistant {
+                reply_cleaning.insert(
+                    entry.ordinal - 1,
+                    (
+                        facts.reply_cleaning.unwrap_or_default(),
+                        facts.cleans_reply(clean_imports),
+                    ),
+                );
             }
             if facts.run_id.is_some() && entry.message.role == Role::Assistant {
                 let stamp = facts.rich_ui.as_ref().and_then(|stamp| {
@@ -359,7 +365,7 @@ async fn read_page_with_facts<B: SessionBackend>(
         }
         _ => Vec::new(),
     };
-    let came_along = came_along::rows(source, &entries).await?;
+    let came_along = came_along::rows(source, &entries, page_from).await?;
     let page = SessionReadPage {
         messages,
         next_from_ordinal,
@@ -379,7 +385,7 @@ async fn read_page_with_facts<B: SessionBackend>(
         reply_models,
         came_along,
         numbering,
-        clean_replies,
+        reply_cleaning,
         closed,
     })
 }
@@ -477,7 +483,7 @@ pub(crate) async fn serve_read_ref(
         .start()
         .with_session(|| Some(broca_core::session_addr(&req.session)));
     use crate::serve::ServeError;
-    use crate::store_reads::{PageRequest, StoreReadReply, StoreReadRequest};
+    use crate::store_reads::{query, PageRequest};
     if let Some(cursor) = req.late_after.as_deref() {
         let refusal = broca_wire::InvalidLateCursor::new(cursor);
         return Err(ServeError::InvalidParams {
@@ -485,10 +491,11 @@ pub(crate) async fn serve_read_ref(
             message: refusal.message,
         });
     }
-    let request = StoreReadRequest::Page(PageRequest::of(req));
-    let answer = match store.read(registry, &req.session, request).await? {
-        Some(StoreReadReply::Page(answer)) => answer?,
-        Some(_) => return Err(crate::store_reads::mismatched()),
+    let answer = match store
+        .read(registry, &req.session, query::Page(PageRequest::of(req)))
+        .await?
+    {
+        Some(answer) => answer?,
         None => {
             // The session's creation never committed, so it holds nothing: an empty transcript.
             let mut response = crate::serve::session_read_response(empty_page(), None);
@@ -676,6 +683,10 @@ fn finish(
         req.tool_media,
         &req.session.session,
     )?;
+    if req.page_from.is_some() {
+        // The reader of a longer page cuts it, when it has all of its steps.
+        return Ok(response);
+    }
     let cap = req
         .max_bytes
         .unwrap_or(broca_wire::READ_DEFAULT_MAX_BYTES)
@@ -795,24 +806,38 @@ async fn page_from<B: SessionBackend>(
         reply_models,
         came_along,
         numbering,
-        clean_replies,
+        reply_cleaning,
         closed,
-    } = read_page_with_facts(source, from_ordinal, request.limit)
+    } = read_page_with_facts(source, from_ordinal, request.limit, request.page_from)
         .await
         .map_err(refused)?;
-    crate::store_entries::attach_part_tags(source, parts, &mut page.messages, &numbering)
-        .await
-        .map_err(|error| {
-            // A backend failure and a damaged start read alike here, so no class is claimed.
-            ServeError::Open(
-                format!("the session's run settings can't be read: {error}"),
-                None,
-            )
-        })?;
-    // Numbered first, from the stored text, so cleaning changes no part's number.
+    crate::store_entries::attach_part_tags(
+        source,
+        parts,
+        &mut page.messages,
+        &numbering,
+        &reply_cleaning,
+    )
+    .await
+    .map_err(|error| {
+        // A backend failure and a damaged start read alike here, so no class is claimed.
+        ServeError::Open(
+            format!("the session's run settings can't be read: {error}"),
+            None,
+        )
+    })?;
+    // Number from the stored text using the same rule as the display. Some old or imported
+    // messages have no computed tags to clean them when they are serialized.
     for message in &mut page.messages {
-        if clean_replies.contains(&message.ordinal) {
-            let served = crate::store_exposure::served_message(&message.message, true);
+        if let Some(&(rule, true)) = reply_cleaning.get(&message.ordinal) {
+            if rule != broca_protocol::tags::ReplyCleaning::LEGACY
+                && broca_protocol::tags::cleans_model_text(&message.message)
+            {
+                // A section reference can look like an unfinished tag at the start of the
+                // cleaned text. Let the response serializer clean the original once.
+                continue;
+            }
+            let served = crate::store_exposure::served_message(&message.message, Some(rule));
             if let std::borrow::Cow::Owned(served) = served {
                 message.message = served;
             }
@@ -1187,6 +1212,13 @@ fn latest_tools_from(
     }))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many messages this thread built for pages, so a test can count what a page cost.
+    pub(crate) static PAGE_MESSAGES_BUILT: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 /// One page message from its entry. `next_run` is the run that placed the entry after it, if one
 /// did; `latest` is the session's latest run.
 fn page_message(
@@ -1194,6 +1226,8 @@ fn page_message(
     next_run: Option<&str>,
     latest: Option<(&str, bool)>,
 ) -> Result<SessionReadMessage, StoreReadError> {
+    #[cfg(test)]
+    PAGE_MESSAGES_BUILT.with(|built| built.set(built.get() + 1));
     let facts = entry.state.facts.as_ref().ok_or(StoreReadError::NoFacts {
         ordinal: entry.ordinal,
     })?;

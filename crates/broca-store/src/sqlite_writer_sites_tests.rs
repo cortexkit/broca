@@ -37,6 +37,9 @@ fn allowed_opens(path: &str) -> &'static [&'static str] {
             "Connection::open(path).unwrap()",
             "Connection::open(&path).unwrap()",
         ],
+        "broca-module/src/late_results_puller/withdrawal_tests.rs" => {
+            &["rusqlite::Connection::open(owed.root.join(\"late-results.db\")).unwrap()"]
+        }
         "broca-module/src/store_import/tests.rs" => &["Connection::open(&host).unwrap()"],
         "broca-module/src/store_actor/tests.rs" => &["Connection::open(&self.db)"],
         "broca-module/src/store_actor/differential/restart_cut/cut_attempt.rs" => &[

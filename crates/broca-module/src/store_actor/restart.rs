@@ -3,6 +3,7 @@
 //! Interrupted.
 
 use super::*;
+use broca_core::clock::SleepAwareInstant;
 use broca_session_loop::restart_timing::RestartTiming;
 
 /// How long after a run paused for a restart broca still continues it by itself.
@@ -19,15 +20,17 @@ const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 const FIRST_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
 const LONGEST_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// The next try of a restart pause whose continuation was refused for the moment.
+/// The next try of a restart pause whose continuation was refused for the moment. The wait for it
+/// counts the time that the computer sleeps: whatever stood in the way, such as a locked vault, can
+/// be over by then.
 #[derive(Default)]
 pub(super) struct Retry {
-    at: Option<tokio::time::Instant>,
+    at: Option<SleepAwareInstant>,
     waited: Option<std::time::Duration>,
 }
 
 impl Retry {
-    pub(super) fn at(&self) -> Option<tokio::time::Instant> {
+    pub(super) fn at(&self) -> Option<SleepAwareInstant> {
         self.at
     }
 
@@ -36,7 +39,7 @@ impl Retry {
             .waited
             .map_or(FIRST_RETRY, |waited| (waited * 2).min(LONGEST_RETRY));
         self.waited = Some(wait);
-        self.at = Some(tokio::time::Instant::now() + wait);
+        self.at = Some(SleepAwareInstant::now() + wait);
     }
 }
 
@@ -67,7 +70,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// A held run parks until a late result resumes its original batch, even with an interrupt
     /// queued behind it. After dependency routes are ready, a routed sign-in pause gets one probe
     /// that may ask routing and move on an offer, but never resumes the old account. Other
-    /// sign-in pauses wait for their retry. A queued interrupt ends a paused run now
+    /// sign-in pauses wait for their retry, and one older than a sign-in is waited for ends
+    /// (`end_stale_sign_in`). A queued interrupt ends a paused run now
     /// (`end_paused`). A restart pause resumes after routes register. An account-limit pause
     /// or a spend-limit pause rebuilds its timer from its durable evidence. None of these moves a
     /// run that a freeze keeps: each checks that for itself, because a command, a timer or a run's
@@ -105,10 +109,22 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     return;
                 }
                 if run.paused == Some(broca_protocol::PauseReason::AuthRequired) {
+                    let routed = crate::store_open::recovery::sign_in_move_routed(run, &self.parts);
+                    // The end needs neither an account nor the run's dependencies.
+                    if !self.freeze_keeps_run() {
+                        match self.end_stale_sign_in().await {
+                            Ok(true) => return self.drain().await,
+                            Ok(false) => {}
+                            Err(error) => tracing::warn!(
+                                target: "broca.store_actor",
+                                session = %self.key.session,
+                                %error,
+                                "a sign-in pause that may be too old could not be ended",
+                            ),
+                        }
+                    }
                     // The boot sweep skips the same pauses (`recovery::needs_recovery`).
-                    if !self.waits_for_sign_in()
-                        && !crate::store_open::recovery::sign_in_move_routed(run, &self.parts)
-                    {
+                    if !routed && !self.waits_for_sign_in() {
                         return;
                     }
                     self.sign_in_open_owed = true;
@@ -203,7 +219,14 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         self.is_accepting_drain()
     }
 
+    /// Whether the module finishes its work before a restart, and this session leaves new runs and
+    /// model steps to the next process. A completion's session doesn't: its caller waits for it.
     pub(super) fn is_accepting_drain(&self) -> bool {
+        self.module_is_draining() && !crate::completion_session::is_completion_session(&self.key)
+    }
+
+    /// Whether the module finishes its work before a restart, whatever this session does meanwhile.
+    pub(super) fn module_is_draining(&self) -> bool {
         self.registry
             .as_ref()
             .is_some_and(|registry| registry.is_accepting_drain())
@@ -257,9 +280,18 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         // needs none of them. A cancelled run skips this and ends Cancelled below, as its
         // caller asked.
         if !cancelled {
-            let paused_at_ms = timing
+            let paused_at_ms = match timing
                 .measure("restart_pause_read", self.restart_paused_at_ms(&run_id.0))
-                .await?;
+                .await
+            {
+                Ok(paused_at_ms) => paused_at_ms,
+                Err(error) => {
+                    if matches!(error, PartReadError::Transient(_)) {
+                        self.restart_retry.later();
+                    }
+                    return Err(error.into());
+                }
+            };
             let now_ms = (self.now_ms)();
             if restart_pause_expired(paused_at_ms, now_ms) {
                 let message = match paused_at_ms {
@@ -286,21 +318,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             Ok(start) => start,
             Err(error) => {
                 if cancelled {
-                    return Err(error);
+                    return Err(error.into());
                 }
-                self.end_restart_refused(&run_id, error, false).await?;
-                Box::pin(self.drain()).await;
-                return Ok(RestartRecovery::NotResumed);
+                return self.restart_not_prepared(&run_id, error).await;
             }
         };
-        if let Err(error) = self.track_recovery() {
-            if cancelled {
-                return Err(error);
-            }
-            self.end_restart_refused(&run_id, error, false).await?;
-            Box::pin(self.drain()).await;
-            return Ok(RestartRecovery::NotResumed);
-        }
         if cancelled {
             let cancel = CancellationToken::new();
             cancel.cancel();
@@ -310,25 +332,46 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         }
         self.restart_admitting = true;
         self.restart_continued = false;
-        self.start_run(start, None, None, StoreRunMode::Resume)
-            .await;
-        if self.run.is_none() {
-            self.finish_restart_waiters(Err("restart resume did not start".into()));
-            return Err("restart resume did not start".into());
+        match self.resume_run(start).await {
+            Ok(()) => Ok(RestartRecovery::NotResumed),
+            Err(error) => {
+                self.finish_restart_waiters(Ok(RestartRecovery::NotResumed));
+                self.restart_not_prepared(&run_id, error).await
+            }
+        }
+    }
+
+    /// The restart-paused run `run_id` couldn't be prepared to go on. It is tried again when that
+    /// may pass, such as a storage key that hasn't loaded, and ends when it can't.
+    async fn restart_not_prepared(
+        &mut self,
+        run_id: &RunId,
+        error: PartReadError,
+    ) -> Result<RestartRecovery, String> {
+        match error {
+            PartReadError::Transient(error) => {
+                self.restart_retry.later();
+                warn_resume_failed(&error);
+            }
+            PartReadError::Damaged(error) => {
+                self.end_restart_refused(run_id, run_start::cannot_go_on(&error), false)
+                    .await?;
+                Box::pin(self.drain()).await;
+            }
         }
         Ok(RestartRecovery::NotResumed)
     }
 
     /// When the session's unfinished run `run_id` paused for a restart, read from its pause
     /// record. `None` when that record carries no time.
-    async fn restart_paused_at_ms(&self, run_id: &str) -> Result<Option<u64>, String> {
+    async fn restart_paused_at_ms(&self, run_id: &str) -> Result<Option<u64>, PartReadError> {
         self.session
             .newest_pause(run_id)
             .await
-            .map_err(|error| format!("{error:?}"))?
+            .map_err(|error| PartReadError::session(&error))?
             .filter(|(_, pause)| pause.reason == broca_protocol::PauseReason::Restart)
             .map(|(_, pause)| pause.ts_ms)
-            .ok_or_else(|| "restart pause has no pause record".to_owned())
+            .ok_or_else(|| PartReadError::Damaged("restart pause has no pause record".into()))
     }
 
     /// Ends a run whose restart resume was refused: Interrupted, with `restart_resume_refused`.
@@ -390,6 +433,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         .await
         .map_err(|error| format!("seal refused restart resume: {error:?}"))?;
         self.release_finished_budget(run_id).await;
+        // A turn is billed as its task ends, and here it can end without one.
+        self.bill_owed().await;
         tracing::info!(target: "lifecycle", run_id = %run_id.0,
             session = %broca_core::session_addr(&self.key), outcome = "interrupted", code,
             "restart-paused run not continued; sealed interrupted");
@@ -425,5 +470,23 @@ mod tests {
         // A clock that reads earlier than the pause gives no age to exceed the window.
         assert!(!restart_pause_expired(Some(paused_at), paused_at - 1));
         assert!(restart_pause_expired(None, paused_at));
+    }
+}
+
+#[cfg(all(test, feature = "test-clock"))]
+mod wake_tests {
+    use super::*;
+
+    /// The wait before the next try of a refused continuation goes on while the computer sleeps.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_continuation_is_due_after_a_sleep() {
+        let mut retry = Retry::default();
+        for _ in 0..8 {
+            retry.later();
+        }
+        let due = retry.at().unwrap();
+        assert!(due > SleepAwareInstant::now());
+        broca_core::clock::pretend_sleep(LONGEST_RETRY);
+        assert!(due <= SleepAwareInstant::now());
     }
 }

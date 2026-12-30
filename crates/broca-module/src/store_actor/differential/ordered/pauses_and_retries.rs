@@ -327,20 +327,22 @@ async fn steer_checked(pair: &Pair, run_id: &str, text: &str, id: &str) -> SendO
     let (reply, answer) = oneshot::channel();
     pair.commands
         .send(LineageCmd::Send {
-            list_wait: Default::default(),
-            session_class: None,
-            retention: None,
-            stop_sequences_named: false,
-            conversation_key: None,
-            title: None,
-            run_id: Some(RunId(run_id.into())),
-            request: Box::new(request),
-            kind: RunKind::FreshOrResume,
-            key: SendKey::Minted,
-            skip_materialization: false,
-            delivery: Delivery::Steer,
-            plan: Some(Box::new(plan())),
-            order: None,
+            send: crate::session_cmd::ActorSend {
+                list_wait: Default::default(),
+                session_class: None,
+                retention: None,
+                stop_sequences_named: false,
+                conversation_key: None,
+                title: None,
+                run_id: Some(RunId(run_id.into())),
+                request: Box::new(request),
+                kind: RunKind::FreshOrResume,
+                key: SendKey::Minted,
+                skip_materialization: false,
+                delivery: Delivery::Steer,
+                plan: Some(Box::new(plan())),
+                order: None,
+            },
             reply,
         })
         .unwrap();

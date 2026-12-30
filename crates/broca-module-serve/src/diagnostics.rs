@@ -257,6 +257,20 @@ fn group(
     groups.into_values().collect()
 }
 
+/// How long a pause may wait for the answer to a card before it is a finding. Most cards are
+/// answered within minutes, and each finding that comes or goes wakes who listens for changes.
+const ASKED_MS: i64 = 60 * 60 * 1000;
+
+/// Whether the run is paused, and long enough to be a finding at `now`.
+fn counts_as_paused(outcome: &RunOutcome, now: i64) -> bool {
+    match &outcome.kind {
+        OutcomeKind::Paused { asked_at_ms, .. } => {
+            asked_at_ms.is_none_or(|asked| now.saturating_sub(asked) >= ASKED_MS)
+        }
+        _ => false,
+    }
+}
+
 /// The paused-run, run-error and interrupted-run findings, and the coverage of the latter two.
 fn run_findings(
     runs: &RunEvidence,
@@ -272,13 +286,13 @@ fn run_findings(
     }
     let paused: Vec<_> = newest
         .into_values()
-        .filter(|outcome| matches!(outcome.kind, OutcomeKind::Paused { .. }))
+        .filter(|outcome| counts_as_paused(outcome, now))
         .collect();
     for mut f in group(&paused, "paused_runs", |r| {
         json!([r.provider,r.credential]).to_string()
-    }, "Use broca-session status for a sampled run_id; inspect paused:auth_required and its frozen credential id. Only sessions opened since broca started report a pause from before then.") {
+    }, "Use broca-session status for a sampled run_id; inspect the reason of its pause, and for a sign-in its frozen credential id. Only sessions opened since broca started report a pause from before then.") {
         if now.saturating_sub(f.first_seen_ms) > 86_400_000 { f.severity = Severity::Error; }
-        f.summary = format!("{} runs remain paused for authentication or account availability.", f.count);
+        f.summary = format!("Paused runs: {}. Check for a sign-in request, an account or spending limit, or a tool waiting for approval.", f.count);
         findings.push(f);
     }
     let dropped = if runs.window.truncated {
@@ -300,7 +314,7 @@ fn run_findings(
         let (floor,severity) = error_floor(sample["error_class"].as_str().unwrap_or("unattributed"),sample["error_code"].as_str().unwrap_or(""),window);
         if f.count < floor { continue; }
         f.severity = severity;
-        f.summary = format!("{} runs ended in error in the window{dropped}.",f.count);
+        f.summary = format!("Runs that ended in error in this period: {}{dropped}.", f.count);
         findings.push(f);
     }
     model_failing(&errors, now, findings);
@@ -316,7 +330,7 @@ fn run_findings(
     for mut f in group(&interruptions,"interrupted_runs",|r| {
         outcome_fields(r).2.unwrap_or("unattributed").to_owned()
     }, "Use broca-session status for the sampled run_id and inspect the broca lifecycle log; unknown causes cannot be classified as restart seals.") {
-        f.summary = format!("{} runs ended interrupted outside a restart seal{dropped}.",f.count);
+        f.summary = format!("Runs interrupted outside a restart: {}{dropped}.", f.count);
         findings.push(f);
     }
     for check in ["run_errors", "model_failing", "interrupted_runs"] {

@@ -87,7 +87,7 @@
         "check": "paused_runs",
         "count": 1,
         "first_seen_ms": 110000000,
-        "hint": "Use broca-session status for a sampled run_id; inspect paused:auth_required and its frozen credential id. Only sessions opened since broca started report a pause from before then.",
+        "hint": "Use broca-session status for a sampled run_id; inspect the reason of its pause, and for a sign-in its frozen credential id. Only sessions opened since broca started report a pause from before then.",
         "key": "[\"openai\",\"credential\"]",
         "last_seen_ms": 110000000,
         "samples": [
@@ -102,7 +102,7 @@
           }
         ],
         "severity": "error",
-        "summary": "1 runs remain paused for authentication or account availability."
+        "summary": "Paused runs: 1. Check for a sign-in request, an account or spending limit, or a tool waiting for approval."
       },
       {
         "check": "run_errors",
@@ -126,7 +126,7 @@
           }
         ],
         "severity": "error",
-        "summary": "1 runs ended in error in the window."
+        "summary": "Runs that ended in error in this period: 1."
       },
       {
         "check": "run_errors",
@@ -150,7 +150,7 @@
           }
         ],
         "severity": "error",
-        "summary": "1 runs ended in error in the window."
+        "summary": "Runs that ended in error in this period: 1."
       },
       {
         "check": "session_address_unavailable",

@@ -199,7 +199,7 @@ async fn view_hides_reply(fail_estimate: bool, restore: bool) {
     use broca_core::compaction_v2::received::ReceivedView;
     use cortexkit_role_compaction::view::{Edit, EditOp, View};
     let (model, frozen) = claude();
-    ROUTE.scope((model, frozen.clone()), LAYOUT.scope(Some(cortexkit_compaction_view::PLAN_VERSION), COMPACTION.scope(Some(Arc::new(CompactionScript { context_limit: 100_000, rides: vec![] })), Box::pin(async {
+    ROUTE.scope((model, frozen.clone()), LAYOUT.scope(Some(broca_core::compaction_v2::conditions::RECORDED_PLAN_VERSION), COMPACTION.scope(Some(Arc::new(CompactionScript { context_limit: 100_000, rides: vec![] })), Box::pin(async {
         let scenario = compacted_scenario(vec![attempted(text_step("a1", "reply removed by the view"), vec![attempt(1, 200, "complete")])]);
         let base = new_source(&scenario, None, scenario.steps.clone()).await;
         let mut start = writer_start(&base, "anthropic_tool_addition", 1);
@@ -334,7 +334,7 @@ async fn check_signed_restore(wire_neutral: bool) {
     frozen.renderer_version = 4;
     frozen.reasoning =
         broca_provider::families::anthropic_frozen_config("claude-opus-5-5").reasoning;
-    ROUTE.scope((model, frozen.clone()), LAYOUT.scope(Some(cortexkit_compaction_view::PLAN_VERSION), COMPACTION.scope(Some(Arc::new(CompactionScript { context_limit: 100_000, rides: vec![] })), Box::pin(async {
+    ROUTE.scope((model, frozen.clone()), LAYOUT.scope(Some(broca_core::compaction_v2::conditions::RECORDED_PLAN_VERSION), COMPACTION.scope(Some(Arc::new(CompactionScript { context_limit: 100_000, rides: vec![] })), Box::pin(async {
         let previous = if wire_neutral {
             answer("a1", vec![ContentBlock::Reasoning { text: "foreign thinking".into(), signature: Some("foreign".into()) }], FinishReason::Stop)
         } else { text_step("a1", "erased answer") };

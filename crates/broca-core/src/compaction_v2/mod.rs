@@ -3,7 +3,7 @@
 
 /// The signed floor every view check and render plan takes (`host::view_floor`).
 pub use cortexkit_compaction_view::rules::Floor;
-/// The view library's render-plan version that a new compaction run freezes.
+/// The newest render-plan version this build can read, not the one a new run records.
 pub use cortexkit_compaction_view::PLAN_VERSION;
 pub use cortexkit_role_compaction as protocol;
 

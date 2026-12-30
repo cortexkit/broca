@@ -969,7 +969,8 @@ fn next_poll_delay(consecutive_failures: u32, settling: bool) -> Duration {
 }
 
 /// Start the refresh loop: every 30 minutes after a successful poll, sooner after a failed one
-/// or on a new computer (see [`next_poll_delay`]). The first poll runs in the detached task,
+/// or on a new computer (see [`next_poll_delay`]). The time that the computer sleeps counts, so a
+/// poll that fell into it runs at the wake. The first poll runs in the detached task,
 /// after startup has finished wiring the cache; no fusiform route is opened by this function
 /// itself.
 pub fn spawn_catalog_poll(poller: Arc<CatalogPoller>) -> tokio::task::JoinHandle<()> {
@@ -1025,7 +1026,7 @@ pub fn spawn_catalog_poll(poller: Arc<CatalogPoller>) -> tokio::task::JoinHandle
                 }
             }
             let settling = settled_at.is_some_and(|at| tokio::time::Instant::now() < at);
-            tokio::time::sleep(next_poll_delay(consecutive_failures, settling)).await;
+            broca_core::clock::sleep(next_poll_delay(consecutive_failures, settling)).await;
         }
     })
 }
@@ -1507,6 +1508,30 @@ mod tests {
         task.abort();
     }
 
+    /// The half hour until the next poll passed while the computer slept. The list is read once at
+    /// the wake, and then every half hour again.
+    #[cfg(feature = "test-clock")]
+    #[tokio::test(start_paused = true)]
+    async fn a_poll_that_fell_into_a_sleep_runs_at_the_wake() {
+        let cache = Arc::new(CatalogCache::empty());
+        let first = CatalogPoller::with_route(growing_catalog(1), identity(), cache.clone());
+        first.poll().await.unwrap();
+        let watcher = tokio::spawn(broca_core::clock::watch_for_wakes());
+        let route = growing_catalog(4);
+        let task = start_test_poller(route.clone(), &cache);
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(polls(&route), 1);
+        broca_core::clock::pretend_sleep(Duration::from_secs(8 * 60 * 60));
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(polls(&route), 2);
+        tokio::time::sleep(CATALOG_POLL_INTERVAL - Duration::from_secs(120)).await;
+        assert_eq!(polls(&route), 2);
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        assert_eq!(polls(&route), 3);
+        task.abort();
+        watcher.abort();
+    }
+
     /// The refresh loop polls again within a minute when fusiform is unreachable at boot,
     /// instead of serving the last-known-good catalog for the full refresh interval.
     #[tokio::test(start_paused = true)]
@@ -1541,12 +1566,13 @@ mod tests {
     }
 
     fn startup_health(cache: &CatalogCache) -> (HealthStatus, Option<String>) {
-        let mut faults = Vec::new();
+        let mut faults = crate::serve::Faults::default();
         let info = cache
             .health(0)
             .err()
             .and_then(|error| crate::serve::note_catalog_absence(cache, &error, &mut faults));
-        crate::serve::health_status_and_detail(faults, info)
+        let (status, detail, _) = faults.report(info);
+        (status, detail)
     }
 
     fn assert_waiting(reading: (HealthStatus, Option<String>), outcome: &str) {

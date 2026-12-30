@@ -16,7 +16,8 @@
 //! covering a crash would need a durable write before every send.
 //!
 //! The same seal also carries each send of the run for cache warms (`note_sent`, `note_usage`,
-//! `last_sent` and the session's cache clock). Every method is cheap and synchronous except
+//! `last_sent` and the session's cache clock); a run whose cache nothing warms has a seal that
+//! keeps no request ([`ShutdownSeal::stop_only`]). Every method is cheap and synchronous except
 //! [`ShutdownSeal::seal_and_wait`], whose wait is bounded by its caller. A provider that never
 //! uses this signal (every in-process provider) never reports an attempt in flight, so sealing
 //! it costs nothing.
@@ -70,12 +71,16 @@ struct Inner {
     current_step: Mutex<Option<(StepId, crate::refusal_fallback::StepRoute)>>,
     /// The session's cache clock, which every send of this run moves.
     cache_clock: Option<CacheClock>,
+    /// Nothing warms this run's cache, so the two slots for sent requests stay empty.
+    stop_only: bool,
 }
 
 #[derive(Default)]
 struct State {
     sealed: bool,
     in_flight: bool,
+    /// The step whose model call the run made last, and whether an attempt of it started.
+    called: Option<(StepId, bool)>,
     /// The step waits for a network, with no request out.
     waits_unsent: bool,
     /// The run took such a step back, so none of its attempts may start any more.
@@ -113,6 +118,20 @@ impl ShutdownSeal {
         }
     }
 
+    /// A seal for a run whose cache nothing keeps warm. It stops and hands over attempts like any
+    /// other, but keeps none of the requests sent under it: only a warm sends one again, and a
+    /// request's body, tens of megabytes in a chat with images, would otherwise stay in memory
+    /// while the run waits for its tools.
+    pub fn stop_only() -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                stop_only: true,
+                ..Inner::default()
+            }),
+            ..Self::default()
+        }
+    }
+
     /// The run's steps may wait for a network for as long as there is none. Without this a step
     /// gives up after the time a request that can't connect is tried for: the caller of a
     /// one-shot run waits in a call with a deadline of its own.
@@ -147,6 +166,9 @@ impl ShutdownSeal {
         if let Some(clock) = &self.inner.cache_clock {
             clock.note_sent(request.sent_at_ms, cache_ttl_ms);
         }
+        if self.inner.stop_only {
+            return;
+        }
         *self
             .inner
             .last_sent
@@ -168,6 +190,9 @@ impl ShutdownSeal {
         }
         if let Some(clock) = &self.inner.cache_clock {
             clock.note_sent(request.sent_at_ms, cache_ttl_ms);
+        }
+        if self.inner.stop_only {
+            return;
         }
         request.facts.clone_from(&self.request_facts);
         *lock(&self.inner.staged) = Some(request);
@@ -216,6 +241,24 @@ impl ShutdownSeal {
             .clone()
     }
 
+    /// The bytes of the request bodies this seal keeps for a warm: the last one sent and, beside
+    /// it, one whose answer isn't accepted yet. A body both slots name counts once.
+    pub fn kept_request_bytes(&self) -> usize {
+        // Read one slot at a time: `accept_staged` holds the staging slot while it takes the other.
+        let staged = lock(&self.inner.staged).clone();
+        let last = self.last_sent();
+        match (&last, &staged) {
+            (Some(last), Some(staged)) if std::ptr::eq(last.bytes(), staged.bytes()) => {
+                last.bytes().len()
+            }
+            _ => [&last, &staged]
+                .into_iter()
+                .flatten()
+                .map(|sent| sent.bytes().len())
+                .sum(),
+        }
+    }
+
     /// Transport side: an HTTP attempt is about to start. Returns false once the seal has
     /// tripped or the run took the step back, in which case the attempt must not start. Checked under the same lock the seal
     /// trips under, so an attempt either starts before the seal looks (and the seal waits for
@@ -226,7 +269,24 @@ impl ShutdownSeal {
             return false;
         }
         state.in_flight = true;
+        if let Some((_, attempted)) = &mut state.called {
+            *attempted = true;
+        }
         true
+    }
+
+    /// Run side: the run is about to make a model call of step `step_id`. A step can take several.
+    pub fn calling(&self, step_id: StepId) {
+        let mut state = lock(&self.inner.state);
+        if state.called.is_none_or(|(called, _)| called != step_id) {
+            state.called = Some((step_id, false));
+        }
+    }
+
+    /// Seal side: whether an attempt of step `step_id` started, so its request may have gone out
+    /// even if no record of the attempt was handed over.
+    pub fn attempted(&self, step_id: StepId) -> bool {
+        lock(&self.inner.state).called == Some((step_id, true))
     }
 
     /// Transport side: the step starts or stops waiting for a network. Everything the run needs
@@ -335,6 +395,21 @@ impl ShutdownSeal {
 mod tests {
     use super::*;
     use broca_protocol::AttemptOutcome;
+
+    /// Only a transport that started an attempt marks its step, and the mark stays with that step.
+    #[test]
+    fn an_attempt_marks_the_step_whose_call_started_it() {
+        let seal = ShutdownSeal::default();
+        seal.calling(StepId(1));
+        assert!(!seal.attempted(StepId(1)));
+        assert!(seal.begin_attempt());
+        seal.end_attempt();
+        seal.calling(StepId(1));
+        assert!(seal.attempted(StepId(1)), "a second call of the step");
+        assert!(!seal.attempted(StepId(2)));
+        seal.calling(StepId(2));
+        assert!(!seal.attempted(StepId(2)));
+    }
 
     fn attempt() -> ModelAttempt {
         ModelAttempt {
@@ -471,5 +546,48 @@ mod staging_tests {
             StepId(3),
             "an unstaged send counts at once"
         );
+    }
+
+    /// A run whose cache nothing warms keeps no request, sent or staged, while its attempts still
+    /// start, end and stop as they do under any other seal.
+    #[tokio::test]
+    async fn a_stop_only_seal_keeps_no_request() {
+        let seal = ShutdownSeal::stop_only().waiting_out_outages();
+        let body = Arc::new(b"a request".to_vec());
+        let request = |step| SentRequest {
+            body: Arc::clone(&body) as Arc<dyn AsRef<[u8]> + Send + Sync>,
+            ..sent(step)
+        };
+        assert!(seal.begin_attempt());
+        seal.note_step(StepId(1), StepRoute::Source);
+        seal.note_or_stage_sent(request(1), Some(1_000), false);
+        seal.note_or_stage_sent(request(2), Some(1_000), true);
+        assert_eq!(Arc::strong_count(&body), 1, "the seal kept a request");
+        assert_eq!(seal.kept_request_bytes(), 0);
+        seal.accept_staged(StepId(2));
+        assert!(seal.last_sent().is_none());
+        seal.end_attempt();
+        assert_eq!(seal.current_step(), Some((StepId(1), StepRoute::Source)));
+        assert!(seal.waits_out_outages());
+        assert!(!seal.seal_and_wait(Duration::from_secs(5)).await);
+        assert!(!seal.begin_attempt(), "no attempt starts after the stop");
+    }
+
+    /// A seal for a warmed run says what the bodies it keeps weigh: each once, a staged one too.
+    #[test]
+    fn a_warmed_runs_seal_counts_the_bodies_it_keeps() {
+        let seal = ShutdownSeal::with_cache_clock(CacheClock::default());
+        seal.note_or_stage_sent(sent(1), None, false);
+        assert_eq!(seal.kept_request_bytes(), "step 1".len());
+        let staged = SentRequest {
+            step_id: StepId(2),
+            ..seal.last_sent().unwrap()
+        };
+        seal.note_or_stage_sent(staged, None, true);
+        assert_eq!(seal.kept_request_bytes(), "step 1".len(), "one shared body");
+        seal.note_or_stage_sent(sent(10), None, true);
+        assert_eq!(seal.kept_request_bytes(), "step 1step 10".len());
+        seal.drop_staged();
+        assert_eq!(seal.kept_request_bytes(), "step 1".len());
     }
 }

@@ -2,6 +2,7 @@ use broca_protocol::caller::RunFinishReason;
 use broca_protocol::content::{ContentBlock, MediaRef, Message, Role};
 use broca_protocol::request::ModelHandle;
 use futures::executor::block_on;
+use futures::FutureExt as _;
 use sha2::{Digest as _, Sha256};
 
 use super::{is_broca_id_form, NewInputMedia, MAX_BATCH_RECORDS};
@@ -16,6 +17,7 @@ use crate::record::{
 use crate::session::{Session, SessionError};
 
 cipher_tests!(
+    an_import_accepts_only_its_own_plan_opening,
     an_import_stores_its_media_and_resolves_its_ids_before_and_after_a_seal,
     a_damaged_id_map_reads_as_damage,
     turn_facts_attach_to_their_message,
@@ -23,6 +25,133 @@ cipher_tests!(
     an_import_larger_than_one_batch_reads_back_whole,
     a_replacement_keeps_the_session_and_takes_its_place_once_published,
 );
+
+fn an_import_accepts_only_its_own_plan_opening(cipher: Cipher) {
+    use crate::codec::{Digest, Id128};
+    use crate::record::{PartKind, PartRef, SessionAdopted, SessionOpening};
+    use broca_records::floor::ADOPT_IMPORT_FEATURE;
+    use serde_json::json;
+
+    block_on(async {
+        let backend = MemoryBackend::default();
+        let key = deployment(cipher);
+        let mut session = Session::create(&backend, addr(), triple(), &key, true)
+            .await
+            .unwrap();
+        let (mut records, media, ids) = import_batch(b"image");
+        let Record::RunStart(seed) = &mut records[0] else {
+            unreachable!()
+        };
+        let owner = json!(broca_protocol::BindPrincipal::Reserved {
+            module_id: "synthetic-owner".into()
+        });
+        let scope = json!({"owner": owner, "ref":"example", "scope_epoch":3});
+        seed.principal = Some(owner.clone());
+        seed.scope = Some(scope.clone());
+        session
+            .append_import(&records, media, ids, &receipt())
+            .await
+            .unwrap();
+        let before = session.operations.clone();
+        let generation = before.pending_import_generation().unwrap();
+        assert!(before.owner.needs_admission());
+        let adopt = |id, principal, scope| {
+            Record::SessionAdopted(Box::new(SessionAdopted {
+                send_id: "apply".into(),
+                plan_identity: "plan".into(),
+                last_ordinal: Some(3),
+                opening: Some(SessionOpening {
+                    import_generation: id,
+                    principal,
+                    scope,
+                    setup: vec![PartRef {
+                        kind: PartKind::Plan,
+                        digest: Digest([1; 32]),
+                    }],
+                    manifest: json!({"plan_identity":"plan"}),
+                }),
+                at_ms: Some(10),
+                request_plan_digest: None,
+                retention_policy: None,
+            }))
+        };
+        let right = adopt(Some(generation), owner.clone(), scope.clone());
+        let mut stale = scope.clone();
+        stale["scope_epoch"] = json!(2);
+        let wrong = json!(broca_protocol::BindPrincipal::Reserved {
+            module_id: "other".into()
+        });
+        for invalid in [
+            adopt(None, owner.clone(), scope.clone()),
+            adopt(Some(Id128([0; 16])), owner.clone(), scope.clone()),
+            adopt(Some(generation), owner.clone(), stale),
+            adopt(
+                Some(generation),
+                wrong.clone(),
+                json!({"owner":wrong,"ref":"example","scope_epoch":3}),
+            ),
+        ] {
+            assert!(before.clone().apply(&invalid).is_err());
+        }
+        assert!(!session
+            .head()
+            .features
+            .iter()
+            .any(|f| f == ADOPT_IMPORT_FEATURE));
+        session
+            .append(std::slice::from_ref(&right), true)
+            .await
+            .unwrap();
+        assert!(session
+            .head()
+            .features
+            .iter()
+            .any(|f| f == ADOPT_IMPORT_FEATURE));
+        assert_eq!(session.operations.owner.episodes, 1);
+        assert_eq!(session.operations.owner.principals, before.owner.principals);
+        assert!(!session.operations.owner.needs_admission());
+        assert!(session.operations.clone().apply(&right).is_err());
+        session.close().await.unwrap();
+        let mut session = Session::load(&backend, addr(), &triple(), &key)
+            .await
+            .unwrap();
+        assert!(session.operations.owner.has_import_seed());
+        assert!(!session.operations.owner.awaiting_import_admission());
+        assert_eq!(session.find_message("msg_a1").await.unwrap(), Some(2));
+        session.seal(None, 12).await.unwrap();
+        session.close().await.unwrap();
+        let mut session = Session::load(&backend, addr(), &triple(), &key)
+            .await
+            .unwrap();
+        assert_eq!(
+            session
+                .operations
+                .owner
+                .opened_plan
+                .as_ref()
+                .unwrap()
+                .plan_identity(),
+            Some("plan")
+        );
+        session
+            .append(&[start("first-real", false)], true)
+            .await
+            .unwrap();
+        assert!(!session.operations.owner.has_import_seed());
+        assert_eq!(
+            session
+                .operations
+                .owner
+                .first_start
+                .as_ref()
+                .unwrap()
+                .run_id,
+            "first-real"
+        );
+        assert_eq!(session.operations.owner.first_principal, Some(owner));
+        assert_eq!(session.find_message("msg_a1").await.unwrap(), Some(2));
+    });
+}
 
 fn triple() -> SessionTriple {
     SessionTriple {
@@ -156,6 +285,7 @@ fn facts(ordinal: u64, mid: &str) -> Record {
         turn_end_word: None,
         imported_display: None,
         changed_by: Vec::new(),
+        reply_cleaning: None,
         notices: Vec::new(),
         runner_tag_base: None,
         legacy_view_seq: None,
@@ -641,8 +771,8 @@ fn an_import_larger_than_one_batch_reads_back_whole(cipher: Cipher) {
 /// A replacement staged elsewhere is the same session (id, triple, incarnation, mode) with a log
 /// of its own, and lists the replaced session's log for deletion. Once its log, objects and head
 /// are in place of the replaced session's, the writer takes the reloaded session in, and the
-/// observer of its appends is told the history was replaced. A session that changed its log is
-/// never replaced.
+/// observer of its appends is told the history was replaced and goes on being waited for. A session
+/// that changed its log is never replaced.
 fn a_replacement_keeps_the_session_and_takes_its_place_once_published(cipher: Cipher) {
     use std::sync::{Arc, Mutex};
     let live = MemoryBackend::default();
@@ -660,6 +790,7 @@ fn a_replacement_keeps_the_session_and_takes_its_place_once_published(cipher: Ci
                 crate::session::Appended::Replaced => "replaced",
             })
         }));
+        let waits = session.append_waits();
         let (replaced, _) = session.open_log();
         let mut staged = session.stage_replacement(&staging, 77, None).await.unwrap();
         assert_eq!(staged.head().session_id, session.head().session_id);
@@ -707,5 +838,16 @@ fn a_replacement_keeps_the_session_and_takes_its_place_once_published(cipher: Ci
         // The published session changed its log once sealed, so it is never replaced.
         session.seal(None, 0).await.unwrap();
         assert!(session.stage_replacement(&staging, 78, None).await.is_err());
+
+        // What the observer leaves to wait for from now on holds up the next append.
+        let (written, end) = futures::channel::oneshot::channel::<()>();
+        waits.push(Box::pin(async move {
+            let _ = end.await;
+        }));
+        let records = [start("r1", false)];
+        let mut append = Box::pin(session.append(&records, true));
+        assert!(append.as_mut().now_or_never().is_none());
+        drop(written);
+        append.await.unwrap();
     });
 }

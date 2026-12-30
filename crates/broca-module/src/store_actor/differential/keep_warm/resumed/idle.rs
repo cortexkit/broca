@@ -9,6 +9,8 @@ mod billing_recovery;
 mod harness_freeze;
 mod held;
 mod manual;
+mod overtaken;
+mod restore_boundary;
 
 cipher_tests!(
     idle_head_uses_hour_lifetime_and_stops_at_durable_cap,
@@ -181,6 +183,17 @@ async fn idle_head_uses_hour_lifetime_and_stops_at_durable_cap(cipher: Cipher) {
             crate::actor::WarmOutcome::Warmed(_)
         ));
     }
+    // Settling billing after the real attempt and its warms must not reset the cap.
+    actor
+        .session
+        .append(
+            &[Record::Billed(broca_session_store::record::Billed {
+                run_id: "r1".into(),
+            })],
+            true,
+        )
+        .await
+        .unwrap();
     assert_eq!(
         actor.idle_warm_due().await.unwrap_err(),
         broca_core::keep_warm::STOP_BUDGET

@@ -38,7 +38,7 @@ mod audit {
             step_index: 0,
             max_output_tokens: None,
         });
-        let renderer = wire_family(family).unwrap();
+        let renderer = wire_family(family);
         renderer
             .endpoint(
                 &frozen,

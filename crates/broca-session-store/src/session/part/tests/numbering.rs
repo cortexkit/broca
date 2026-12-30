@@ -1,7 +1,7 @@
 //! The part numbers of an archive's rows, as a sealed part and as the session itself answer them.
 
 use broca_protocol::content::{Message, Role};
-use broca_protocol::tags::compaction::numbered_parts;
+use broca_protocol::tags::{compaction::numbered_parts, exposed_part_text, ReplyCleaning};
 use futures::executor::block_on;
 use serde_json::{json, Value};
 
@@ -15,6 +15,59 @@ cipher_tests!(
     a_number_that_no_block_has_finds_no_message,
     a_lost_stretch_can_store_either_checkpoint,
 );
+
+#[test]
+fn sealed_part_numbers_reply_parts_with_the_stored_cleaning_rule() {
+    let backend = MemoryBackend::default();
+    block_on(async {
+        let cipher = Cipher::None;
+        let mut session = create(&backend, cipher).await;
+        let ask = |run| {
+            input(
+                run,
+                Placement::RunInput,
+                Message::new(Role::User, vec![text("ask")]),
+            )
+        };
+        let Record::EntryFacts(mut reply_facts) = facts(2, "reply".into(), 1, true) else {
+            unreachable!("facts builds entry facts");
+        };
+        let placed = Arc::make_mut(&mut reply_facts);
+        placed.run_id = Some("r1".into());
+        placed.runner_tag_base = Some(1);
+        placed.render_tags = true;
+        placed.clean_reply = true;
+        placed.reply_cleaning = Some(ReplyCleaning::SECTION_SIGNS);
+        session
+            .append(
+                &[
+                    start("r1", false),
+                    ask("r1"),
+                    facts(1, "ask".into(), 0, true),
+                    step("r1", 1),
+                    assistant("r1", 1, vec![text("§12§ §5"), text("following text")]),
+                    Record::EntryFacts(reply_facts),
+                    end("r1"),
+                    start("r2", false),
+                    ask("r2"),
+                    facts(3, "next".into(), 3, true),
+                ],
+                true,
+            )
+            .await
+            .unwrap();
+        session
+            .seal_at_entry(3, &crate::session::Carry::default(), 1)
+            .await
+            .unwrap()
+            .unwrap();
+        let reference = session.sealed_part().await.unwrap().unwrap();
+        let part = open(&backend, cipher, &reference).await.unwrap();
+        let message = part.entry(2).await.unwrap().unwrap().message;
+        assert_eq!(message.part_tags().unwrap().parts, [Some(2), Some(3)]);
+        assert_eq!(exposed_part_text(&message, 0).as_deref(), Some("§5"));
+    });
+}
 
 /// One row: its `tag_base`, its `runner_tag_base` (where it starts in the numbering of the
 /// program that ran the chat), how many texts it has, its display facts, and the highest number up

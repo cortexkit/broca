@@ -538,6 +538,8 @@ pub enum Send {
     Ceiling(serde_json::Value),
     /// Compaction did not answer the ride after a model length refusal.
     OverflowRideUnanswered,
+    /// The run was cancelled, or the process stops, while it waited for the compaction provider.
+    Stopped,
 }
 
 /// The error a run ends with when its compaction provider can't serve it: permanent, with code
@@ -801,19 +803,12 @@ async fn seal_before<W: Writer>(
     }
     let carry = carried_views(&*ctx.session.state.lock().await, writer.operations())?;
     let first_kept_ordinal = turn_start(writer.conversation(), first_kept_ordinal);
-    // The counters read the calls and results below the cut, so released content is read back.
-    let whole;
-    let conversation = if writer.conversation().released_ordinals().is_empty() {
-        writer.conversation()
-    } else {
-        whole = crate::writer::whole_conversation(writer).await?;
-        &whole
-    };
-    let window_repetition = spanning_repetition(
-        conversation,
+    let window_repetition = spanning_repetition_whole(
+        writer,
         first_kept_ordinal,
         after_input.then_some(writer.session_id()).as_deref(),
-    )?;
+    )
+    .await?;
     writer
         .seal_at_entry(
             first_kept_ordinal,
@@ -971,6 +966,7 @@ pub(crate) async fn offline_prompt_with_view<W: Writer>(
         &transcript.entries,
         &rides,
         view.as_ref().map_or(&[][..], |view| view.edits.as_slice()),
+        view_plan_version(admission),
         // A view's inserted image is no medium the session captured: the prompt names it by
         // reference, and its bytes come from the view itself.
         v2::host::image_reference,
@@ -1167,6 +1163,54 @@ fn turn_start(
     start
 }
 
+/// The run a cut before ordinal `first_kept` splits: the last one that started below the cut,
+/// unless the next run starts at the cut. `None` when the cut falls between two runs.
+fn split_run(
+    conversation: &broca_session_store::fold::conversation::Conversation,
+    first_kept: u64,
+) -> Option<&broca_session_store::fold::conversation::Episode> {
+    let episodes = &conversation.episodes;
+    let at = episodes
+        .iter()
+        .rposition(|episode| episode.start < first_kept)?;
+    let between_runs = episodes
+        .get(at + 1)
+        .is_some_and(|next| next.start <= first_kept);
+    (!between_runs).then(|| &episodes[at])
+}
+
+/// The ordinals of `run`'s window messages below a cut before ordinal `first_kept`.
+fn below_cut(
+    conversation: &broca_session_store::fold::conversation::Conversation,
+    run: &broca_session_store::fold::conversation::Episode,
+    first_kept: u64,
+) -> std::ops::Range<u64> {
+    run.start.max(conversation.window_start())..first_kept
+}
+
+/// [`spanning_repetition`] of `writer`'s window, some of whose content may have been released
+/// from memory. The counters read the calls and results of the run the cut splits, so only that
+/// run's released messages below the cut are read back from the open log, one read per record,
+/// and none when the cut splits no run.
+async fn spanning_repetition_whole<W: Writer>(
+    writer: &W,
+    first_kept: u64,
+    corrected_session: Option<&str>,
+) -> Result<Option<serde_json::Value>, LoopError> {
+    let conversation = writer.conversation();
+    let Some(run) = split_run(conversation, first_kept) else {
+        return Ok(None);
+    };
+    let below = below_cut(conversation, run, first_kept);
+    let mut released = conversation.released_ordinals();
+    released.retain(|ordinal| below.contains(ordinal));
+    if released.is_empty() {
+        return spanning_repetition(conversation, first_kept, corrected_session);
+    }
+    let restored = crate::writer::conversation_restoring(writer, released).await?;
+    spanning_repetition(&restored, first_kept, corrected_session)
+}
+
 /// The repetition counters a cut before ordinal `first_kept` must keep: when the cut splits a
 /// run that already took steps below it, that run's counters over those steps, continuing from
 /// the counters the window already kept for it when it spanned the previous cut too. `None`
@@ -1177,26 +1221,16 @@ fn spanning_repetition(
     corrected_session: Option<&str>,
 ) -> Result<Option<serde_json::Value>, LoopError> {
     let window_start = conversation.window_start();
-    let episodes = &conversation.episodes;
-    let Some(at) = episodes
-        .iter()
-        .rposition(|episode| episode.start < first_kept)
-    else {
+    let Some(run) = split_run(conversation, first_kept) else {
         return Ok(None);
     };
-    if episodes
-        .get(at + 1)
-        .is_some_and(|next| next.start <= first_kept)
-    {
-        return Ok(None);
-    }
-    let run = &episodes[at];
     // The run's window messages below the cut. When the run started before the window, its
     // earlier steps are counted in the counters the window kept.
-    let from = run.start.max(window_start);
+    let ordinals = below_cut(conversation, run, first_kept);
+    let from = ordinals.start;
     // The counters read call inputs and results, so the messages must be held.
     let mut below = Vec::new();
-    for ordinal in from..first_kept {
+    for ordinal in ordinals {
         if let Some(message) = conversation.held_message(ordinal).map_err(not_held)? {
             below.push(broca_protocol::Message::clone(message));
         }
@@ -1753,6 +1787,10 @@ pub(crate) async fn prepare<W: Writer, P: broca_core::provider::Provider, T>(
             .then_some(&shape as &(dyn Fn(&[broca_protocol::Message]) -> Vec<_> + Sync)),
             media_reentry: media_step.reentering(),
             media_replay: media_replay || media_step.replaying(),
+            stops: Some(v2::request::Stops {
+                cancel: &seams.cancel,
+                stop: &seams.stop,
+            }),
         },
         &read_back,
         // A view's inserted image is no medium the session captured: the prompt names it by
@@ -1819,6 +1857,7 @@ pub(crate) async fn prepare<W: Writer, P: broca_core::provider::Provider, T>(
             "compaction provider Setup is unavailable".into(),
         )),
         v2::request::Prepared::OverflowRideUnanswered => Ok(Send::OverflowRideUnanswered),
+        v2::request::Prepared::Stopped => Ok(Send::Stopped),
         v2::request::Prepared::ContextCeiling {
             request_tokens,
             usable_window,
@@ -2099,4 +2138,84 @@ pub(crate) fn not_held(not: broca_session_store::fold::conversation::NotHeld) ->
     LoopError::Session(broca_session_store::session::SessionError::NotHeld(
         not.ordinal,
     ))
+}
+
+#[cfg(test)]
+mod released_below_cut_tests {
+    use broca_session_store::backend::{MemoryBackend, SessionAddr};
+    use broca_session_store::head::SessionTriple;
+    use broca_session_store::keys::DeploymentKey;
+    use broca_session_store::session::Session;
+    use broca_session_store::synthetic::{write, Shape};
+
+    /// The window holds four runs, all but its newest message released from memory. The counters
+    /// of a cut at any turn are those of the same window held whole. Getting them reads nothing
+    /// when the cut falls between two runs, and otherwise only the records of the split run's
+    /// messages below the cut.
+    #[test]
+    fn a_cut_reads_back_only_the_released_messages_of_the_run_it_splits() {
+        futures::executor::block_on(async {
+            let backend = MemoryBackend::default();
+            let mut session = Session::create(
+                &backend,
+                SessionAddr("0123456789abcdef".into()),
+                SessionTriple {
+                    project_root: "/project".into(),
+                    harness: "cuts".into(),
+                    session: "s1".into(),
+                },
+                &DeploymentKey::new(1, &[7; 32]),
+                false,
+            )
+            .await
+            .unwrap();
+            let shape = Shape {
+                runs: 4,
+                tool_result_bytes: 200,
+                ..Shape::production(48)
+            };
+            write(&mut session, &shape).await.unwrap();
+            let held = session.conversation.clone();
+            let window = held.window_start()..held.placed;
+            let all: Vec<(u64, Vec<usize>)> = window
+                .map(|ordinal| {
+                    let blocks = held.window_message(ordinal).unwrap().blocks().len();
+                    (ordinal, (0..blocks).collect())
+                })
+                .collect();
+            session.release(&all);
+            assert_eq!(session.conversation.released_ordinals().len(), all.len());
+
+            let (mut between, mut inside) = (0, 0);
+            for cut in held.window_start() + 1..=held.placed {
+                // The store never cuts between a call and its result.
+                if super::turn_start(&held, cut) != cut {
+                    continue;
+                }
+                let before = backend.log_reads();
+                let counters = super::spanning_repetition_whole(&session, cut, Some("s1"))
+                    .await
+                    .unwrap();
+                let reads = backend.log_reads() - before;
+                assert_eq!(
+                    counters,
+                    super::spanning_repetition(&held, cut, Some("s1")).unwrap(),
+                    "the counters of a cut before message {cut}"
+                );
+                let run = held.episodes.iter().rfind(|run| run.start <= cut).unwrap();
+                let expected: usize = (run.start..cut)
+                    .map(|ordinal| held.window_message(ordinal).unwrap().sources().len())
+                    .sum();
+                assert_eq!(reads, expected, "what a cut before message {cut} reads");
+                if run.start == cut {
+                    between += 1;
+                } else {
+                    assert!(counters.is_some(), "a cut before message {cut}");
+                    inside += 1;
+                }
+            }
+            assert_eq!(between, 3, "one cut at the start of each later run");
+            assert!(inside > 12, "{inside} cuts inside a run");
+        });
+    }
 }

@@ -351,6 +351,10 @@ impl HeldWithdrawal for WithdrawalProbe {
         self.0.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
+
+    async fn withdraw_after_scope_end(&self, _: &ProviderHeldReply) -> Result<(), String> {
+        unreachable!("these runs have no scope")
+    }
 }
 
 #[tokio::test]

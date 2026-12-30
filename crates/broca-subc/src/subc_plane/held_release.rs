@@ -1,7 +1,7 @@
 //! Release a held call on a fresh route; never resend an unanswered release.
 
 use super::*;
-use crate::connection::{decode_error_body, yield_log::YieldReplyLog, RejectedMessage};
+use crate::connection::{decode_error_body, yield_log::YieldReplyLog};
 use broca_core::tool_plane::{
     CallYieldLog, DispatchSignals, HeldRelease, HeldReleaseDelivery, HeldReleaseGuard,
     LateResultRegistration, ProviderHeldReply,
@@ -238,7 +238,7 @@ pub async fn release_held_call(
         log.finish(&answer);
         match answer {
             Ok(YieldAnswer::Accepted) => return HeldReleaseDelivery::Accepted,
-            Err(ConnError::Rejected(error)) if pre_delivery_route_refusal(&error) => continue,
+            Err(error) if crate::connection::never_delivered(&error) => continue,
             // Refusal by the provider, silence, or transport loss after enqueue spends the claim.
             _ => return HeldReleaseDelivery::Sent,
         }
@@ -277,7 +277,7 @@ async fn later_release_selector(
 }
 
 /// A terminal refusal is not retried after the available route fallbacks: the scope ended,
-/// the module is unknown, or the daemon or provider would not bind the route.
+/// the module is unknown or won't come back, or the daemon or provider would not bind the route.
 /// Timeouts, transport losses and temporary refusals that outlasted the wait may still pass.
 fn open_failed(
     guard: &HeldReleaseGuard,
@@ -286,7 +286,7 @@ fn open_failed(
     match error {
         crate::connection::RouteOpenError::Conn(ConnError::Rejected(refusal))
             if !crate::daemon_upgrade::is_switch_refusal(&refusal)
-                && !crate::connection::route_open_is_retryable(refusal.code()) =>
+                && !crate::connection::route_open_may_clear(&refusal) =>
         {
             HeldReleaseDelivery::Undelivered
         }
@@ -300,13 +300,6 @@ fn before_delivery(guard: &HeldReleaseGuard) -> HeldReleaseDelivery {
     } else {
         HeldReleaseDelivery::Undelivered
     }
-}
-
-fn pre_delivery_route_refusal(error: &RejectedMessage) -> bool {
-    use crate::connection::{classify_tool_route_code, ToolRouteRefusal};
-    crate::daemon_upgrade::is_switch_refusal(error)
-        || classify_tool_route_code(error.code()) == ToolRouteRefusal::Reopen
-        || error.code() == subc_protocol::error_codes::MODULE_RELOADING
 }
 
 fn release_capabilities() -> Vec<String> {

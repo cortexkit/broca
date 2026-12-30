@@ -137,12 +137,8 @@ fn an_xai_chat_route_freezes_the_flag() {
     let frozen =
         resolve_frozen(&spec, &model, 1024, renderer_version_for(spec.wire_family)).unwrap();
     assert!(frozen.drop_tool_schema_patterns);
-    let body: Value = serde_json::from_slice(
-        &wire_family(frozen.family_id)
-            .unwrap()
-            .render(&frozen, &request()),
-    )
-    .unwrap();
+    let body: Value =
+        serde_json::from_slice(&wire_family(frozen.family_id).render(&frozen, &request())).unwrap();
     assert!(
         !body["tools"][0]["function"]["parameters"]
             .to_string()
@@ -163,9 +159,7 @@ fn an_xai_run_recorded_before_the_flag_resumes_with_its_bytes() {
         .remove("drop_tool_schema_patterns")
         .is_some());
     let recorded: FrozenRenderConfig = serde_json::from_value(old_blob.clone()).unwrap();
-    let old_bytes = wire_family(recorded.family_id)
-        .unwrap()
-        .render(&recorded, &request());
+    let old_bytes = wire_family(recorded.family_id).render(&recorded, &request());
 
     let resumed = resolve_catalog_episode_with_client(
         "xai/grok-4.5",

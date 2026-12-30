@@ -23,6 +23,8 @@
 //! A send asks for the mode with `reasoning_mode: "persistent"` (`broca_protocol::reasoning_mode`);
 //! admission freezes it with [`freeze`] where the catalog says the served model takes it.
 
+#[cfg(any(test, feature = "live"))]
+use broca_core::clock::SleepAwareInstant;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -631,6 +633,7 @@ pub const ASYNC_MESSAGE_TOOL: &str = "functions.send_user_message_async";
 pub const CHATGPT_MODELS_CLIENT_VERSION: &str = crate::chatgpt_wire::ChatgptWire::VERSION;
 
 /// How long one sign-in's models-endpoint answer is reused: Codex's models cache lifetime.
+#[cfg(any(test, feature = "live"))]
 pub const CHATGPT_MODELS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// The persistent texts ChatGPT's models endpoint serves for one model, before a run freezes
@@ -722,22 +725,27 @@ impl ServedPersistentTexts {
 /// URL carries the base and the client version. An answer is reused for
 /// [`CHATGPT_MODELS_CACHE_TTL`]; after that it is read again, and the last answer stands in only
 /// while the endpoint can't be read, for at most [`CHATGPT_MODELS_STALE_AFTER`]. At most
-/// [`CHATGPT_MODELS_CACHE_ENTRIES`] answers are kept: the least recently used goes first.
+/// [`CHATGPT_MODELS_CACHE_ENTRIES`] answers are kept: the least recently used goes first. An
+/// answer ages while the computer sleeps, too.
+#[cfg(any(test, feature = "live"))]
 #[derive(Default)]
 pub struct ChatgptModelsCache {
     entries: std::sync::Mutex<std::collections::HashMap<String, CachedModels>>,
 }
 
+#[cfg(any(test, feature = "live"))]
 struct CachedModels {
-    read_at: std::time::Instant,
-    used_at: std::time::Instant,
+    read_at: SleepAwareInstant,
+    used_at: SleepAwareInstant,
     models: Value,
 }
 
 /// The most answers [`ChatgptModelsCache`] keeps: one per sign-in in use, with room to spare.
+#[cfg(any(test, feature = "live"))]
 pub const CHATGPT_MODELS_CACHE_ENTRIES: usize = 64;
 
 /// How long an answer may stand in while the endpoint can't be read. Older answers are dropped.
+#[cfg(any(test, feature = "live"))]
 pub const CHATGPT_MODELS_STALE_AFTER: std::time::Duration =
     std::time::Duration::from_secs(24 * 60 * 60);
 
@@ -747,6 +755,7 @@ pub fn chatgpt_models_cache_key(credential: &str, url: &str) -> String {
     format!("{credential} {url}")
 }
 
+#[cfg(any(test, feature = "live"))]
 impl ChatgptModelsCache {
     fn lock(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, CachedModels>> {
         self.entries
@@ -758,7 +767,7 @@ impl ChatgptModelsCache {
     fn read(
         &self,
         key: &str,
-        now: std::time::Instant,
+        now: SleepAwareInstant,
         within: std::time::Duration,
     ) -> Option<Value> {
         let mut entries = self.lock();
@@ -770,20 +779,20 @@ impl ChatgptModelsCache {
     }
 
     /// The answer kept under `key` when it was read less than the cache lifetime before `now`.
-    pub fn get(&self, key: &str, now: std::time::Instant) -> Option<Value> {
+    pub fn get(&self, key: &str, now: SleepAwareInstant) -> Option<Value> {
         self.read(key, now, CHATGPT_MODELS_CACHE_TTL)
     }
 
     /// The last answer kept under `key`, when it was read less than a day before `now`: what
     /// stands in while the endpoint can't be read.
-    pub fn last(&self, key: &str, now: std::time::Instant) -> Option<Value> {
+    pub fn last(&self, key: &str, now: SleepAwareInstant) -> Option<Value> {
         self.read(key, now, CHATGPT_MODELS_STALE_AFTER)
     }
 
     /// Keeps `models`, read under `key` at `now`, in place of the answer kept before. Answers
     /// older than a day are dropped, and past [`CHATGPT_MODELS_CACHE_ENTRIES`] the least recently
     /// used one goes.
-    pub fn put(&self, key: &str, now: std::time::Instant, models: Value) {
+    pub fn put(&self, key: &str, now: SleepAwareInstant, models: Value) {
         let mut entries = self.lock();
         entries.retain(|_, entry| {
             now.saturating_duration_since(entry.read_at) < CHATGPT_MODELS_STALE_AFTER
@@ -826,6 +835,7 @@ impl ChatgptModelsCache {
 }
 
 /// The process's models-endpoint cache.
+#[cfg(any(test, feature = "live"))]
 pub fn chatgpt_models_cache() -> &'static ChatgptModelsCache {
     static CACHE: std::sync::OnceLock<ChatgptModelsCache> = std::sync::OnceLock::new();
     CACHE.get_or_init(ChatgptModelsCache::default)
@@ -848,19 +858,20 @@ pub async fn read_chatgpt_models(
     cache: &ChatgptModelsCache,
 ) -> Result<Value, broca_core::provider::ModelsReadFailure> {
     let key = chatgpt_models_cache_key(credential, url);
-    if let Some(models) = cache.get(&key, std::time::Instant::now()) {
+    let asked_at = SleepAwareInstant::now();
+    if let Some(models) = cache.get(&key, asked_at) {
         return Ok(models);
     }
     match fetch_chatgpt_models(client, url, headers).await {
         Ok(models) => {
-            cache.put(&key, std::time::Instant::now(), models.clone());
+            cache.put(&key, asked_at, models.clone());
             Ok(models)
         }
         Err(failure) if failure.auth_rejected => {
             cache.remove(&key);
             Err(failure)
         }
-        Err(failure) => match cache.last(&key, std::time::Instant::now()) {
+        Err(failure) => match cache.last(&key, SleepAwareInstant::now()) {
             Some(models) => {
                 tracing::warn!(
                     error = %failure.message,

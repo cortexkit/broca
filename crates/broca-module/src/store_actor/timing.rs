@@ -42,8 +42,6 @@ send_phases! {
     DrainSelect => "drain_select",
     DrainLoad => "drain_load",
     DrainEnd => "drain_end",
-    IdleWarmJoin => "idle_warm_join",
-    IdleWarmFinish => "idle_warm_finish",
     RunMedia => "run_media",
     KeepWarm => "keep_warm",
     Exports => "exports",
@@ -95,6 +93,7 @@ impl Event {
             | Self::SignInsChanged
             | Self::SpendLimit
             | Self::QueuedSend
+            | Self::KeyLoaded
             | Self::ListChecked
             | Self::RestartRetry
             | Self::VaultDeadline => None,

@@ -2,7 +2,7 @@
 //! reply share a per-card lock: a delayed filing reply cannot overwrite a replacement.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
 };
 
@@ -13,11 +13,11 @@ use broca_store::grants::{
 };
 use broca_subc::{
     AnswersPage, ConsentClient, ConsentError, ConsentRecord, ConsentState, RouteOpenRetry,
-    ScopeDescriber, SubcConnection,
+    ScopeDescriber, SubcConnection, WithdrawalReply,
 };
 use serde_json::{json, Value};
 
-use super::held::not_started;
+use super::held::{not_started, WITHDRAWN};
 use crate::grant_revokes::InitialDrain;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,9 +30,21 @@ pub enum RunLiveness {
 #[async_trait::async_trait]
 pub trait ConsentIo: Send + Sync {
     async fn request(&self, scope: &SessionScope, body: &Value) -> Result<String, ConsentError>;
-    async fn answers(&self, scope: &SessionScope, since: u64) -> Result<AnswersPage, ConsentError>;
-    async fn wait(&self, scope: &SessionScope, id: &str) -> Result<ConsentRecord, ConsentError>;
-    async fn withdraw(&self, scope: &SessionScope, id: &str);
+    /// The answer feed. Without a `scope`, here and below, the question goes over a route that
+    /// names none, which still reaches this module's own cards once their scope has ended.
+    async fn answers(
+        &self,
+        scope: Option<&SessionScope>,
+        since: u64,
+    ) -> Result<AnswersPage, ConsentError>;
+    async fn wait(
+        &self,
+        scope: Option<&SessionScope>,
+        id: &str,
+    ) -> Result<ConsentRecord, ConsentError>;
+    /// Take the card `id` back. True once nobody can answer it any more, false when it was
+    /// answered first.
+    async fn withdraw(&self, scope: Option<&SessionScope>, id: &str) -> Result<bool, ConsentError>;
     async fn run_live(&self, scope: &SessionScope) -> RunLiveness;
 }
 
@@ -65,15 +77,30 @@ impl SubcConsentIo {
         )
         .await
     }
+
+    async fn open_to_read(
+        &self,
+        scope: Option<&SessionScope>,
+    ) -> Result<ConsentClient, ConsentError> {
+        match scope {
+            Some(scope) => self.open(scope).await,
+            None => {
+                ConsentClient::open_unscoped(
+                    self.conn.clone(),
+                    &self.identity,
+                    RouteOpenRetry::default_patience(),
+                )
+                .await
+            }
+        }
+    }
 }
 
 #[async_trait::async_trait]
 impl ConsentIo for SubcConsentIo {
     async fn request(&self, scope: &SessionScope, body: &Value) -> Result<String, ConsentError> {
-        let no_expiry = self
-            .conn
-            .catalog_list()
-            .await?
+        let catalog = self.conn.catalog_list().await?;
+        let no_expiry = catalog
             .iter()
             .any(|entry| supports_no_expiry(&entry.module_id, entry.capabilities.as_ref()));
         if !no_expiry {
@@ -84,20 +111,31 @@ impl ConsentIo for SubcConsentIo {
             });
         }
         let client = self.open(scope).await?;
-        client.request(body).await.map(|reply| reply.elicitation_id)
+        let filed = client.request_private_content(body, &catalog).await?;
+        Ok(filed.elicitation_id)
     }
 
-    async fn answers(&self, scope: &SessionScope, since: u64) -> Result<AnswersPage, ConsentError> {
-        self.open(scope).await?.answers(since).await
+    async fn answers(
+        &self,
+        scope: Option<&SessionScope>,
+        since: u64,
+    ) -> Result<AnswersPage, ConsentError> {
+        self.open_to_read(scope).await?.answers(since).await
     }
 
-    async fn wait(&self, scope: &SessionScope, id: &str) -> Result<ConsentRecord, ConsentError> {
-        self.open(scope).await?.r#await(id, 120_000).await
+    async fn wait(
+        &self,
+        scope: Option<&SessionScope>,
+        id: &str,
+    ) -> Result<ConsentRecord, ConsentError> {
+        self.open_to_read(scope).await?.r#await(id, 120_000).await
     }
 
-    async fn withdraw(&self, scope: &SessionScope, id: &str) {
-        if let Ok(client) = self.open(scope).await {
-            let _ = client.withdraw(id).await;
+    async fn withdraw(&self, scope: Option<&SessionScope>, id: &str) -> Result<bool, ConsentError> {
+        match self.open_to_read(scope).await?.withdraw(id).await {
+            WithdrawalReply::Acknowledged(_) => Ok(true),
+            WithdrawalReply::NoLongerOpen { code } => Ok(code != "answered"),
+            WithdrawalReply::Retryable(error) | WithdrawalReply::Refused(error) => Err(error),
         }
     }
 
@@ -133,6 +171,21 @@ pub struct Consent {
     feeds: Locks,
     clock: Arc<dyn Fn() -> i64 + Send + Sync>,
     revoke_drain: Option<Arc<InitialDrain>>,
+    /// Cards whose answer was read but not taken, until [`Self::take_undecided`] asks.
+    undecided: Mutex<HashSet<String>>,
+    /// For each card key, the id of the card that got the first answer, while that answer can't be
+    /// taken yet. No answer to another card of the key, and no end of one, may come before it.
+    first_answers: Mutex<HashMap<String, String>>,
+}
+
+/// What a consent record says about its card.
+enum Answered {
+    /// It is no answer to this card.
+    No,
+    /// The person allowed the card's run, and nobody could say whether that run still goes on.
+    /// The card stays as it is, and its answer is read again later.
+    Undecided,
+    Taken(CardAnswer),
 }
 
 impl Consent {
@@ -147,7 +200,55 @@ impl Consent {
             feeds: Mutex::new(HashMap::new()),
             clock: Arc::new(super::held::epoch_ms),
             revoke_drain: None,
+            undecided: Mutex::default(),
+            first_answers: Mutex::default(),
         }
+    }
+
+    /// Note that `card_id` got the first answer to `key`, which can't be taken yet.
+    fn keep_first_answer(&self, key: &str, card_id: &str) {
+        let mut first = self.first_answers.lock().unwrap_or_else(|p| p.into_inner());
+        first.insert(key.to_owned(), card_id.to_owned());
+    }
+
+    fn forget_first_answer(&self, key: &str) {
+        let mut first = self.first_answers.lock().unwrap_or_else(|p| p.into_inner());
+        first.remove(key);
+    }
+
+    /// Whether a card of `key` other than `card_id` got the first answer, and it waits to be taken.
+    fn answered_elsewhere(&self, key: &str, card_id: &str) -> bool {
+        let first = self.first_answers.lock().unwrap_or_else(|p| p.into_inner());
+        first.get(key).is_some_and(|first| first != card_id)
+    }
+
+    fn note_undecided(&self, key: &str) {
+        let mut undecided = self.undecided.lock().unwrap_or_else(|p| p.into_inner());
+        undecided.insert(key.to_owned());
+    }
+
+    /// Whether the card's answer was read since the last time this was asked and couldn't be
+    /// taken yet. An answered card answers every wait at once, so its watcher slows down for this.
+    pub(super) fn take_undecided(&self, key: &str) -> bool {
+        let mut undecided = self.undecided.lock().unwrap_or_else(|p| p.into_inner());
+        undecided.remove(key)
+    }
+
+    /// Whether the person's answer to the card granted something that calls on the card still wait
+    /// for, as when nobody could say whether their run goes on.
+    pub(super) fn allowed_calls_wait(&self, key: &str, now: i64) -> Result<bool, GrantsError> {
+        let Some(card) = self.store.card(key)? else {
+            return Ok(false);
+        };
+        if card.state != CardState::Allowed {
+            return Ok(false);
+        }
+        let granted = match card.card_id.as_deref() {
+            Some(card_id) => self.store.grant_from_card(card_id)?.is_some(),
+            None => false,
+        };
+        let mut calls = self.store.card_calls(key, now)?.into_iter();
+        Ok(granted && calls.any(|row| matches!(row.state, HeldState::Filing | HeldState::Held)))
     }
 
     pub fn with_clock(mut self, clock: Arc<dyn Fn() -> i64 + Send + Sync>) -> Self {
@@ -210,17 +311,28 @@ impl Consent {
         Ok(card_key(agent, provider, scope, generation))
     }
 
+    /// Lock the card a new call waits on. Returns its key, the lock, and the time the key was
+    /// chosen at. `clock` is read again under the lock: a 24-hour grant can end, or be revoked,
+    /// during the wait for the lock, and the call then needs a new card.
     pub(super) async fn lock_admission_card(
         &self,
         agent: &str,
         provider: &str,
         scope: &ScopeIdentity,
-        now: i64,
+        clock: impl Fn() -> i64 + Send + Sync,
         bypass_settled_allow: bool,
-    ) -> Result<(String, tokio::sync::OwnedMutexGuard<()>), GrantsError> {
-        let mut key = self.dedup_key(agent, provider, scope, now)?;
+    ) -> Result<(String, tokio::sync::OwnedMutexGuard<()>, i64), GrantsError> {
+        let mut named = self.dedup_key(agent, provider, scope, clock())?;
+        let mut key = named.clone();
         loop {
             let guard = self.key_lock(&key).lock_owned().await;
+            let now = clock();
+            let current = self.dedup_key(agent, provider, scope, now)?;
+            if current != named {
+                key = current.clone();
+                named = current;
+                continue;
+            }
             // Restart fallback needs a new card, not a grant generation change: a fresh
             // answer to another card may be authorizing its waiting calls concurrently.
             // The card lock keeps a pending card from settling between this check and admission.
@@ -233,7 +345,7 @@ impl Consent {
                 key = super::admission::hash(&json!({"after_settled_consent_card": key}));
                 continue;
             }
-            return Ok((key, guard));
+            return Ok((key, guard, now));
         }
     }
 
@@ -295,6 +407,11 @@ impl Consent {
         Ok((None, true))
     }
 
+    /// The present time for a decision that began at `now` and may have waited since.
+    fn no_earlier_than(&self, now: i64) -> i64 {
+        now.max((self.clock)())
+    }
+
     async fn matching_grant(
         &self,
         scope: &SessionScope,
@@ -316,7 +433,13 @@ impl Consent {
                 {
                     return Ok(Some(grant))
                 }
-                GrantKind::Hours24 if grant.expires_at_ms.is_some_and(|expiry| now < expiry) => {
+                // The question about the run below can take long, all the more when the computer
+                // sleeps meanwhile, so the time is read anew for each grant.
+                GrantKind::Hours24
+                    if grant
+                        .expires_at_ms
+                        .is_some_and(|expiry| self.no_earlier_than(now) < expiry) =>
+                {
                     return Ok(Some(grant))
                 }
                 GrantKind::Run
@@ -460,9 +583,12 @@ impl Consent {
                     CardState::Pending
                 };
                 if !self.store.put_card(&filed)? {
-                    self.io.withdraw(scope, &id).await;
+                    self.drop_duplicate(scope, &id).await;
                 }
             }
+            // The scope ended while the first filing's reply was lost. Nothing was filed now, but
+            // the first card may be open, and the feed can still bring its answer.
+            Err(error) if recovering && error.is_for_the_scope() => (),
             Err(ConsentError::Refused {
                 code,
                 message,
@@ -541,6 +667,10 @@ impl Consent {
         Ok(())
     }
 
+    /// Read the scope's answer feed and take its answers. True when the whole feed was read and
+    /// nothing in it is still undecided for `active_key`. The saved cursor stays before the first
+    /// answer that couldn't be taken yet, so the next scan reads it again. A key's first answer
+    /// decides, so whatever follows it in the feed for the same key waits with it.
     async fn scan(
         &self,
         scope: &SessionScope,
@@ -553,8 +683,18 @@ impl Consent {
             .answer_cursor(&identity)?
             .and_then(|cursor| cursor.parse().ok())
             .unwrap_or(0);
+        let mut undecided = HashSet::new();
         loop {
-            let Ok(page) = self.io.answers(scope, since).await else {
+            let page = match self.io.answers(Some(scope), since).await {
+                Err(error) if error.is_for_the_scope() => {
+                    // A card without its scope waits for a person only, so it is read less often.
+                    self.note_undecided(active_key);
+                    self.end_calls_of_ended_run(scope).await?;
+                    self.io.answers(None, since).await
+                }
+                page => page,
+            };
+            let Ok(page) = page else {
                 return Ok(false);
             };
             if page.cursor < since
@@ -588,7 +728,7 @@ impl Consent {
                     key_guards.push(self.key_lock(&key).lock_owned().await);
                 }
             }
-            let mut answers = Vec::new();
+            let mut answers: Vec<CardAnswer> = Vec::new();
             let mut newly_answered = std::collections::HashSet::new();
             let mut duplicates = Vec::new();
             let mut terminal = Vec::new();
@@ -596,6 +736,9 @@ impl Consent {
                 let key = record.fields["requester_ref"]
                     .as_str()
                     .expect("correlated record");
+                if undecided.contains(key) {
+                    continue;
+                }
                 let Some(card) = self.store.card(key)? else {
                     continue;
                 };
@@ -613,22 +756,34 @@ impl Consent {
                     terminal.push((key.to_owned(), record));
                     continue;
                 }
-                if let Some(answer) = self.answer(&card, scope, &record).await {
-                    if matches!(card.state, CardState::Filing | CardState::Pending) {
-                        newly_answered.insert(key.to_owned());
+                match self.answer(&card, scope, &record).await {
+                    Answered::No => {}
+                    // An earlier answer on this page decides already.
+                    Answered::Undecided if answers.iter().any(|answer| answer.dedup_key == key) => {
+                        duplicates.push(record.elicitation_id.clone());
                     }
-                    if let Some(id) = &card.card_id {
-                        if id != &record.elicitation_id {
-                            duplicates.push(id.clone());
+                    Answered::Undecided => {
+                        self.keep_first_answer(key, &record.elicitation_id);
+                        undecided.insert(key.to_owned());
+                    }
+                    Answered::Taken(answer) => {
+                        if matches!(card.state, CardState::Filing | CardState::Pending) {
+                            newly_answered.insert(key.to_owned());
                         }
+                        if let Some(id) = &card.card_id {
+                            if id != &record.elicitation_id {
+                                duplicates.push(id.clone());
+                            }
+                        }
+                        answers.push(answer);
                     }
-                    answers.push(answer);
                 }
             }
             let decided_at = (self.clock)();
             self.store
                 .apply_answer_batch(&identity, &answers, decided_at)?;
             for answer in &answers {
+                self.forget_first_answer(&answer.dedup_key);
                 if let Some(card) = self.store.card(&answer.dedup_key)? {
                     if card.card_id.as_deref() != Some(&answer.card_id) {
                         duplicates.push(answer.card_id.clone());
@@ -638,50 +793,79 @@ impl Consent {
                 }
             }
             // An explicit decision, including one for an older id adopted during recovery,
-            // takes precedence over a replacement card's expiry on the same feed page.
+            // takes precedence over a replacement card's expiry on the same feed page. So does one
+            // that couldn't be taken yet: it is read again together with that expiry.
             for (key, record) in terminal {
+                if undecided.contains(&key) {
+                    continue;
+                }
                 if let Some(card) = self.store.card(&key)? {
                     self.finish_terminal_card(&card, &record, decided_at)?;
                 }
             }
-            self.store
-                .apply_answer_page(&identity, &page.cursor.to_string(), &[], decided_at)?;
+            if undecided.is_empty() {
+                self.store.apply_answer_page(
+                    &identity,
+                    &page.cursor.to_string(),
+                    &[],
+                    decided_at,
+                )?;
+            }
             for id in duplicates {
-                self.io.withdraw(scope, &id).await;
+                self.drop_duplicate(scope, &id).await;
             }
             match page.continuation {
                 Some(next) => since = next,
-                None => return Ok(true),
+                None => {
+                    if undecided.contains(active_key) {
+                        self.note_undecided(active_key);
+                        return Ok(false);
+                    }
+                    // The whole feed holds no answer to this key that still waits.
+                    self.forget_first_answer(active_key);
+                    return Ok(true);
+                }
             }
         }
     }
 
-    async fn answer(
-        &self,
-        card: &Card,
-        scope: &SessionScope,
-        record: &ConsentRecord,
-    ) -> Option<CardAnswer> {
+    async fn answer(&self, card: &Card, scope: &SessionScope, record: &ConsentRecord) -> Answered {
         if record.state != ConsentState::Answered
             || record.fields.get("requester_ref").and_then(Value::as_str)
                 != Some(card.dedup_key.as_str())
         {
-            return None;
+            return Answered::No;
         }
-        let decision = match record.fields.get("answered_choice_id")?.as_str()? {
-            "allow_run" => Decision::AllowRun,
-            "allow_24h" => Decision::Allow24h,
-            "allow_always" if card.project_id.is_some() => Decision::AllowAlways,
-            "deny" => Decision::Deny,
-            _ => return None,
+        let choice = record.fields.get("answered_choice_id");
+        let decision = match choice.and_then(Value::as_str) {
+            Some("allow_run") => Decision::AllowRun,
+            Some("allow_24h") => Decision::Allow24h,
+            Some("allow_always") if card.project_id.is_some() => Decision::AllowAlways,
+            Some("deny") => Decision::Deny,
+            _ => return Answered::No,
         };
-        let run_live = !matches!(decision, Decision::AllowRun)
-            || self.io.run_live(scope).await == RunLiveness::Live;
-        Some(CardAnswer {
+        let run_live = if matches!(decision, Decision::AllowRun) {
+            match self.io.run_live(scope).await {
+                RunLiveness::Live => true,
+                RunLiveness::Ended => false,
+                // Taking the answer without knowing would settle the card for good, and the
+                // person's permission would be lost. A settled card takes no other answer.
+                RunLiveness::Unknown
+                    if matches!(card.state, CardState::Filing | CardState::Pending) =>
+                {
+                    return Answered::Undecided
+                }
+                RunLiveness::Unknown => false,
+            }
+        } else {
+            true
+        };
+        Answered::Taken(CardAnswer {
             dedup_key: card.dedup_key.clone(),
             card_id: record.elicitation_id.clone(),
             decision,
             run_live,
+            answered_at_ms: record.fields.get("answered_at_ms").and_then(Value::as_i64),
         })
     }
 
@@ -692,7 +876,7 @@ impl Consent {
         now: i64,
     ) -> Result<bool, GrantsError> {
         let reason = match record.state {
-            ConsentState::Withdrawn => "withdrawn",
+            ConsentState::Withdrawn => WITHDRAWN,
             ConsentState::Expired => "expired",
             _ => return Ok(false),
         };
@@ -708,8 +892,102 @@ impl Consent {
         Ok(true)
     }
 
+    /// Take back a card that another one replaced, or that asks what is decided already. One that
+    /// stays open does no harm: a card's first answer decides, and this one's isn't read.
+    async fn drop_duplicate(&self, scope: &SessionScope, id: &str) {
+        let _ = self.withdraw_card(scope, id).await;
+    }
+
+    async fn withdraw_card(&self, scope: &SessionScope, id: &str) -> Result<bool, ConsentError> {
+        match self.io.withdraw(Some(scope), id).await {
+            Err(error) if error.is_for_the_scope() => self.io.withdraw(None, id).await,
+            done => done,
+        }
+    }
+
+    /// End the calls that still wait under `scope` when its run is known to have ended. Nobody
+    /// would take their answers, so an "Allow" that comes now must not send them. A run that can't
+    /// be told keeps its calls: its owner may only be starting again.
+    async fn end_calls_of_ended_run(&self, scope: &SessionScope) -> Result<(), GrantsError> {
+        if self.io.run_live(scope).await != RunLiveness::Ended {
+            return Ok(());
+        }
+        let identity = identity(scope);
+        let now = (self.clock)();
+        for state in [HeldState::Filing, HeldState::Held] {
+            for call in self.store.calls_in_state(state, now)? {
+                if call.scope == identity {
+                    self.store.finish_unstarted(
+                        &call.batch_id,
+                        &not_started("scope_ended"),
+                        now,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Take the card of `key` back when its callers took back the last call that waited on it, so
+    /// that the person isn't asked about a call nobody wants. True once the card is gone. When the
+    /// person answered it first, that answer is read and counts as any other. A card whose last
+    /// call only ran out of time stays: a late answer still gives a permission.
+    ///
+    /// Whether to do so is read from the stored calls, so a card that couldn't be taken back is
+    /// found again by its watcher, also after a restart.
+    pub(super) async fn take_back_unwanted(&self, key: &str) -> Result<bool, GrantsError> {
+        // A new call joins the card or files another one under this lock, so the card can't gain
+        // a call while it is being taken back.
+        let lock = self.key_lock(key);
+        let _guard = lock.lock().await;
+        let Some(card) = self.store.card(key)? else {
+            return Ok(false);
+        };
+        // While a filing is unsettled, the open card may be one whose id isn't known yet.
+        let Some(id) = card
+            .card_id
+            .as_deref()
+            .filter(|_| card.state == CardState::Pending)
+        else {
+            return Ok(false);
+        };
+        if self.answered_elsewhere(key, id) {
+            return Ok(false);
+        }
+        let calls = self.store.card_calls(key, (self.clock)())?;
+        let Some(call) = last_if_withdrawn(&calls) else {
+            return Ok(false);
+        };
+        match self.withdraw_card(&session(call), id).await {
+            Ok(true) => {
+                self.store
+                    .refuse_card(key, &not_started(WITHDRAWN), (self.clock)())?;
+                Ok(true)
+            }
+            Ok(false) => Ok(false),
+            Err(error) => {
+                tracing::warn!(
+                    target: "llm_tools.consent",
+                    %error,
+                    dedup_key = %key,
+                    "an unwanted approval card could not be taken back; it will be tried again",
+                );
+                Ok(false)
+            }
+        }
+    }
+
     /// Ordinary answer intake uses await, never the recovery feed. A replaced id cannot
-    /// authorize the surviving card even if an old waiter wakes after the replacement.
+    /// authorize the surviving card even if an old waiter wakes after the replacement. True while
+    /// the card still waits for an answer, or for its answer to be read again.
+    ///
+    /// The person may answer long after the program that asked has ended. Its scope opens no route
+    /// then, and the card is read without one: a permission or a denial that outlives the run
+    /// counts, and one for the run settles the card and grants nothing.
+    ///
+    /// Approvals may not know the card any more, after its database was put back or when the
+    /// answer lay unread for longer than it keeps one. Nobody can answer the card then, so it
+    /// ends, and the next call files a new one.
     pub async fn wait_once(&self, key: &str, now: i64) -> Result<bool, GrantsError> {
         let Some(card) = self.store.card(key)? else {
             return Ok(false);
@@ -724,16 +1002,35 @@ impl Consent {
         let Some(id) = card.card_id.as_deref() else {
             return Ok(true);
         };
+        if self.answered_elsewhere(key, id) {
+            return self.read_first_answer(key).await;
+        }
         let scope = session(row);
-        let record = match self.io.wait(&scope, id).await {
+        let answer = match self.io.wait(Some(&scope), id).await {
+            Err(error) if error.is_for_the_scope() => {
+                self.end_calls_of_ended_run(&scope).await?;
+                match self.io.wait(None, id).await {
+                    Err(error @ ConsentError::Refused { .. }) if !error.is_retryable() => {
+                        tracing::warn!(
+                            target: "llm_tools.consent",
+                            code = error.code().unwrap_or_default(),
+                            %error,
+                            dedup_key = %key,
+                            "the approval card of an ended program can't be read; its answer won't count",
+                        );
+                        return Ok(false);
+                    }
+                    answer => answer,
+                }
+            }
+            answer => answer,
+        };
+        let record = match answer {
             Ok(record) => record,
-            Err(ConsentError::Refused { code, .. })
-                if matches!(
-                    code.as_str(),
-                    "scope_not_live" | "scope_epoch_mismatch" | "scope_unverifiable"
-                ) =>
+            Err(error @ ConsentError::Refused { .. })
+                if !error.is_retryable() && !error.is_for_the_scope() =>
             {
-                return Ok(false)
+                return self.end_refused_card(key, id, &error).await;
             }
             Err(_) => return Ok(true),
         };
@@ -743,7 +1040,7 @@ impl Consent {
         // Await may have consumed the full two-minute bound. Authorization must compare
         // the decision against the clock after the reply, not the time the wait began.
         let lock = self.key_lock(key);
-        let _guard = lock.lock().await;
+        let guard = lock.lock().await;
         let Some(current) = self.store.card(key)? else {
             return Ok(false);
         };
@@ -754,17 +1051,31 @@ impl Consent {
             return Ok(false);
         }
         if current.card_id != card.card_id {
-            self.io.withdraw(&scope, id).await;
+            self.drop_duplicate(&scope, id).await;
             return Ok(true);
+        }
+        if self.answered_elsewhere(key, id) {
+            // Reading the feed takes the scope's feed lock before any card lock.
+            drop(guard);
+            return self.read_first_answer(key).await;
         }
         if self.finish_terminal_card(&current, &record, (self.clock)())? {
             return Ok(false);
         }
         let mut newly_answered = false;
-        if let Some(answer) = self.answer(&current, &scope, &record).await {
-            newly_answered = matches!(current.state, CardState::Filing | CardState::Pending);
-            self.store
-                .apply_answer(&current.scope, answer, (self.clock)())?;
+        match self.answer(&current, &scope, &record).await {
+            Answered::No => {}
+            Answered::Undecided => {
+                self.keep_first_answer(key, id);
+                self.note_undecided(key);
+                return Ok(true);
+            }
+            Answered::Taken(answer) => {
+                self.forget_first_answer(key);
+                newly_answered = matches!(current.state, CardState::Filing | CardState::Pending);
+                self.store
+                    .apply_answer(&current.scope, answer, (self.clock)())?;
+            }
         }
         let current = self.store.card(key)?.unwrap_or(current);
         self.settle_calls(&current, (self.clock)(), newly_answered)
@@ -773,6 +1084,56 @@ impl Consent {
             current.state,
             CardState::Pending | CardState::Filing
         ))
+    }
+
+    /// End the card `id` of `key`, which Approvals refused to read with `error` and will refuse
+    /// again: its waiting calls end as never started. True while the key has a card that still
+    /// waits, because another one took this one's place, or got an answer that is still to be
+    /// taken.
+    async fn end_refused_card(
+        &self,
+        key: &str,
+        id: &str,
+        error: &ConsentError,
+    ) -> Result<bool, GrantsError> {
+        let lock = self.key_lock(key);
+        let guard = lock.lock().await;
+        let Some(card) = self.store.card(key)? else {
+            return Ok(false);
+        };
+        if card.card_id.as_deref() != Some(id) {
+            return Ok(true);
+        }
+        if self.answered_elsewhere(key, id) {
+            drop(guard);
+            return self.read_first_answer(key).await;
+        }
+        tracing::warn!(
+            target: "llm_tools.consent",
+            code = error.code().unwrap_or_default(),
+            %error,
+            dedup_key = %key,
+            "Approvals can't read an open approval card any more; the calls that waited for it end, and the next call files a new card",
+        );
+        self.forget_first_answer(key);
+        self.store
+            .refuse_card(key, &not_started("consent_unavailable"), (self.clock)())?;
+        Ok(false)
+    }
+
+    /// Read the answer feed again for the first answer to `key`, which another card of the key got.
+    /// Waiting on the card filed last can't bring that answer. True while the card still waits.
+    async fn read_first_answer(&self, key: &str) -> Result<bool, GrantsError> {
+        self.recover(key, (self.clock)()).await?;
+        let waits = self
+            .store
+            .card(key)?
+            .is_some_and(|card| matches!(card.state, CardState::Filing | CardState::Pending));
+        if waits {
+            // Also when the feed couldn't be read, so that the watcher asks less and less often.
+            self.note_undecided(key);
+        }
+        Ok(waits)
     }
 
     async fn settle_calls(
@@ -836,6 +1197,8 @@ impl Consent {
                         }
                     };
                     if covers {
+                        // The call's deadline may have passed during the question about the run.
+                        let now = self.no_earlier_than(now);
                         self.store
                             .authorize(&row.batch_id, &grant.id, generation, now)?;
                     }
@@ -845,6 +1208,23 @@ impl Consent {
         }
         Ok(())
     }
+}
+
+/// The call among `calls` that ended last, when none waits any more and its caller took it back.
+fn last_if_withdrawn(calls: &[HeldCall]) -> Option<&HeldCall> {
+    let withdrawn = not_started(WITHDRAWN);
+    let waits = |call: &HeldCall| matches!(call.state, HeldState::Filing | HeldState::Held);
+    if calls.iter().any(waits) {
+        return None;
+    }
+    let ended = calls.iter().filter_map(|call| {
+        let result = call.final_result.as_ref()?;
+        Some((result.settled_at_ms, result.body == withdrawn, call))
+    });
+    ended
+        .max_by_key(|(settled_at, by_caller, _)| (*settled_at, *by_caller))
+        .filter(|(_, by_caller, _)| *by_caller)
+        .map(|(_, _, call)| call)
 }
 
 fn card_key(agent: &str, provider: &str, scope: &ScopeIdentity, generation: u64) -> String {
@@ -913,6 +1293,92 @@ fn supports_no_expiry(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    /// A consent module that no test here may ask.
+    struct NoIo;
+
+    #[async_trait::async_trait]
+    impl ConsentIo for NoIo {
+        async fn request(&self, _: &SessionScope, _: &Value) -> Result<String, ConsentError> {
+            unreachable!()
+        }
+        async fn answers(
+            &self,
+            _: Option<&SessionScope>,
+            _: u64,
+        ) -> Result<AnswersPage, ConsentError> {
+            unreachable!()
+        }
+        async fn wait(
+            &self,
+            _: Option<&SessionScope>,
+            _: &str,
+        ) -> Result<ConsentRecord, ConsentError> {
+            unreachable!()
+        }
+        async fn withdraw(&self, _: Option<&SessionScope>, _: &str) -> Result<bool, ConsentError> {
+            unreachable!()
+        }
+        async fn run_live(&self, _: &SessionScope) -> RunLiveness {
+            unreachable!()
+        }
+    }
+
+    /// A call waits for the lock of an answered card, and the card's 24-hour grant ends meanwhile.
+    /// The call gets a new card, and its hold begins after the wait.
+    #[tokio::test]
+    async fn a_grant_that_ends_during_the_wait_for_the_card_lock_names_a_new_card() {
+        const DAY_MS: i64 = 86_400_000;
+        let store = Arc::new(GrantsStore::open_in_memory().unwrap());
+        let consent = Consent::new(store.clone(), Arc::new(NoIo));
+        let scope = ScopeIdentity {
+            owner: "reserved:owner".into(),
+            scope_ref: "run".into(),
+            scope_epoch: 1,
+        };
+        let answered = consent
+            .dedup_key("agent", "typesafe", &scope, 1000)
+            .unwrap();
+        let card = Card {
+            project_id: None,
+            dedup_key: answered.clone(),
+            scope: scope.clone(),
+            agent_id: "agent".into(),
+            provider: "typesafe".into(),
+            content: "card".into(),
+            card_id: Some("card-1".into()),
+            state: CardState::Pending,
+        };
+        store.put_card(&card).unwrap();
+        let answer = CardAnswer {
+            dedup_key: answered.clone(),
+            card_id: "card-1".into(),
+            decision: Decision::Allow24h,
+            run_live: true,
+            answered_at_ms: None,
+        };
+        store.apply_answer(&scope, answer, 1000).unwrap();
+
+        let clock = AtomicI64::new(1000 + DAY_MS - 1);
+        let read_clock = || clock.load(Ordering::SeqCst);
+        let holder = consent.key_lock(&answered).lock_owned().await;
+        let mut locking = std::pin::pin!(
+            consent.lock_admission_card("agent", "typesafe", &scope, read_clock, false)
+        );
+        tokio::select! {
+            biased;
+            _ = &mut locking => panic!("the card's lock is held"),
+            () = std::future::ready(()) => {}
+        }
+        clock.store(1000 + DAY_MS, Ordering::SeqCst);
+        drop(holder);
+        let (key, _guard, now) = locking.await.unwrap();
+        assert_ne!(key, answered, "the answered card can't release the call");
+        assert_eq!(now, 1000 + DAY_MS);
+    }
+
     #[test]
     fn unheld_locks_are_dropped_and_held_ones_kept() {
         let locks = super::Locks::default();

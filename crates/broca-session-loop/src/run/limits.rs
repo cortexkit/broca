@@ -4,8 +4,11 @@ use super::*;
 use broca_protocol::tool_repetition::STOP_REPEATS;
 use broca_protocol::ErrorClass;
 
+/// The calls of a step whose arguments the provider cut, and what is left of the step.
 pub(super) struct CutCalls {
+    /// The step's batch, started with a result for every call whose id the provider cut.
     pub records: Vec<Record>,
+    /// The calls of every other id.
     pub uncut: Vec<ToolCall>,
     pub stop: bool,
 }
@@ -61,6 +64,27 @@ impl CutCalls {
                         CallOutcome::Completed,
                         Some("tool_args_trailing_garbage".into()),
                         Some(now),
+                    );
+                }
+            }
+            // A cut names a call only by its id, which a reply can repeat. Neither the cut nor the
+            // outcome above says which copy was incomplete, so none of them may be sent. Each copy
+            // still needs a result of its own, or the tool turn never closes.
+            for (index, call) in calls.iter().enumerate() {
+                let id = &call.tool_call_id;
+                let named = step.cuts.iter().filter(|cut| &cut.tool_call_id == id);
+                let earlier = calls[..index]
+                    .iter()
+                    .filter(|call| &call.tool_call_id == id)
+                    .count();
+                if (1..=earlier).contains(&named.count()) {
+                    terminal(
+                        &mut records,
+                        run_id,
+                        &batch_id,
+                        call_plan::repeated_id_result(id),
+                        CallOutcome::Completed,
+                        now,
                     );
                 }
             }

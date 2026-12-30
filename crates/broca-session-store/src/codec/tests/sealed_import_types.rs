@@ -138,6 +138,7 @@ fn legacy_entry_facts() -> EntryFacts {
         turn_end_word: None,
         imported_display: None,
         changed_by: Vec::new(),
+        reply_cleaning: None,
     }
 }
 

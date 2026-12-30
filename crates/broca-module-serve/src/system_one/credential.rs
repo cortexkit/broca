@@ -239,9 +239,34 @@ pub(crate) fn addressed_vault_id(
             broca_core::RunError::CredentialsUnavailable => {
                 CredentialError::Unavailable(error.to_string())
             }
+            broca_core::RunError::CredentialAmbiguous { candidate_ids, .. } => {
+                CredentialError::Refused(format!(
+                    "several {} API keys fit ({}) and this model can use only one. Save the one to \
+                     use under the id '{credential_id}', or turn off the others with `ck auth \
+                     logout --id <key>`. Then try again.",
+                    provider_label(&key.provider),
+                    candidate_ids.join(", ")
+                ))
+            }
             other => CredentialError::Refused(other.to_string()),
         })?
-        .ok_or_else(|| format!("credential {credential_id} not found"))?)
+        .ok_or_else(|| {
+            format!(
+                "there is no active {} API key that Model Runner may use. Add one with `ck auth \
+                 login`, then try again.",
+                provider_label(&key.provider)
+            )
+        })?)
+}
+
+/// What a person calls the provider of a fixed source, which always reads an API key.
+fn provider_label(provider: &str) -> &str {
+    match provider {
+        "openai" => "OpenAI",
+        "typesafe" => "TypeSafe",
+        "cloudflare-workers-ai" => "Cloudflare Workers AI",
+        other => other,
+    }
 }
 
 /// A failed vault read as System One answers it: a vault that couldn't answer now

@@ -11,8 +11,8 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    frozen_media, send_preview::SendPhases, unserved, warn_refusal, Commands, Start, StoreActor,
-    READ_RUN_FAILED, SAVE_SEND_FAILED,
+    frozen_media, queued::unsaved, read_failed, send_preview::SendPhases, unserved, warn_refusal,
+    Commands, Start, StoreActor, READ_RUN_FAILED, RUN_SETTINGS, SAVE_SEND_FAILED,
 };
 use crate::actor::pre_user::SentWords;
 use crate::actor::SendOutcome;
@@ -55,7 +55,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 phases,
             )
             .await;
-        if matches!(outcome, SendOutcome::Pending { .. }) {
+        // A stop that came while the interrupt was prepared already ends the paused run, and that
+        // end drains the interrupt.
+        if matches!(outcome, SendOutcome::Pending { .. }) && self.run.is_none() {
             self.end_paused_for_send(mailbox, phases).await;
         }
         outcome
@@ -164,9 +166,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     &self.key,
                     Some(&paused.0),
                     "read settings for a paused steer",
-                    error,
+                    &error,
                 );
-                return SendOutcome::Error(READ_RUN_FAILED.into());
+                return read_failed(&error, RUN_SETTINGS);
             }
         };
         let staged = match send_phase!(
@@ -184,7 +186,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 SentWords::joining(&mut start.request.input, &mut start.title),
                 Delivery::Steer,
                 None,
-                None,
+                start.scope.as_ref(),
                 self.retention_timestamp()
                     .or_else(broca_core::clock::epoch_millis),
                 (reply, mailbox, phases),
@@ -194,8 +196,20 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             Ok(prepared) => prepared,
             Err(outcome) => return outcome,
         };
-        if let Some(provider) = prepared.refused {
+        if let Some(provider) = prepared.refused.clone() {
             return SendOutcome::PreUserUnavailable { provider };
+        }
+        // The paused run may have been stopped while the transforms ran. It then takes no message
+        // any more, also while its end is still being written.
+        let still_paused = self.unfinished_run().is_some_and(|run| {
+            run.run_id == paused.0
+                && run.paused == Some(PauseReason::Restart)
+                && run.cancel.is_none()
+        });
+        if !still_paused {
+            return self
+                .queue_late_steer(start, prepared, &staged, phases)
+                .await;
         }
         let receipt = queue::SteerReceipt {
             ts_ms: self.retention_timestamp(),
@@ -236,9 +250,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 &self.key,
                 Some(&paused.0),
                 "write the paused steer record",
-                error,
+                &error,
             );
-            return SendOutcome::Error(SAVE_SEND_FAILED.into());
+            return unsaved(&error);
         }
         SendOutcome::Paused {
             run_id: paused,

@@ -13,7 +13,7 @@
 use std::sync::Arc;
 
 use broca_protocol::content::Role;
-use broca_protocol::tags::{number_message, ComputedRules, ComputedTags, PartTags};
+use broca_protocol::tags::{number_message_with_rule, ComputedRules, ComputedTags, PartTags};
 
 use super::reader::Reader;
 use crate::backend::SessionBackend;
@@ -33,6 +33,7 @@ impl<B: SessionBackend> Reader<'_, '_, B> {
             };
             let reply = entry.message.role == Role::Assistant;
             let clean = reply && facts.cleans_reply(self.imported());
+            let reply_cleaning = facts.reply_cleaning.unwrap_or_default();
             let base = facts.run_id.as_ref().and(facts.runner_tag_base);
             let rules = ComputedRules {
                 render: facts.render_tags,
@@ -41,12 +42,14 @@ impl<B: SessionBackend> Reader<'_, '_, B> {
             match base {
                 Some(mut high) => {
                     let message = Arc::make_mut(&mut entry.message);
-                    number_message(message, rules, &mut high).map_err(|_| {
-                        SessionError::Fold(format!(
-                            "message {}'s part numbers overflow",
-                            entry.ordinal
-                        ))
-                    })?;
+                    number_message_with_rule(message, rules, reply_cleaning, &mut high).map_err(
+                        |_| {
+                            SessionError::Fold(format!(
+                                "message {}'s part numbers overflow",
+                                entry.ordinal
+                            ))
+                        },
+                    )?;
                 }
                 None if clean => {
                     let message = Arc::make_mut(&mut entry.message);
@@ -56,6 +59,7 @@ impl<B: SessionBackend> Reader<'_, '_, B> {
                         computed: Some(ComputedTags {
                             render: true,
                             clean: true,
+                            reply_cleaning,
                             base: 0,
                         }),
                     })));

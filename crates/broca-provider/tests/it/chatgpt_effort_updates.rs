@@ -75,7 +75,7 @@ fn request(runs: &[Run]) -> (FrozenRenderConfig, CallOptions) {
         episodes.push(EpisodeRenderInput {
             prompt_start,
             first_user: (run.role == Some(Role::User)).then_some(prompt_start),
-            frozen_config: run.frozen_config.clone(),
+            frozen_config: run.frozen_config.clone().into(),
         });
     }
     let frozen = serde_json::from_value(runs.last().unwrap().frozen_config.clone()).unwrap();

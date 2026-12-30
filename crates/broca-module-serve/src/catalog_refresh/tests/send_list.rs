@@ -260,6 +260,32 @@ async fn a_due_turn_waits_as_long_as_a_refresh_may_take() {
     assert!(started.elapsed() >= nearly);
 }
 
+/// A send that can't have its list checked for a moment waits for that, because nobody has said
+/// anything against the list. The list isn't read again for it. A queued send waits longer, since
+/// ending it would lose its message.
+#[tokio::test(start_paused = true)]
+async fn a_send_waits_while_nobody_can_say_whether_the_list_is_trusted() {
+    for (silent, limit) in [(2, SEND_LIST_LIMIT), (10, DUE_TURN_LIST_LIMIT)] {
+        let dir = test_dir();
+        let cache = test_pass_cache(&dir);
+        let current = verified(5);
+        cache.refresh(marked_response(6, 9, &current)).unwrap();
+        let route = scripted_route(vec![]);
+        let silence_ends = Instant::now() + Duration::from_secs(silent);
+        let poller = trusted_poller(&dir, route.clone(), cache.clone(), move || {
+            if Instant::now() < silence_ends {
+                TrustObservation::NoAnswer
+            } else {
+                TrustObservation::Record(current.clone())
+            }
+        });
+        let list = SendList::new(poller.trust.clone().unwrap(), poller);
+        assert_eq!(answer(list.may_admit(limit).await), Answer::Admitted);
+        assert!(Instant::now() >= silence_ends);
+        assert!(route.arguments.lock().unwrap().is_empty());
+    }
+}
+
 /// The installed list, which a send that only checks it once more never has read again.
 struct Installed(&'static str);
 

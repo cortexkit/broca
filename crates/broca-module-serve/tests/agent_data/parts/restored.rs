@@ -35,10 +35,12 @@ async fn restored(
     let rig = rig(here, from.door.clone(), deployment_key()).await;
     let slot = StoreSlot::loaded(rig.registry.store_runtime().unwrap());
     let leases = Arc::new(broca_core::FileLeaseStore::new(rig.root.join("leases")));
-    let registry = rig.registry.as_ref().clone();
-    let restore = StoreRestore::new(registry, &rig.root, Arc::new(slot), leases);
+    let restore = StoreRestore::new(&rig.root, Arc::new(slot), leases);
     let before = files(&rig, session);
-    let report = restore.restore_from_backup(session, false).await.unwrap();
+    let report = restore
+        .restore_from_backup(&rig.registry, session, false)
+        .await
+        .unwrap();
     let changed = files(&rig, session) != before;
     (report["sessions"][0].clone(), changed)
 }

@@ -33,6 +33,205 @@ fn import(name: &str) -> Import {
     .unwrap()
 }
 
+fn entry_id(position: usize) -> String {
+    format!("{position:08x}")
+}
+
+fn synthetic_journal(entries: impl IntoIterator<Item = Value>) -> Vec<u8> {
+    let mut bytes = json!({
+        "type": "session", "version": 3, "id": "synthetic", "cwd": "/synthetic",
+    })
+    .to_string()
+    .into_bytes();
+    for (index, mut row) in entries.into_iter().enumerate() {
+        row["id"] = json!(entry_id(index + 1));
+        if index != 0 && row.get("parentId").is_none() {
+            row["parentId"] = json!(entry_id(index));
+        }
+        bytes.push(b'\n');
+        bytes.extend(row.to_string().bytes());
+    }
+    bytes
+}
+
+fn original(number: usize) -> Value {
+    json!({"type": "message", "message": {"role": "user", "content": [
+        {"type": "fallback"}, {"type": "text", "text": format!("original {number}")},
+    ]}})
+}
+
+fn compaction(first_kept: usize) -> Value {
+    json!({"type": "compaction", "summary": "summary", "firstKeptEntryId": entry_id(first_kept)})
+}
+
+fn magic_context(first_kept: usize) -> Value {
+    let mut row = compaction(first_kept);
+    row["fromExtension"] = json!(true);
+    row["details"] = json!({"source": "magic-context"});
+    row
+}
+
+#[test]
+fn restores_sixty_originals_behind_two_magic_context_compactions() {
+    let mut last = magic_context(38);
+    last["runtime"] = json!({"version": "19.4.9"});
+    let bytes = synthetic_journal(
+        (1..=36)
+            .map(original)
+            .chain([magic_context(13)])
+            .chain((37..=60).map(original))
+            .chain([last]),
+    );
+    let blobs = fixtures().join("blobs");
+    let placed = read(&bytes, &blobs, MAX_IMAGE_BYTES, &mut accept).unwrap();
+    let listing = survey(&bytes, &blobs, MAX_IMAGE_BYTES, &mut accept);
+    assert_eq!((placed.rows.len(), listing.message_count), (60, Some(60)));
+    assert!(listing.supported);
+    assert_eq!(listing.metadata.as_ref(), Some(&placed.metadata));
+    assert_eq!(placed.metadata.folder.as_deref(), Some("/synthetic"));
+    assert_eq!(placed.metadata.writer_version.as_deref(), Some("19.4.9"));
+    for (number, row) in (1..=60).zip(&placed.rows) {
+        let position = number + usize::from(number > 36);
+        assert_eq!(row.message.mid, Some(entry_id(position)));
+        assert_eq!(row.source_entry, position as u64);
+        assert!(!row.finished_summary);
+        assert_eq!(
+            row.message.message.content,
+            [super::mapping::text_block(format!("original {number}"))],
+        );
+        assert_eq!(row.source_parts.as_deref(), Some([1].as_slice()));
+        assert_eq!(row.source_text_ordinals, [Some(0)]);
+        assert_eq!(row.pi.entry_type, "message");
+        assert_eq!(row.pi.role.as_deref(), Some("user"));
+        assert_eq!(row.pi.has_tool_call_id, None);
+    }
+}
+
+fn assert_selection(entries: impl IntoIterator<Item = Value>, expected: &[(u64, bool)]) {
+    let bytes = synthetic_journal(entries);
+    let blobs = fixtures().join("blobs");
+    let placed = read(&bytes, &blobs, MAX_IMAGE_BYTES, &mut accept).unwrap();
+    let listing = survey(&bytes, &blobs, MAX_IMAGE_BYTES, &mut accept);
+    assert!(listing.supported);
+    assert_eq!(listing.message_count, Some(expected.len()));
+    assert_eq!(
+        placed
+            .rows
+            .iter()
+            .map(|row| (row.source_entry, row.finished_summary))
+            .collect::<Vec<_>>(),
+        expected,
+    );
+}
+
+#[test]
+fn magic_context_does_not_override_native_or_other_extension_cuts() {
+    let native = [
+        original(1),
+        original(2),
+        compaction(2),
+        magic_context(1),
+        original(5),
+    ];
+    assert_selection(native.clone(), &[(3, true), (2, false), (5, false)]);
+
+    let mut other = compaction(5);
+    other["fromExtension"] = json!(true);
+    other["details"] = json!({"source": "other-extension"});
+    assert_selection(
+        native
+            .into_iter()
+            .chain([other, magic_context(1), original(8)]),
+        &[(6, true), (5, false), (8, false)],
+    );
+}
+
+#[test]
+fn magic_context_does_not_restore_originals_across_a_reset() {
+    let reset = [
+        original(1),
+        magic_context(1),
+        original(3),
+        json!({"type": "reset_boundary"}),
+        original(5),
+    ];
+    assert_selection(reset.clone(), &[(5, false)]);
+    assert_selection(
+        reset
+            .into_iter()
+            .chain([magic_context(1), original(7), magic_context(3)]),
+        &[(5, false), (7, false)],
+    );
+}
+
+#[test]
+fn magic_context_recovery_stays_on_the_active_branch() {
+    let mut leaf = original(5);
+    leaf["parentId"] = json!(entry_id(3));
+    leaf["fromExtension"] = json!(true);
+    leaf["details"] = json!({"source": "magic-context"});
+    let mut abandoned = compaction(1);
+    abandoned["parentId"] = json!(entry_id(4));
+    abandoned["activeLeafId"] = json!(entry_id(5));
+    assert_selection(
+        [
+            original(1),
+            original(2),
+            magic_context(2),
+            json!({"type": "futureEntry", "parentId": entry_id(1)}),
+            leaf,
+            abandoned,
+        ],
+        &[(1, false), (2, false), (4, false)],
+    );
+}
+
+#[test]
+fn compaction_requires_both_exact_magic_context_marker_fields() {
+    let details = json!({"source": "magic-context"});
+    for fields in [
+        json!({"details": details}),
+        json!({"fromExtension": true}),
+        json!({"fromExtension": "true", "details": details}),
+        json!({"fromExtension": false, "details": details}),
+        json!({"fromExtension": true, "details": {"source": "Magic-Context"}}),
+        json!({"fromExtension": true, "details": {"source": ["magic-context"]}}),
+    ] {
+        let mut ordinary = compaction(2);
+        ordinary
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        assert_selection(
+            [original(1), original(2), ordinary, magic_context(1)],
+            &[(3, true), (2, false)],
+        );
+    }
+}
+
+#[test]
+fn recovered_originals_still_require_supported_entries_and_available_blobs() {
+    let missing_image = json!({"type": "message", "message": {"role": "user", "content": [{
+        "type": "image", "mimeType": "image/png", "data": format!("blob:sha256:{}", "1".repeat(64)),
+    }]}});
+    let blobs = fixtures().join("blobs");
+    for (entry, code) in [
+        (missing_image, "blob_missing"),
+        (json!({"type": "futureEntry"}), "unknown_entry"),
+    ] {
+        let bytes = synthetic_journal([entry, original(2), magic_context(2)]);
+        let refused = read(&bytes, &blobs, MAX_IMAGE_BYTES, &mut accept).unwrap_err();
+        assert_eq!(
+            (refused.code, refused.entry.as_deref()),
+            (code, Some(entry_id(1).as_str()))
+        );
+        let listing = survey(&bytes, &blobs, MAX_IMAGE_BYTES, &mut accept);
+        assert!(!listing.supported);
+        assert_eq!(listing.message_count, None);
+        assert_eq!(listing.unsupported, Some(refused));
+    }
+}
+
 fn builder_wrapped(message: &Value) -> bool {
     matches!(
         message["role"].as_str(),

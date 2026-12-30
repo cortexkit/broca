@@ -620,8 +620,8 @@ mod tests {
 
     use rusqlite::{Connection, OpenFlags};
 
-    use broca_module_serve::wire::{ImportOriginKind, ImportOriginParams, ImportParams};
     use broca_protocol::{ContentBlock, Message, Role, ToolOutput};
+    use broca_wire::{ImportOriginKind, ImportOriginParams, ImportParams};
 
     use super::{
         convert_message_parts, convert_message_parts_with_batching, convert_rows,

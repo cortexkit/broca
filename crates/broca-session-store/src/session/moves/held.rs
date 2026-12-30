@@ -6,16 +6,28 @@
 
 use super::*;
 use crate::{
+    prune::{prune_record, session_key},
     record::{Record, Stream},
-    session::{restore::RestoreError, Session},
+    session::{restore::RestoreError, Session, SessionError, SessionView},
 };
 use broca_records::move_fence::left::{Left, LeftSession};
 
-/// What a stored record is, for comparing two copies of a session.
-fn content(record: &Record) -> [u8; 32] {
+/// What a stored record is, for comparing two copies of a session: its bytes as a compaction cut
+/// leaves them. A cut on either computer takes the provider's signatures out of old replies and
+/// leaves a keyed digest of each (see [`crate::prune`]), so two copies of one reply compare equal
+/// whether both, one or neither of them went through a cut. Two replies whose text or signature
+/// differs stay different.
+fn content(record: &Record, prune_key: &[u8; 32]) -> [u8; 32] {
+    let body = if matches!(record, Record::Assistant(_) | Record::Input(_)) {
+        let mut cut = record.clone();
+        prune_record(&mut cut, prune_key);
+        cut.encode_body()
+    } else {
+        record.encode_body()
+    };
     let mut hash = Sha256::new();
     hash.update(record.kind().to_le_bytes());
-    hash.update(record.encode_body());
+    hash.update(body);
     hash.finalize().into()
 }
 
@@ -45,6 +57,34 @@ impl LeftMark {
             hex(&self.incarnation.0),
             self.own_part,
         )
+    }
+}
+
+impl<B: SessionBackend> Session<B> {
+    /// [`Session::view`], also of a session that moved to another computer or into an archive,
+    /// whose copy here is still whole. It reads as the session it was before it went. Only for
+    /// deciding whether that copy may be deleted, and deleting it: nothing else may be answered
+    /// from it.
+    pub async fn view_also_moved(
+        backend: B,
+        addr: SessionAddr,
+        triple: &SessionTriple,
+        deployment: &DeploymentKey,
+    ) -> Result<SessionView<B>, SessionError> {
+        let (stored, version) = backend
+            .read_head(&addr)
+            .await?
+            .ok_or(SessionError::Missing)?;
+        let (mut head, key) = head::open(&stored, deployment).map_err(SessionError::Head)?;
+        if !matches!(head.residence, Residence::Moved(_) | Residence::Archived(_)) {
+            return Self::view(backend, addr, triple, deployment).await;
+        }
+        if &head.triple != triple {
+            return Err(SessionError::TripleMismatch);
+        }
+        head.residence = Residence::Local(());
+        let read = Self::read_under(backend, addr, (head, key, version), None, false);
+        Self::loaded_view(read.await?)
     }
 }
 
@@ -116,15 +156,16 @@ impl Export {
     }
 
     /// Whether this session is `held` itself or a later state of it: every record of `held` is
-    /// here, unchanged, except messages that a later undo took back. Which files hold the records
-    /// doesn't matter, since sealing moves them from one to another.
+    /// here, unchanged, except messages that a later undo took back and the signatures and encrypted
+    /// data that a cut takes out of old replies. Which files hold the records doesn't matter, since
+    /// sealing moves them from one to another.
     pub async fn continues(
         &self,
         held: &Self,
         addr: &SessionAddr,
         deployment: &DeploymentKey,
     ) -> Result<bool, Error> {
-        let (ours, _) = self.head(addr, deployment)?;
+        let (ours, key, _) = self.open_head(addr, deployment)?;
         let (theirs, _) = held.head(addr, deployment)?;
         if ours.triple != theirs.triple
             || ours.session_id != theirs.session_id
@@ -132,16 +173,18 @@ impl Export {
         {
             return Ok(false);
         }
+        // Both copies are the same session, so they have the same data key.
+        let prune_key = session_key(&key);
         let mut wanted = BTreeMap::new();
         held.visit(addr, deployment, |seq, record| {
-            wanted.insert(seq, (content(record), record.stream(), false));
+            wanted.insert(seq, (content(record, &prune_key), record.stream(), false));
         })
         .await?;
         let (mut changed, mut undone) = (false, Vec::new());
         self.visit(addr, deployment, |seq, record| {
             if let Some((expected, _, found)) = wanted.get_mut(&seq) {
                 *found = true;
-                changed |= content(record) != *expected;
+                changed |= content(record, &prune_key) != *expected;
             } else if let Record::TranscriptReverted(revert) = record {
                 undone.push(revert.from_seq..=revert.through_seq);
             }
@@ -165,5 +208,53 @@ impl Export {
             .await
             .map_err(invalid)?;
         session.visit_records(visit).await.map_err(invalid)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use broca_protocol::content::{ContentBlock, Message, Role};
+
+    use super::*;
+    use crate::record::{Input, Placement};
+
+    fn said(text: &str, signature: &str) -> Record {
+        let reasoning = ContentBlock::Reasoning {
+            text: text.into(),
+            signature: Some(signature.into()),
+        };
+        Record::Input(Input {
+            run_id: "run".into(),
+            placement: Placement::Imported,
+            message: std::sync::Arc::new(Message::new(Role::Assistant, vec![reasoning])),
+            written_at_ms: None,
+            submission_id: None,
+            notice: None,
+            tags_v1: None,
+            receipt_seq: None,
+            pruned: Vec::new(),
+            media: Vec::new(),
+        })
+    }
+
+    /// It doesn't matter which of the two copies went through a cut. Any other difference counts,
+    /// also in a signature that only one of them still has.
+    #[test]
+    fn a_cut_is_the_only_difference_two_copies_of_a_message_may_have() {
+        let key = [3; 32];
+        let content = |record: &Record| content(record, &key);
+        let cut = |mut record: Record| {
+            prune_record(&mut record, &key);
+            record
+        };
+        let whole = said("thought", "signature");
+        let pruned = cut(whole.clone());
+        assert_ne!(whole, pruned);
+        assert_eq!(content(&whole), content(&pruned));
+        for other in [said("thought", "another"), said("other", "signature")] {
+            assert_ne!(content(&whole), content(&other));
+            assert_ne!(content(&pruned), content(&other));
+            assert_ne!(content(&whole), content(&cut(other)));
+        }
     }
 }

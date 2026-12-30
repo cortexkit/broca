@@ -101,7 +101,7 @@ fn every_family_counts_the_bytes_it_renders() {
         WireFamilyId::BedrockConverse,
     ] {
         let frozen = frozen_config_for_family(family, "model");
-        let renderer = wire_family(family).unwrap();
+        let renderer = wire_family(family);
         let rendered = renderer.render(&frozen, &opts);
         assert!(rendered.len() > 500, "{family:?} rendered the transcript");
         assert_eq!(

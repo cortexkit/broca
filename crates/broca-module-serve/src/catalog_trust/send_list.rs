@@ -180,6 +180,13 @@ impl SendListCheck for SendList {
                 },
             };
             let left = deadline.saturating_duration_since(self.trust.now());
+            let unanswered = data_use == DataUse::Blocked(Some(causes::TRUST_RECORD_UNREADABLE));
+            if unanswered && refresh.is_none() && !self.trust.is_closing() && left > LAST_LOOK {
+                // Nobody has said anything about the list, so there is nothing to refuse yet, and a
+                // refresh wouldn't help. A queued send that ended here would lose its message.
+                self.trust.next_look(&mut changes, deadline).await;
+                continue;
+            }
             if refresh_ended || !waits || left <= LAST_LOOK {
                 return Err(refusal);
             }

@@ -1,6 +1,6 @@
 //! Opening broca's databases at its start: one that another program still holds locked, such as a
-//! backup or a tool that copies the data folder, is waited for, and a damaged one is replaced by
-//! an empty one, because no chat is kept in any of them.
+//! backup or a tool that copies the data folder, is waited for. The record of paid decision
+//! requests is never replaced automatically: a repeat could otherwise be billed again.
 //!
 //! The damaged file is kept beside the new one, under a name [`is_set_aside`] knows, and
 //! `ck doctor` tells what was lost for as long as it is there. Damage that only a later step of
@@ -22,9 +22,17 @@ use std::time::{Duration, Instant};
 pub const LOCK_WAIT: Duration = Duration::from_secs(45);
 /// The pause between two tries. Each store waits for a lock by itself too, for five seconds.
 const LOCK_PAUSE: Duration = Duration::from_millis(100);
+/// A read-only probe must not wait out a writer; the ordinary startup open owns the wait.
+const PROBE_WAIT: Duration = Duration::from_millis(25);
 
 /// The databases a start replaces when they are damaged.
-pub const REPLACED: [&str; 3] = ["run-index.db", "system-one.db", "grants.db"];
+const REPLACED_ON_RECHECK: [&str; 2] = ["run-index.db", "grants.db"];
+pub const DECISION_DB: &str = "system-one.db";
+pub const DECISION_DB_DAMAGED: &str =
+    "Model Runner refuses decision requests: repair the damaged system-one.db file or move it with any system-one.db-wal, system-one.db-shm and system-one.db-journal files, then restart Model Runner.";
+pub const LATE_RESULTS_DB_LOSS: &str =
+    "Model Runner replaced late-results.db, so it may miss results and not retry cancellations for finished runs that started more than seven days ago.";
+const REPLACEMENT_NOTICE_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 /// What follows a database's name in the name of its damaged file, before the time.
 const SET_ASIDE: &str = ".damaged-";
 /// The files SQLite keeps beside a database. Renamed with it, because they can hold its newest
@@ -39,6 +47,7 @@ pub struct StartDatabases {
     left: Cell<Duration>,
     /// [`is_damaged`], which a test replaces to see when a check runs.
     check: Box<dyn Fn(&Path) -> bool + Send>,
+    decision_db_damaged: Cell<bool>,
 }
 
 impl StartDatabases {
@@ -47,6 +56,7 @@ impl StartDatabases {
         Self {
             left: Cell::new(wait),
             check: Box::new(is_damaged),
+            decision_db_damaged: Cell::new(false),
         }
     }
 
@@ -58,11 +68,29 @@ impl StartDatabases {
         if std::fs::remove_file(root.join(CHECK_NEXT)).is_err() {
             return;
         }
-        for name in REPLACED {
+        for name in REPLACED_ON_RECHECK {
             let path = root.join(name);
             if path.is_file() && (self.check)(&path) {
                 set_aside(&path);
             }
+        }
+        self.decision_db_damaged
+            .set(database_damaged_read_only(&root.join(DECISION_DB), true));
+    }
+
+    /// Keep a damaged decision store in place. A missing store opens normally; a locked one
+    /// gets the same wait as the other databases, and errors other than damage still stop startup.
+    pub fn open_decision_store<T, E: std::fmt::Display>(
+        &self,
+        path: &Path,
+        open: impl FnMut(&Path) -> Result<T, E>,
+    ) -> Result<Option<T>, E> {
+        if self.decision_db_damaged.get() {
+            return Ok(None);
+        }
+        match self.open_waiting(path, open) {
+            Err(error) if decision_db_failed(path, &error) => Ok(None),
+            result => result.map(Some),
         }
     }
 
@@ -113,7 +141,7 @@ impl StartDatabases {
     /// every failed open as damage, which a lock isn't. Any other failure here is left to that
     /// store's own open.
     pub fn wait_for_lock(&self, path: &Path) {
-        if !path.is_file() {
+        if !path.is_file() || database_damaged_read_only(path, false) {
             return;
         }
         let _ = self.open_waiting(path, |path| {
@@ -128,6 +156,11 @@ impl StartDatabases {
     }
 }
 
+/// Confirm damage reported during an open or a later startup recovery step.
+pub fn decision_db_failed(path: &Path, error: &impl std::fmt::Display) -> bool {
+    speaks_of_damage(error) && database_damaged_read_only(path, true)
+}
+
 /// Whether an open failed only because the database is locked. The stores pass SQLite's own words
 /// on: "database is locked", "database table is locked", "The database file is locked".
 fn is_locked(error: &impl std::fmt::Display) -> bool {
@@ -137,7 +170,7 @@ fn is_locked(error: &impl std::fmt::Display) -> bool {
 /// Whether `error` carries SQLite's words for a damaged file, or rusqlite's for the same codes.
 /// The stores pass them on unchanged. Whole phrases, because an error can also name a folder or a
 /// setting.
-fn speaks_of_damage(error: &impl std::fmt::Display) -> bool {
+pub(crate) fn speaks_of_damage(error: &impl std::fmt::Display) -> bool {
     let error = error.to_string();
     [
         "disk image is malformed",
@@ -163,8 +196,8 @@ pub fn note_failed_start(root: &Path, error: &impl std::fmt::Display) {
 /// Whether SQLite calls the database at `path` damaged: it isn't a database, or its pages don't
 /// fit together. A lock, a full disk or missing rights are never damage. Nor is a value that
 /// breaks a rule of its table, which `quick_check` reports too: the file itself is whole.
-fn is_damaged(path: &Path) -> bool {
-    use rusqlite::{ErrorCode, OpenFlags};
+pub(crate) fn is_damaged(path: &Path) -> bool {
+    use rusqlite::OpenFlags;
     let bytes = std::fs::metadata(path).map_or(0, |found| found.len());
     tracing::warn!(target: "store", path = %path.display(), bytes,
         "the start checks a whole database for damage, which takes minutes for a large one");
@@ -175,6 +208,71 @@ fn is_damaged(path: &Path) -> bool {
     .and_then(|connection| {
         connection.query_row("PRAGMA quick_check(1)", [], |row| row.get::<_, String>(0))
     });
+    failed_integrity_check(checked)
+}
+
+/// A read-only probe that honors SQLite locks and journals. An interrupted write can look like
+/// a damaged main file until SQLite rolls it back; only a writable open may do that. Reading
+/// the schema is cheap; checking data pages is reserved for an error that names damage or a full
+/// Doctor run.
+pub fn database_damaged_read_only(path: &Path, full: bool) -> bool {
+    use rusqlite::{config::DbConfig, OpenFlags};
+    let Ok(path) = path.canonicalize() else {
+        return false;
+    };
+    if !can_probe_without_wal_changes(&path).unwrap_or(false) {
+        return false;
+    }
+    let Ok(mut uri) = url::Url::from_file_path(path) else {
+        return false;
+    };
+    uri.set_query(Some("mode=ro&readonly_shm=1"));
+    let connection = rusqlite::Connection::open_with_flags(
+        uri.as_str(),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+    );
+    failed_integrity_check(connection.and_then(|connection| {
+        connection.busy_timeout(PROBE_WAIT)?;
+        connection.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+        connection.execute_batch("PRAGMA temp_store=MEMORY; PRAGMA trusted_schema=OFF;")?;
+        if full {
+            connection.query_row("PRAGMA quick_check(1)", [], |row| row.get::<_, String>(0))
+        } else {
+            connection.prepare("SELECT name FROM sqlite_schema LIMIT 1")?;
+            Ok("ok".into())
+        }
+    }))
+}
+
+/// SQLite may create a missing WAL or shared-memory file during a read-only open. Windows can
+/// create the shared-memory file even with `readonly_shm=1`; any existing side files can also
+/// disappear when a writer closes. These stores use rollback journals, so defer WAL inputs to
+/// the ordinary open rather than risk changing their side files.
+fn can_probe_without_wal_changes(path: &Path) -> std::io::Result<bool> {
+    use std::io::{ErrorKind, Read};
+    let mut file = std::fs::File::open(path)?;
+    if file.metadata()?.len() == 0 {
+        // There is no database to check, and SQLite can remove side files in this case.
+        return Ok(false);
+    }
+    let mut header = [0; 20];
+    let sqlite_header = match file.read_exact(&mut header) {
+        Ok(()) => &header[..16] == b"SQLite format 3\0",
+        Err(error) if error.kind() == ErrorKind::UnexpectedEof => false,
+        Err(error) => return Err(error),
+    };
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    match std::fs::metadata(wal) {
+        // SQLite considers a zero-length WAL absent, even if its directory entry is present.
+        Ok(wal) if !wal.is_file() || wal.len() != 0 => Ok(false),
+        Err(error) if error.kind() != ErrorKind::NotFound => Err(error),
+        _ => Ok(!sqlite_header || header[19] != 2),
+    }
+}
+
+fn failed_integrity_check(checked: rusqlite::Result<String>) -> bool {
+    use rusqlite::ErrorCode;
     match checked {
         Ok(found) => {
             found != "ok"
@@ -191,7 +289,7 @@ fn is_damaged(path: &Path) -> bool {
 
 /// Renames the damaged database at `path` and the files SQLite kept with it. Whether it is out
 /// of the way.
-fn set_aside(path: &Path) -> bool {
+pub(crate) fn set_aside(path: &Path) -> bool {
     let with = |base: &Path, suffix: &str| {
         let mut name = base.as_os_str().to_owned();
         name.push(suffix);
@@ -236,9 +334,58 @@ fn log_not_set_aside(path: &Path, error: &std::io::Error) {
 /// Whether the file `name` is the damaged file of the database `database`, and not one of the
 /// files SQLite kept beside it.
 pub fn is_set_aside(name: &OsString, database: &str) -> bool {
-    name.to_str()
-        .and_then(|name| name.strip_prefix(database)?.strip_prefix(SET_ASIDE))
-        .is_some_and(|rest| !SIDECARS.iter().any(|sidecar| rest.ends_with(sidecar)))
+    set_aside_stamp(name, database).is_some()
+}
+
+fn set_aside_stamp<'a>(name: &'a std::ffi::OsStr, database: &str) -> Option<&'a str> {
+    let rest = name
+        .to_str()?
+        .strip_prefix(database)?
+        .strip_prefix(SET_ASIDE)?;
+    (!SIDECARS.iter().any(|sidecar| rest.ends_with(sidecar))).then_some(rest)
+}
+
+/// The faults for this process. A kept file ages out only on a later start, not between probes.
+pub fn health_faults(
+    root: &Path,
+    now: std::time::SystemTime,
+    decision_damaged: bool,
+) -> Vec<String> {
+    let now = chrono::DateTime::<chrono::Utc>::from(now).naive_utc();
+    let filenames: Vec<_> = std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name())
+        .collect();
+    let recent = |database| {
+        filenames
+            .iter()
+            .filter_map(|name| set_aside_stamp(name, database))
+            .map(|name| name.split('.').next().unwrap_or(name))
+            .filter_map(|stamp| {
+                let at = chrono::NaiveDateTime::parse_from_str(stamp, "%Y%m%dT%H%M%SZ").ok()?;
+                (now - at <= chrono::TimeDelta::from_std(REPLACEMENT_NOTICE_AGE).ok()?)
+                    .then_some((at, stamp))
+            })
+            .max()
+            .map(|(_, stamp)| stamp)
+    };
+    let mut faults = Vec::new();
+    if let Some(stamp) = recent("run-index.db") {
+        faults.push(format!("Model Runner replaced run-index.db at {stamp}, so spending limits may not count usage that Spending Tracker had not read."));
+    }
+    if recent("grants.db").is_some() {
+        faults
+            .push("Model Runner lost saved permissions for model tools and will ask again.".into());
+    }
+    if recent(crate::held_runtime::LATE_RESULTS_DB).is_some() {
+        faults.push(LATE_RESULTS_DB_LOSS.into());
+    }
+    if decision_damaged {
+        faults.push(DECISION_DB_DAMAGED.into());
+    }
+    faults
 }
 
 #[cfg(test)]
@@ -302,12 +449,21 @@ mod tests {
                 scope.spawn(move || {
                     let databases = StartDatabases::begin(LOCK_WAIT);
                     let mut failed = 0;
-                    let opened = databases.open(&path, |path| {
+                    let mut checked_open = |path: &Path| {
                         open(path).inspect_err(|error| {
                             assert!(is_locked(error), "{name}: {error}");
                             failed += 1;
                         })
-                    });
+                    };
+                    let opened = if name == DECISION_DB {
+                        databases
+                            .open_decision_store(&path, &mut checked_open)
+                            .map(|store| {
+                                store.expect("a lock is not damage");
+                            })
+                    } else {
+                        databases.open(&path, &mut checked_open)
+                    };
                     opened.unwrap_or_else(|error| panic!("{name}: {error}"));
                     assert!(failed > 0, "{name} never met the lock");
                 });
@@ -330,11 +486,163 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn decision_writer_leaves_damaged_file_and_cold_side_files_untouched() {
+        let root = root("decision-writer-damage");
+        let path = root.join(DECISION_DB);
+        drop(broca_store::SystemOneStore::open(&path).unwrap());
+        let mut malformed = std::fs::read(&path).unwrap();
+        let pages = u32::from_be_bytes(malformed[28..32].try_into().unwrap());
+        // A SQLite header that promises one more page than the file contains.
+        malformed[28..32].copy_from_slice(&(pages + 1).to_be_bytes());
+        let not_sqlite = vec![0x5a; malformed.len()];
+        let sides: [(&str, &[u8]); 3] = [
+            ("-wal", b""),
+            ("-shm", b"stale shared memory"),
+            ("-journal", b"\0cold journal"),
+        ];
+        for bytes in [not_sqlite, malformed] {
+            std::fs::write(&path, &bytes).unwrap();
+            for (suffix, contents) in sides {
+                std::fs::write(beside(&path, suffix), contents).unwrap();
+            }
+            assert!(database_damaged_read_only(&path, false));
+
+            let error = broca_store::SystemOneStore::open(&path)
+                .err()
+                .expect("the real writer must reject the damaged file");
+            assert!(speaks_of_damage(&error), "{error}");
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            for (suffix, contents) in sides {
+                assert_eq!(std::fs::read(beside(&path, suffix)).unwrap(), contents);
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_nonempty_wal_defers_probing_even_with_a_rollback_database_header() {
+        let root = root("rollback-header-with-wal");
+        let path = root.join(DECISION_DB);
+        drop(broca_store::SystemOneStore::open(&path).unwrap());
+        let mut bytes = std::fs::read(&path).unwrap();
+        assert_eq!(bytes[18..20], [1, 1], "rollback-journal mode");
+        let pages = u32::from_be_bytes(bytes[28..32].try_into().unwrap());
+        bytes[28..32].copy_from_slice(&(pages + 1).to_be_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(database_damaged_read_only(&path, false));
+
+        let wal = beside(&path, "-wal");
+        let contents = b"leftover write-ahead log";
+        std::fs::write(&wal, contents).unwrap();
+        assert!(!can_probe_without_wal_changes(&path).unwrap());
+        assert!(!database_damaged_read_only(&path, false));
+        assert!(!database_damaged_read_only(&path, true));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(std::fs::read(&wal).unwrap(), contents);
+        assert!(!beside(&path, "-shm").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn decision_store_rights_errors_are_not_damage() {
+        let root = root("decision-rights");
+        let path = root.join(DECISION_DB);
+        let open = STORES[1].1;
+        open(&path).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let databases = StartDatabases::begin(LOCK_WAIT);
+        assert_eq!(
+            databases
+                .open_decision_store(&path, |_| Err::<(), _>("Permission denied (os error 13)")),
+            Err("Permission denied (os error 13)")
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(set_aside_files(&root, DECISION_DB).is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_decision_database_is_not_replaced_or_reported_as_damage() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = root("unreadable-decision-store");
+        let path = root.join(DECISION_DB);
+        let open = STORES[1].1;
+        open(&path).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if rustix::process::geteuid().is_root() {
+            // Root can read mode 000. Exercise the same error branch in the injected test.
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        } else {
+            let result = StartDatabases::begin(LOCK_WAIT).open_decision_store(&path, open);
+            assert!(result.unwrap_err().contains("Permission denied"));
+            assert!(!database_damaged_read_only(&path, false));
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0
+            );
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(set_aside_files(&root, DECISION_DB).is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn replacement_faults_expire_at_start_after_twenty_four_hours() {
+        let root = root("damage-health-age");
+        for database in ["run-index.db", "grants.db", "late-results.db", DECISION_DB] {
+            std::fs::write(
+                root.join(format!("{database}.damaged-20260101T000000Z")),
+                b"kept",
+            )
+            .unwrap();
+        }
+        // A collision suffix is valid but a side file alone and a prior unreadable file are not.
+        std::fs::write(
+            root.join("run-index.db.damaged-20260101T000000Z.1"),
+            b"kept",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("run-index.db.damaged-20260102T000000Z-wal"),
+            b"ignored",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("late-results.db.unreadable-1767312000000"),
+            b"ignored",
+        )
+        .unwrap();
+        let limit: std::time::SystemTime =
+            chrono::DateTime::parse_from_rfc3339("2026-01-02T00:00:00Z")
+                .unwrap()
+                .into();
+        let age_step = Duration::from_secs(1);
+        for start in [limit - age_step, limit] {
+            let faults = health_faults(&root, start, false);
+            assert_eq!(faults.len(), 3);
+            assert!(faults[0].contains("20260101T000000Z"));
+            assert!(faults[1].contains("permissions"));
+            assert!(faults[2].contains("seven days"));
+        }
+        let after = limit + age_step;
+        assert!(health_faults(&root, after, false).is_empty());
+        assert_eq!(health_faults(&root, after, true), [DECISION_DB_DAMAGED]);
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 7);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// A database that isn't one any more is kept under another name, and the start goes on with
     /// an empty one. The next start opens that one and sets nothing aside.
     #[test]
     fn a_damaged_database_is_kept_and_replaced() {
         for (name, open) in STORES {
+            if name == DECISION_DB {
+                continue;
+            }
             let root = root(&format!("damaged-{name}"));
             let path = root.join(name);
             open(&path).unwrap();

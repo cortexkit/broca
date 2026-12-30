@@ -94,19 +94,27 @@ pub(crate) struct FakeSessions {
     sent: Mutex<Vec<SendRequest>>,
     reads: Mutex<HashMap<String, usize>>,
     cancelled: Mutex<Vec<String>>,
-    /// Sends wait for this to open, so two calls can meet in flight.
-    gate: Option<Arc<tokio::sync::Notify>>,
+    /// Keep a send in flight until the test has made a second call with its key.
+    gate: Option<SendGate>,
     /// This many reads of a run fail before any succeeds.
     read_errors: Mutex<usize>,
     /// A cancel is accepted but never stops the run.
     ignore_cancel: bool,
     /// When a send queues, the result of withdrawing its submission.
     queue_retraction: Option<RetractResponse>,
+    /// Only the first session's send queues, and once withdrawn it stays so.
+    queues_once: bool,
     retracted: Mutex<Vec<SubmissionId>>,
     /// The next sends are refused with these, in order.
     refusals: Mutex<std::collections::VecDeque<ServeError>>,
     /// What the next status read learns about an ended send, instead of seeing a run.
     status_refusal: Mutex<Option<ServeError>>,
+}
+
+#[derive(Default)]
+struct SendGate {
+    entered: tokio::sync::Notify,
+    resume: Arc<tokio::sync::Notify>,
 }
 
 impl FakeSessions {
@@ -115,6 +123,11 @@ impl FakeSessions {
             ends: Mutex::new(ends),
             ..Default::default()
         })
+    }
+
+    /// The next send is refused with `error`.
+    pub(crate) fn refuse_next(&self, error: ServeError) {
+        self.refusals.lock().unwrap().push_back(error);
     }
 
     pub(crate) fn sent(&self) -> Vec<SendRequest> {
@@ -126,20 +139,27 @@ impl FakeSessions {
 impl Sessions for FakeSessions {
     async fn send(&self, request: SendRequest) -> Result<SendResponse, ServeError> {
         if let Some(gate) = &self.gate {
-            gate.notified().await;
+            gate.entered.notify_one();
+            gate.resume.notified().await;
         }
         assert!(request.run_id.is_none());
         if let Some(refusal) = self.refusals.lock().unwrap().pop_front() {
             return Err(refusal);
         }
         let run_id = format!("run-{}", request.session.session);
+        let submission_id = format!("sub-{run_id}");
+        if self.queues_once
+            && (self.retracted.lock().unwrap().iter()).any(|queued| queued.0 == submission_id)
+        {
+            return Err(ServeError::SendRetracted { submission_id });
+        }
         let mut sent = self.sent.lock().unwrap();
         if !sent.iter().any(|send| send.session == request.session) {
             sent.push(request);
         }
-        if self.queue_retraction.is_some() {
+        if self.queue_retraction.is_some() && !(self.queues_once && sent.len() > 1) {
             return Ok(SendResponse::Pending {
-                submission_id: format!("sub-{run_id}"),
+                submission_id,
                 send_awaits: None,
             });
         }
@@ -838,27 +858,44 @@ async fn a_paused_run_is_stopped_and_a_refused_request_is_final() {
     assert_eq!(rig.sessions.sent().len(), 2);
 }
 
+fn gated_rig() -> Rig {
+    let sessions = Arc::new(FakeSessions {
+        ends: Mutex::new(vec![completed("Teal.", Some(1_000), Some(500))]),
+        gate: Some(SendGate::default()),
+        ..Default::default()
+    });
+    rig(
+        FakeSelect::answering(Ok(route("anthropic", "claude-sonnet", Some(metered())))),
+        sessions,
+    )
+}
+
 /// Two calls with one key at once share one run and one answer.
 #[tokio::test]
 async fn concurrent_repeats_share_one_run() {
-    let gate = Arc::new(tokio::sync::Notify::new());
-    let sessions = Arc::new(FakeSessions {
-        ends: Mutex::new(vec![completed("Teal.", Some(1_000), Some(500))]),
-        gate: Some(gate.clone()),
-        ..Default::default()
-    });
-    let rig = rig(
-        FakeSelect::answering(Ok(route("anthropic", "claude-sonnet", Some(metered())))),
-        sessions,
-    );
+    let rig = gated_rig();
+    let gate = rig.sessions.gate.as_ref().unwrap();
+    // The repeat can wait for an earlier key on disk. Keep the first call blocked until
+    // the repeat reaches the synchronous lookup just before it joins the running call.
+    let consent = FakeConsent {
+        on_lookup: Some(gate.resume.clone()),
+        ..FakeConsent::deciding(false)
+    };
     let (first, second) = tokio::join!(rig.call(text_call(), Some("k1")), async {
-        // Let the first call reach its send before the second arrives.
-        tokio::task::yield_now().await;
-        let second = rig.call(text_call(), Some("k1"));
-        gate.notify_one();
-        second.await
+        gate.entered.notified().await;
+        rig.complete
+            .answer(
+                Some(&principal()),
+                &flow_scope(),
+                &arguments(text_call()),
+                Some("k1"),
+                &Allow,
+                Some(&consent),
+            )
+            .await
     });
     assert_eq!(first.unwrap().get(), second.unwrap().get());
+    assert_eq!(rig.select.asked.lock().unwrap().len(), 1);
     assert_eq!(rig.sessions.sent().len(), 1);
 }
 
@@ -890,7 +927,8 @@ async fn a_gated_scope_sends_nothing() {
 /// Consent holds as the route's would decide them: the held calls it already has, the calls it
 /// was asked to decide, and what it decides.
 struct FakeConsent {
-    held: Mutex<HashMap<String, Answer>>,
+    on_lookup: Option<Arc<tokio::sync::Notify>>,
+    held: Mutex<HashMap<String, (BatchScope, String, Answer)>>,
     asked: Mutex<Vec<(String, String, String, String)>>,
     releases: bool,
 }
@@ -898,6 +936,7 @@ struct FakeConsent {
 impl FakeConsent {
     fn deciding(releases: bool) -> Self {
         Self {
+            on_lookup: None,
             held: Mutex::default(),
             asked: Mutex::default(),
             releases,
@@ -907,8 +946,13 @@ impl FakeConsent {
 
 #[async_trait]
 impl Consent for FakeConsent {
-    fn held(&self, batch_id: &str) -> Option<Answer> {
-        self.held.lock().unwrap().get(batch_id).cloned()
+    fn held(&self, batch_id: &str, batch_scope: &BatchScope, args_digest: &str) -> Option<Answer> {
+        if let Some(lookup) = &self.on_lookup {
+            lookup.notify_one();
+        }
+        let (scope, digest, answer) = self.held.lock().unwrap().get(batch_id)?.clone();
+        assert_eq!((&scope, digest.as_str()), (batch_scope, args_digest));
+        Some(answer)
     }
 
     async fn consent(
@@ -928,10 +972,14 @@ impl Consent for FakeConsent {
         }
         let held =
             serde_json::value::to_raw_value(&json!({"held": {"reason": "consent"}})).unwrap();
-        self.held
-            .lock()
-            .unwrap()
-            .insert(call.batch_id, Ok(held.clone()));
+        self.held.lock().unwrap().insert(
+            call.batch_id,
+            (
+                call.batch_scope.clone(),
+                call.args_digest.to_owned(),
+                Ok(held.clone()),
+            ),
+        );
         Consented::Answered(Ok(held))
     }
 }
@@ -1073,6 +1121,89 @@ async fn an_approved_completion_runs_on_its_held_route() {
         .await;
     // The record already holds an outcome: it answers that, and runs nothing more.
     assert_eq!(refused.unwrap().get(), answer.get());
+    assert_eq!(rig.sessions.sent().len(), 1);
+}
+
+/// Automations got a new connection, so its flow's scope has a new epoch, and repeats a completion
+/// under the same key. The recorded answer comes back, also from a record whose key an earlier
+/// version made with the epoch in it, and nothing is sent again.
+#[tokio::test]
+async fn a_flows_repeat_under_a_new_epoch_replays_the_recorded_answer() {
+    let rig = rig(
+        FakeSelect::answering(Ok(route("anthropic", "claude-sonnet", Some(metered())))),
+        FakeSessions::ending(vec![completed("Teal.", Some(1_000), Some(500))]),
+    );
+    let mut later = flow_scope();
+    if let SendScope::Stamped(bind) = &mut later {
+        bind.scope.scope_epoch = 2;
+    }
+    let repeat = |complete: Arc<Complete>| {
+        let later = later.clone();
+        async move {
+            complete
+                .answer(
+                    Some(&principal()),
+                    &later,
+                    &arguments(text_call()),
+                    Some("k1"),
+                    &Allow,
+                    None,
+                )
+                .await
+                .unwrap()
+        }
+    };
+    let first = rig.call(text_call(), Some("k1")).await.unwrap();
+    assert_eq!(repeat(rig.complete.clone()).await.get(), first.get());
+    assert_eq!(rig.sessions.sent().len(), 1);
+
+    let recorded = rig
+        .store
+        .lookup(STORE_ROLE, &key_of("k1"))
+        .unwrap()
+        .unwrap();
+    let call = admit(
+        Some(&principal()),
+        &later,
+        &arguments(text_call()),
+        Some("k1"),
+    )
+    .unwrap();
+    let key = call.earlier_key.expect("a flow's call has an earlier key");
+    let store = Arc::new(SystemOneStore::open_in_memory().unwrap());
+    store
+        .claim(&BatchClaim {
+            role: STORE_ROLE,
+            batch_id: &key,
+            model: &recorded.model,
+            identity: &recorded.identity,
+            body_digest: &recorded.args_digest,
+            frozen_row: &recorded.frozen_row,
+            trust_id: recorded.trust_id.as_deref(),
+            scope: &call.scope,
+            ceiling_nanos: recorded.ceiling_nanos,
+            owner: "earlier-version",
+            now_ms: recorded.admitted_at_ms,
+        })
+        .unwrap();
+    let outcome = &recorded.outcomes[0];
+    assert!(store
+        .record(
+            STORE_ROLE,
+            &key,
+            "earlier-version",
+            outcome,
+            recorded.spent_nanos,
+            recorded.admitted_at_ms,
+        )
+        .unwrap());
+    let updated = rig_on(
+        store,
+        "updated-version",
+        rig.select.clone(),
+        rig.sessions.clone(),
+    );
+    assert_eq!(repeat(updated.complete.clone()).await.get(), first.get());
     assert_eq!(rig.sessions.sent().len(), 1);
 }
 
@@ -1233,23 +1364,18 @@ async fn a_call_recorded_after_the_lookup_is_answered_from_the_claimed_record() 
 /// than joining the running call and answering its answer and cost.
 #[tokio::test]
 async fn a_concurrent_repeat_with_other_arguments_is_refused() {
-    let gate = Arc::new(tokio::sync::Notify::new());
-    let sessions = Arc::new(FakeSessions {
-        ends: Mutex::new(vec![completed("Teal.", Some(1_000), Some(500))]),
-        gate: Some(gate.clone()),
-        ..Default::default()
-    });
-    let rig = rig(
-        FakeSelect::answering(Ok(route("anthropic", "claude-sonnet", Some(metered())))),
-        sessions,
-    );
+    let rig = gated_rig();
+    let gate = rig.sessions.gate.as_ref().unwrap();
     let (first, second) = tokio::join!(rig.call(text_call(), Some("k1")), async {
-        tokio::task::yield_now().await;
+        gate.entered.notified().await;
         let mut other = text_call();
         other["prompt"] = json!("Name a fruit.");
-        let second = rig.call(other, Some("k1"));
-        gate.notify_one();
-        second.await
+        // A conflict must be answered while the first call is still running, not by replay.
+        let second = tokio::time::timeout(Duration::from_secs(30), rig.call(other, Some("k1")))
+            .await
+            .expect("a conflicting repeat waited for the original answer");
+        gate.resume.notify_one();
+        second
     });
     assert!(first.unwrap().get().contains("Teal."));
     let refused = refusal(&second.unwrap_err());

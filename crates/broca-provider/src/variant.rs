@@ -97,11 +97,13 @@ impl DerivedVariants {
 /// 3. Otherwise a lone `toggle` gives `none` and `thinking`.
 ///
 /// `output_limit` is the model's catalog output limit, which bounds the budget variants.
+/// `adaptive_thinking` is what the catalog says about a Claude model's adaptive thinking
+/// (`capability.adaptive_thinking`), `None` when it says nothing; see [`thinks_adaptively`].
 pub fn derive_variants(
     family: WireFamilyId,
-    model_id: &str,
     options: &ReasoningOptions,
     output_limit: Option<u64>,
+    adaptive_thinking: Option<bool>,
 ) -> DerivedVariants {
     let ReasoningOptions::Entries(entries) = options else {
         return DerivedVariants::default();
@@ -121,6 +123,7 @@ pub fn derive_variants(
             .find(|entry| entry_type(entry).as_deref() == Some(wanted))
     };
     let toggle = has_type("toggle").is_some();
+    let adaptive = thinks_adaptively(adaptive_thinking, has_type("budget_tokens").is_some());
     let toggle_off = || -> Vec<(String, VariantRequest)> {
         if toggle {
             toggle_variants(family)
@@ -151,7 +154,7 @@ pub fn derive_variants(
             if name == "none" && !off.is_empty() {
                 continue;
             }
-            if let Some(request) = settings_for_effort(family, model_id, name) {
+            if let Some(request) = settings_for_effort(family, adaptive, name) {
                 variants.push((name.to_string(), request));
             }
         }
@@ -187,17 +190,18 @@ fn dedupe_like_a_js_map(variants: Vec<(String, VariantRequest)>) -> Vec<(String,
 /// OpenCode `settingsForEffort` (models-dev.ts 221-284), by wire family.
 fn settings_for_effort(
     family: WireFamilyId,
-    model_id: &str,
+    adaptive: bool,
     effort: &str,
 ) -> Option<VariantRequest> {
     match family {
-        // `@ai-sdk/anthropic` branch (models-dev.ts 223-229): models before 4.6 take only the
-        // effort; later ones also take adaptive thinking. OpenCode's own Anthropic protocol
+        // `@ai-sdk/anthropic` branch (models-dev.ts 223-229): older models take only the
+        // effort; later ones also take adaptive thinking. OpenCode tells them apart by the
+        // version in the model's name, and this by the catalog. OpenCode's own Anthropic protocol
         // (packages/ai/src/protocols/anthropic-messages.ts, resolveOptions/resolveThinking)
         // sends these as `output_config: {effort}` and `thinking: {type: "adaptive", display:
         // "summarized"}`.
         WireFamilyId::AnthropicMessages => Some(VariantRequest::Anthropic {
-            thinking: (!anthropic_manual_thinking(model_id)).then(adaptive_thinking),
+            thinking: adaptive.then(adaptive_thinking),
             effort: Some(effort.to_string()),
         }),
         // `@ai-sdk/openai` branch (models-dev.ts 252-253): `{reasoningEffort, reasoningSummary:
@@ -322,65 +326,11 @@ fn adaptive_thinking() -> Value {
     json!({ "type": "adaptive", "display": "summarized" })
 }
 
-/// OpenCode `anthropicManualThinking` (models-dev.ts 468-476): Claude models before 4.6 take
-/// an effort but not adaptive thinking. The version is read from either spelling,
-/// `claude-opus-4-5` (family first) or `claude-3-5-sonnet` (version first); a minor above 9
-/// is a date stamp (`claude-opus-4-20250514`) and counts as 0. No version at all is not manual.
-pub fn anthropic_manual_thinking(model_id: &str) -> bool {
-    let id = model_id.to_ascii_lowercase();
-    let version = family_first_version(&id).or_else(|| version_first_version(&id));
-    let Some((major, minor)) = version else {
-        return false;
-    };
-    let minor = if minor > 9 { 0 } else { minor };
-    major < 4 || (major == 4 && minor < 6)
-}
-
-/// Leading ASCII digits of `s` as a number, and the rest. `None` without a digit.
-fn leading_number(s: &str) -> Option<(u64, &str)> {
-    let end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
-    if end == 0 {
-        return None;
-    }
-    // A digit run too long for u64 saturates; it can only be a date stamp, which counts as 0.
-    Some((s[..end].parse().unwrap_or(u64::MAX), &s[end..]))
-}
-
-/// `[.-]<digits>` at the start of `s`: the minor version and the rest.
-fn separated_number(s: &str) -> Option<(u64, &str)> {
-    let rest = s.strip_prefix('.').or_else(|| s.strip_prefix('-'))?;
-    leading_number(rest)
-}
-
-/// `(opus|sonnet|haiku)-(\d+)([.-](\d+))?`, leftmost match.
-fn family_first_version(id: &str) -> Option<(u64, u64)> {
-    (0..id.len()).find_map(|start| {
-        let rest = &id[start..];
-        let after = ["opus-", "sonnet-", "haiku-"]
-            .iter()
-            .find_map(|family| rest.strip_prefix(family))?;
-        let (major, rest) = leading_number(after)?;
-        let minor = separated_number(rest).map_or(0, |(minor, _)| minor);
-        Some((major, minor))
-    })
-}
-
-/// `claude-(\d+)([.-](\d+))?-(opus|sonnet|haiku)`, leftmost match.
-fn version_first_version(id: &str) -> Option<(u64, u64)> {
-    let ends_in_family = |rest: &str| {
-        ["-opus", "-sonnet", "-haiku"]
-            .iter()
-            .any(|family| rest.starts_with(family))
-    };
-    id.match_indices("claude-").find_map(|(start, _)| {
-        let (major, rest) = leading_number(&id[start + "claude-".len()..])?;
-        if let Some((minor, after_minor)) = separated_number(rest) {
-            if ends_in_family(after_minor) {
-                return Some((major, minor));
-            }
-        }
-        ends_in_family(rest).then_some((major, 0))
-    })
+/// Whether an effort for a Claude model also asks for adaptive thinking. `stated` is the catalog's
+/// answer. Without one the model's own options decide: a model whose thinking takes a token budget
+/// may be one from before adaptive thinking, which refuses it, so it gets the effort alone.
+fn thinks_adaptively(stated: Option<bool>, takes_budget: bool) -> bool {
+    stated.unwrap_or(!takes_budget)
 }
 
 // Admission refusals belong to the live catalog resolver; the pure derivation and
@@ -394,12 +344,12 @@ pub use broca_core::run::VariantRefusal;
 pub fn resolve_variant(
     family: WireFamilyId,
     catalog_model: &str,
-    model_id: &str,
     options: &ReasoningOptions,
     output_limit: Option<u64>,
+    adaptive_thinking: Option<bool>,
     requested: &str,
 ) -> Result<FrozenVariant, VariantRefusal> {
-    let derived = derive_variants(family, model_id, options, output_limit);
+    let derived = derive_variants(family, options, output_limit, adaptive_thinking);
     for entry_type in &derived.unknown_entry_types {
         warn_unknown_entry_type_once(catalog_model, entry_type);
     }
@@ -531,28 +481,29 @@ const ANTHROPIC_DEFAULT_BUDGET: u32 = 1024;
 mod tests {
     use super::*;
 
+    /// The catalog decides whether an effort brings adaptive thinking, whatever the model's
+    /// options look like. Where it says nothing, a token budget among them speaks against it.
     #[test]
-    fn manual_thinking_follows_opencode_version_rule() {
-        for (id, manual) in [
-            ("claude-opus-4-5", true),
-            ("claude-opus-4-5-20251101", true),
-            ("claude-sonnet-4-5", true),
-            ("claude-haiku-4-5", true),
-            ("claude-opus-4-20250514", true),
-            // OpenCode's family-first pattern matches `sonnet-20241022` and reads the date as the
-            // major version, so this old model is NOT manual there either; ported as is.
-            ("claude-3-5-sonnet-20241022", false),
-            ("claude-3-5-sonnet", true),
-            ("claude-3-opus", true),
-            ("claude-opus-4-6", false),
-            ("claude-opus-4-8", false),
-            ("claude-sonnet-4.6", false),
-            ("claude-opus-5", false),
-            ("claude-fable-5", false),
-            ("anthropic/claude-opus-4-6", false),
-        ] {
-            assert_eq!(anthropic_manual_thinking(id), manual, "{id}");
+    fn the_catalog_decides_whether_an_effort_thinks_adaptively() {
+        let effort = json!({"type": "effort", "values": ["high"]});
+        let budget = json!({"type": "budget_tokens", "min": 1024});
+        let thinking = |entries: &[&Value], stated| {
+            let options = ReasoningOptions::Entries(entries.iter().copied().cloned().collect());
+            let derived = derive_variants(WireFamilyId::AnthropicMessages, &options, None, stated);
+            let [(name, VariantRequest::Anthropic { thinking, effort })] =
+                derived.variants.as_slice()
+            else {
+                panic!("one Claude effort: {derived:?}");
+            };
+            assert_eq!((name.as_str(), effort.as_deref()), ("high", Some("high")));
+            thinking.clone()
+        };
+        for entries in [&[&effort][..], &[&effort, &budget]] {
+            assert_eq!(thinking(entries, Some(true)), Some(adaptive_thinking()));
+            assert_eq!(thinking(entries, Some(false)), None);
         }
+        assert_eq!(thinking(&[&effort], None), Some(adaptive_thinking()));
+        assert_eq!(thinking(&[&effort, &budget], None), None);
     }
 
     #[test]

@@ -3,8 +3,10 @@
 use std::pin::Pin;
 use std::time::Duration;
 
+use broca_core::clock::{wakes, SleepAwareInstant, Wake};
 use broca_core::provider::LiveStepProgress;
 use broca_protocol::provider::{ContentProgress, RunStatusStepPhase, StepLiveness};
+use tokio::sync::watch;
 use tokio::time::{sleep_until, Instant, Sleep};
 
 use super::{now_millis, STREAM_CONTENT_TIMEOUT, STREAM_IDLE_TIMEOUT};
@@ -25,6 +27,9 @@ pub(super) struct StepDeadlines {
     progress: Option<LiveStepProgress>,
     started: Instant,
     started_at_ms: u64,
+    /// The start again, to tell how long the computer has slept since.
+    began: SleepAwareInstant,
+    wakes: watch::Receiver<Wake>,
     idle: Instant,
     content: Instant,
     content_limit: Duration,
@@ -44,6 +49,8 @@ impl StepDeadlines {
             progress,
             started,
             started_at_ms,
+            began: SleepAwareInstant::now(),
+            wakes: wakes(),
             idle: started + first_idle,
             content: started + content_limit,
             content_limit,
@@ -63,9 +70,12 @@ impl StepDeadlines {
         deadlines
     }
 
+    /// The time of day at `instant`, which is now or still to come. The deadlines stand still
+    /// while the computer sleeps, and the time of day doesn't.
     fn at_ms(&self, instant: Instant) -> u64 {
+        let elapsed = instant.duration_since(self.started) + self.began.slept();
         self.started_at_ms
-            .saturating_add(instant.duration_since(self.started).as_millis() as u64)
+            .saturating_add(elapsed.as_millis() as u64)
     }
 
     pub(super) fn idle(&self) -> Instant {
@@ -80,8 +90,25 @@ impl StepDeadlines {
         self.content_limit
     }
 
-    pub(super) fn timer(&mut self) -> Pin<&mut Sleep> {
-        self.expiry.as_mut()
+    /// Ends when the attempt's time is up. When the computer wakes meanwhile, the status tells
+    /// again at what time of day that will be, without waiting for the provider's next record.
+    pub(super) async fn timer(&mut self) {
+        loop {
+            tokio::select! {
+                biased;
+                () = self.expiry.as_mut() => return,
+                _ = self.wakes.changed() => self.show_deadlines(),
+            }
+        }
+    }
+
+    fn show_deadlines(&self) {
+        if let Some(progress) = &self.progress {
+            if let Some(step) = progress.lock().unwrap().as_mut() {
+                step.liveness.idle_deadline_ms = Some(self.at_ms(self.idle));
+                step.liveness.content_deadline_ms = Some(self.at_ms(self.content));
+            }
+        }
     }
 
     // HTTP headers end the first-byte allowance, but aren't a model stream record. A held
@@ -89,11 +116,7 @@ impl StepDeadlines {
     pub(super) fn headers(&mut self) {
         self.idle = Instant::now() + STREAM_IDLE_TIMEOUT;
         self.expiry.as_mut().reset(self.idle.min(self.content));
-        if let Some(progress) = &self.progress {
-            if let Some(step) = progress.lock().unwrap().as_mut() {
-                step.liveness.idle_deadline_ms = Some(self.at_ms(self.idle));
-            }
-        }
+        self.show_deadlines();
     }
 
     pub(super) fn record(&mut self, made_content: bool, content: Option<&ContentProgress>) {

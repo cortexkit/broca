@@ -655,8 +655,8 @@ mod gated {
         let refusal = broca_provider::variant::resolve_variant(
             WireFamilyId::AnthropicMessages,
             "anthropic/no-options",
-            "no-options",
             &broca_provider::spec::ReasoningOptions::NoOptions,
+            None,
             None,
             "high",
         )

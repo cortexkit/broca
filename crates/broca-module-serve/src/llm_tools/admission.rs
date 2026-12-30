@@ -9,12 +9,21 @@ use sha2::{Digest, Sha256};
 pub(super) struct Admission {
     pub scope: BatchScope,
     pub batch_id: String,
+    /// The id an earlier version stored this call's answer under; see [`CallId::earlier`].
+    pub earlier_batch_id: Option<String>,
     pub args_digest: String,
+    /// The batch request. Its first member is the `batch_id`.
     pub params: String,
     pub routing_consumer: Option<String>,
 }
 
 impl Admission {
+    /// Go on under `batch_id`, the id this call is already recorded under.
+    pub fn continue_as(&mut self, batch_id: String) {
+        self.params = self.params.replacen(&self.batch_id, &batch_id, 1);
+        self.batch_id = batch_id;
+    }
+
     pub fn model(&self) -> Option<String> {
         #[derive(Deserialize)]
         struct Model {
@@ -88,7 +97,8 @@ pub(super) fn admit(
         }
         other => Refusal::invalid_params("arguments", other.to_string()),
     })?;
-    let (batch_id, _) = call_id(principal, stamped, call_key)?;
+    let id = call_id(principal, stamped, call_key)?;
+    let batch_id = id.key;
     let args_digest = hash(&value);
     let raw: RawArguments<'_> = serde_json::from_str(arguments.get())
         .expect("validated arguments have their required fields");
@@ -109,6 +119,7 @@ pub(super) fn admit(
     Ok(Admission {
         scope,
         batch_id,
+        earlier_batch_id: id.earlier,
         args_digest,
         params,
         routing_consumer,
@@ -200,23 +211,39 @@ pub(super) fn admit_scope<'a>(
     Ok((scope, stamped))
 }
 
-/// The key a call's record is stored under, and whether the call has one of its own. A keyed
-/// call's key hashes the caller, the stamp's owner, scope and epoch, and the `call_key`, so one
-/// caller's key can never name another's record. A call without a `call_key` gets a random key
-/// and is never replayed.
+/// Where a call's record is stored.
+pub(super) struct CallId {
+    /// The key it is stored under.
+    pub key: String,
+    /// Whether the call has a key of its own. One without a `call_key` gets a random key and is
+    /// never replayed.
+    pub keyed: bool,
+    /// For a flow's call, the key with the scope's epoch in it. Versions before the epoch left
+    /// the key stored the answer there, and a repeat must find it rather than pay again. No new
+    /// record is made under it and a record is kept seven days, so this can go once every
+    /// installation has run a version without it for a week.
+    pub earlier: Option<String>,
+}
+
+/// A keyed call's key hashes the caller, the stamp's owner and scope, and the `call_key`, so one
+/// caller's key can never name another's record. A run's key hashes the scope's epoch too. A
+/// flow's doesn't: Automations raises the epoch of every flow with each new connection to the
+/// daemon and then repeats the calls that were out, and such a repeat is the same call. Its
+/// `call_key` already names the flow's run.
 pub(super) fn call_id(
     principal: Option<&BindPrincipal>,
     stamped: &broca_protocol::SessionScope,
     call_key: Option<&str>,
-) -> Result<(String, bool), Refusal> {
+) -> Result<CallId, Refusal> {
     let Some(call_key) = call_key else {
         let mut random = [0u8; 32];
         getrandom::fill(&mut random)
             .map_err(|_| crate::system_one::internal_refusal("cannot generate a fresh batch id"))?;
-        return Ok((
-            random.iter().map(|byte| format!("{byte:02x}")).collect(),
-            false,
-        ));
+        return Ok(CallId {
+            key: random.iter().map(|byte| format!("{byte:02x}")).collect(),
+            keyed: false,
+            earlier: None,
+        });
     };
     let principal = principal.ok_or_else(|| {
         refusal(
@@ -224,16 +251,25 @@ pub(super) fn call_id(
             "a keyed model tool requires a stamped caller principal",
         )
     })?;
-    Ok((
-        hash(&json!({
-            "principal": principal.as_owner_string(),
-            "owner": stamped.owner.as_owner_string(),
-            "scope_ref": stamped.scope_ref,
-            "scope_epoch": stamped.scope_epoch,
-            "call_key": call_key,
-        })),
-        true,
-    ))
+    let mut identity = json!({
+        "principal": principal.as_owner_string(),
+        "owner": stamped.owner.as_owner_string(),
+        "scope_ref": stamped.scope_ref,
+        "call_key": call_key,
+    });
+    let without_epoch = hash(&identity);
+    identity["scope_epoch"] = json!(stamped.scope_epoch);
+    let with_epoch = hash(&identity);
+    let (key, earlier) = if stamped.flow_id.is_some() {
+        (without_epoch, Some(with_epoch))
+    } else {
+        (with_epoch, None)
+    };
+    Ok(CallId {
+        key,
+        keyed: true,
+        earlier,
+    })
 }
 
 fn basal_scope_required() -> Refusal {
@@ -276,5 +312,82 @@ mod contract03_tests {
             admitted.routing_consumer.as_deref(),
             Some("broca.classifier.owner.run")
         );
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+
+    const PLAIN_KEY: &str = r#"{"call_key":"key","owner":"reserved:basal","principal":"reserved:basal","scope_ref":"scope"}"#;
+    const KEY_AT_EPOCH_1: &str = r#"{"call_key":"key","owner":"reserved:basal","principal":"reserved:basal","scope_epoch":1,"scope_ref":"scope"}"#;
+
+    fn digest(text: &str) -> String {
+        format!("{:x}", Sha256::digest(text))
+    }
+
+    fn admitted(flow: bool, epoch: u64, extract: bool) -> Admission {
+        let caller = BindPrincipal::Reserved {
+            module_id: "basal".into(),
+        };
+        let scope = SendScope::Stamped(broca_protocol::BindScope {
+            scope: broca_protocol::SessionScope {
+                owner: caller.clone(),
+                agent_id_frozen: false,
+                scope_ref: "scope".into(),
+                scope_epoch: epoch,
+                flow_id: flow.then(|| "flow".into()),
+                sender: None,
+                agent_id: Some("agent".into()),
+                run_id: Some("run".into()),
+            },
+            owner_authorized: true,
+            kind: broca_protocol::ScopeKind::Ephemeral,
+            parent: Some(Box::new(broca_protocol::ScopeParent {
+                owner: caller.clone(),
+                scope_ref: "parent".into(),
+                scope_epoch: 1,
+            })),
+            parent_state: Some(broca_protocol::ParentState::Linked),
+        });
+        let admit = if extract {
+            super::super::extract::admit
+        } else {
+            admit
+        };
+        let arguments = if extract {
+            json!({"model":"cloudflare-workers-ai/@cf/cloudflare/clairic",
+                "fields":{"total":{"type":"number"}}, "item":{"state":"invented"},
+                "max_cost_usd":1})
+        } else {
+            json!({"model":"typesafe/jev-1.13.0", "item":{"state":"invented"},
+                "questions":{"q":{"type":"noul","instructions":"true?"}}, "max_cost_usd":1})
+        };
+        let arguments = serde_json::value::to_raw_value(&arguments).unwrap();
+        admit(Some(&caller), &scope, &arguments, Some("key")).unwrap()
+    }
+
+    /// A flow's call keeps its id when the scope's epoch rises, and still names the id an earlier
+    /// version stored it under. A run's id changes with the epoch, as before.
+    #[test]
+    fn only_a_runs_call_id_follows_the_scope_epoch() {
+        for (extract, prefix) in [(false, ""), (true, "extract-")] {
+            let flow = admitted(true, 1, extract);
+            assert_eq!(flow.batch_id, format!("{prefix}{}", digest(PLAIN_KEY)));
+            assert_eq!(flow.batch_id, admitted(true, 2, extract).batch_id);
+            let earlier = format!("{prefix}{}", digest(KEY_AT_EPOCH_1));
+            assert_eq!(flow.earlier_batch_id.as_deref(), Some(earlier.as_str()));
+
+            let run = admitted(false, 1, extract);
+            assert_eq!(run.batch_id, earlier);
+            assert_eq!(run.earlier_batch_id, None);
+            assert_ne!(run.batch_id, admitted(false, 2, extract).batch_id);
+
+            let mut continued = admitted(true, 1, extract);
+            continued.continue_as(earlier.clone());
+            let params: Value = serde_json::from_str(&continued.params).unwrap();
+            assert_eq!(params["batch_id"], earlier);
+            assert_eq!(continued.params, run.params);
+        }
     }
 }

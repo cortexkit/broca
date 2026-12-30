@@ -50,7 +50,6 @@ serde_jcs.workspace = true
 # The decision models' direct provider calls (`src/system_one/`) use the same TLS provider and
 # roots as broca-provider.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots-no-provider"] }
-rustls.workspace = true
 broca-provider = { path = "../broca-provider", features = ["live"] }
 # Random bytes for the Claude Code persona's install id and per-episode prompt id. Already in
 # the lockfile.
@@ -120,7 +119,6 @@ rustix = { version = "1", default-features = false, features = ["fs", "process",
 
 [dev-dependencies]
 ck-session-import = { path = "../ck-session-import" }
-broca-store = { path = "../broca-store" }
 broca-subc = { path = "../broca-subc", features = ["test-clock", "test-refusals"] }
 cortexkit-llm-tools = { workspace = true, features = ["test-vectors"] }
 broca-catalog = { path = "../broca-catalog", features = ["test-support"] }
@@ -136,7 +134,6 @@ broca-test-support = { path = "../broca-test-support", features = ["session-addr
     # The wire tests drive serve_connection over an in-memory duplex with a fake-executor
     # registry (no live daemon, no live LLM) — the streaming/teardown logic is proven there.
 tokio = { workspace = true, features = ["test-util"] }
-async-trait.workspace = true
 tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "registry", "std"] }
 # The executor's vault tests stand up an in-process subc daemon stand-in that answers the
 # catalog and route-open control requests; these are the typed shapes of those messages.
@@ -145,8 +142,6 @@ subc-control = { workspace = true }
 # The role's own wire types and checks, so the role-surface tests decode broca's answers the way
 # a consumer of the role does rather than against broca's own types.
 cortexkit-role-llm-runner = { workspace = true, features = ["test-vectors"] }
-# The catalog and declaration wire types the fetch-plan tests answer with.
-cortexkit-role-tool-provider = { workspace = true }
 # The role's conformance suite and the crash harness it drives, run against the real ck-broca
 # (tests/llm_runner_conformance.rs). Its scripted tool provider registers with the rig's daemon
 # as a module from inside the test process, through the module SDK.

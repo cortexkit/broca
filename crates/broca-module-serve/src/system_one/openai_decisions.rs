@@ -13,11 +13,13 @@ use serde::Deserialize;
 use serde_json::{json, value::RawValue, Value};
 
 use super::credential::CredentialSource;
+use super::send_once::{Answer, Sender, FAILED};
 use super::{ClassifierProvider, ProviderReply, ReportedErrorUsage};
 
 pub const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 pub const PROVIDER_ID: &str = "openai";
-pub const CREDENTIAL_ID: &str = "apikey:openai:ualtinokgmail";
+/// Names the provider only, so whichever OpenAI API key this computer has is the one used.
+pub const CREDENTIAL_ID: &str = "apikey:openai";
 pub const MODEL: &str = "gpt-6-luna";
 pub const MAX_QUESTIONS: u64 = 400;
 // A module safety bound, not an assertion about OpenAI's image capacity. The catalog may
@@ -299,22 +301,10 @@ fn map_response(request: &Request, body: &[u8]) -> Result<Vec<u8>, String> {
     serde_json::to_vec(&response).map_err(|e| e.to_string())
 }
 
-fn reported_usage(body: &[u8]) -> Option<cortexkit_role_classifier::reply::Usage> {
-    #[derive(Deserialize)]
-    struct Reported {
-        usage: Option<cortexkit_role_classifier::reply::Usage>,
-    }
-    // Decode usage independently: the provider can meter an answer broca cannot translate.
-    serde_json::from_slice::<Reported>(body)
-        .ok()?
-        .usage
-        .filter(|usage| !usage.is_empty())
-}
-
 fn mapping_error(
     message: String,
     may_have_spent: bool,
-    reported: Option<ReportedErrorUsage>,
+    reported: Option<Box<ReportedErrorUsage>>,
 ) -> ProviderReply {
     let mut error = ItemError::for_code(
         errors::PROVIDER_REFUSED,
@@ -325,7 +315,7 @@ fn mapping_error(
         error,
         provider_code: None,
         may_have_spent,
-        reported: reported.map(Box::new),
+        reported,
     }
 }
 
@@ -421,8 +411,13 @@ impl ClassifierProvider for OpenAiDecisions {
             Ok(secret) => secret,
             Err(error) => return error.into(),
         };
-        let http = self.http.without_response_decoding();
-        let mut call = http
+        let sender = Sender {
+            http: &self.http,
+            limit: self.attempt_timeout,
+            retry_after: |headers| retry_after_ms(headers, super::now_ms()),
+            timed_out: FAILED,
+        };
+        let mut call = sender
             .post(self.endpoint.clone())
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(body.to_string());
@@ -438,28 +433,11 @@ impl ClassifierProvider for OpenAiDecisions {
                 return mapping_error("the HTTP request could not be built".into(), false, None)
             }
         };
-        // The credential read above may have waited, so nothing is awaited between a yes here and
-        // the send.
-        if let Err(error) = self.http.ask_send_check().await {
-            return ProviderReply::Withheld(error.message);
-        }
-        let attempt = async {
-            let response = http.execute(request_to_send).await?;
-            let status = response.status().as_u16();
-            let retry_after = retry_after_ms(response.headers(), super::now_ms());
-            let body = response.bytes().await?;
-            Ok::<_, reqwest::Error>((status, retry_after, body))
-        };
-        match tokio::time::timeout(self.attempt_timeout, attempt).await {
-            Err(_) => ProviderReply::Transport(format!(
-                "no reply within {} ms",
-                self.attempt_timeout.as_millis()
-            )),
-            Ok(Err(error)) if error.is_connect() && !error.is_timeout() => {
-                ProviderReply::Unconnected(broca_provider::proxy::why_unconnected(&error))
-            }
-            Ok(Err(_)) => ProviderReply::Transport("the request failed in transport".into()),
-            Ok(Ok((200, _, body))) => match map_response(&request, &body) {
+        match sender.send_once(Ok(request_to_send)).await {
+            Err(failure) => *failure,
+            Ok(Answer {
+                status: 200, body, ..
+            }) => match map_response(&request, &body) {
                 Ok(body) => ProviderReply::AttributedAnswer {
                     body,
                     auth_selection: secret.as_ref().and_then(|s| s.auth_selection.clone()),
@@ -468,14 +446,14 @@ impl ClassifierProvider for OpenAiDecisions {
                 Err(message) => mapping_error(
                     message,
                     true,
-                    reported_usage(&body).map(|usage| ReportedErrorUsage {
-                        usage,
-                        auth_selection: secret.as_ref().and_then(|s| s.auth_selection.clone()),
-                        account_ref: secret.and_then(|s| s.account_id),
-                    }),
+                    ReportedErrorUsage::read(
+                        &body,
+                        secret.as_ref().and_then(|s| s.auth_selection.clone()),
+                        secret.and_then(|s| s.account_id),
+                    ),
                 ),
             },
-            Ok(Ok((status, retry_after_ms, body))) => http_error(status, retry_after_ms, &body),
+            Ok(answer) => http_error(answer.status, answer.retry_after_ms, &answer.body),
         }
     }
 }

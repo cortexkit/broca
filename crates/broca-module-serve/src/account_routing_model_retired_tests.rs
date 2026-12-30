@@ -588,24 +588,3 @@ fn the_admitted_target_follows_the_choice_that_asked_routing() {
         }
     }
 }
-
-/// The report bodies as routing receives them, for reading against the contract: a retirement
-/// with and without a replacement, the attempt report beside it, and the run's end.
-#[tokio::test]
-#[ignore = "prints the synthetic report bytes for contract reading; asserts nothing new"]
-async fn print_model_retired_report_examples() {
-    for replacement in [Some("muse-ember-1.1"), None] {
-        let routing = declaring(&[OBSERVE_MODEL_RETIRED]);
-        run_reports(
-            &routing,
-            None,
-            RUN,
-            Some(AdmittedTarget::new(&go("muse-spark"), None)),
-            refused(Some(retirement(go("muse-spark"), replacement))),
-        )
-        .await;
-        for bytes in routing.request_bytes.lock().unwrap().iter() {
-            println!("MODEL_RETIRED_EXAMPLE {}", String::from_utf8_lossy(bytes));
-        }
-    }
-}

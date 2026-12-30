@@ -47,13 +47,7 @@ const READS_BESIDE: usize = 8;
 /// its place. A subscription isn't one: it goes on from the point where it attaches, which must
 /// come before everything sent after it.
 pub(super) fn reads_as_it_stands(method: &str) -> bool {
-    method != super::OP_SUBSCRIBE
-        && method != "session.upload_status"
-        && (super::is_session_read(method)
-            || matches!(
-                method,
-                super::OP_SEND_STATUS | super::OP_SESSION_SEND_STATUS
-            ))
+    method != super::OP_SUBSCRIBE && method != "session.upload_status" && super::only_reads(method)
 }
 
 /// Runs `request`, the request `method` names, in the `turn` it took; `None` for one that gave

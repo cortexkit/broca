@@ -58,6 +58,16 @@ pub(super) fn head_path(root: &std::path::Path, session: &BindIdentity) -> std::
         .join("head")
 }
 
+/// Damages the head of `session`, stored by [`stored`], and every older version kept of it.
+pub(super) fn damage_every_version(root: &std::path::Path, session: &BindIdentity) {
+    let head = head_path(root, session);
+    let versions = std::fs::read_dir(head.parent().unwrap().join("v")).unwrap();
+    for version in versions {
+        std::fs::write(version.unwrap().path(), b"damaged head").unwrap();
+    }
+    std::fs::write(head, b"damaged head").unwrap();
+}
+
 /// A ref the index lacks is absent only once a census (the pass that records every stored
 /// session in the index) has finished: before that it is unknown, so a move asking is told to
 /// retry.
@@ -212,7 +222,7 @@ fn overlapping_census_late_unreadable_cannot_undo_committed_coverage() {
     let address = session_addr(&session);
     let path = head_path(&root, &session);
     let original = std::fs::read(&path).unwrap();
-    std::fs::write(&path, b"damaged head").unwrap();
+    damage_every_version(&root, &session);
 
     let root_b = root.clone();
     let db_b = db.clone();
@@ -271,21 +281,40 @@ fn overlapping_census_late_unreadable_cannot_undo_committed_coverage() {
     assert_eq!(refs.sessions[&reference].1, session);
 }
 
+/// An address on the census list without a session folder is settled once the folders were
+/// listed: nothing is there. A listing that failed settles nothing.
 #[test]
-fn census_unobserved_inventory_address_remains_uncovered_until_verified() {
+fn census_settles_an_address_without_a_folder_only_after_a_listing_that_succeeded() {
     let root = broca_test_support::scratch_root().join("census-unobserved-address");
     std::fs::create_dir_all(&root).unwrap();
     let store = SqliteStore::open(root.join("run-index.db")).unwrap();
     let session = BindIdentity::new("/census/project", "broca", "unobserved");
     let address = session_addr(&session);
     let reference = agent_session_ref(&session);
+    let covered = |address: &str| -> bool {
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT covered FROM agent_data_census WHERE address=?1",
+                [address],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
     {
+        // What earlier passes left: an address and a stray file's name, both quarantined.
         let conn = store.conn.lock().unwrap();
-        conn.execute(
-            "INSERT INTO agent_data_census(address) VALUES(?1)",
-            [&address],
-        )
-        .unwrap();
+        for name in [address.as_str(), ".DS_Store"] {
+            conn.execute("INSERT INTO agent_data_census(address) VALUES(?1)", [name])
+                .unwrap();
+            conn.execute(
+                "INSERT INTO agent_data_census_unreadable VALUES(?1,'found no session')",
+                [name],
+            )
+            .unwrap();
+        }
         conn.execute("INSERT INTO agent_data_census_done VALUES(1)", [])
             .unwrap();
     }
@@ -296,52 +325,153 @@ fn census_unobserved_inventory_address_remains_uncovered_until_verified() {
             .complete,
         "a stale done marker cannot attest a still-uncovered address"
     );
-    let missing = census::run(
+    let heads = broca_records::session_storage::StorageClass::Durable
+        .store_root(&root)
+        .join("heads");
+    std::fs::create_dir_all(heads.parent().unwrap()).unwrap();
+    std::fs::write(&heads, b"not a folder").unwrap();
+    assert!(census::run(
+        &mut store.conn.lock().unwrap(),
+        &StoredSessions::new(&root),
+        None,
+        false,
+    )
+    .is_err());
+    assert!(!covered(&address));
+
+    std::fs::remove_file(&heads).unwrap();
+    std::fs::create_dir(&heads).unwrap();
+    std::fs::write(heads.join(".DS_Store"), b"Bud1").unwrap();
+    let settled = census::run(
         &mut store.conn.lock().unwrap(),
         &StoredSessions::new(&root),
         None,
         false,
     )
     .unwrap();
-    assert!(!missing.complete);
-    assert_eq!(missing.unreadable, 1);
-    {
-        let conn = store.conn.lock().unwrap();
-        let covered: bool = conn
-            .query_row(
-                "SELECT covered FROM agent_data_census WHERE address=?1",
-                [&address],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert!(
-            !covered,
-            "not observed in an inventory is not proof of verified coverage"
-        );
-        let reason: String = conn
-            .query_row(
-                "SELECT reason FROM agent_data_census_unreadable WHERE address=?1",
-                [&address],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert!(reason.starts_with("inventory_unobserved:"));
+    assert!(settled.complete);
+    assert_eq!(settled.unreadable, 0);
+    assert!(covered(&address));
+    let refs = store
+        .session_refs([reference.as_str()].into_iter())
+        .unwrap();
+    assert!(refs.complete);
+    assert!(refs.sessions.is_empty());
+}
+
+/// A session that is moved in while a pass settles its address as empty, and whose row the
+/// index can't take, is found by the next pass.
+#[test]
+fn a_session_moved_in_while_its_address_is_settled_is_found_by_the_next_pass() {
+    struct Failed;
+    impl SessionRefIndex for Failed {
+        fn record_session(&self, _: &str, _: &BindIdentity) -> Result<(), String> {
+            Err("projection unavailable".into())
+        }
     }
-    stored(&root, &session);
-    let verified = census::run(
-        &mut store.conn.lock().unwrap(),
-        &StoredSessions::new(&root),
-        None,
-        false,
-    )
-    .unwrap();
-    assert!(verified.complete);
-    assert_eq!(verified.unreadable, 0);
+    let root = broca_test_support::scratch_root()
+        .join(format!("census-moved-in-meanwhile-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let db = root.join("run-index.db");
+    let store = SqliteStore::open(&db).unwrap();
+    let session = BindIdentity::new("/census/project", "broca", "moved in");
+    let address = session_addr(&session);
+    let reference = agent_session_ref(&session);
+    store
+        .conn
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO agent_data_census(address) VALUES(?1)",
+            [&address],
+        )
+        .unwrap();
+    std::fs::write(root.join(broca_core::SESSION_PROJECTION_INCOMPLETE), b"").unwrap();
+    let (moved_root, moved) = (root.clone(), session.clone());
+    census::AFTER_READ_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            let admission = broca_core::record_candidate(
+                Some(&Failed),
+                &moved_root,
+                &session_addr(&moved),
+                &moved,
+            )
+            .unwrap();
+            assert!(admission.is_some());
+            stored(&moved_root, &moved);
+        }));
+    });
+    assert!(!migrate(&db, &StoredSessions::new(&root)).unwrap().complete);
+    assert!(
+        !store
+            .session_refs([reference.as_str()].into_iter())
+            .unwrap()
+            .complete
+    );
+    assert!(migrate(&db, &StoredSessions::new(&root)).unwrap().complete);
     let refs = store
         .session_refs([reference.as_str()].into_iter())
         .unwrap();
     assert!(refs.complete);
     assert_eq!(refs.sessions[&reference].1, session);
+}
+
+/// The index was copied when an address held only an empty folder, and a chat was moved in there
+/// later. After the copy was put back, the chat is found again.
+#[test]
+fn a_chat_that_came_after_the_copy_of_an_older_index_is_found() {
+    let root = broca_test_support::scratch_root()
+        .join(format!("census-older-index-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let db = root.join("run-index.db");
+    let backup = root.join("backup");
+    std::fs::create_dir(&backup).unwrap();
+    // A closed index keeps its newest changes in the `-wal` file, so a copy needs both.
+    let copy = |from: &std::path::Path, to: &std::path::Path| {
+        for name in ["run-index.db", "run-index.db-wal"] {
+            std::fs::copy(from.join(name), to.join(name)).unwrap();
+        }
+    };
+    let session = BindIdentity::new("/census/project", "broca", "came later");
+    let reference = agent_session_ref(&session);
+    let folder = head_path(&root, &session).parent().unwrap().to_owned();
+    std::fs::create_dir_all(&folder).unwrap();
+    let store = SqliteStore::open(&db).unwrap();
+    assert!(!store.check_copy(&db).unwrap());
+    assert!(migrate(&db, &StoredSessions::new(&root)).unwrap().complete);
+    drop(store);
+    copy(&root, &backup);
+
+    let store = SqliteStore::open(&db).unwrap();
+    assert!(!store.check_copy(&db).unwrap());
+    std::fs::remove_dir(&folder).unwrap();
+    stored(&root, &session);
+    drop(store);
+
+    copy(&backup, &root);
+    let _ = std::fs::remove_file(root.join("run-index.db-shm"));
+    let store = SqliteStore::open(&db).unwrap();
+    let censused: bool = store
+        .conn
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_data_census WHERE address=?1)",
+            [session_addr(&session)],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!censused, "an empty folder does not get a census row");
+    assert!(store.check_copy(&db).unwrap());
+    assert!(migrate(&db, &StoredSessions::new(&root)).unwrap().complete);
+    let refs = store
+        .session_refs([reference.as_str()].into_iter())
+        .unwrap();
+    assert!(refs.complete);
+    assert_eq!(refs.sessions[&reference].1, session);
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -358,8 +488,8 @@ fn census_quarantines_damage_and_commits_healthy_coverage_across_restarts() {
     sessions.sort_by_key(broca_core::session_addr);
     let path = head_path(&root, &sessions[1]);
     let original = std::fs::read(&path).unwrap();
-    let damaged = b"damaged head".to_vec();
-    std::fs::write(&path, &damaged).unwrap();
+    damage_every_version(&root, &sessions[1]);
+    let damaged = std::fs::read(&path).unwrap();
     let first = census::run(
         &mut store.conn.lock().unwrap(),
         &StoredSessions::new(&root),
@@ -536,6 +666,38 @@ fn census_resumes_coverage_without_rereading_covered_sessions() {
         assert!(found.complete);
         assert_eq!(found.sessions[&reference].1, session);
     }
+}
+
+/// A session keeps its identity from creation on, so an older version of a damaged head names it
+/// just as well, and the index gets its row. The head itself stays as it is.
+#[test]
+fn an_older_version_of_a_damaged_head_names_its_session() {
+    let root = broca_test_support::scratch_root()
+        .join(format!("census-older-version-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let store = SqliteStore::open(root.join("run-index.db")).unwrap();
+    let session = BindIdentity::new("/census/project", "broca", "older version");
+    stored(&root, &session);
+    let head = head_path(&root, &session);
+    std::fs::write(&head, b"damaged head").unwrap();
+    // The newest version kept is damaged, too, so the one before it answers.
+    std::fs::write(head.parent().unwrap().join("v/9999"), b"damaged head").unwrap();
+    let counts = census::run(
+        &mut store.conn.lock().unwrap(),
+        &StoredSessions::new(&root),
+        None,
+        false,
+    )
+    .unwrap();
+    assert!(counts.complete);
+    assert_eq!(counts.unreadable, 0);
+    let reference = agent_session_ref(&session);
+    let found = store
+        .session_refs([reference.as_str()].into_iter())
+        .unwrap();
+    assert!(found.complete);
+    assert_eq!(found.sessions[&reference].1, session);
+    assert_eq!(std::fs::read(&head).unwrap(), b"damaged head");
 }
 
 /// A head whose session belongs at another address is damaged (copied, or written to the wrong

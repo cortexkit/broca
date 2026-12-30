@@ -1207,14 +1207,13 @@ fn every_sender_is_a_known_site() {
     found.sort();
     let found: Vec<_> = found.iter().map(|(path, n)| (path.as_str(), *n)).collect();
     let known = [
-        ("broca-module-serve/src/system_one/openai_decisions.rs", 1),
-        ("broca-module-serve/src/system_one/typesafe.rs", 1),
-        ("broca-module-serve/src/system_one/workers_ai.rs", 1),
+        // The one sender of the decision models' clients.
+        ("broca-module-serve/src/system_one/send_once.rs", 1),
         // The read of ChatGPT's models.
         ("broca-provider/src/persistent_reasoning.rs", 1),
-        // The one place that builds the requests of steps and warms, the choice of its pool, and
-        // the settings that every pool is built with.
-        ("broca-provider/src/transport.rs", 3),
+        // The one place that builds the requests of steps and warms, and the settings that every
+        // pool is built with.
+        ("broca-provider/src/transport.rs", 2),
         // The connection of a Responses socket, directly or through a proxy.
         ("broca-provider/src/transport_websocket.rs", 1),
     ];

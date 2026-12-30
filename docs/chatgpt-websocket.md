@@ -49,7 +49,9 @@ entry at capacity. A shared 64 MiB conservative owned-receipt byte budget also e
 oldest idle entries; a single receipt over the budget is not retained. The charge
 includes string/array capacities and room for map storage, not process RSS. The owner
 closes idle sockets after 10 minutes without requiring another
-run. The 40-minute absolute age starts at establishment, never at checkout. Session
+run. The 40-minute absolute age starts at establishment, never at checkout. Both, and the
+120 seconds without a frame after which a kept socket is not used again, count the time that
+the computer sleeps. Session
 close, deletion, move, observed credential rejection and shutdown discard retained
 state. Nothing is persisted; a restart begins with full input. A new
 connection has a 15-second connect/upgrade deadline. Both transports share the same

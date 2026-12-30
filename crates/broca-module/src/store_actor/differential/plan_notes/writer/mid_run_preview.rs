@@ -341,20 +341,22 @@ pub(super) async fn start_run_keyed(
     let (reply, send) = oneshot::channel();
     assert!(commands
         .try_send(LineageCmd::Send {
-            list_wait: Default::default(),
-            session_class: None,
-            retention: None,
-            stop_sequences_named: false,
-            conversation_key: None,
-            title: None,
-            run_id: Some(broca_protocol::RunId("run".into())),
-            request: Box::new(next),
-            kind: crate::RunKind::FreshOrResume,
-            key,
-            skip_materialization: false,
-            delivery: broca_protocol::Delivery::Queue,
-            plan: None,
-            order: None,
+            send: crate::session_cmd::ActorSend {
+                list_wait: Default::default(),
+                session_class: None,
+                retention: None,
+                stop_sequences_named: false,
+                conversation_key: None,
+                title: None,
+                run_id: Some(broca_protocol::RunId("run".into())),
+                request: Box::new(next),
+                kind: crate::RunKind::FreshOrResume,
+                key,
+                skip_materialization: false,
+                delivery: broca_protocol::Delivery::Queue,
+                plan: None,
+                order: None,
+            },
             reply,
         })
         .is_ok());

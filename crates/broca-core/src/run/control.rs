@@ -22,7 +22,7 @@ pub struct RunControl {
     pub compaction_session: Option<Arc<crate::compaction_v2::session::Session>>,
     /// Receives durable entry changes without putting v2 notices in the log.
     pub compaction_changes: Option<Arc<dyn crate::compaction_v2::session::Changes>>,
-    /// Wire admission supplies PLAN_VERSION only for a new log.
+    /// The request handler supplies broca's recorded plan version only for a new log.
     /// Existing logs always take their mode from the first RunStarted.
     pub new_log_compaction_plan_version: Option<u32>,
     /// Attested input route, kept out of request rendering and admission identity.
@@ -99,6 +99,9 @@ pub struct RunControl {
     pub admitted_context_limit: Option<u64>,
     /// Whether account admission resolved limits for this run.
     pub routed_limits: bool,
+    /// Routing's own limits, when the caller's lowered what this run freezes (see
+    /// [`broca_records::record::RouteLimits`]). Only a fresh run freezes them.
+    pub route_limits: Option<broca_records::record::RouteLimits>,
     /// The catalog provider whose rows admission borrowed for a model whose provider the
     /// catalog doesn't carry (`RunConfig::served_provider`). A fresh run freezes it; a resume
     /// keeps the value already frozen.
@@ -231,6 +234,7 @@ impl Default for RunControl {
             auth_selection: None,
             admitted_context_limit: None,
             routed_limits: false,
+            route_limits: None,
             served_provider: None,
             trust_id: None,
             tools_were_omitted: false,

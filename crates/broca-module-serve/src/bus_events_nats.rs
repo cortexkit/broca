@@ -5,6 +5,7 @@
 //! made once at boot, and every NATS connection it opens authenticates through it. Two
 //! holders in one process would retire each other's keys on every issue.
 
+use crate::account_routing::ListingCache;
 use crate::bus_events::{now_ms, BusConnection, BusConnector};
 use crate::grant_revokes::{self, Applied, Delivery, Inbox, InitialDrain};
 use async_nats::jetstream::consumer::PullConsumer;
@@ -396,6 +397,13 @@ impl CredentialHolder {
         })
     }
 
+    /// Forgets the wait after a refused issue, so the next caller asks ck-bus at once.
+    async fn forget_backoff(&self) {
+        let mut state = self.state.lock().await;
+        state.issue_after = None;
+        state.issue_backoff = ISSUE_BACKOFF_FIRST;
+    }
+
     /// The live credential: issued if there is none, renewed when it is near expiry.
     async fn current(&self) -> Result<Credential, CkbusError> {
         let mut state = self.state.lock().await;
@@ -743,6 +751,7 @@ pub struct NatsConnector {
     holder: Arc<CredentialHolder>,
     dialer: Arc<dyn Dialer>,
     publisher: Mutex<Option<Arc<LazyPublisher>>>,
+    try_again: Arc<tokio::sync::Notify>,
 }
 impl NatsConnector {
     /// `holder` is the process's one credential holder; see [`CredentialHolder::new`].
@@ -751,7 +760,32 @@ impl NatsConnector {
             holder,
             dialer: Arc::new(NatsDialer),
             publisher: Mutex::new(None),
+            try_again: Arc::default(),
         }
+    }
+
+    /// Wakes the event service to connect at once, when something it waited for is there.
+    pub fn try_again_signal(&self) -> Arc<tokio::sync::Notify> {
+        self.try_again.clone()
+    }
+
+    /// ck-bus can't issue a login while the vault is locked, which can last hours, so by the time
+    /// it opens the delays between tries have grown to a minute each, and turns that start
+    /// meanwhile would go unreported. The first listing of the sign-ins says that it's open.
+    pub async fn connect_when_the_vault_opens(&self, listing: &ListingCache) {
+        let mut changed = listing.watch();
+        while listing.get().is_none() {
+            if changed.changed().await.is_err() {
+                return;
+            }
+        }
+        self.try_again_now().await;
+    }
+
+    /// Connects without waiting out the delay after the last refusal.
+    async fn try_again_now(&self) {
+        self.holder.forget_backoff().await;
+        self.try_again.notify_one();
     }
 
     /// The event publisher and `m_broca` pull consumer share this NATS link. The late-results
@@ -1253,6 +1287,44 @@ mod tests {
         );
     }
 
+    /// While the vault is locked, ck-bus refuses each login and the waits between tries grow. The
+    /// first try after the vault opened doesn't wait for the last of them.
+    #[tokio::test(start_paused = true)]
+    async fn a_connector_told_to_try_again_does_not_wait_out_the_last_refusal() {
+        let method = "ckbus.credential";
+        let locked = || (method, json!({}), Err(refused(method, "vault_locked")));
+        let issued = json!({
+            "jwt": "fixture-jwt", "exp": 4102444800u64, "acct": "box_test",
+            "inbox_prefix": "_INBOX.U_fixture", "server_url": "nats://127.0.0.1:4222",
+            "credential_public": "U_fixture"
+        });
+        let route = Arc::new(FakeRoute(StdMutex::new(VecDeque::from([
+            locked(),
+            locked(),
+            (method, json!({}), Ok(issued)),
+        ]))));
+        let connector = NatsConnector::new(CredentialHolder::with_route(route.clone()));
+        assert!(connector.connect().await.is_err());
+        tokio::time::advance(ISSUE_BACKOFF_FIRST).await;
+        assert!(connector.connect().await.is_err());
+        assert!(connector.connect().await.is_err());
+        assert_eq!(route.0.lock().unwrap().len(), 1, "the wait after a refusal");
+
+        let listing = ListingCache::default();
+        let opened = connector.connect_when_the_vault_opens(&listing);
+        tokio::pin!(opened);
+        assert!(futures::poll!(&mut opened).is_pending(), "nothing listed");
+        listing.store(broca_subc::vault::ScopedList {
+            credentials: Vec::new(),
+            grants: 0,
+            grant_tuples: Vec::new(),
+            view: String::new(),
+        });
+        opened.await;
+        assert!(connector.connect().await.is_ok());
+        assert!(route.0.lock().unwrap().is_empty());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn bus_health_counts_failed_credential_issues_before_the_first_dial() {
         let vault = VaultGauge::not_in_use();
@@ -1699,6 +1771,7 @@ mod tests {
             holder: CredentialHolder::with_route(ckbus.clone()),
             dialer: Arc::new(broker.clone()),
             publisher: Mutex::new(None),
+            try_again: Arc::default(),
         };
         let bus = connector.connect().await.unwrap();
         let subject = connector.live_subject("broca").await.unwrap();
@@ -1738,6 +1811,7 @@ mod tests {
             holder: CredentialHolder::with_route(ckbus.clone()),
             dialer: Arc::new(broker.clone()),
             publisher: Mutex::new(None),
+            try_again: Arc::default(),
         };
         let store = SqliteStore::open_in_memory().unwrap();
         store.enable_bus_events("box_test").unwrap();
@@ -1825,6 +1899,7 @@ mod tests {
             holder: CredentialHolder::with_route(ckbus),
             dialer: Arc::new(broker.clone()),
             publisher: Mutex::new(None),
+            try_again: Arc::default(),
         };
         let publisher = connector.connect().await.unwrap().publisher;
         let _receipt = publisher.publish(&publication()).await.unwrap();
@@ -1916,6 +1991,7 @@ mod tests {
             holder: CredentialHolder::with_route(ckbus.clone()),
             dialer: Arc::new(broker.clone()),
             publisher: Mutex::new(None),
+            try_again: Arc::default(),
         };
         let publisher = connector.connect().await.unwrap().publisher;
         let initial = connector.holder.current().await.unwrap();
@@ -2148,6 +2224,7 @@ mod tests {
             holder: CredentialHolder::with_route(route.clone()),
             dialer: Arc::new(NatsDialer),
             publisher: Mutex::new(None),
+            try_again: Arc::default(),
         };
         let connection = connector.connect().await.unwrap();
         assert_eq!(connection.account.account(), "box_test");

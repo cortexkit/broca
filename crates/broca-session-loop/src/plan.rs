@@ -9,6 +9,7 @@
 use std::sync::Arc;
 
 use broca_session_store::fold::operations::{ManifestRef, Operations};
+use broca_session_store::record::HOOKS_MANIFEST;
 use cortexkit_role_llm_runner::delivery_order::PlanSender;
 use cortexkit_role_llm_runner::head_selection::PlanModel;
 use serde_json::Value;
@@ -115,10 +116,6 @@ pub async fn step_manifest<W: crate::writer::Writer>(
     crate::run::frozen_manifest(&start, parts)
         .map_err(|error| format!("the call's run start: {error:?}"))
 }
-
-/// The member of a run start's choices that names the plan its hooks come from, when that isn't the
-/// run's own. A program that doesn't know it takes the hooks of the plan in force.
-pub(crate) const HOOKS_MANIFEST: &str = "hooks_manifest";
 
 /// The plan `start` names for its hooks; `None` when they come from the run's own.
 pub fn hooks_manifest(

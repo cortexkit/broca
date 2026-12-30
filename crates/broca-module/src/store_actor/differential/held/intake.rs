@@ -119,22 +119,28 @@ impl HeldDelivery for Delivery {
         request.scope = broca_protocol::SendScope::Internal;
         let sent = self
             .registry
-            .route_submission_with_order(
+            .route_submission(
                 &registration.bind,
-                RunId("notice".into()),
-                request,
-                RunKind::FreshOrResume,
-                SendKey::SendId("notice".into()),
-                false,
-                broca_protocol::Delivery::Steer,
-                None,
-                None,
-                None,
-                None,
-                None,
-                false,
-                serde_json::from_value(json!({"modes": ["tool_result", "steer", "idle_start"]}))
-                    .unwrap(),
+                crate::session_cmd::ActorSend {
+                    list_wait: Default::default(),
+                    session_class: None,
+                    retention: None,
+                    stop_sequences_named: false,
+                    conversation_key: None,
+                    title: None,
+                    run_id: Some(RunId("notice".into())),
+                    request: Box::new(request),
+                    kind: RunKind::FreshOrResume,
+                    key: SendKey::SendId("notice".into()),
+                    skip_materialization: false,
+                    delivery: broca_protocol::Delivery::Steer,
+                    plan: None,
+                    order: serde_json::from_value::<Option<broca_protocol::DeliveryOrder>>(
+                        json!({"modes": ["tool_result", "steer", "idle_start"]}),
+                    )
+                    .unwrap()
+                    .map(Box::new),
+                },
             )
             .await
             .map_err(|error| format!("{error:?}"))?;
@@ -146,6 +152,72 @@ impl HeldDelivery for Delivery {
             "{sent:?}"
         );
         Ok(crate::late_results_puller::NoticeOutcome::Delivered)
+    }
+}
+
+/// The answer that the tool plane's mapper makes of `body`, a reply of texts and pictures within the
+/// model's limits: words in the place of each picture, and the pictures for the chat to take. A
+/// picture marked `padded` is larger than a chat keeps.
+pub(super) fn reply_with_pictures(id: &ToolCallId, body: &Value) -> broca_core::UncutResult {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use broca_core::tool_media::{ArrivedFile, ArrivedFiles};
+    use broca_protocol::content::{dropped_media_notice, media_not_shown_marker};
+    use broca_protocol::{MediaMarkerReason, ToolOutputPart};
+    let result = |output| ToolResult {
+        tool_call_id: id.clone(),
+        output,
+        cut: None,
+        provider_error_code: None,
+        refused: false,
+        is_error: false,
+    };
+    let (mut words, mut parts) = (String::new(), Vec::new());
+    let (mut notices, mut files) = (Vec::new(), Vec::new());
+    for (index, block) in body["content"].as_array().unwrap().iter().enumerate() {
+        if let Some(text) = block["text"].as_str() {
+            words.push_str(text);
+            parts.push(ToolOutputPart::Text { text: text.into() });
+            continue;
+        }
+        let mut bytes = STANDARD.decode(block["data"].as_str().unwrap()).unwrap();
+        if block["padded"] == true {
+            bytes.resize(LARGEST_PICTURE + 1, 0);
+        }
+        let metadata = claimed_picture(&bytes);
+        words.push_str(&dropped_media_notice("image/png"));
+        let marker = media_not_shown_marker(&metadata, MediaMarkerReason::Undecodable);
+        parts.push(ToolOutputPart::Text {
+            text: marker.into(),
+        });
+        notices.push(index);
+        files.push(ArrivedFile {
+            index,
+            bytes,
+            metadata,
+        });
+    }
+    let placed = broca_core::Mapped {
+        result: result(ToolOutput::Parts { parts }),
+        notices,
+    };
+    broca_core::UncutResult::within_limits(result(ToolOutput::Text { text: words.into() }))
+        .with_files(placed, None, ArrivedFiles::of_versions(vec![files]))
+}
+
+/// How many bytes a picture may have that a chat keeps.
+pub(super) const LARGEST_PICTURE: usize =
+    broca_core::media_validation::store_max_bytes(broca_protocol::MediaKind::Image) as usize;
+
+/// What is known of a picture before the chat has looked at its bytes.
+pub(super) fn claimed_picture(bytes: &[u8]) -> broca_protocol::MediaRef {
+    use sha2::{Digest, Sha256};
+    broca_protocol::MediaRef {
+        kind: broca_protocol::MediaKind::Image,
+        mime: "image/png".into(),
+        byte_size: bytes.len() as u64,
+        sha256: format!("{:x}", Sha256::digest(bytes)),
+        width: None,
+        height: None,
     }
 }
 
@@ -221,6 +293,9 @@ impl Intake {
                 side.executor.slots.clone(),
                 Arc::new(side.registry.clone()),
                 Arc::new(|id, entry| {
+                    if let Some(body) = &entry.result {
+                        return Some(reply_with_pictures(id, body));
+                    }
                     Some(
                         ToolResult {
                             tool_call_id: id.clone(),
@@ -264,6 +339,11 @@ impl Intake {
         self.feed.acks.lock().unwrap().len()
     }
 
+    /// How many deliveries health calls stuck.
+    pub(super) fn stuck(&self) -> usize {
+        self.intake.stuck_deliveries().len()
+    }
+
     /// Whether the provider refuses every acknowledgement from now on.
     pub(super) fn refuse_acks(&self, refuse: bool) {
         self.feed.refuse_ack.store(refuse, Ordering::SeqCst);
@@ -305,11 +385,7 @@ async fn encrypted_store_hold_survives_lost_late_results_database() {
     .unwrap();
     assert!(report.unreadable.is_empty());
     assert_eq!(rig.store.registrations().unwrap(), registrations);
-    rig.tick().await;
-    assert_eq!(rig.delivery.calls.load(Ordering::SeqCst), 0);
-    assert!(rig.feed.acks.lock().unwrap().is_empty());
-    rig.store.finish_rebuild().unwrap();
-    rig.intake.set_rebuilding(false);
+    // The call is registered again, so its answer needn't wait for the end of the rebuild.
     rig.tick().await;
     side.idle().await;
     assert_eq!(rig.delivery.calls.load(Ordering::SeqCst), 1);
@@ -492,6 +568,54 @@ async fn store_rebuild_covers_every_class_intents_and_frozen_scope() {
         assert_eq!(serde_json::to_value(&call.scope).unwrap(), scope);
     }
     assert!(store.feed("tools").unwrap().unwrap().ack_owed);
+    assert!(side.registry.stop_and_seal().await);
+}
+
+/// An older copy of the store that was put back still holds the calls registered before it was
+/// made, some only as a withdrawal watch. The scan adds the calls it lacks and leaves its rows as
+/// they are, also where the chat's records would name the same call in other words.
+#[tokio::test]
+async fn store_rebuild_completes_a_store_that_still_has_calls() {
+    let side = Side::new(
+        true,
+        Cipher::XChaCha20Poly1305,
+        vec![super::super::super::tests::read_step("m1")],
+    )
+    .await;
+    side.send().await;
+    side.idle().await;
+    seed_rebuild_inventory(&side, 4).await;
+    let rebuild = async |store: &LateResultsStore| {
+        let mut report = crate::late_results_puller::RebuildReport::default();
+        crate::late_results_puller::rebuild_store_from_sessions_with_progress(
+            store,
+            &side.dir,
+            Some(side.registry.store_runtime().unwrap().as_ref()),
+            &mut report,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert!(report.unreadable.is_empty(), "{report:?}");
+        store.registrations().unwrap()
+    };
+    let calls = rebuild(&LateResultsStore::open(&side.dir.join("rebuilt.db")).unwrap()).await;
+    assert_eq!(calls.len(), 5);
+
+    let older = LateResultsStore::open(&side.dir.join("older.db")).unwrap();
+    let kept: Vec<_> = calls[..2]
+        .iter()
+        .map(|call| LateResultRegistration {
+            routed: !call.routed,
+            ..call.clone()
+        })
+        .collect();
+    older.register_calls(&kept).unwrap();
+    older.remove(&kept[1].module, &kept[1].call_key).unwrap();
+    let completed = rebuild(&older).await;
+    assert_eq!(completed.len(), 5);
+    assert_eq!(completed[..2], kept);
+    assert_eq!(completed[2..], calls[2..]);
     assert!(side.registry.stop_and_seal().await);
 }
 
@@ -816,16 +940,20 @@ async fn open_session_held_calls_are_read_from_its_actor() {
         rig.intake.module_holds_calls("tools").await.unwrap(),
         "the held call keeps the feed"
     );
-    let request = crate::store_reads::StoreReadRequest::HeldCalls {
-        call_keys: vec![rig.key.clone()],
-    };
+    let keys = vec![rig.key.clone()];
     let held = |reply| match reply {
-        Some(crate::store_reads::StoreReadReply::HeldCalls(Ok(held))) => format!("{held:?}"),
+        Some(Ok(held)) => format!("{held:?}"),
         _ => panic!("the session's held calls must read"),
     };
     let from_actor = held(
         runtime
-            .read_own(Some(&side.registry), &side.key, &request)
+            .read_own(
+                Some(&side.registry),
+                &side.key,
+                crate::store_reads::query::HeldCalls {
+                    call_keys: keys.clone(),
+                },
+            )
             .await
             .unwrap(),
     );
@@ -835,7 +963,16 @@ async fn open_session_held_calls_are_read_from_its_actor() {
         "the open actor answers, so no view of the session loads"
     );
     // The actor's answer is the one the session as stored gives.
-    let as_stored = held(runtime.read_own(None, &side.key, &request).await.unwrap());
+    let as_stored = held(
+        runtime
+            .read_own(
+                None,
+                &side.key,
+                crate::store_reads::query::HeldCalls { call_keys: keys },
+            )
+            .await
+            .unwrap(),
+    );
     assert_eq!(from_actor, as_stored);
     let before = loads();
     rig.tick().await;
@@ -854,163 +991,270 @@ async fn open_session_held_calls_are_read_from_its_actor() {
     assert!(side.registry.stop_and_seal().await);
 }
 
+/// A turn that only waits for its providers leaves its chat idle, however often they are asked
+/// about: the chat closes, and stays closed. While its log doesn't change, no round of questions
+/// reads the log again, also when two providers and the sweep each ask about other calls. The
+/// answer still reaches the turn, once.
+#[tokio::test]
+async fn a_chat_whose_held_calls_are_asked_about_closes_and_is_read_once() {
+    let side = Side::for_person(vec![release::two_reads("m1")]).await;
+    side.send().await;
+    side.idle().await;
+    let [first, second] = ["c1", "c2"].map(|call| release::held_key(&side, call));
+    let rig = Intake::for_key(&side, first).await;
+    let mut answers = std::mem::take(&mut *rig.feed.entries.lock().unwrap());
+    answers.truncate(1);
+    rig.store
+        .register_group(&[LateResultRegistration {
+            lineage: second.rsplit_once(':').unwrap().0.into(),
+            call_key: second,
+            module: "other".into(),
+            bind: side.key.clone(),
+            scope: None,
+            routed: false,
+        }])
+        .await
+        .unwrap();
+    let ask = async || {
+        for module in ["tools", "other"] {
+            assert!(rig.intake.module_holds_calls(module).await.unwrap());
+        }
+        assert_eq!(rig.intake.sweep_registrations().await.unwrap(), 0);
+    };
+    broca_test_support::wait_until("the chat that is asked about closes", || async {
+        ask().await;
+        side.registry
+            .slot_state(&side.key)
+            .map_or(Ok(()), |state| Err(state.to_owned()))
+    })
+    .await;
+
+    ask().await;
+    #[cfg(feature = "test-clock")]
+    let runtime = side.registry.store_runtime().unwrap();
+    #[cfg(feature = "test-clock")]
+    let log_reads = runtime.log_reads.load(Ordering::Relaxed);
+    for _ in 0..3 {
+        ask().await;
+    }
+    #[cfg(feature = "test-clock")]
+    assert_eq!(runtime.log_reads.load(Ordering::Relaxed), log_reads);
+    assert!(
+        side.registry.slot_state(&side.key).is_none(),
+        "asking opened the chat"
+    );
+
+    *rig.feed.entries.lock().unwrap() = answers;
+    rig.tick().await;
+    rig.tick().await;
+    assert_eq!(rig.delivery.calls.load(Ordering::SeqCst), 1);
+    side.idle().await;
+    let status = side.status().await;
+    assert_eq!(
+        status["held_calls"].as_array().unwrap().len(),
+        1,
+        "{status}"
+    );
+    assert!(side.registry.stop_and_seal().await);
+}
+
+/// A chat that somebody watches gives up its memory after five idle minutes, also while a feed
+/// asks about its held call.
+#[tokio::test]
+async fn a_watched_chat_parks_while_its_held_call_is_asked_about() {
+    use crate::store_actor::park::PARK_AFTER;
+    let side = Side::new(
+        true,
+        Cipher::None,
+        vec![super::super::super::tests::read_step("m1")],
+    )
+    .await;
+    let (sink, _watched) = tokio::sync::mpsc::channel(256);
+    let attached = side
+        .registry
+        .route_subscribe(&side.key, crate::fanout::FromCursor::Start, sink)
+        .await;
+    assert_eq!(attached.unwrap(), crate::actor::SubscribeOutcome::Attached);
+    side.send().await;
+    side.idle().await;
+    let rig = Intake::new(&side).await;
+    let ask = async || assert!(rig.intake.module_holds_calls("tools").await.unwrap());
+    broca_test_support::wait_until("only the watcher holds the chat", || async {
+        let holds = side.registry.idle_holds(&side.key);
+        (holds == ["live_subscriber"])
+            .then_some(())
+            .ok_or_else(|| format!("{holds:?}"))
+    })
+    .await;
+    for _ in 0..2 {
+        tokio::time::pause();
+        tokio::time::advance(PARK_AFTER / 2 + IDLE).await;
+        tokio::time::resume();
+        ask().await;
+    }
+    broca_test_support::wait_until("the watched chat parks", || async {
+        ask().await;
+        side.registry
+            .slot_state(&side.key)
+            .map_or(Ok(()), |state| Err(state.to_owned()))
+    })
+    .await;
+    let report = side.registry.memory_report().await;
+    assert_eq!(report.parked_subscribers.sessions, 1);
+    assert!(side.registry.stop_and_seal().await);
+}
+
 #[tokio::test]
 async fn encrypted_cancelled_held_run_settles_late_feed_without_delivery_alike() {
     use broca_session_store::record::{Record, Stream};
 
-    let mut observations = Vec::new();
-    for store in [true] {
-        let side = Side::new(
-            store,
-            Cipher::XChaCha20Poly1305,
-            vec![super::super::super::tests::read_step("m1")],
-        )
-        .await;
-        side.send().await;
-        side.idle().await;
-        assert_eq!(side.status().await["state"], "active");
-        let rig = Intake::new(&side).await;
-        let entries = std::mem::take(&mut *rig.feed.entries.lock().unwrap());
-        let entry = entries.into_iter().next().unwrap();
-        let transport = Arc::new(Withdrawals::default());
-        let withdrawals = HeldWithdrawals::new(rig.store.clone(), transport.clone());
-        withdrawals.bind_stopping_signal(CancellationToken::new());
-        withdrawals.with_store_runtime(side.registry.store_runtime().unwrap());
-        side.executor.slots.with_withdrawals(withdrawals.clone());
+    let side = Side::new(
+        true,
+        Cipher::XChaCha20Poly1305,
+        vec![super::super::super::tests::read_step("m1")],
+    )
+    .await;
+    side.send().await;
+    side.idle().await;
+    assert_eq!(side.status().await["state"], "active");
+    let rig = Intake::new(&side).await;
+    let entries = std::mem::take(&mut *rig.feed.entries.lock().unwrap());
+    let entry = entries.into_iter().next().unwrap();
+    let transport = Arc::new(Withdrawals::default());
+    let withdrawals = HeldWithdrawals::new(rig.store.clone(), transport.clone());
+    withdrawals.bind_stopping_signal(CancellationToken::new());
+    withdrawals.with_store_runtime(side.registry.store_runtime().unwrap());
+    side.executor.slots.with_withdrawals(withdrawals.clone());
 
+    assert_eq!(
+        side.registry
+            .route_cancel(&side.key, RunId("r1".into()))
+            .await
+            .unwrap(),
+        CancelOutcome::Ack
+    );
+    cancelled(&side).await;
+    broca_test_support::wait_until(
+        "held withdrawal completes before the late answer",
+        || async {
+            let state = rig.store.withdrawal_state("tools", &rig.key).unwrap();
+            if state == Some(("done".into(), 1)) {
+                Ok(())
+            } else {
+                Err(format!("{state:?}: {}", withdrawals.health()))
+            }
+        },
+    )
+    .await;
+    assert_eq!(
+        transport.0.lock().unwrap().as_slice(),
+        [(rig.key.clone(), false)]
+    );
+    assert!(rig.store.registration("tools", &rig.key).unwrap().is_some());
+    let before = (
+        side.status().await,
+        side.result().await,
+        terminal(&side).await,
+    );
+    assert_eq!(before.0["state"], "cancelled");
+    assert_eq!(before.1["state"], "cancelled");
+    assert_eq!(before.2 .0, "cancelled");
+    assert_eq!(
+        before.2 .1,
+        [json!({"outcome": "interrupted", "reason": "provider_held_cancelled"})]
+    );
+    {
+        let view = side
+            .registry
+            .store_runtime()
+            .unwrap()
+            .current_view(&side.key)
+            .await
+            .unwrap()
+            .unwrap();
+        let records = view.records_from(0).await.unwrap();
         assert_eq!(
-            side.registry
-                .route_cancel(&side.key, RunId("r1".into()))
-                .await
-                .unwrap(),
-            CancelOutcome::Ack
+            records
+                .iter()
+                .filter(|(_, record)| matches!(record, Record::BatchEnd(_)))
+                .count(),
+            1
         );
-        cancelled(&side).await;
-        broca_test_support::wait_until(
-            "held withdrawal completes before the late answer",
-            || async {
-                let state = rig.store.withdrawal_state("tools", &rig.key).unwrap();
-                if state == Some(("done".into(), 1)) {
-                    Ok(())
-                } else {
-                    Err(format!("{state:?}: {}", withdrawals.health()))
-                }
-            },
-        )
-        .await;
-        assert_eq!(
-            transport.0.lock().unwrap().as_slice(),
-            [(rig.key.clone(), false)]
+        let end = records
+            .iter()
+            .rposition(|(_, record)| matches!(record, Record::RunEnd(end) if end.run_id == "r1"))
+            .expect("cancelled run has a durable end");
+        let tail: Vec<_> = records[end + 1..]
+            .iter()
+            .map(|(seq, record)| (*seq, record.name(), record.stream()))
+            .collect();
+        eprintln!("new-storage records after RunEnd for r1: {tail:?}");
+        // Entry and turn facts summarize the transcript, not new run events.
+        assert!(
+            records[end + 1..]
+                .iter()
+                .all(|(_, record)| matches!(record, Record::EntryFacts(_) | Record::TurnFacts(_))),
+            "only derived transcript facts may follow RunEnd for r1; tail={tail:?}"
         );
-        assert!(rig.store.registration("tools", &rig.key).unwrap().is_some());
-        let before = (
+        let last_ledger = records
+            .iter()
+            .rfind(|(_, record)| record.stream() == Stream::Ledger);
+        assert!(
+            matches!(last_ledger, Some((_, Record::RunEnd(end))) if end.run_id == "r1"),
+            "last ledger record must be RunEnd for r1; tail={tail:?}"
+        );
+    }
+    let before_feed = position(&side).await;
+
+    // Publish the late answer only after the run is sealed and the provider has
+    // acknowledged tool.withdraw for the held call.
+    rig.feed.entries.lock().unwrap().push(entry);
+    let ((), logs) = broca_test_support::capture_logs(rig.tick()).await;
+    {
+        assert!(
+            logs.iter().any(|event| {
+                event.target == "late_results"
+                    && event.fields.get("call_key") == Some(&rig.key)
+                    && event.message() == "late-results entry settled without delivery"
+                    && matches!(
+                        event.fields.get("reason").map(String::as_str),
+                        Some("run_cancelling" | "already_terminal")
+                    )
+            }),
+            "{logs:?}"
+        );
+    }
+    side.idle().await;
+    assert_eq!(rig.delivery.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        rig.feed.acks.lock().unwrap().as_slice(),
+        [Cursor {
+            provider_incarnation: "provider".into(),
+            seq: 1,
+        }]
+    );
+    assert_eq!(
+        position(&side).await,
+        before_feed,
+        "no record after the run end"
+    );
+    assert_eq!(
+        (
             side.status().await,
             side.result().await,
             terminal(&side).await,
-        );
-        assert_eq!(before.0["state"], "cancelled");
-        assert_eq!(before.1["state"], "cancelled");
-        assert_eq!(before.2 .0, "cancelled");
-        assert_eq!(
-            before.2 .1,
-            [json!({"outcome": "interrupted", "reason": "provider_held_cancelled"})]
-        );
-        {
-            let view = side
-                .registry
-                .store_runtime()
-                .unwrap()
-                .current_view(&side.key)
-                .await
-                .unwrap()
-                .unwrap();
-            let records = view.records_from(0).await.unwrap();
-            assert_eq!(
-                records
-                    .iter()
-                    .filter(|(_, record)| matches!(record, Record::BatchEnd(_)))
-                    .count(),
-                1
-            );
-            let end = records
-                .iter()
-                .rposition(
-                    |(_, record)| matches!(record, Record::RunEnd(end) if end.run_id == "r1"),
-                )
-                .expect("cancelled run has a durable end");
-            let tail: Vec<_> = records[end + 1..]
-                .iter()
-                .map(|(seq, record)| (*seq, record.name(), record.stream()))
-                .collect();
-            eprintln!("new-storage records after RunEnd for r1: {tail:?}");
-            // Entry and turn facts summarize the transcript, not new run events.
-            assert!(
-                records[end + 1..].iter().all(|(_, record)| matches!(
-                    record,
-                    Record::EntryFacts(_) | Record::TurnFacts(_)
-                )),
-                "only derived transcript facts may follow RunEnd for r1; tail={tail:?}"
-            );
-            let last_ledger = records
-                .iter()
-                .rfind(|(_, record)| record.stream() == Stream::Ledger);
-            assert!(
-                matches!(last_ledger, Some((_, Record::RunEnd(end))) if end.run_id == "r1"),
-                "last ledger record must be RunEnd for r1; tail={tail:?}"
-            );
-        }
-        let before_feed = position(&side).await;
-
-        // Publish the late answer only after the run is sealed and the provider has
-        // acknowledged tool.withdraw for the held call.
-        rig.feed.entries.lock().unwrap().push(entry);
-        let ((), logs) = broca_test_support::capture_logs(rig.tick()).await;
-        {
-            assert!(
-                logs.iter().any(|event| {
-                    event.target == "late_results"
-                        && event.fields.get("call_key") == Some(&rig.key)
-                        && event.message() == "late-results entry settled without delivery"
-                        && matches!(
-                            event.fields.get("reason").map(String::as_str),
-                            Some("run_cancelling" | "already_terminal")
-                        )
-                }),
-                "{logs:?}"
-            );
-        }
-        side.idle().await;
-        assert_eq!(rig.delivery.calls.load(Ordering::SeqCst), 0);
-        assert_eq!(
-            rig.feed.acks.lock().unwrap().as_slice(),
-            [Cursor {
-                provider_incarnation: "provider".into(),
-                seq: 1,
-            }]
-        );
-        assert_eq!(
-            position(&side).await,
-            before_feed,
-            "no record after the run end"
-        );
-        assert_eq!(
-            (
-                side.status().await,
-                side.result().await,
-                terminal(&side).await,
-            ),
-            before
-        );
-        assert!(side.executor.slots.is_empty());
-        assert_eq!(side.executor.tools.0.load(Ordering::SeqCst), 1);
-        assert_eq!(side.executor.provider.inner.calls().len(), 1);
-        rig.intake.sweep_registrations().await.unwrap();
-        assert!(rig.store.registration_rows().unwrap().is_empty());
-        assert!(!rig.intake.module_needs_feed("tools").await.unwrap());
-        observations.push((before, rig.delivery.calls.load(Ordering::SeqCst)));
-        assert!(side.registry.stop_and_seal().await);
-    }
-    broca_test_support::pin!("alike", observations[0]);
+        ),
+        before
+    );
+    assert!(side.executor.slots.is_empty());
+    assert_eq!(side.executor.tools.0.load(Ordering::SeqCst), 1);
+    assert_eq!(side.executor.provider.inner.calls().len(), 1);
+    rig.intake.sweep_registrations().await.unwrap();
+    assert!(rig.store.registration_rows().unwrap().is_empty());
+    assert!(!rig.intake.module_needs_feed("tools").await.unwrap());
+    let observation = (before, rig.delivery.calls.load(Ordering::SeqCst));
+    assert!(side.registry.stop_and_seal().await);
+    broca_test_support::pin!("alike", observation);
 }
 
 async fn new_storage_ended_run_does_not_deliver_into_later_run(cipher: Cipher) {
@@ -1065,21 +1309,24 @@ async fn new_storage_ended_run_does_not_deliver_into_later_run(cipher: Cipher) {
     next.tools = None;
     let outcome = side
         .registry
-        .route_submission_with_order(
+        .route_submission(
             &side.key,
-            RunId("r2".into()),
-            next,
-            RunKind::AppendEpisode,
-            SendKey::Minted,
-            false,
-            broca_protocol::Delivery::Queue,
-            None,
-            None,
-            None,
-            None,
-            None,
-            false,
-            None,
+            crate::session_cmd::ActorSend {
+                list_wait: Default::default(),
+                session_class: None,
+                retention: None,
+                stop_sequences_named: false,
+                conversation_key: None,
+                title: None,
+                run_id: Some(RunId("r2".into())),
+                request: Box::new(next),
+                kind: RunKind::AppendEpisode,
+                key: SendKey::Minted,
+                skip_materialization: false,
+                delivery: broca_protocol::Delivery::Queue,
+                plan: None,
+                order: None,
+            },
         )
         .await
         .unwrap();
@@ -1127,10 +1374,12 @@ async fn new_storage_ended_run_does_not_deliver_into_later_run(cipher: Cipher) {
     let expected = crate::late_results_puller::held_call_records(&view, &keys)
         .await
         .unwrap();
-    let request = crate::store_reads::StoreReadRequest::HeldCalls { call_keys: keys };
     let read = async || {
-        let Some(crate::store_reads::StoreReadReply::HeldCalls(Ok(held))) = runtime
-            .read_own(Some(&side.registry), &side.key, &request)
+        let question = crate::store_reads::query::HeldCalls {
+            call_keys: keys.clone(),
+        };
+        let Some(Ok(held)) = runtime
+            .read_own(Some(&side.registry), &side.key, question)
             .await
             .unwrap()
         else {
@@ -1295,5 +1544,135 @@ async fn a_result_arrives_as_its_run_is_stopped(replaced: bool) {
         side.idle().await;
         assert_eq!(status(side.clone()).await["state"], "completed");
     }
+    assert!(side.registry.stop_and_seal().await);
+}
+
+/// Two chats wait on calls of one provider, and one of them can't be registered for recovery, so its
+/// turn can't go on. Its answer stays with the provider and is asked for again. The answer behind it
+/// reaches its own chat at once, not after the minute that a delivery may take.
+#[tokio::test]
+async fn an_answer_for_a_turn_that_cannot_go_on_does_not_hold_up_the_feed() {
+    use super::super::super::tests::{read_step, text_step};
+    let first = Side::new(true, Cipher::None, vec![read_step("m1"), read_step("m2")]).await;
+    let other = BindIdentity::new(first.dir.join("project"), "held-comparison", "s2");
+    let state = |side: &Side, key: &BindIdentity| {
+        let (registry, key) = (side.registry.clone(), key.clone());
+        async move {
+            let status = registry.run_status(&key, RunId("r1".into())).await.unwrap();
+            serde_json::to_value(status).unwrap()
+        }
+    };
+    first.send().await;
+    first.idle().await;
+    first.send_run_to(&other, "r1").await;
+    broca_test_support::wait_until("the other chat waits on its call", || async {
+        let status = state(&first, &other).await;
+        match status["held_calls"].as_array() {
+            Some(held) if held.len() == 1 => Ok(()),
+            _ => Err(format!("{status}")),
+        }
+    })
+    .await;
+
+    let side = first
+        .restarted_with_steps(vec![text_step("m3", "done"), text_step("m4", "done")])
+        .await;
+    let runtime = side.registry.store_runtime().unwrap();
+    let class = runtime.class_of(&side.key).unwrap().unwrap();
+    let registers = class.store_root(&side.dir).join("recovery-candidates");
+    let registration = registers.join(broca_core::session_addr(&side.key));
+    // A folder of its name keeps the chat's registration from being written.
+    let _ = std::fs::remove_file(&registration);
+    std::fs::create_dir_all(&registration).unwrap();
+
+    let rig = Intake::new(&side).await;
+    let other_key = state(&side, &other).await["held_calls"][0]["call_key"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    rig.store
+        .register_group(&[LateResultRegistration {
+            lineage: other_key.rsplit_once(':').unwrap().0.into(),
+            call_key: other_key.clone(),
+            module: "tools".into(),
+            bind: other.clone(),
+            scope: None,
+            routed: false,
+        }])
+        .await
+        .unwrap();
+    rig.feed.entries.lock().unwrap()[1].call_key = other_key;
+
+    let round = tokio::time::timeout(SlotDelivery::DEFAULT_TIMEOUT / 2, rig.tick()).await;
+    assert!(round.is_ok(), "the feed waited for a turn that can't go on");
+    broca_test_support::wait_until("the other chat's turn ends", || async {
+        let status = state(&side, &other).await;
+        let ended = status["state"] == "completed";
+        ended.then_some(()).ok_or(format!("{status}"))
+    })
+    .await;
+    assert_eq!(state(&side, &side.key).await["state"], "active");
+    assert_eq!(rig.acks(), 0, "the first answer isn't taken yet");
+
+    std::fs::remove_dir(&registration).unwrap();
+    rig.tick().await;
+    side.idle().await;
+    assert_eq!(side.result().await["state"], "completed");
+    assert!(rig.acks() > 0, "both answers are taken");
+    for side in [&first, &side] {
+        assert!(side.registry.stop_and_seal().await);
+    }
+}
+
+/// An answer lets its turn go on, but the vault can't be read for the moment, so the turn stays paused
+/// on the call. The feed hears that at once and goes on. The next round hands the answer over again,
+/// and the turn takes it.
+#[tokio::test]
+async fn an_answer_for_a_turn_that_is_refused_for_the_moment_does_not_hold_up_the_feed() {
+    use super::super::super::tests::{read_step, text_step};
+    let steps = vec![read_step("m1"), text_step("m2", "done")];
+    let side = Side::new(true, Cipher::None, steps).await;
+    side.send().await;
+    side.idle().await;
+    let rig = Intake::new(&side).await;
+    *side.executor.resume_refusal.lock().unwrap() =
+        Some(broca_core::RunError::CredentialsUnavailable);
+    let round = tokio::time::timeout(SlotDelivery::DEFAULT_TIMEOUT / 2, rig.try_tick()).await;
+    assert!(round.is_ok(), "the feed waited for a turn that was refused");
+    assert_eq!(rig.acks(), 0, "the answer isn't taken yet");
+
+    rig.tick().await;
+    side.idle().await;
+    assert_eq!(side.result().await["state"], "completed");
+    assert!(rig.acks() > 0);
+    assert!(side.registry.stop_and_seal().await);
+}
+
+/// An answer comes just as its turn parks on the call, and the turn can't take it up any more
+/// because the module stops. The feed doesn't wait for the turn; the next process takes the answer.
+#[tokio::test]
+async fn an_answer_for_a_turn_that_parks_for_good_does_not_hold_up_the_feed() {
+    use broca_core::tool_plane::ProviderHeldLifecycle;
+    let steps = vec![super::super::super::tests::read_step("m1")];
+    let side = Side::new(true, Cipher::None, steps).await;
+    let parked = RunCut::default();
+    *side.executor.after_held_pause.lock().unwrap() = Some(parked.clone());
+    side.send().await;
+    parked.wait("the turn has parked").await;
+    let rig = Intake::new(&side).await;
+    let slots = &side.executor.slots;
+    let handed_over = async {
+        broca_test_support::wait_until("the answer is handed over", || {
+            let waits = slots.result_waits(&side.key, &rig.key);
+            std::future::ready(waits.then_some(()).ok_or("no answer yet".to_owned()))
+        })
+        .await;
+        side.registry.begin_stop();
+        parked.proceed.notify_one();
+    };
+    let round = tokio::time::timeout(SlotDelivery::DEFAULT_TIMEOUT / 2, rig.try_tick());
+    let (round, ()) = tokio::join!(round, handed_over);
+    assert!(round.is_ok(), "the feed waited for a turn that can't go on");
+    assert_eq!(rig.acks(), 0);
     assert!(side.registry.stop_and_seal().await);
 }

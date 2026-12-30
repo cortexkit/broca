@@ -38,9 +38,7 @@ fn options() -> CallOptions {
 fn render(id: WireFamilyId, opts: &CallOptions) -> Vec<u8> {
     let mut frozen = crate::families::frozen_config_for_family(id, "model");
     frozen.project_id = Some("project".into());
-    crate::registry::wire_family(id)
-        .unwrap()
-        .render(&frozen, opts)
+    crate::registry::wire_family(id).render(&frozen, opts)
 }
 
 #[test]
@@ -434,7 +432,7 @@ fn render_with_provenance(
             .unwrap(),
         );
     }
-    let family = crate::registry::wire_family(id).unwrap();
+    let family = crate::registry::wire_family(id);
     let plain = family.render(&frozen, opts);
     let mut provenance = broca_protocol::render_provenance::RenderProvenance::default();
     let traced = family.render_with_provenance(&frozen, opts, Some(&mut provenance));

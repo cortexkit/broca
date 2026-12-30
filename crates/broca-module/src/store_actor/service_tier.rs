@@ -3,6 +3,7 @@
 
 use broca_protocol::request::SubmissionRequest;
 use broca_records::record::PlanManifest;
+use broca_session_loop::parts::{read_checked, PartReadError};
 use broca_session_loop::writer::Writer as _;
 use broca_session_store::backend::SessionBackend;
 use cortexkit_role_llm_runner::service_tier::{ServiceTier, TierProblem};
@@ -23,14 +24,17 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         else {
             return Ok(());
         };
-        let config = super::warm::run_config(run, start, &self.parts).map_err(|error| {
+        let config = read_checked(&self.parts, |parts| {
+            super::warm::run_config(run, start, parts).map_err(|error| format!("{error:?}"))
+        })
+        .map_err(|error| {
             super::warn_refusal(
                 &self.key,
                 Some(&run.run_id),
                 "read the running service tier",
-                error,
+                &error,
             );
-            SendOutcome::Error(super::READ_RUN_FAILED.into())
+            super::read_failed(&error, super::RUN_SETTINGS)
         })?;
         let running = broca_protocol::frozen_service_tier(&config.frozen_render_config);
         check_logical_join(requested, running)
@@ -132,18 +136,24 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         Ok(())
     }
 
-    pub(super) async fn require_tier_floor(&mut self) -> Result<(), String> {
+    /// The error's text is for the sender. Its kind says whether the same can succeed later.
+    pub(super) async fn require_tier_floor(&mut self) -> Result<(), PartReadError> {
         self.session
             .require_logical_service_tier()
             .await
             .map_err(|error| {
+                let kind = PartReadError::session(&error);
                 super::warn_refusal(
                     &self.key,
                     None,
                     "require the durable service tier feature",
                     error,
                 );
-                "broca could not save the service tier for this session. Try again.".into()
+                let text = "broca could not save the service tier for this session. Try again.";
+                match kind {
+                    PartReadError::Transient(_) => PartReadError::Transient(text.into()),
+                    PartReadError::Damaged(_) => PartReadError::Damaged(text.into()),
+                }
             })
     }
 }

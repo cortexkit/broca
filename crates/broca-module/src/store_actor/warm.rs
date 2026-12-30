@@ -34,6 +34,9 @@ fn billing(
 pub(super) struct PendingStoreWarm {
     pub(super) idle_auto: bool,
     pub(super) held: bool,
+    /// A new run started while the warm was on its way. Its end is recorded and billed like any
+    /// other, and says nothing about whether the new run's cache may be warmed.
+    pub(super) overtaken: bool,
     _permit: crate::keep_warm::WarmPermit,
     reply: oneshot::Sender<WarmOutcome>,
     run_id: String,
@@ -159,6 +162,7 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> St
         self.warm = Some(PendingStoreWarm {
             idle_auto,
             held,
+            overtaken: false,
             _permit: permit,
             reply,
             run_id: prepared.run_id,
@@ -184,6 +188,7 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> St
                 broca_wire::WarmRefusal::new(detail),
             )))
         };
+        let unavailable = |reason: String| warm_rebuild_failure(reason.into());
         let now_ms = (self.now_ms)();
         // Lineage ids belonged to the old log format, so a session in the session store has
         // none: a warm naming one names a history this session isn't.
@@ -209,8 +214,17 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> St
         let Some(run) = operations.run.as_ref() else {
             return refuse(Refusal::NoStepYet);
         };
-        if operations.last_send_run.is_none() && run.step_attempt.is_none() {
-            return refuse(Refusal::NoStepYet);
+        if operations.last_send_run.is_none() {
+            if run.step_attempt.is_none() {
+                return refuse(Refusal::NoStepYet);
+            }
+            if !idle_auto {
+                // A restore keeps the run's attempt for history, not for sending it again.
+                let records = self.idle_warm_records().await.map_err(unavailable)?;
+                if matches!(records.last(), Some((_, Record::RestoreBoundary(_)))) {
+                    return refuse(Refusal::NoStepYet);
+                }
+            }
         }
         if let Some(resets_at_ms) = account_wall(run, now_ms) {
             return refuse(Refusal::AccountWalled { resets_at_ms });
@@ -285,7 +299,6 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> St
             }
         }
 
-        let unavailable = |reason: String| warm_rebuild_failure(reason.into());
         // The session's most recent real request, rebuilt from its records with the digest its
         // attempt recorded: the executor sends it only if it renders to those bytes. A session
         // with no recorded attempt for its latest run has nothing to re-send.
@@ -363,6 +376,14 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> St
         }
     }
 
+    /// Ends the session's idle warming for `reason`, how its warm ended, unless a newer run had
+    /// `overtaken` it: whether that run's cache may be warmed is decided from its own warms.
+    fn stop_warming_after(&self, overtaken: bool, reason: &str) {
+        if let Some(registry) = self.registry.as_ref().filter(|_| !overtaken) {
+            registry.stop_idle_warm(&self.key, reason);
+        }
+    }
+
     /// The warm's task ended: record a warm the provider answered, durable before its caller
     /// hears of it, and answer the caller. The record moves the session's cache clock: the
     /// operations fold dates the cache from it.
@@ -382,13 +403,11 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> St
             Ok(sent) => sent,
             Err(error) => {
                 if pending.idle_auto {
-                    if let Some(registry) = &self.registry {
-                        let reason = match error {
-                            WarmError::Withheld(_) => crate::registry::WARM_WITHHELD,
-                            _ => "warm_failed",
-                        };
-                        registry.stop_idle_warm(&self.key, reason);
-                    }
+                    let reason = match error {
+                        WarmError::Withheld(_) => crate::registry::WARM_WITHHELD,
+                        _ => "warm_failed",
+                    };
+                    self.stop_warming_after(pending.overtaken, reason);
                 }
                 let _ = pending.reply.send(crate::actor::warm_error_outcome(
                     error,
@@ -428,9 +447,7 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> St
                 .await
                 .unwrap_or_else(|_| Err("warm writer closed".into()))
             {
-                if let Some(registry) = &self.registry {
-                    registry.stop_idle_warm(&self.key, "record_failed");
-                }
+                self.stop_warming_after(pending.overtaken, "record_failed");
                 let _ = pending.reply.send(WarmOutcome::Error(error));
                 return;
             }
@@ -440,9 +457,8 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> St
                     .insert(&self.session, &self.key, &self.parts, &pending.run_id)
                     .await
                 {
-                    if let Some(registry) = &self.registry {
-                        registry.stop_idle_warm(&self.key, "billing_failed");
-                    }
+                    self.late_warms_owed = true;
+                    self.stop_warming_after(pending.overtaken, "billing_failed");
                     let _ = pending.reply.send(WarmOutcome::Error(error.to_string()));
                     return;
                 }
@@ -519,8 +535,8 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> St
         }
         // Every warm is exported as its own spend fact. A warm of a run that hasn't ended is
         // billed with that run when it ends; any other run was billed already, so its facts are
-        // inserted again, which adds only the warm's. A failed insert is recovered when the
-        // session next opens (`bill_recorded_idle_warms`).
+        // inserted again, which adds only the warm's. A failed insert is recovered before the next
+        // run is recorded billed, or when the session next opens (`bill_recorded_idle_warms`).
         let run_unfinished = self
             .session
             .operations()
@@ -532,6 +548,7 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> St
                 .insert(&self.session, &self.key, &self.parts, &run_id)
                 .await
             {
+                self.late_warms_owed = true;
                 tracing::warn!(
                     target: "cache_warm",
                     session = %broca_core::session_addr(&self.key),

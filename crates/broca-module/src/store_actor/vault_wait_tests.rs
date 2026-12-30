@@ -225,6 +225,69 @@ async fn a_vault_that_stays_away_is_asked_until_shortly_before_the_deadline() {
     assert_eq!(waits(&records), [(START, true, START)], "stored once");
 }
 
+/// A newer Model Runner left a refusal in the log. When the previous version reopens
+/// that log, a repeat must return the refusal without asking for an account again.
+#[tokio::test]
+async fn a_repeat_after_reopening_keeps_a_refused_start() {
+    use broca_records::record::SendEndReason;
+    use broca_session_store::record::{QueueEnd, Retraction};
+
+    for (reason, kind, code) in [
+        (
+            SendEndReason::StartRefused,
+            "start_refused",
+            "model_unknown",
+        ),
+        (
+            SendEndReason::SpendLimitReached,
+            "spend_limit_reached",
+            "spend_limit_reached",
+        ),
+    ] {
+        let (fixture, serving) = Fixture::new_session(kind, vec![reloads()], &[]).await;
+        is_pending(&serving.message("m1", "first").await, "m1");
+        serving.until_asked(1).await;
+        let mut session = serving.close().await;
+        let error = json!({"provider_code":code, "class":"permanent", "message":"not sent"});
+        let end = Record::Retraction(Retraction {
+            submission_id: "sub-m1".into(),
+            failure: Some(json!({"run_id":"m1", "error":error})),
+            ended: Some(QueueEnd {
+                reason: json!({"kind":kind}),
+                at_ms: START,
+            }),
+        });
+        session.append(&[end], true).await.unwrap();
+        for sealed in [false, true] {
+            if sealed {
+                session.seal(None, START).await.unwrap();
+            }
+            session.close().await.unwrap();
+            let serving = fixture.serve(vec![], &["unexpected"], None, true).await;
+            let expected = json!({"state":"not_delivered", "reason":kind, "run_id":"m1", "submission_id":"sub-m1"});
+            assert_eq!(send_status(&serving, "m1").await, expected);
+            let before = stored(&fixture).await;
+            assert_eq!(
+                serving.message("m1", "first").await,
+                SendOutcome::SendEnded {
+                    submission_id: broca_protocol::SubmissionId("sub-m1".into()),
+                    reason: reason.clone()
+                }
+            );
+            assert_eq!(
+                serving.message("m1", "changed").await,
+                SendOutcome::SendIdReuse { differing: "input" }
+            );
+            assert_eq!(run_status(&serving, "m1").await["error"], error);
+            assert_eq!(send_status(&serving, "m1").await, expected);
+            assert!(serving.asked().is_empty());
+            assert_eq!(stored(&fixture).await, before);
+            session = serving.close().await;
+        }
+        session.close().await.unwrap();
+    }
+}
+
 /// A vault that is back after half a minute starts the run, once. Nothing says a wait any more.
 #[tokio::test]
 async fn a_vault_that_comes_back_starts_the_run_once() {

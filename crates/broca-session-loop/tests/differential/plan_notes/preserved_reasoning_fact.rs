@@ -200,11 +200,14 @@ fn the_json_and_typed_decisions_agree() {
                     &serde_json::to_value(&config).unwrap(),
                 );
                 assert_eq!(typed, json, "{:?} v{version} {fact:?}", config.family_id);
+                if config.family_id == broca_provider::spec::WireFamilyId::BedrockConverse {
+                    assert_eq!(typed, fact == Some(true), "Bedrock v{version} {fact:?}");
+                }
                 dropping += usize::from(typed);
             }
         }
     }
-    // Anthropic v4 and v9 with the fact unknown or true, and both Responses families with
-    // `true` at every version.
-    assert_eq!(dropping, 4 + 6);
+    // Anthropic v4 and v9 with the fact unknown or true, plus both Responses families and
+    // Bedrock Converse with `true` at every version.
+    assert_eq!(dropping, 4 + 6 + 3);
 }

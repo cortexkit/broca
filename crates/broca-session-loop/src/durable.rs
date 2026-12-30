@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 
+use broca_protocol::tags::ReplyCleaning;
 use broca_session_store::backend::{BackendError, SessionBackend};
 use broca_session_store::fold::conversation::Conversation;
 use broca_session_store::fold::operations::Operations;
@@ -264,6 +265,10 @@ impl<W: Writer, S: PartStore> Writer for Durable<'_, W, S> {
 
     fn started_unfrozen(&self) -> bool {
         self.writer.started_unfrozen()
+    }
+
+    fn reply_cleaning(&self) -> Option<ReplyCleaning> {
+        self.writer.reply_cleaning()
     }
 
     fn set_step_plan_display(&mut self, plan: Option<&broca_records::record::PlanManifest>) {

@@ -21,7 +21,7 @@ use super::{AttemptPosition, SavedIndex, Session, SessionError};
 use crate::backend::SessionBackend;
 use crate::codec::hex;
 use crate::head::Head;
-use crate::record::{ChangeKind, InputMedia, MediaObject, Record, SendMedia};
+use crate::record::{ChangeKind, InputMedia, MediaObject, Placement, Record, SendMedia};
 
 /// Attempt evidence from records at or after the open log's checkpoint.
 #[derive(Debug, Default)]
@@ -79,6 +79,8 @@ pub(crate) struct OpenLogIndex {
     /// The checkpoint's activity advanced by the open log's fresh records
     /// ([`Record::activity_ms`]), which `session.head` serves as the session's last update.
     pub newest_activity_ms: Option<u64>,
+    /// When the newest repair of a damaged log that the open log tells of wrote its notice.
+    pub(super) repaired_at_ms: Option<u64>,
     /// Records below this seq already contributed to the checkpoint's activity. They may be
     /// copied into the new log for conversation reads, but are not new session activity.
     activity_from_seq: u64,
@@ -102,6 +104,9 @@ impl OpenLogIndex {
             self.newest_activity_ms = real_activity_after(self.newest_activity_ms, record);
         }
         match record {
+            Record::Input(input) if input.placement == Placement::DamageNotice => {
+                self.repaired_at_ms = input.written_at_ms;
+            }
             Record::EntryFacts(facts) => {
                 self.facts.insert(seq, facts.ordinal);
                 // An imported message can have an id that another session minted, whose number

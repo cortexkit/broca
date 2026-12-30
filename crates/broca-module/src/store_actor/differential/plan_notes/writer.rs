@@ -145,27 +145,32 @@ async fn late_incompatible_route(ordered: bool) {
     let key = SendKey::Minted;
     let outcome = module
         .registry
-        .route_submission_with_order(
+        .route_submission(
             &module.key,
-            broca_protocol::RunId("r2".into()),
-            module.caller.shape("r2", &key, req),
-            RunKind::FreshOrResume,
-            key,
-            false,
-            broca_protocol::Delivery::Queue,
-            Some(SendPlan {
-                identity: "plan-1".into(),
-                manifest: None,
-                model_check: None,
-            }),
-            None,
-            None,
-            None,
-            None,
-            false,
-            ordered.then(|| {
-                serde_json::from_value(serde_json::json!({"modes":["idle_start"]})).unwrap()
-            }),
+            crate::session_cmd::ActorSend {
+                list_wait: Default::default(),
+                session_class: None,
+                retention: None,
+                stop_sequences_named: false,
+                conversation_key: None,
+                title: None,
+                run_id: Some(broca_protocol::RunId("r2".into())),
+                request: Box::new(module.caller.shape("r2", &key, req)),
+                kind: RunKind::FreshOrResume,
+                key,
+                skip_materialization: false,
+                delivery: broca_protocol::Delivery::Queue,
+                plan: Some(Box::new(SendPlan {
+                    identity: "plan-1".into(),
+                    manifest: None,
+                    model_check: None,
+                })),
+                order: ordered
+                    .then(|| {
+                        serde_json::from_value(serde_json::json!({"modes":["idle_start"]})).unwrap()
+                    })
+                    .map(Box::new),
+            },
         )
         .await
         .unwrap();

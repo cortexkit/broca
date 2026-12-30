@@ -781,8 +781,8 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::time::{Duration, SystemTime};
 
-    use broca_module_serve::wire::{ImportOriginKind, ImportOriginParams, ImportParams};
     use broca_protocol::{ContentBlock, Role, ToolOutput};
+    use broca_wire::{ImportOriginKind, ImportOriginParams, ImportParams};
 
     use super::{
         convert_message, convert_tool_result, HarnessReader, LoadedSession, Node, PiReader,

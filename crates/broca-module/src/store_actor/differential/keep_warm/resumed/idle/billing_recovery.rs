@@ -48,7 +48,7 @@ impl ExportIndex for Inserts {
     }
 }
 
-async fn late_warm(actor: &mut StoreActor<LocalBackend>, run: &str) {
+pub(super) async fn late_warm(actor: &mut StoreActor<LocalBackend>, run: &str) {
     let sent = broca_core::WarmSent {
         request_body_bytes: Some(100),
         warm_body_sha256: "22".repeat(32),
@@ -88,7 +88,7 @@ async fn late_warm(actor: &mut StoreActor<LocalBackend>, run: &str) {
     written.await.unwrap().unwrap();
 }
 
-async fn reopen(
+pub(super) async fn reopen(
     actor: StoreActor<LocalBackend>,
     side: &super::super::super::Side,
     cipher: Cipher,

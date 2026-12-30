@@ -462,6 +462,7 @@ fn facts(ordinal: u64, tag_base: u64) -> Record {
         turn_end_word: None,
         imported_display: None,
         changed_by: Vec::new(),
+        reply_cleaning: None,
         runner_tag_base: None,
         legacy_view_seq: None,
         ordinal,
@@ -752,8 +753,11 @@ fn a_released_block_keeps_its_shape_and_reads_back_whole() {
             (
                 block.kind(),
                 block.tool_call_id().cloned(),
-                block.runner_kind(Role::Tool, false),
-                block.runner_kind(Role::Tool, true),
+                block.runner_kind(Role::Tool, None),
+                block.runner_kind(
+                    Role::Tool,
+                    Some(broca_protocol::tags::ReplyCleaning::LEGACY),
+                ),
                 block.text_empty(),
             )
         })
@@ -772,8 +776,11 @@ fn a_released_block_keeps_its_shape_and_reads_back_whole() {
             (
                 block.kind(),
                 block.tool_call_id().cloned(),
-                block.runner_kind(Role::Tool, false),
-                block.runner_kind(Role::Tool, true),
+                block.runner_kind(Role::Tool, None),
+                block.runner_kind(
+                    Role::Tool,
+                    Some(broca_protocol::tags::ReplyCleaning::LEGACY),
+                ),
                 block.text_empty(),
             )
         })

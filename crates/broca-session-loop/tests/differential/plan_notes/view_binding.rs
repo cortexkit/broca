@@ -128,7 +128,7 @@ pub(super) async fn compacted<T>(
         .scope(
             route,
             LAYOUT.scope(
-                Some(cortexkit_compaction_view::PLAN_VERSION),
+                Some(broca_core::compaction_v2::conditions::RECORDED_PLAN_VERSION),
                 COMPACTION.scope(
                     Some(Arc::new(CompactionScript {
                         context_limit: 100_000,

@@ -170,6 +170,8 @@ pub struct RetentionService {
     pub(crate) state_root: PathBuf,
     /// Addresses of sessions whose records couldn't be read to decide their expiry.
     unreadable: Mutex<HashSet<String>>,
+    /// Held while the clock is judged: open sessions and a pass can ask at the same time.
+    judging: Mutex<()>,
     pub clock: Clock,
     evict: std::sync::OnceLock<Arc<EvictCaches>>,
     /// Withdraws the calls a provider still holds for a session about to be deleted.
@@ -187,6 +189,7 @@ impl RetentionService {
         Ok(Self {
             state_root: state_root.to_owned(),
             unreadable: Mutex::default(),
+            judging: Mutex::default(),
             clock: Clock::for_state_root(state_root)?,
             evict: std::sync::OnceLock::new(),
             withdraw: std::sync::OnceLock::new(),
@@ -231,9 +234,14 @@ impl RetentionService {
         (self.acquire)(key)
     }
 
-    /// Whether a pass at `now_ms` may delete by the clock (see [`clock`]). A clock that jumped far
-    /// ahead is logged once, when a pass first meets it.
+    /// Whether a session that nobody released may be deleted because its time is over at `now_ms`,
+    /// a reading of this service's clock (see [`clock`]). A clock that jumped far ahead is logged
+    /// once, when it is first met.
     pub(crate) fn clock_believed(&self, now_ms: u64) -> bool {
+        if self.clock.moved_by_test() {
+            return true;
+        }
+        let _one = self.judging.lock().unwrap_or_else(|e| e.into_inner());
         let root =
             broca_records::session_storage::StorageClass::Ephemeral.store_root(&self.state_root);
         let verdict = clock::judge(&root, now_ms, || store::newest_kept_ms(&root));

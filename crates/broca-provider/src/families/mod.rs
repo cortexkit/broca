@@ -122,7 +122,7 @@ pub(crate) fn compaction_view<'a>(
 /// run loop computes the floor; this says whether the renderer honours it:
 /// - a run that froze `preserved_reasoning: false` keeps all of its reasoning;
 /// - a Responses or ChatGPT run that froze `true` leaves out the encrypted reasoning items the
-///   floor covers;
+///   floor covers, and a Bedrock one the signed blocks;
 /// - every other run keeps the family's own rule, under which only Anthropic Messages binds
 ///   reasoning to its prefix. So a config without the fact renders exactly as before it.
 pub(crate) fn reasoning_follows_floor(frozen: &FrozenRenderConfig) -> bool {
@@ -131,7 +131,9 @@ pub(crate) fn reasoning_follows_floor(frozen: &FrozenRenderConfig) -> bool {
         Some(true)
             if matches!(
                 frozen.family_id,
-                WireFamilyId::OpenAiResponses | WireFamilyId::OpenAiResponsesChatgpt
+                WireFamilyId::OpenAiResponses
+                    | WireFamilyId::OpenAiResponsesChatgpt
+                    | WireFamilyId::BedrockConverse
             ) =>
         {
             true

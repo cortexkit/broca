@@ -213,7 +213,7 @@ impl Hold<'_> {
             // Cleared first so the drop below does not start a second release. If this future
             // is dropped mid-wait, the blocking task still runs to completion.
             self.stored = false;
-            let store = Arc::clone(&self.service.store);
+            let store = Arc::clone(self.service.store());
             let (role, batch_id, owner) = (
                 self.service.role.clone(),
                 self.batch_id.clone(),
@@ -234,7 +234,7 @@ impl Hold<'_> {
 impl Drop for Hold<'_> {
     fn drop(&mut self) {
         if self.stored {
-            let store = Arc::clone(&self.service.store);
+            let store = Arc::clone(self.service.store());
             let (role, batch_id, owner) = (
                 self.service.role.clone(),
                 self.batch_id.clone(),
@@ -454,6 +454,7 @@ pub(super) fn map_reply(
             status,
             code,
             retry_after_ms,
+            ..
         } => {
             let item_code = workers_ai_item_code(status, code).unwrap_or(errors::PROVIDER_ERROR);
             // The code goes into the message whether or not the table lists it, so a caller can
@@ -505,10 +506,11 @@ pub(super) fn unbillable_error(message: &str) -> ItemError {
 }
 
 /// The refusal for a model tool whose sign-in can't be used now, before anything is sent. A
-/// vault that can't answer yet gets a retryable `provider_error`; an ineligible sign-in gets
-/// `cost_unpriceable`.
+/// vault that can't answer yet gets a retryable `provider_error`; a missing or an ineligible
+/// sign-in gets `cost_unpriceable`.
 pub(crate) fn sign_in_refusal(reason: super::ToolSignIn) -> Refusal {
     match reason {
+        super::ToolSignIn::Missing(reason) => Refusal::new(COST_UNPRICEABLE, reason),
         super::ToolSignIn::Ineligible(reason) => unbillable_refusal(&reason),
         super::ToolSignIn::Unavailable(reason) => cortexkit_llm_tools::errors::refusal(
             errors::PROVIDER_ERROR,
@@ -534,7 +536,8 @@ pub(crate) fn unbillable_refusal(reason: &str) -> Refusal {
 /// it neither counts against the batch's ceiling nor stops a retry (the classifier role's
 /// contract charges a batch only for what a provider ran). Every other failure may have
 /// reached a billed model: another `provider_error` status (408, 500, 502, 504), a timeout, a
-/// connection lost mid-request, or a 200 whose body did not decode.
+/// connection lost mid-request, or a 200 whose answer can't be used. [`error_spend`] replaces
+/// that with the measured cost when the provider reported usage.
 pub(super) fn reply_spend(reply: &ProviderReply) -> ItemSpend {
     let code = match reply {
         ProviderReply::Status {
@@ -591,6 +594,7 @@ pub(super) fn retry_wait(
             status: status @ (429 | 503),
             code,
             retry_after_ms: Some(wait),
+            ..
         } if workers_ai_item_code(*status, *code) == Some(errors::RATE_LIMITED) => *wait,
         _ => return None,
     };
@@ -649,7 +653,7 @@ async fn call_provider(
                 tokio::time::sleep(wait).await;
             }
             _ => {
-                let (spend, reported) = error_spend(&reply, frozen);
+                let (spend, reported) = error_spend(&reply, pin, frozen);
                 return paid_answer(reply, pin).map_err(|error| FailedAnswer {
                     error,
                     spend,
@@ -666,12 +670,24 @@ pub(super) struct FailedAnswer {
     pub(super) reported: Option<Box<ReportedErrorUsage>>,
 }
 
+/// What `reply` cost if its answer can't be used, and the usage the provider reported for it.
+/// The usage is read apart from the answer, so an unusable one keeps its measured cost.
 pub(super) fn error_spend(
     reply: &ProviderReply,
+    pin: &ModelPin,
     frozen: &FrozenRow,
 ) -> (ItemSpend, Option<Box<ReportedErrorUsage>>) {
     let reported = match reply {
-        ProviderReply::ClassifiedError { reported, .. } => reported.clone(),
+        ProviderReply::ClassifiedError { reported, .. }
+        | ProviderReply::WorkersAiError { reported, .. } => reported.clone(),
+        ProviderReply::AttributedAnswer {
+            body,
+            auth_selection,
+            account_ref,
+        } => ReportedErrorUsage::read(body, auth_selection.clone(), account_ref.clone()),
+        ProviderReply::Answered(body) => {
+            ReportedErrorUsage::read(body, pin.provider.credential_id(), None)
+        }
         _ => None,
     };
     let spend = reported
@@ -1131,7 +1147,7 @@ async fn serve_claimed(
     };
     let now = (service.clock)();
     let claimed = {
-        let store = Arc::clone(&service.store);
+        let store = Arc::clone(service.store());
         let (role, batch_id, model, owner) = (
             service.role.clone(),
             request.batch_id.clone(),
@@ -1531,8 +1547,10 @@ async fn serve_claimed(
                         output_tokens: usage.and_then(|u| u.output_tokens),
                     };
                     let debit = budget_debit(spend, ceiling);
+                    // An item has one usage fact, which can't be changed. A tool call's outcome is
+                    // final; for a batch item that can be sent again, the final attempt writes it.
                     let fact = reported
-                        .filter(|_| !error.is_retried_on_resend())
+                        .filter(|_| is_tool || !error.is_retried_on_resend())
                         .and_then(|r| {
                             fact_context(
                                 service,
@@ -1612,7 +1630,7 @@ pub(super) async fn record_paid_routed(
     fact: Option<broca_store::system_one::FactContext>,
     runs: Option<String>,
 ) -> Result<(), Refusal> {
-    let store = Arc::clone(&service.store);
+    let store = Arc::clone(service.store());
     let (role, batch_id, owner) = (
         service.role.clone(),
         batch_id.to_owned(),
@@ -1652,7 +1670,7 @@ pub(super) async fn record_paid_routed(
 }
 
 async fn discard_fresh(service: &Arc<SystemOne>, batch_id: &str) {
-    let store = Arc::clone(&service.store);
+    let store = Arc::clone(service.store());
     let (role, batch_id, owner) = (
         service.role.clone(),
         batch_id.to_owned(),

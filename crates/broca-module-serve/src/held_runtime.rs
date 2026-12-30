@@ -14,8 +14,10 @@
 //!   cursor the provider returned, after a delivered terminal or frozen result is synced.
 //! - **Boot recovery** ([`HeldRuntime::recover`]): every session with a registration is opened
 //!   so its open-time recovery runs, then a puller starts for every module that still needs its
-//!   feed. A missing or unreadable intake database is rebuilt from WALs and session-store sessions, off the
-//!   startup path; until that scan completes every pulled entry is Blocked and nothing is acked.
+//!   feed. An intake database that is missing, unreadable or an older copy is rebuilt from the
+//!   session store's chats, off the startup path. Recovery goes on after the first scan of them;
+//!   a chat it couldn't read is read again until it can be, and until none is left an entry whose
+//!   call no registration names is Blocked, so nothing is acked past it.
 //!
 //! Installing this runtime declares `tool-result/v1` and `held-reply/v1` on dispatch routes in
 //! every build. Plain-call keys and registrations still require a provider's frozen
@@ -37,10 +39,10 @@ use std::{
 use broca_module::held_slots::{
     EntryMapper, HeldIntake, HeldIntakeDecision, HeldRunResumer, HeldSlots, SlotDelivery,
 };
-use broca_module::held_withdrawals::{HeldWithdrawals, WithdrawTransport};
+use broca_module::held_withdrawals::{HeldWithdrawals, WithdrawTransport, Withdrawal};
 use broca_module::late_results_puller::{
-    rebuild_store_from_sessions_with_progress, FeedError, FeedReply, HeldDelivery, LateResultsFeed,
-    LateResultsIntake, RebuildReport,
+    rebuild_store_from_sessions_with_progress, rebuild_unread_chats, FeedError, FeedReply,
+    HeldDelivery, LateResultsFeed, LateResultsIntake, RebuildReport, StoredChat,
 };
 use broca_module::late_results_store::LateResultsStore;
 use broca_protocol::BindIdentity;
@@ -53,8 +55,11 @@ pub const LATE_RESULTS_DB: &str = "late-results.db";
 /// How many registered sessions boot recovery opens at once.
 const RECOVERY_CONCURRENCY: usize = 8;
 
-/// How long a rebuild that met unreadable session storage waits before scanning again.
+/// How long a rebuild waits before it scans again after a failed scan, and before it first reads
+/// again the chats it couldn't read. That wait doubles each time.
 const REBUILD_RETRY: Duration = Duration::from_secs(30);
+/// The longest wait between two reads of the chats a rebuild couldn't read.
+const REBUILD_RETRY_MAX: Duration = Duration::from_secs(60 * 60);
 
 /// One route per provider module, opened on the consumer-identity connection.
 pub struct FeedRoutes {
@@ -154,10 +159,7 @@ impl WithdrawTransport for FeedRoutes {
         &self,
         call: &broca_core::tool_plane::LateResultRegistration,
         session_identity: bool,
-    ) -> (
-        cortexkit_role_tool_provider::withdraw::WithdrawVerdict,
-        serde_json::Value,
-    ) {
+    ) -> Withdrawal {
         broca_subc::late_results::withdraw_held_call(
             &self.conn,
             self.scope_describer.as_ref(),
@@ -215,7 +217,7 @@ pub struct HeldRuntime {
     pub store: Arc<LateResultsStore>,
     /// The state root whose session storage a rebuild scans.
     state_root: PathBuf,
-    /// The store was missing or unreadable when this process opened it.
+    /// The store was missing, unreadable or an older copy when this process opened it.
     needs_rebuild: bool,
     withdrawals: Arc<HeldWithdrawals>,
     progress: Arc<Mutex<RebuildReport>>,
@@ -334,7 +336,7 @@ impl HeldRuntime {
         let delivery: Arc<dyn HeldDelivery> =
             Arc::new(SlotDelivery::new(Arc::clone(&slots), resumer, mapper));
         let intake = LateResultsIntake::new(Arc::clone(&store), consumer_module, delivery, feed);
-        // Until the rebuild below completes, no missing registration proves anything.
+        // Until the rebuild ends, a missing registration proves nothing.
         intake.set_rebuilding(needs_rebuild);
         // A call that is held in a live batch joins its module's puller as soon as its held
         // record is synced.
@@ -392,87 +394,189 @@ impl HeldRuntime {
         });
     }
 
-    /// Boot recovery, run off the startup path: rebuild a lost intake from both session storages, open
-    /// every registered session so its open-time recovery runs, then start a puller for every
-    /// module whose feed is still needed.
+    /// Boot recovery, run off the startup path: read the calls that a lost intake store lacks from
+    /// the chats, open every registered session so its open-time recovery runs, then start a puller
+    /// for every module whose feed is still needed. Chats that can't be read don't hold this up:
+    /// they are read again beside it.
     pub async fn recover(self: Arc<Self>, registry: Arc<broca_module::registry::LineageRegistry>) {
-        if let Some(runtime) = registry.store_runtime() {
-            // Withdrawals of cancelled held calls read session-store sessions the same way intake
-            // classifies their late results.
-            self.withdrawals.with_store_runtime(runtime.clone());
-            self.intake.set_session_store(runtime);
-        }
+        self.install_store_runtime(&registry);
         let stopping = registry.stopping_signal();
         self.bind_stopping_signal(stopping.clone());
         if stopping.is_cancelled() {
             return;
         }
+        let mut unread = None;
         if self.needs_rebuild {
-            loop {
-                let started = std::time::Instant::now();
-                let scan = async {
-                    let mut report = RebuildReport::default();
-                    let runtime = registry.store_runtime();
-                    if let Some(runtime) = &runtime {
-                        self.intake.set_session_store(runtime.clone());
-                        self.withdrawals.with_store_runtime(runtime.clone());
-                    }
-                    rebuild_store_from_sessions_with_progress(
-                        &self.store,
-                        &self.state_root,
-                        runtime.as_deref(),
-                        &mut report,
-                        |report| {
-                            *self.progress.lock().expect("rebuild progress") = report.clone();
-                        },
-                    )
-                    .await?;
-                    if stopping.is_cancelled() {
-                        return Err("late-results recovery is stopping".into());
-                    }
-                    if report.unreadable.is_empty() {
-                        self.store.finish_rebuild()?;
-                    }
-                    Ok::<_, String>(report)
-                };
-                let report = tokio::select! {
-                    biased;
-                    _ = stopping.cancelled() => return,
-                    report = scan => report,
-                };
-                match report {
-                    Ok(report) if report.unreadable.is_empty() => {
-                        tracing::info!(
-                            target: "late_results",
-                            files = report.files,
-                            decoded = report.decoded,
-                            sessions = report.sessions,
-                            registered = report.registered,
-                            skipped_by_floor = report.skipped_by_floor,
-                            elapsed_ms = started.elapsed().as_millis() as u64,
-                            "late-results intake rebuilt from session storage"
-                        );
-                        break;
-                    }
-                    Ok(report) => tracing::warn!(
-                        target: "late_results",
-                        unreadable = report.unreadable.len(),
-                        "late-results rebuild met unreadable session storage; entries stay blocked until a rescan completes"
-                    ),
-                    Err(error) => tracing::warn!(
-                        target: "late_results",
-                        error = %error,
-                        "late-results rebuild failed; entries stay blocked",
-                    ),
-                }
-                tokio::select! {
-                    biased;
-                    _ = stopping.cancelled() => return,
-                    _ = tokio::time::sleep(REBUILD_RETRY) => {}
+            let Some(chats) = self.read_all_chats(&registry, &stopping).await else {
+                return;
+            };
+            if !self.end_rebuild(&chats) {
+                unread = Some(chats);
+            }
+        }
+        tokio::join!(
+            Box::pin(self.recover_registered(&registry, &stopping)),
+            async {
+                if let Some(chats) = unread {
+                    Box::pin(self.read_unread_chats(&registry, &stopping, chats)).await;
                 }
             }
-            self.intake.set_rebuilding(false);
+        );
+    }
+
+    /// Has the intake and the withdrawals read session-store sessions, once that store is open.
+    fn install_store_runtime(
+        &self,
+        registry: &broca_module::registry::LineageRegistry,
+    ) -> Option<Arc<broca_module::store_open::StoreRuntime>> {
+        let runtime = registry.store_runtime()?;
+        // Withdrawals of cancelled held calls read session-store sessions the same way intake
+        // classifies their late results.
+        self.withdrawals.with_store_runtime(runtime.clone());
+        self.intake.set_session_store(runtime.clone());
+        Some(runtime)
+    }
+
+    /// The first scan of a rebuild. It is made again until it could list every chat, and answers
+    /// those it couldn't read. `None` when the process stops first.
+    async fn read_all_chats(
+        &self,
+        registry: &broca_module::registry::LineageRegistry,
+        stopping: &tokio_util::sync::CancellationToken,
+    ) -> Option<Vec<StoredChat>> {
+        loop {
+            let started = std::time::Instant::now();
+            let runtime = self.install_store_runtime(registry);
+            let mut report = RebuildReport::default();
+            *self.progress.lock().expect("rebuild progress") = report.clone();
+            let scan = rebuild_store_from_sessions_with_progress(
+                &self.store,
+                &self.state_root,
+                runtime.as_deref(),
+                &mut report,
+                |report| {
+                    let mut progress = self.progress.lock().expect("rebuild progress");
+                    progress.follow(report);
+                },
+            );
+            let scanned = tokio::select! {
+                biased;
+                _ = stopping.cancelled() => return None,
+                scanned = scan => scanned,
+            };
+            match scanned {
+                Ok(unread) => {
+                    tracing::info!(
+                        target: "late_results",
+                        files = report.files,
+                        decoded = report.decoded,
+                        sessions = report.sessions,
+                        registered = report.registered,
+                        unreadable = unread.len(),
+                        skipped_by_floor = report.skipped_by_floor,
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        "late-results intake rebuilt from session storage"
+                    );
+                    return Some(unread);
+                }
+                Err(error) => tracing::warn!(
+                    target: "late_results",
+                    error = %error,
+                    "late-results rebuild failed; entries of unknown calls stay blocked",
+                ),
+            }
+            tokio::select! {
+                biased;
+                _ = stopping.cancelled() => return None,
+                _ = tokio::time::sleep(REBUILD_RETRY) => {}
+            }
         }
+    }
+
+    /// Tells the intake which chats are left to read, and ends the rebuild when none is. Answers
+    /// whether it is over: the state root says so too then, so the next start doesn't begin it
+    /// again.
+    fn end_rebuild(&self, unread: &[StoredChat]) -> bool {
+        self.intake.set_unread(unread);
+        if !unread.is_empty() {
+            tracing::warn!(
+                target: "late_results",
+                unreadable = unread.len(),
+                "late-results rebuild couldn't read some chats; entries of unknown calls stay blocked until it can"
+            );
+            return false;
+        }
+        if let Err(error) = self.store.finish_rebuild() {
+            tracing::warn!(
+                target: "late_results",
+                error = %error,
+                "the end of the late-results rebuild could not be recorded; entries of unknown calls stay blocked",
+            );
+            return false;
+        }
+        self.intake.set_rebuilding(false);
+        true
+    }
+
+    /// Reads the chats `unread` again, at growing intervals, until none is left. What a chat still
+    /// waits for is recovered as soon as it could be read.
+    async fn read_unread_chats(
+        &self,
+        registry: &broca_module::registry::LineageRegistry,
+        stopping: &tokio_util::sync::CancellationToken,
+        mut unread: Vec<StoredChat>,
+    ) {
+        let mut wait = REBUILD_RETRY;
+        loop {
+            tokio::select! {
+                biased;
+                _ = stopping.cancelled() => return,
+                _ = tokio::time::sleep(wait) => {}
+            }
+            wait = (wait * 2).min(REBUILD_RETRY_MAX);
+            let runtime = self.install_store_runtime(registry);
+            let mut report = self.progress.lock().expect("rebuild progress").clone();
+            let read = rebuild_unread_chats(
+                &self.store,
+                &self.state_root,
+                runtime.as_deref(),
+                &mut unread,
+                &mut report,
+            );
+            let calls = tokio::select! {
+                biased;
+                _ = stopping.cancelled() => return,
+                calls = read => calls,
+            };
+            *self.progress.lock().expect("rebuild progress") = report;
+            let ended = self.end_rebuild(&unread);
+            if !calls.is_empty() {
+                let modules: std::collections::BTreeSet<_> =
+                    calls.iter().map(|call| call.module.clone()).collect();
+                let sessions = distinct_sessions(calls.into_iter().map(|call| call.bind));
+                if !self.open_sessions(registry, sessions, stopping).await {
+                    return;
+                }
+                self.recover_feeds(modules.into_iter().collect(), stopping.clone())
+                    .await;
+            }
+            if ended {
+                tracing::info!(
+                    target: "late_results",
+                    "late-results rebuild read the last of the chats"
+                );
+                return;
+            }
+        }
+    }
+
+    /// Opens the registered sessions, starts the pullers they need, and then retires the
+    /// registrations that are settled, page by page, until the process stops.
+    async fn recover_registered(
+        &self,
+        registry: &broca_module::registry::LineageRegistry,
+        stopping: &tokio_util::sync::CancellationToken,
+    ) {
         let (calls, modules) = match self.store.recovery_snapshot() {
             Ok(snapshot) => snapshot,
             Err(error) => {
@@ -485,35 +589,8 @@ impl HeldRuntime {
             }
         };
         let sessions = distinct_sessions(calls.into_iter().map(|call| call.bind));
-        let (opened, failed) = tokio::select! {
-            biased;
-            _ = stopping.cancelled() => return,
-            opened = registry.open_registered_sessions(sessions, RECOVERY_CONCURRENCY) => opened,
-        };
-        // This recovery runs before the deployment key has loaded (it takes a few seconds after a
-        // start), so an encrypted session is refused `key_unavailable` here. That refusal is
-        // expected and not a loss: the session store's slot (`StoreSlot`) records every session
-        // it refuses that way, and the key loader opens them all once the key loads. Only the
-        // other failures are warnings.
-        let (after_key, failed): (Vec<_>, Vec<_>) = failed
-            .into_iter()
-            .partition(|(_, error)| broca_module::store_open::is_key_unavailable(error));
-        for (session, error) in &failed {
-            tracing::warn!(
-                target: "late_results",
-                session = %session.session,
-                error = %error,
-                "late-results recovery could not open a registered session",
-            )
-        }
-        if opened > 0 || !failed.is_empty() || !after_key.is_empty() {
-            tracing::info!(
-                target: "late_results",
-                opened,
-                failed = failed.len(),
-                after_key = after_key.len(),
-                "late-results recovery opened registered sessions; the encrypted ones open once the deployment key loads"
-            );
+        if !self.open_sessions(registry, sessions, stopping).await {
+            return;
         }
         self.recover_feeds(modules.into_iter().collect(), stopping.clone())
             .await;
@@ -543,6 +620,47 @@ impl HeldRuntime {
         }
     }
 
+    /// Opens `sessions` so that their open-time recovery runs. `false` when the process stops
+    /// first.
+    async fn open_sessions(
+        &self,
+        registry: &broca_module::registry::LineageRegistry,
+        sessions: Vec<BindIdentity>,
+        stopping: &tokio_util::sync::CancellationToken,
+    ) -> bool {
+        let (opened, failed) = tokio::select! {
+            biased;
+            _ = stopping.cancelled() => return false,
+            opened = registry.open_registered_sessions(sessions, RECOVERY_CONCURRENCY) => opened,
+        };
+        // This recovery runs before the deployment key has loaded (it takes a few seconds after a
+        // start), so an encrypted session is refused `key_unavailable` here. That refusal is
+        // expected and not a loss: the session store's slot (`StoreSlot`) records every session
+        // it refuses that way, and the key loader opens them all once the key loads. Only the
+        // other failures are warnings.
+        let (after_key, failed): (Vec<_>, Vec<_>) = failed
+            .into_iter()
+            .partition(|(_, error)| broca_module::store_open::is_key_unavailable(error));
+        for (session, error) in &failed {
+            tracing::warn!(
+                target: "late_results",
+                session = %session.session,
+                error = %error,
+                "late-results recovery could not open a registered session",
+            )
+        }
+        if opened > 0 || !failed.is_empty() || !after_key.is_empty() {
+            tracing::info!(
+                target: "late_results",
+                opened,
+                failed = failed.len(),
+                after_key = after_key.len(),
+                "late-results recovery opened registered sessions; the encrypted ones open once the deployment key loads"
+            );
+        }
+        true
+    }
+
     async fn recover_feeds(
         &self,
         modules: Vec<String>,
@@ -565,6 +683,14 @@ impl HeldRuntime {
         // and its late result. The shared stop signal cancels this independent recovery task.
         let withdrawals = self.withdrawals.clone();
         tokio::spawn(async move {
+            // A sweep that runs already doesn't see the calls registered since it began.
+            while withdrawals.health()["sweep_running"] == true {
+                tokio::select! {
+                    biased;
+                    _ = stopping.cancelled() => return,
+                    _ = tokio::time::sleep(broca_module::late_results_puller::PULL_INTERVAL) => {}
+                }
+            }
             if let Err(error) = withdrawals.recover().await {
                 tracing::warn!(
                     target: "late_results",
@@ -577,8 +703,9 @@ impl HeldRuntime {
 }
 
 /// Open the store at `path`. A missing file, or one SQLite cannot open, is replaced by a fresh
-/// store that must be rebuilt from the session logs: the second value says so. An unreadable file is
-/// kept beside it for inspection rather than deleted.
+/// store that must be rebuilt from the session logs: the second value says so. It says so for an
+/// older copy of the store too, which opening it fences. An unreadable file is kept beside the
+/// fresh one for inspection rather than deleted.
 fn open_or_recreate(path: &Path) -> Result<(LateResultsStore, bool), String> {
     open_or_recreate_with_probe(path, |marker| marker.try_exists())
 }
@@ -587,11 +714,25 @@ fn open_or_recreate_with_probe(
     path: &Path,
     probe: impl FnOnce(&Path) -> std::io::Result<bool>,
 ) -> Result<(LateResultsStore, bool), String> {
-    let fenced = rebuild_fence(path, probe);
+    use crate::start_databases::{database_damaged_read_only, set_aside, speaks_of_damage};
     let existed = path.is_file();
+    // The writer removes stale SQLite side files before opening the database. Keep them with
+    // the damaged file instead when the read-only open already proves damage.
+    if database_damaged_read_only(path, false) {
+        if !set_aside(path) {
+            return Err("could not set aside the damaged late-results database".into());
+        }
+        return Ok((LateResultsStore::open(path)?, true));
+    }
     match LateResultsStore::open(path) {
-        Ok(store) if existed => Ok((store, fenced)),
+        Ok(store) if existed => Ok((store, rebuild_fence(path, probe))),
         Ok(store) => Ok((store, true)),
+        Err(error) if speaks_of_damage(&error) && database_damaged_read_only(path, true) => {
+            if !set_aside(path) {
+                return Err(error);
+            }
+            Ok((LateResultsStore::open(path)?, true))
+        }
         Err(error) => {
             let aside = path.with_extension(format!(
                 "db.unreadable-{}",
@@ -670,7 +811,7 @@ impl HeldRunResumer for LateBoundResumer {
         notice: broca_module::held_slots::LateNotice,
     ) -> Result<broca_module::late_results_puller::NoticeOutcome, String> {
         use broca_module::late_results_puller::NoticeOutcome;
-        use broca_module::ServeHandler;
+        use broca_module::{ServeError, ServeHandler};
         let Some(registry) = self.0.get() else {
             return Err("the session registry is not running yet".into());
         };
@@ -682,7 +823,7 @@ impl HeldRunResumer for LateBoundResumer {
                 broca_provider::hash::base62(broca_provider::hash::fnv1a128(&seed))
             ))
         };
-        let mut refused = None;
+        let (mut refused, mut unexplained) = (None, None);
         for modes in [
             &["tool_result", "steer", "idle_start"][..],
             &["tool_result", "steer"],
@@ -691,8 +832,16 @@ impl HeldRunResumer for LateBoundResumer {
             match registry.send(send).await {
                 Ok(_) => return Ok(NoticeOutcome::Delivered),
                 Err(error) if notice_retryable(&error) => return Err(error.to_string()),
+                // This may be temporary, as when the session couldn't be opened just now. The
+                // other list of modes may still store the notice.
+                Err(error @ ServeError::Open(_, None)) => unexplained = Some(error.to_string()),
                 Err(error) => refused = Some(error.to_string()),
             }
+        }
+        // The provider gives its result once, and a notice refused for good is never tried again.
+        // So after a failure that may be temporary the result stays in the feed for a later try.
+        if let Some(error) = unexplained {
+            return Err(error);
         }
         Ok(NoticeOutcome::Refused(
             refused.unwrap_or_else(|| "refused".into()),
@@ -758,6 +907,8 @@ fn notice_retryable(error: &broca_module::ServeError) -> bool {
     )
 }
 
+#[cfg(test)]
+mod rebuild_tests;
 #[cfg(test)]
 #[path = "held_runtime_tests.rs"]
 mod recovery_tests;
@@ -897,6 +1048,60 @@ mod tests {
             needs_rebuild,
             "a committed database is not proof the full scan was published"
         );
+    }
+
+    /// An undone update puts back the store as it was days ago, while the chats keep the calls that
+    /// began since. A call missing from the copy must be looked for in the chats before anything is
+    /// acknowledged as nobody's.
+    #[test]
+    fn an_older_copy_put_back_is_rebuilt_from_the_chats() {
+        use broca_core::tool_plane::LateResultRegistration;
+        let root = broca_test_support::scratch_root().join("held-runtime-older-copy");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.as_path().join(LATE_RESULTS_DB);
+        let copy = root.as_path().join("undo-copy");
+        let register = |store: &LateResultsStore, key: &str| {
+            let call = LateResultRegistration {
+                lineage: "lineage".into(),
+                call_key: key.into(),
+                module: "provider".into(),
+                bind: BindIdentity::new("/project", "broca", "session"),
+                scope: None,
+                routed: false,
+            };
+            store.register_calls(&[call]).unwrap();
+        };
+        // The first copy is from before the store had a number, the second from a start that
+        // registered a call.
+        for (start, before, since) in [(1, None, "lineage:1"), (2, Some("lineage:2"), "lineage:3")]
+        {
+            let (store, needs_rebuild) = open_or_recreate(&path).unwrap();
+            assert_eq!(needs_rebuild, start == 1, "only the first start creates it");
+            if let Some(key) = before {
+                register(&store, key);
+            }
+            drop(store);
+            std::fs::copy(&path, &copy).unwrap();
+            let (store, needs_rebuild) = open_or_recreate(&path).unwrap();
+            assert!(!needs_rebuild, "the newest store is whole");
+            register(&store, since);
+            drop(store);
+
+            std::fs::copy(&copy, &path).unwrap();
+            let (store, needs_rebuild) = open_or_recreate(&path).unwrap();
+            assert!(needs_rebuild, "the copy lacks a call");
+            drop(store);
+            let (store, needs_rebuild) = open_or_recreate(&path).unwrap();
+            assert!(
+                needs_rebuild,
+                "a restart before the scan ends starts it again"
+            );
+            store.finish_rebuild().unwrap();
+            drop(store);
+            let (_, needs_rebuild) = open_or_recreate(&path).unwrap();
+            assert!(!needs_rebuild, "one scan is enough");
+        }
     }
 
     #[test]

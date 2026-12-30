@@ -139,9 +139,7 @@ impl Provider for Rendering {
             None => {
                 let frozen: broca_provider::wire::FrozenRenderConfig =
                     serde_json::from_value(config).unwrap();
-                Ok(broca_provider::registry::wire_family(frozen.family_id)
-                    .unwrap()
-                    .render(&frozen, opts))
+                Ok(broca_provider::registry::wire_family(frozen.family_id).render(&frozen, opts))
             }
         };
         let attempt = rendered
@@ -870,23 +868,30 @@ async fn send_ordered_image(
     let key = crate::actor::SendKey::Minted;
     side.side
         .registry
-        .route_submission_with_order(
+        .route_submission(
             &side.side.key,
-            broca_protocol::RunId(run_id.into()),
-            side.side
-                .caller
-                .shape(run_id, &key, photo("look", &[&upload])),
-            RunKind::FreshOrResume,
-            key,
-            false,
-            broca_protocol::Delivery::Queue,
-            None,
-            None,
-            None,
-            None,
-            None,
-            false,
-            Some(serde_json::from_value(json!({ "modes": modes })).unwrap()),
+            crate::session_cmd::ActorSend {
+                list_wait: Default::default(),
+                session_class: None,
+                retention: None,
+                stop_sequences_named: false,
+                conversation_key: None,
+                title: None,
+                run_id: Some(broca_protocol::RunId(run_id.into())),
+                request: Box::new(
+                    side.side
+                        .caller
+                        .shape(run_id, &key, photo("look", &[&upload])),
+                ),
+                kind: RunKind::FreshOrResume,
+                key,
+                skip_materialization: false,
+                delivery: broca_protocol::Delivery::Queue,
+                plan: None,
+                order: Some(Box::new(
+                    serde_json::from_value(json!({ "modes": modes })).unwrap(),
+                )),
+            },
         )
         .await
         .expect("the session opens")
@@ -1177,25 +1182,28 @@ async fn send_planned(
     let key = crate::actor::SendKey::Minted;
     side.side
         .registry
-        .route_submission_with_order(
+        .route_submission(
             &side.side.key,
-            broca_protocol::RunId(run_id.into()),
-            side.side.caller.shape(run_id, &key, request),
-            RunKind::FreshOrResume,
-            key,
-            false,
-            broca_protocol::Delivery::Queue,
-            Some(crate::actor::SendPlan {
-                identity: plan.plan_identity.clone(),
-                manifest: Some(Arc::clone(plan)),
-                model_check: None,
-            }),
-            None,
-            None,
-            None,
-            None,
-            false,
-            None,
+            crate::session_cmd::ActorSend {
+                list_wait: Default::default(),
+                session_class: None,
+                retention: None,
+                stop_sequences_named: false,
+                conversation_key: None,
+                title: None,
+                run_id: Some(broca_protocol::RunId(run_id.into())),
+                request: Box::new(side.side.caller.shape(run_id, &key, request)),
+                kind: RunKind::FreshOrResume,
+                key,
+                skip_materialization: false,
+                delivery: broca_protocol::Delivery::Queue,
+                plan: Some(Box::new(crate::actor::SendPlan {
+                    identity: plan.plan_identity.clone(),
+                    manifest: Some(Arc::clone(plan)),
+                    model_check: None,
+                })),
+                order: None,
+            },
         )
         .await
         .expect("the session opens")
@@ -1210,54 +1218,35 @@ fn planned(mut request: SubmissionRequest) -> SubmissionRequest {
     request
 }
 
-/// A run after a compaction view that drops an earlier photo renders alike: the view is applied
-/// at the run's first step on both storages, and the photo, no longer in the model's view, is
-/// left out of the request the same way.
+/// A compaction view applied at a run's first step drops an earlier photo from the request.
 async fn a_run_after_a_view_drops_a_photo_renders_alike(cipher: Cipher) {
     let plan = super::controls::compacting_plan();
-    let steps = three_texts();
-    let mut sides = Vec::new();
-    let mut compactors = Vec::new();
-    for store in [true] {
-        let compactor = Arc::new(super::controls::Compactor::default());
-        let side = Rendered::with_compactor(
-            store,
-            steps.clone(),
-            false,
-            Some(Arc::clone(&compactor)),
-            cipher,
-        )
-        .await;
-        let sent = send_planned(&side, "r1", planned(text("first")), &plan).await;
-        assert!(matches!(sent, SendOutcome::Active { .. }), "{sent:?}");
-        side.side.idle().await;
-        if store {
-            assert_eq!(side.side.stored_mode(), cipher);
-        }
-        let upload = side.side.uploaded(&bytes_of(PNG)).await;
-        let sent = send_planned(&side, "r2", planned(photo("look", &[&upload])), &plan).await;
-        assert!(matches!(sent, SendOutcome::Active { .. }), "{sent:?}");
-        side.side.idle().await;
-        // The view drops the photo's message: the session's third, after the first run's two.
-        compactor.drop_at_next_ride(3);
-        let mut next = planned(text("next"));
-        next.model = broca_protocol::request::ModelHandle::new("stub", "another");
-        let sent = send_planned(&side, "r3", next, &plan).await;
-        assert!(matches!(sent, SendOutcome::Active { .. }), "{sent:?}");
-        side.side.idle().await;
-        sides.push(side);
-        compactors.push(compactor);
-    }
-    assert_eq!(
-        compactors
-            .iter()
-            .map(|compactor| compactor.views())
-            .collect::<Vec<_>>(),
-        [1],
-        "a ride handed the side its view"
-    );
-    let store = sides.pop().unwrap();
-    let new = store.sent();
+    let compactor = Arc::new(super::controls::Compactor::default());
+    let side = Rendered::with_compactor(
+        true,
+        three_texts(),
+        false,
+        Some(Arc::clone(&compactor)),
+        cipher,
+    )
+    .await;
+    let sent = send_planned(&side, "r1", planned(text("first")), &plan).await;
+    assert!(matches!(sent, SendOutcome::Active { .. }), "{sent:?}");
+    side.side.idle().await;
+    assert_eq!(side.side.stored_mode(), cipher);
+    let upload = side.side.uploaded(&bytes_of(PNG)).await;
+    let sent = send_planned(&side, "r2", planned(photo("look", &[&upload])), &plan).await;
+    assert!(matches!(sent, SendOutcome::Active { .. }), "{sent:?}");
+    side.side.idle().await;
+    // The view drops the photo's message: the session's third, after the first run's two.
+    compactor.drop_at_next_ride(3);
+    let mut next = planned(text("next"));
+    next.model = broca_protocol::request::ModelHandle::new("stub", "another");
+    let sent = send_planned(&side, "r3", next, &plan).await;
+    assert!(matches!(sent, SendOutcome::Active { .. }), "{sent:?}");
+    side.side.idle().await;
+    assert_eq!(compactor.views(), 1, "a ride handed the side its view");
+    let new = side.sent();
     sent_pinned(&new, "");
     let image = base64(&bytes_of(PNG));
     let carried: Vec<bool> = new
@@ -1278,33 +1267,27 @@ async fn a_run_after_a_view_drops_a_photo_renders_alike(cipher: Cipher) {
 async fn a_view_inserting_an_image_renders_alike(cipher: Cipher) {
     let plan = super::controls::compacting_plan();
     let png = base64(&bytes_of(PNG));
-    let mut sides = Vec::new();
-    let mut stated = Vec::new();
-    for store in [true] {
-        let compactor = Arc::new(super::controls::Compactor::default());
-        let side = Rendered::with_compactor(
-            store,
-            three_texts(),
-            false,
-            Some(Arc::clone(&compactor)),
-            cipher,
-        )
-        .await;
-        let sent = send_planned(&side, "r1", planned(text("first")), &plan).await;
-        assert!(matches!(sent, SendOutcome::Active { .. }), "{sent:?}");
-        side.side.idle().await;
-        compactor.insert_image_at_next_ride(png.clone());
-        // Another model loses the prompt cache, so the run's first request rides.
-        let mut next = planned(text("next"));
-        next.model = broca_protocol::request::ModelHandle::new("stub", "another");
-        let sent = send_planned(&side, "r2", next, &plan).await;
-        assert!(matches!(sent, SendOutcome::Active { .. }), "{sent:?}");
-        side.side.idle().await;
-        assert_eq!(compactor.views(), 1, "a ride handed the view");
-        stated.push(compactor.stated_accepts_images());
-        sides.push(side);
-    }
-    let store_stated = stated.pop().unwrap();
+    let compactor = Arc::new(super::controls::Compactor::default());
+    let side = Rendered::with_compactor(
+        true,
+        three_texts(),
+        false,
+        Some(Arc::clone(&compactor)),
+        cipher,
+    )
+    .await;
+    let sent = send_planned(&side, "r1", planned(text("first")), &plan).await;
+    assert!(matches!(sent, SendOutcome::Active { .. }), "{sent:?}");
+    side.side.idle().await;
+    compactor.insert_image_at_next_ride(png.clone());
+    // Switching models loses the prompt cache, so the first request asks for a compaction view.
+    let mut next = planned(text("next"));
+    next.model = broca_protocol::request::ModelHandle::new("stub", "another");
+    let sent = send_planned(&side, "r2", next, &plan).await;
+    assert!(matches!(sent, SendOutcome::Active { .. }), "{sent:?}");
+    side.side.idle().await;
+    assert_eq!(compactor.views(), 1, "a ride handed the view");
+    let store_stated = compactor.stated_accepts_images();
     assert!(
         !store_stated.is_empty(),
         "the store's calls state their conditions"
@@ -1313,8 +1296,7 @@ async fn a_view_inserting_an_image_renders_alike(cipher: Cipher) {
         store_stated.iter().all(|value| *value == json!(true)),
         "the session states it takes images, as its model does: {store_stated:?}"
     );
-    let store = sides.pop().unwrap();
-    let new = store.sent();
+    let new = side.sent();
     sent_pinned(&new, "");
     let last = String::from_utf8_lossy(new.last().unwrap().as_ref().unwrap()).into_owned();
     assert!(last.contains("Memories."), "the view applied: {last}");
@@ -1329,27 +1311,25 @@ async fn a_view_inserting_an_image_renders_alike(cipher: Cipher) {
 /// provider must read the session's entries before answering a ride that drops that photo.
 async fn a_setup_covering_a_photo_teaches_its_id_without_a_notice(cipher: Cipher) {
     let plan = super::controls::compacting_plan();
-    for store in [true] {
-        let compactor = Arc::new(super::controls::Compactor::default());
-        let side = Rendered::with_compactor(
-            store,
-            three_texts(),
-            false,
-            Some(Arc::clone(&compactor)),
-            cipher,
-        )
+    let compactor = Arc::new(super::controls::Compactor::default());
+    let side = Rendered::with_compactor(
+        true,
+        three_texts(),
+        false,
+        Some(Arc::clone(&compactor)),
+        cipher,
+    )
+    .await;
+    let sent = send_planned(&side, "r1", planned(text("first")), &plan).await;
+    assert!(matches!(sent, SendOutcome::Active { .. }), "{sent:?}");
+    side.side.idle().await;
+    let upload = side.side.uploaded(&bytes_of(PNG)).await;
+    let sent = send_planned(&side, "r2", planned(photo("look", &[&upload])), &plan).await;
+    assert!(matches!(sent, SendOutcome::Active { .. }), "{sent:?}");
+    side.side.idle().await;
+    compactor
+        .assert_drop_after_setup_without_notice(3, &side.side.key)
         .await;
-        let sent = send_planned(&side, "r1", planned(text("first")), &plan).await;
-        assert!(matches!(sent, SendOutcome::Active { .. }), "{sent:?}");
-        side.side.idle().await;
-        let upload = side.side.uploaded(&bytes_of(PNG)).await;
-        let sent = send_planned(&side, "r2", planned(photo("look", &[&upload])), &plan).await;
-        assert!(matches!(sent, SendOutcome::Active { .. }), "{sent:?}");
-        side.side.idle().await;
-        compactor
-            .assert_drop_after_setup_without_notice(3, &side.side.key)
-            .await;
-    }
 }
 
 /// On a session whose plan shows part numbers, a request whose photo message sits between
@@ -1357,27 +1337,20 @@ async fn a_setup_covering_a_photo_teaches_its_id_without_a_notice(cipher: Cipher
 /// numbers the others itself.
 async fn a_photo_between_numbered_messages_renders_alike(cipher: Cipher) {
     let plan = super::controls::manifest(json!({"render_tags": true}), vec![]);
-    let mut sides = Vec::new();
-    for store in [true] {
-        let side = Rendered::new(store, three_texts(), false, cipher).await;
-        let sent = send_planned(&side, "r1", planned(text("first")), &plan).await;
-        assert!(matches!(sent, SendOutcome::Active { .. }), "{sent:?}");
-        side.side.idle().await;
-        if store {
-            assert_eq!(side.side.stored_mode(), cipher);
-        }
-        let upload = side.side.uploaded(&bytes_of(PNG)).await;
-        let sent = send_planned(&side, "r2", planned(photo("look", &[&upload])), &plan).await;
-        assert!(matches!(sent, SendOutcome::Active { .. }), "{sent:?}");
-        side.side.idle().await;
-        let sent = send_planned(&side, "r3", planned(text("and now?")), &plan).await;
-        assert!(matches!(sent, SendOutcome::Active { .. }), "{sent:?}");
-        side.side.idle().await;
-        sides.push(side);
-    }
-    let store = sides.pop().unwrap();
-    sent_alike(&store, "a request with a photo between numbered messages");
-    let last = store.sent().last().cloned().unwrap().unwrap();
+    let side = Rendered::new(true, three_texts(), false, cipher).await;
+    let sent = send_planned(&side, "r1", planned(text("first")), &plan).await;
+    assert!(matches!(sent, SendOutcome::Active { .. }), "{sent:?}");
+    side.side.idle().await;
+    assert_eq!(side.side.stored_mode(), cipher);
+    let upload = side.side.uploaded(&bytes_of(PNG)).await;
+    let sent = send_planned(&side, "r2", planned(photo("look", &[&upload])), &plan).await;
+    assert!(matches!(sent, SendOutcome::Active { .. }), "{sent:?}");
+    side.side.idle().await;
+    let sent = send_planned(&side, "r3", planned(text("and now?")), &plan).await;
+    assert!(matches!(sent, SendOutcome::Active { .. }), "{sent:?}");
+    side.side.idle().await;
+    sent_alike(&side, "a request with a photo between numbered messages");
+    let last = side.sent().last().cloned().unwrap().unwrap();
     assert!(
         String::from_utf8_lossy(&last).contains('§'),
         "the plan's numbers are shown: {}",

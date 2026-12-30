@@ -6,7 +6,8 @@ use broca_protocol::content::{
     ContentBlock, EncryptedReasoningFormat, MediaRef, Message, Role as HostRole, ToolOutput,
     ToolOutputPart,
 };
-use cortexkit_compaction_view::{clean::clean_reply_for_plan, tags};
+use broca_protocol::tags::ReplyCleaning;
+use cortexkit_compaction_view::tags;
 use cortexkit_role_compaction::{
     part::{
         Attachment, AttachmentItem, Delivered, FileMedia, Opaque, OutputFormat, Part, PartBody,
@@ -32,6 +33,7 @@ pub struct EntryFacts {
     pub speaks_for: Option<SpeaksFor>,
     pub usage: Option<StepUsage>,
     pub generated_under: Option<AppliedView>,
+    pub reply_cleaning: ReplyCleaning,
 }
 
 /// Delivered text is kept apart from the original tool result. Identity is the
@@ -219,7 +221,11 @@ pub fn project(
                         continue;
                     }
                     let text = if message.role == HostRole::Assistant {
-                        Text::from(neutral_reply(text, accepts_empty_text))
+                        Text::from(neutral_reply(
+                            text,
+                            accepts_empty_text,
+                            facts.reply_cleaning,
+                        ))
                     } else {
                         Text::new(text)
                     };
@@ -333,6 +339,9 @@ pub fn project(
         entry.usage = facts.usage;
         entry.generated_under = facts.generated_under.clone();
         let base = facts.tag_base.unwrap_or(high);
+        // Compaction keeps the part's number even when cleaning empties its text: the
+        // compaction provider uses the same part eligibility. The runner's own numbers instead
+        // skip empty cleaned text.
         tags::assign_tags(base, std::slice::from_mut(&mut entry));
         high = entry
             .parts
@@ -380,12 +389,8 @@ pub fn project_completion(
     crate::message_times::completed_at(message.role, at, final_tools)
 }
 
-pub(super) fn neutral_reply(text: &str, accepts_empty_text: bool) -> String {
-    // Pinned to plan version 3's cleaning: broca's request rendering must keep the cleaning a
-    // run was recorded with, and moving to the newer rule is a separate change that freezes the
-    // cleaning per run.
-    let cleaned =
-        clean_reply_for_plan(3, text).expect("the view library cleans as plan version 3 did");
+pub(super) fn neutral_reply(text: &str, accepts_empty_text: bool, rule: ReplyCleaning) -> String {
+    let cleaned = rule.clean(text);
     if cleaned.text.is_empty() && !accepts_empty_text {
         text.to_owned()
     } else {

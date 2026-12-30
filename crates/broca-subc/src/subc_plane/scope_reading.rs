@@ -245,6 +245,14 @@ pub(crate) struct FollowedSelector {
     pub(crate) stamp_at_run_epoch: Option<ScopeStamp>,
 }
 
+/// The daemon could not say whether it admits scoped routes, so no route is opened.
+pub(super) fn capabilities_unread(error: ConnError) -> RouteEnsureError {
+    RouteEnsureError::Plane(ToolPlaneError::ScopeRefused {
+        code: SCOPE_UNVERIFIABLE.into(),
+        detail: format!("could not ask the subc daemon whether it admits scoped routes: {error}"),
+    })
+}
+
 /// `scope`'s frozen selector, once the daemon said that it admits scoped routes: one that
 /// doesn't would open an unscoped route.
 pub(super) async fn admitted_selector(
@@ -262,14 +270,7 @@ pub(super) async fn admitted_selector(
                 ),
             }))
         }
-        Err(error) => {
-            return Err(RouteEnsureError::Plane(ToolPlaneError::ScopeRefused {
-                code: SCOPE_UNVERIFIABLE.into(),
-                detail: format!(
-                    "could not ask the subc daemon whether it admits scoped routes: {error}"
-                ),
-            }))
-        }
+        Err(error) => return Err(capabilities_unread(error)),
     }
     frozen_scope_selector(scope).map_err(|detail| {
         RouteEnsureError::Plane(ToolPlaneError::ScopeRefused {

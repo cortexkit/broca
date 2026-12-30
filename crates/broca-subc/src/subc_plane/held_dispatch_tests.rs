@@ -18,6 +18,7 @@ mod call_yield_tests;
 
 mod error_code;
 mod hook_data;
+mod late_files;
 mod program_only;
 
 struct Rig {

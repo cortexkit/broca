@@ -10,7 +10,7 @@
 //!   `incarnation` reads serve. Readers dedupe on `(epoch, run_id, seq)`.
 //! - `at_ms` is the record's own timestamp, or the wall clock when the record has none.
 //! - A steer accepted into a running run is reported when the step that places it starts
-//!   (`run.steer_consumed`).
+//!   (`run.steer_consumed`), also when the session was opened again in between.
 //! - A run seeded by an import or a fork never calls a provider and nobody waits on it, so it
 //!   has no events.
 //!
@@ -29,19 +29,30 @@ use std::sync::Arc;
 use broca_protocol::run_events::{RunEvent, RunEventDetail, StructuredOutputStatus};
 use broca_protocol::{BindIdentity, Role, RunFinishReason};
 use broca_session_store::backend::SessionBackend;
-use broca_session_store::record::{Placement, Record};
-use broca_session_store::session::{Appended, Session};
+use broca_session_store::fold::operations::PendingInput;
+use broca_session_store::idindex::IdKind;
+use broca_session_store::record::{Placement, Record, StepStart};
+use broca_session_store::session::{AppendWait, AppendWaits, Appended, Session, SessionError};
 
 /// Where the run events of a store session go once their records are durable.
 pub trait RunEventSink: Send + Sync {
     /// The events of records a barrier just made durable, in seq order, and `through`, the seq
-    /// of the last record that barrier made durable. Called on the session's writer, with the
-    /// session's appends held, so it returns quickly and never waits on the bus.
-    fn durable(&self, session: &BindIdentity, epoch: &str, through: u64, events: Vec<RunEvent>);
+    /// of the last record that barrier made durable. Called on the session's writer, on a thread
+    /// that other sessions share, so it writes nothing itself. It returns what the append waits
+    /// for before it returns: the end of the write, but never the bus.
+    fn durable(
+        &self,
+        session: &BindIdentity,
+        epoch: &str,
+        through: u64,
+        events: Vec<RunEvent>,
+    ) -> Option<AppendWait>;
 
     /// The ends of runs routing admitted that the same barrier made durable, called on the
     /// writer like [`Self::durable`]. A sink with no routing to report to ignores them.
-    fn routed_ends(&self, _session: &BindIdentity, _ends: Vec<RoutedRunEnd>) {}
+    fn routed_ends(&self, _session: &BindIdentity, _ends: Vec<RoutedRunEnd>) -> Option<AppendWait> {
+        None
+    }
 }
 
 /// The durable end of a run routing admitted: what its `run_finished` report names.
@@ -78,9 +89,10 @@ pub fn observe<B: SessionBackend>(
         wall_now_ms,
     );
     projector.session_id = hex(&session.head().session_id.0);
+    projector.waits = session.append_waits();
     // A run open when the session opens (paused, or resumed after a restart) started before
-    // this projector saw anything, so its admission comes from the open run the session rebuilt
-    // from its records when it loaded.
+    // this projector saw anything, so its admission and the steers that wait in it come from the
+    // open run the session rebuilt from its records when it loaded.
     if let Some(run) = session
         .operations
         .run
@@ -92,8 +104,50 @@ pub fn observe<B: SessionBackend>(
             .as_ref()
             .and_then(|start| routed_admission(start.auth_selection.as_ref()))
             .map(|admission| (run.run_id.clone(), admission));
+        projector.steers = PendingSteers::of(&run.pending_steers);
     }
     session.add_append_observer(Box::new(move |appended| projector.appended(appended)));
+}
+
+/// Tells `sink` of the runs that a repair of `session`'s damaged log ended, as [`observe`] would
+/// have. `ended` holds the ends the repair wrote, which are durable. No actor is there while a
+/// log is repaired, and one that opens the session later finds the run over. No append waits here,
+/// so this returns before `sink` has written what it was given.
+pub(crate) async fn tell_repaired<B: SessionBackend>(
+    session: &Session<B>,
+    key: &BindIdentity,
+    sink: Arc<dyn RunEventSink>,
+    ended: &[(u64, Record)],
+) -> Result<(), SessionError> {
+    let mut projector = Projector::new(
+        key.clone(),
+        hex(&session.head().incarnation.0),
+        sink,
+        wall_now_ms,
+    );
+    projector.session_id = hex(&session.head().session_id.0);
+    for (seq, record) in ended {
+        let Record::RunEnd(end) = record else {
+            continue;
+        };
+        let named = session.find_id(IdKind::RunId, &end.run_id).await?;
+        // A run whose start is lost has its end told all the same.
+        let start = named.iter().find_map(|(_, record)| match record {
+            Record::RunStart(start) => Some(start),
+            _ => None,
+        });
+        if let Some(start) = start {
+            projector.run = Some((end.run_id.clone(), start.seeded == Some(true)));
+            projector.admission = routed_admission(start.auth_selection.as_ref())
+                .map(|admission| (end.run_id.clone(), admission));
+        }
+        projector.project(*seq, record, &[]);
+        projector.last = *seq;
+    }
+    if !projector.unsynced.is_empty() || !projector.unsynced_ends.is_empty() {
+        projector.release();
+    }
+    Ok(())
 }
 
 fn wall_now_ms() -> u64 {
@@ -118,15 +172,50 @@ struct PendingSteers {
     last_at_ms: Option<u64>,
 }
 
+impl PendingSteers {
+    /// The steers among the messages that wait for a run's next step. A queued send delivered into the
+    /// run waits there, too, and is none.
+    fn of(waiting: &[PendingInput]) -> Self {
+        let mut pending = Self::default();
+        for input in waiting {
+            if input.placement == Placement::Steer {
+                pending.accept(input.send_id.clone(), input.written_at_ms);
+            }
+        }
+        pending
+    }
+
+    fn accept(&mut self, send_id: Option<String>, at_ms: Option<u64>) {
+        self.count += 1;
+        self.last_at_ms = at_ms.or(self.last_at_ms);
+        if let Some(id) = send_id {
+            let held: usize = self.send_ids.iter().map(String::len).sum();
+            if !self.truncated && held + id.len() <= SEND_IDS_BYTES {
+                self.send_ids.push(id);
+            } else {
+                self.truncated = true;
+            }
+        }
+    }
+}
+
 /// The longest run of send ids a `run.steer_consumed` starts with: once the next id can't fit,
 /// later ids can't join without reordering, so they are left out and the event says so.
 const SEND_IDS_BYTES: usize = 512;
+
+/// Whether this start only sends a held request again, as after an account or spending limit: it
+/// lists the steers that wait and places none, so they join at a later step.
+fn keeps_steers_waiting(start: &StepStart) -> bool {
+    !start.steers.is_empty() && start.steers.iter().all(|steer| steer.mid.is_none())
+}
 
 struct Projector {
     session: BindIdentity,
     session_ref: String,
     epoch: String,
     sink: Arc<dyn RunEventSink>,
+    /// Where the append finds what the sink gave it to wait for.
+    waits: AppendWaits,
     now_ms: fn() -> u64,
     /// Events of records appended without a barrier, released when a barrier makes them durable.
     unsynced: Vec<RunEvent>,
@@ -156,6 +245,7 @@ impl Projector {
             session,
             epoch,
             sink,
+            waits: AppendWaits::default(),
             now_ms,
             unsynced: Vec::new(),
             last: 0,
@@ -207,11 +297,17 @@ impl Projector {
 
     fn release(&mut self) {
         let events = std::mem::take(&mut self.unsynced);
-        self.sink
+        let recorded = self
+            .sink
             .durable(&self.session, &self.epoch, self.last, events);
+        if let Some(recorded) = recorded {
+            self.waits.push(recorded);
+        }
         if !self.unsynced_ends.is_empty() {
             let ends = std::mem::take(&mut self.unsynced_ends);
-            self.sink.routed_ends(&self.session, ends);
+            if let Some(recorded) = self.sink.routed_ends(&self.session, ends) {
+                self.waits.push(recorded);
+            }
         }
     }
 
@@ -236,9 +332,6 @@ impl Projector {
                 ))
             }
             Record::Steer(steer) => {
-                let pending = &mut self.steers;
-                pending.count += 1;
-                pending.last_at_ms = steer.written_at_ms.or(pending.last_at_ms);
                 let send_id = steer.receipt.as_ref().and_then(|receipt| {
                     receipt
                         .parse()
@@ -246,17 +339,10 @@ impl Projector {
                         .and_then(serde_json::Value::as_str)
                         .map(str::to_owned)
                 });
-                if let Some(id) = send_id {
-                    let held: usize = pending.send_ids.iter().map(String::len).sum();
-                    if !pending.truncated && held + id.len() <= SEND_IDS_BYTES {
-                        pending.send_ids.push(id);
-                    } else {
-                        pending.truncated = true;
-                    }
-                }
+                self.steers.accept(send_id, steer.written_at_ms);
                 None
             }
-            Record::StepStart(start) if self.steers.count > 0 => {
+            Record::StepStart(start) if self.steers.count > 0 && !keeps_steers_waiting(start) => {
                 let pending = std::mem::take(&mut self.steers);
                 Some((
                     start.run_id.as_str(),
@@ -396,7 +482,7 @@ mod tests {
     use std::sync::Mutex;
 
     use broca_protocol::{ErrorClass, PauseReason, RunFinishReason};
-    use broca_session_store::record::{Pause, RunEnd, StructuredResult};
+    use broca_session_store::record::{Pause, RunEnd, Steer, SteerPlace, StructuredResult};
 
     use super::*;
 
@@ -404,8 +490,15 @@ mod tests {
     struct Recorded(Mutex<Vec<(u64, Vec<RunEvent>)>>);
 
     impl RunEventSink for Recorded {
-        fn durable(&self, _: &BindIdentity, _: &str, through: u64, events: Vec<RunEvent>) {
+        fn durable(
+            &self,
+            _: &BindIdentity,
+            _: &str,
+            through: u64,
+            events: Vec<RunEvent>,
+        ) -> Option<AppendWait> {
             self.0.lock().unwrap().push((through, events));
+            None
         }
     }
 
@@ -428,6 +521,84 @@ mod tests {
             spend_limit: None,
             routing_admission: None,
         })
+    }
+
+    /// A step that is sent again after a limit leaves a waiting steer where it is. The step that
+    /// places it reports it.
+    #[test]
+    fn a_steer_is_reported_by_the_step_that_places_it() {
+        let sink = Arc::new(Recorded::default());
+        let mut projector = projector(Arc::clone(&sink));
+        let steer = Record::Steer(Steer {
+            named_speaker: None,
+            kept_notice: None,
+            media: Vec::new(),
+            input: Vec::new(),
+            written_at_ms: Some(5),
+            tags_v1: None,
+            receipt: None,
+            message_marks: None,
+        });
+        let step = |step_id, mid: Option<&str>| {
+            Record::StepStart(StepStart {
+                run_id: "r1".into(),
+                step_id,
+                mid: None,
+                started_at_ms: None,
+                account_ref: None,
+                steers: vec![SteerPlace {
+                    seq: 1,
+                    mid: mid.map(str::to_owned),
+                }],
+            })
+        };
+        projector.appended(Appended::Records {
+            first: 1,
+            records: &[steer, step(1, None), step(2, Some("m1"))],
+            durable: true,
+        });
+        let handed = sink.0.lock().unwrap();
+        let details: Vec<_> = handed.iter().flat_map(|(_, events)| events).collect();
+        assert_eq!(details.len(), 1);
+        assert_eq!(
+            details[0].detail,
+            RunEventDetail::SteerConsumed {
+                step: 2,
+                consumed: 1,
+                send_ids: Vec::new(),
+                truncated: false,
+            }
+        );
+    }
+
+    /// A session that is opened again counts the steers that wait in its run, not the queued sends
+    /// that were delivered into it.
+    #[test]
+    fn a_reopened_session_counts_the_steers_that_wait() {
+        let waiting = |placement, send_id: &str| PendingInput {
+            seq: Some(1),
+            placement,
+            messages: Vec::new(),
+            written_at_ms: Some(5),
+            tags_v1: None,
+            submission_id: None,
+            sender: None,
+            request_identity_digest: None,
+            media: Vec::new(),
+            message_marks: None,
+            named_speaker: None,
+            send_id: Some(send_id.into()),
+            kept_notice: None,
+            changed_by: None,
+        };
+        let pending = PendingSteers::of(&[
+            waiting(Placement::Steer, "one"),
+            waiting(Placement::Delivered, "queued"),
+            waiting(Placement::Steer, "two"),
+        ]);
+        assert_eq!(pending.count, 2);
+        assert_eq!(pending.send_ids, ["one", "two"]);
+        assert_eq!(pending.last_at_ms, Some(5));
     }
 
     fn failed_end() -> Record {

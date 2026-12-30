@@ -69,6 +69,29 @@ pub(in crate::subc_plane) fn inventory(provider: &str) -> Vec<CatalogEntry> {
     vec![entry]
 }
 
+/// A provider's new tool definitions reach the first runs after a night: the read from the evening
+/// is old, although the runtime's clock says that it is a second old.
+#[tokio::test(start_paused = true)]
+async fn a_read_from_before_a_sleep_is_read_again() {
+    let provider = "transport-slept";
+    let plan = plan(provider, true);
+    let conn = ScriptedToolPlaneConnection::new(
+        vec![inventory(provider); 2],
+        vec![Ok(catalog(false, true)), Ok(catalog(true, true))],
+    );
+    let plane = SubcToolPlane::with_connection(conn.clone(), provider);
+    let bind = BindIdentity::new("/project", "test", "slept");
+    let evening = plane.run_transport(&bind, None, &plan, None).await;
+    assert!(evening.is_empty());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    broca_core::clock::pretend_sleep(Duration::from_secs(8 * 60 * 60));
+    let morning = plane.run_transport(&bind, None, &plan, None).await;
+    assert!(morning[provider].yield_tools.is_some());
+    assert_eq!(conn.tool_calls.load(Ordering::SeqCst), 2);
+    plane.run_transport(&bind, None, &plan, None).await;
+    assert_eq!(conn.tool_calls.load(Ordering::SeqCst), 2, "read once");
+}
+
 #[tokio::test(start_paused = true)]
 async fn run_transport_cache_expires_after_a_minute_and_route_invalidation_forces_a_read() {
     let provider = "transport-ttl";
@@ -592,7 +615,7 @@ async fn a_run_takes_the_catalogs_its_own_message_read_and_a_run_a_minute_later_
     );
     let plane = SubcToolPlane::with_connection(conn.clone(), first);
     let bind = BindIdentity::new("/project", "test", "admitted");
-    let read_at = Instant::now();
+    let read_at = broca_core::clock::SleepAwareInstant::now();
     tokio::time::advance(Duration::from_secs(4)).await;
     keep_admitted_transport(&bind, None, &plan, None, read_at);
 
@@ -628,7 +651,7 @@ async fn an_admission_is_kept_for_its_own_session_and_never_over_a_newer_read() 
     );
     let plane = SubcToolPlane::with_connection(conn.clone(), provider);
     let bind = BindIdentity::new("/project", "test", "admitted-late");
-    let read_at = Instant::now();
+    let read_at = broca_core::clock::SleepAwareInstant::now();
     tokio::time::advance(Duration::from_secs(1)).await;
     assert!(!plane
         .run_transport(&bind, None, &plan, None)

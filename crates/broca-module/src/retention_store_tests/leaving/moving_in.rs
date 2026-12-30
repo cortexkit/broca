@@ -358,14 +358,24 @@ async fn an_import_is_made_once_and_a_send_waits_for_it() {
         request.scope = scope();
         drop(held);
         rig.registry
-            .route_submission_with_delivery(
+            .route_submission(
                 &chat.second,
-                RunId("send-1".into()),
-                request,
-                crate::executor::RunKind::FreshOrResume,
-                crate::actor::SendKey::SendId("send-1".into()),
-                false,
-                broca_protocol::Delivery::Queue,
+                crate::session_cmd::ActorSend {
+                    list_wait: Default::default(),
+                    session_class: None,
+                    retention: None,
+                    stop_sequences_named: false,
+                    conversation_key: None,
+                    title: None,
+                    run_id: Some(RunId("send-1".into())),
+                    request: Box::new(request),
+                    kind: crate::executor::RunKind::FreshOrResume,
+                    key: crate::actor::SendKey::SendId("send-1".into()),
+                    skip_materialization: false,
+                    delivery: broca_protocol::Delivery::Queue,
+                    plan: None,
+                    order: None,
+                },
             )
             .await
             .unwrap()
@@ -639,14 +649,24 @@ impl Sent {
         request.client_message_id = app_id.map(str::to_owned);
         request.scope = scope;
         request.principal = Some(from);
-        let sent = self.rig.registry.route_submission_with_delivery(
+        let sent = self.rig.registry.route_submission(
             &self.second,
-            RunId(format!("run-{send_id}")),
-            request,
-            crate::executor::RunKind::FreshOrResume,
-            SendKey::SendId(send_id.into()),
-            false,
-            delivery,
+            crate::session_cmd::ActorSend {
+                list_wait: Default::default(),
+                session_class: None,
+                retention: None,
+                stop_sequences_named: false,
+                conversation_key: None,
+                title: None,
+                run_id: Some(RunId(format!("run-{send_id}"))),
+                request: Box::new(request),
+                kind: crate::executor::RunKind::FreshOrResume,
+                key: SendKey::SendId(send_id.into()),
+                skip_materialization: false,
+                delivery,
+                plan: None,
+                order: None,
+            },
         );
         match Box::pin(sent).await.unwrap() {
             SendOutcome::Finished {
@@ -664,6 +684,10 @@ impl Sent {
             }
             SendOutcome::SendIdReuse { differing } => format!("other {differing}"),
             SendOutcome::ScopeRefused(_) => "refused".into(),
+            SendOutcome::Transient(why) => {
+                assert!(why.ends_with("Try again."), "{why}");
+                "try again".into()
+            }
             other => {
                 let other = format!("{other:?}");
                 assert!(other.contains("first owner send requires plan"), "{other}");
@@ -758,7 +782,29 @@ async fn a_week_after_the_import_only_messages_in_use_are_known() {
     }
 }
 
-/// The new session goes on also when the old one can't be read: the send counts as a new one.
+/// A move may still be bringing the messages of the old session. Until they are there nobody can
+/// say whether the send is a repeated one, so it doesn't run and its sender tries again.
+#[tokio::test]
+async fn a_send_waits_for_a_part_that_cant_be_read_now() {
+    let chat = Sent::new(
+        Rig::new("move-in-on-its-way", Duration::from_secs(600)).await,
+        now_ms(),
+    )
+    .await;
+    let view = chat.rig.runtime.current_view(&chat.second).await;
+    let parts = view.unwrap().unwrap().head().earlier().to_vec();
+    crate::store_open::awaited_parts::expect(&chat.rig.root, &parts).unwrap();
+    let store = CLASS.store_root(&chat.rig.root);
+    let head = store.join("heads").join(&addr(&chat.rig.key("first")).0);
+    let away = chat.rig.root.join("away");
+    std::fs::rename(&head, &away).unwrap();
+    assert_eq!(chat.asked("app-2", "message 2").await, "try again");
+    assert_eq!(chat.asked("app-4", "message 4").await, "m4");
+    std::fs::rename(&away, &head).unwrap();
+    assert_eq!(chat.asked("app-2", "message 2").await, "m2");
+}
+
+/// The new session goes on also when the old one is lost: the send counts as a new one.
 #[tokio::test]
 async fn a_send_isnt_held_up_by_a_part_that_cant_be_read() {
     let chat = Sent::new(

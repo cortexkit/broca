@@ -853,6 +853,7 @@ fn seed_offline_grant(state_root: &std::path::Path) -> broca_store::grants::Gran
                 card_id: "offline-grant".into(),
                 decision: Decision::AllowAlways,
                 run_live: false,
+                answered_at_ms: None,
             },
             1_000_000,
         )

@@ -44,6 +44,12 @@ provider dispatch, rather than adopting a possibly abandoned call. The selected 
 credential id, decision id, select answer and frozen catalog bounds/prices are
 durable before the first provider request. No secret is stored.
 
+When Routing reserves money for a batch, the reservation belongs to the run, not to an
+individual item or lease renewal. Broca gives it back after recording the end of that run.
+If the Spending Tracker cannot confirm the release, recovery retries it with the same hold id
+until the reservation expires. A failed release does not prevent returning a saved answer or
+delivering a routing report.
+
 `system-one.db` adds nullable `routing_choice`, `routing_runs` and
 `routing_pending` columns using additive schema changes, without a default,
 backfill or new index. Null columns identify legacy pinned batches. Item outcomes,
@@ -87,6 +93,12 @@ ceiling in the batch's budget, without recording that amount as a measurement.
 An uncapped attempt with unknown spend reserves the largest amount the ledger can
 represent, so a later resend cannot use a new finite cap to ignore it.
 
+A provider can meter an answer that broca can't use (answers of the wrong shape, or an
+envelope that misses a member). The item keeps its error and is charged what the
+reported usage costs, for every classifier provider alike. A model tool's refusal
+carries that cost in `detail.cost_usd`, and its usage is exported. A batch item that
+can be sent again exports only its final attempt, since an item has one usage fact.
+
 One exception is allowed before any answer: out-of-credit or credential-refused
 failure may select once more and restart the whole batch. The replacement choice
 is stored before dispatch, and a caller's pin still applies. After any answer,
@@ -115,7 +127,10 @@ holds no lease. Active calls renew the same account pin at
 `<attempt id>:renew:<n>` and the stored pin generation; a transport retry reuses
 that exact request once. The provider future keeps being polled while renewal waits,
 so a ready, paid reply is not lost to an adapter deadline. Failed renewal stops further
-dispatch without cancelling that reply. For an answered refusal, every undispatched
+dispatch without cancelling that reply. A request asks about the lease once more right
+before it is sent, after the credential was read and the model list checked, because a
+sleeping computer holds up the renewal. When the renewal is due by then, the request waits
+for it, and a failed one keeps the request here, unsent and uncounted. For an answered refusal, every undispatched
 item receives the same `routing_refused`/permanent or `routing_deferred`/transient
 mapping as admission, with `detail.routing_code` and a top-level `retry_after_ms`
 delay when timed. The message does not embed routing's code. Transport and locally
@@ -191,6 +206,23 @@ Programs and flows call the model tools (`llm_classify`, `llm_extract` and
 `role.describe` declares the three as `tool-catalog-tools/v1`, `tool-catalog-tools-omit/v1`
 and `tool-catalog-direct/v1`.
 
+A call that waits for the person's consent is held past its first reply, so its caller can take it
+back with `tool.withdraw` and the call's own `call_key`, on a route of the call's scope at its epoch
+or a later one. A call that still waits then ends as `not_started` with `withdrawn` and never runs. A
+call the person already allowed answers `already_started`, one that ran answers `completed` with its
+result, and one that ended without running answers `refused` with the reason. When the last call that
+waited on a consent card is taken back, broca takes the card back too. If the person answers it first,
+their answer still counts for later calls.
+
+Whether allowing on this card takes the "Verify it's you" check or only a tap is the person's setting
+in Approvals. Broca marks the card as an everyday one (`everyday: true`) for that, and only when the
+running Approvals declares `card-check-setting/v1`, because an older one refuses the mark.
+
+The person can also answer a card after the program that asked has ended, up to a day after its last
+call's ten minutes. "Allow for 24 hours", "Always allow" and "Deny" are taken then as well. "Allow for
+this program run" settles the card and allows nothing, since that run is over. A call that still
+waited when its run ended is not sent any more: it ends as `not_started` with `scope_ended`.
+
 The answer's `capability_guides` holds a guide for each listed tool: what its arguments mean, one
 whole example, and how to read the result. The texts are in
 `crates/broca-module-serve/src/llm_tools/guides/`, and tests check their examples against the
@@ -248,7 +280,10 @@ its result or refusal with the original spend and does not call Clairic again.
 A successful result carries `answers`, `usage`, and
 the measured `cost_usd`. It carries `truncated` only when reported and
 `state_text` only when requested and returned. Item failures are tool errors,
-not successful results with missing answers. Refusals identify their spend:
+not successful results with missing answers. When a caller negotiates `tool-result/v1`,
+the program reads the complete result from `structuredContent`. If a second copy in the
+text would exceed the tool reply limit, the text says where to find the data instead.
+The program or flow can have a smaller limit of its own. Refusals identify their spend:
 for example, a ceiling refusal before a provider call marks `detail.no_spend`,
 while a billed item failure with measured cost carries `detail.cost_usd`.
 An unknown extraction model also carries `detail.accepted_models` and
@@ -270,11 +305,27 @@ answer are recorded in the System One store under the role `llm.complete`, so a 
 the same `call_key` within 7 days answers the recorded result and is never billed twice.
 A recorded refusal is final too, a transient one included: the repeat answers it with the
 same spend mark (`cost_usd`, `cost_unmeasured`, `cost_unknown` or `no_spend`) and runs
-nothing. A caller that wants another try sends a new `call_key`.
+nothing. Only after a recorded refusal does another try need a new `call_key`. When a refusal
+asks you to repeat the call with the same `call_key`, do that: a new key is another call, and
+both can run and be billed.
+
 A try the session runtime could not take at that moment (after a start, before the store's
 key has loaded; while broca stops; while routing doesn't answer) is not recorded: the repeat
 gets the answer of a run an earlier try started, or starts it. Such a refusal says
 `cost_unknown` when an earlier try may have started a run.
+
+A call can wait in its session's queue before it starts. When a restart comes first, broca takes
+the call back. The refusal says `no_spend` and asks for the same `call_key`. It is not
+recorded: the repeat runs the call. A call that ended in the queue for another reason is recorded
+as a refusal with `no_spend`: it expired, another send replaced it, its session moved away, the
+model list was withdrawn, or the credential vault was not back in time. No request left broca in
+any of these cases.
+
+A restart waits up to ten minutes for an answer that is being written. If it still cuts one off,
+broca asks the model for the answer again after the restart. The cost of the first try is then
+unknown. So the call ends with `cost_unmeasured` and without the answer. That end is final for
+its key.
+
 A repeat after the 7 days is a new call: until the hourly sweep removes the old record it is
 refused as a transient `provider_error` that spent nothing, and once removed it runs in new
 sessions, since the admission time in the session name differs.
@@ -283,5 +334,12 @@ A completion from a run or flow that read the person's private content, on a pro
 approved for that content, waits for the person's consent as a classify call does: broca files
 the same consent card and answers the call as held, when the caller reads held replies and
 names a `call_key`. Nothing is sent until the person answers, and a repeat of the key answers
-as held. Once they allow it, the completion runs on the route and at the prices it was held
-with, without asking routing again, and its answer arrives as the held call's late result.
+as held. A repeat with other arguments or from another run or flow is refused as
+`invalid_params` on `call_key`, at every stage of the held call. Once they allow it, the completion
+runs on the model they approved. Its answer arrives as the held call's late result.
+
+An approved completion keeps the prices it was held with, and routing is not asked again. There is
+one exception: the model list was replaced before the call was sent. Routing then gives a new price
+for the same model, never for another one, and the person is not asked again. If the call could now
+cost more than `max_cost_usd`, or routing no longer offers the model, nothing is sent and the
+refusal says `no_spend`.

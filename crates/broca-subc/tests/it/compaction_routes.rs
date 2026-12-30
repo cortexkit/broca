@@ -24,6 +24,8 @@ enum Reply {
     Json(Value),
     Refuse(&'static str),
     Silent,
+    /// Answers with the value the test sends.
+    Held(tokio::sync::oneshot::Receiver<Value>),
 }
 struct Script {
     describe: Value,
@@ -85,6 +87,10 @@ impl subc_client_rs::ModuleHandler for Provider {
                 message: "scripted refusal".into(),
             },
             Reply::Silent => std::future::pending().await,
+            Reply::Held(answer) => {
+                let answer = answer.await.expect("the test answers");
+                subc_client_rs::HandlerOutcome::Response(serde_json::to_vec(&answer).unwrap())
+            }
         }
     }
 }
@@ -856,4 +862,115 @@ async fn deadline_bounds_route_open_queueing_and_silent_provider_calls() {
         3,
         "timeouts and cancelled calls rediscover"
     );
+}
+
+/// One call of the current contract, as a run makes it: a ride waits as long as its own
+/// `deadline_ms`, every other call two seconds.
+fn call(serving: &Serving, method: &'static str, params: Value) -> Call {
+    let plane = serving.plane.clone();
+    let bind = serving.bind.clone();
+    tokio::spawn(async move {
+        use broca_core::compaction_v2::runtime::{BoundPlane, Plane};
+        let bound = BoundPlane {
+            plane: Some(&*plane),
+            provider: "compaction-test",
+            bind: &bind,
+            scope: None,
+        };
+        bound
+            .call(method, params)
+            .await
+            .map(|answer| serde_json::from_str(answer.get()).unwrap())
+    })
+}
+type Call = tokio::task::JoinHandle<Result<Value, broca_core::compaction_v2::runtime::CallError>>;
+
+/// Lets `waited` pass on a paused clock once the provider has received its `calls`th `method`
+/// call. Whether `call` has ended by then.
+async fn ended_after(
+    serving: &Serving,
+    method: &str,
+    calls: usize,
+    call: &Call,
+    waited: Duration,
+) -> bool {
+    broca_test_support::wait_until("the compaction call reached the provider", || async {
+        match op_count(serving, method) {
+            count if count == calls => Ok(()),
+            count => Err(format!("{count} calls received")),
+        }
+    })
+    .await;
+    // The sockets needed the real clock until here; only the call's own deadline is tested.
+    tokio::time::pause();
+    tokio::time::advance(waited).await;
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    let ended = call.is_finished();
+    tokio::time::resume();
+    ended
+}
+
+/// The provider is told how long broca waits for a ride, and an answer it sends within that time
+/// is used: after 5 of the usual 15 seconds, and after 20 of the 30 an expired cache allows.
+#[tokio::test]
+async fn a_ride_is_waited_for_as_long_as_its_request_says() {
+    use broca_core::compaction_v2::runtime::{COLD_RIDE_DEADLINE, RIDE_DEADLINE};
+    let serving = start("compaction-ride-wait", vec![], describe(), false).await;
+    for (index, (deadline, answered_after)) in [
+        (RIDE_DEADLINE, Duration::from_secs(5)),
+        (COLD_RIDE_DEADLINE, Duration::from_secs(20)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (answer, held) = tokio::sync::oneshot::channel();
+        serving
+            .script
+            .replies
+            .lock()
+            .unwrap()
+            .push_back(Reply::Held(held));
+        let params = json!({"deadline_ms": deadline.as_millis() as u64});
+        let ride = call(&serving, "compaction.ride", params);
+        assert!(
+            !ended_after(
+                &serving,
+                "compaction.ride",
+                index + 1,
+                &ride,
+                answered_after
+            )
+            .await,
+            "a ride of {deadline:?} was given up after {answered_after:?}"
+        );
+        answer.send(json!({"answer": "nothing"})).unwrap();
+        let answered = broca_test_support::wait_for("the ride's answer", ride, || {
+            format!("a ride of {deadline:?}")
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(answered, json!({"answer": "nothing"}));
+    }
+}
+
+/// The longer rides leave Setup alone: without an answer it is given up after two seconds.
+#[tokio::test]
+async fn an_unanswered_setup_is_given_up_after_two_seconds() {
+    let serving = start(
+        "compaction-setup-wait",
+        vec![Reply::Silent],
+        describe(),
+        false,
+    )
+    .await;
+    let setup = call(&serving, "compaction.setup", json!({}));
+    let waited = Duration::from_secs(2);
+    assert!(
+        ended_after(&serving, "compaction.setup", 1, &setup, waited).await,
+        "Setup still waits after {waited:?}"
+    );
+    assert!(setup.await.unwrap().is_err());
 }

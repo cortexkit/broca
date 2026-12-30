@@ -125,14 +125,22 @@ async fn a_batch_keeps_the_id_of_the_list_that_priced_it() {
             .spawn_legacy_call_for_test(fixed_request(), test_scope())
             .await
             .unwrap();
-        let live = service.store.lookup(STORE_ROLE, "fixed").unwrap().unwrap();
+        let live = service
+            .store()
+            .lookup(STORE_ROLE, "fixed")
+            .unwrap()
+            .unwrap();
         assert_row(&live, first, RATE);
         assert_eq!(floor_names_trust_ids(&root), first.is_some());
         drop(service);
 
         // After a restart under another list, the item that was never answered is asked again.
         let (service, provider) = fixed_service(&root, REPLACEMENT);
-        let reopened = service.store.lookup(STORE_ROLE, "fixed").unwrap().unwrap();
+        let reopened = service
+            .store()
+            .lookup(STORE_ROLE, "fixed")
+            .unwrap()
+            .unwrap();
         assert_row(&reopened, first, RATE);
         provider.script("x", vec![Script::Answer(answered(Some(7)))]);
         service
@@ -141,7 +149,11 @@ async fn a_batch_keeps_the_id_of_the_list_that_priced_it() {
             .await
             .unwrap();
         assert_eq!(provider.calls("x"), 1);
-        let resumed = service.store.lookup(STORE_ROLE, "fixed").unwrap().unwrap();
+        let resumed = service
+            .store()
+            .lookup(STORE_ROLE, "fixed")
+            .unwrap()
+            .unwrap();
         assert_row(&resumed, first, RATE);
 
         // A model tool that admits a recorded batch again takes its prices and id from the row.
@@ -174,7 +186,7 @@ async fn a_batch_with_an_id_is_refused_when_the_feature_floor_cannot_be_raised()
     let refusal: Value = serde_json::from_slice(&refusal).unwrap();
     assert_eq!(refusal["code"], "internal_error");
     assert!(provider.calls.lock().unwrap().is_empty());
-    assert_eq!(service.store.lookup(STORE_ROLE, "fixed").unwrap(), None);
+    assert_eq!(service.store().lookup(STORE_ROLE, "fixed").unwrap(), None);
 
     let rig = routed_rig_with_store(Arc::new(open(&root)), Router::new(true, true));
     *rig.catalog.list.lock().unwrap() = first_list(Some(A));

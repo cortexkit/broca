@@ -159,6 +159,8 @@ pub fn record_ids(record: &Record) -> Vec<(IdKind, String)> {
         | Record::StepRefused(_) => {}
         // Whether a run is billed is read from the operational fold's owed set, never looked up.
         Record::Billed(_) => {}
+        // A restore boundary retires state in place and names no id to look records up by.
+        Record::RestoreBoundary(_) => {}
         Record::ToolIntent(intent) => push(IdKind::CallKey, intent.call_key.as_deref()),
         Record::ToolHeld(held) => push(IdKind::CallKey, Some(&held.call_key)),
         Record::QueuedSend(send) => {
@@ -1156,30 +1158,6 @@ impl OpenIds {
             })
             .collect()
     }
-
-    /// What the index holds, for tests that measure it.
-    #[cfg(test)]
-    pub(crate) fn parts(&mut self) -> OpenIdsParts<'_> {
-        OpenIdsParts {
-            ids: &mut self.0.ids,
-            held: &mut self.0.held,
-            in_kept: &mut self.0.in_kept,
-            places: &mut self.0.places,
-        }
-    }
-}
-
-/// What an [`OpenIds`] holds, for tests that measure it.
-#[cfg(test)]
-pub(crate) struct OpenIdsParts<'a> {
-    /// The ids filed.
-    pub ids: &'a mut BTreeSet<(Id128, u64)>,
-    /// The records held in memory.
-    pub held: &'a mut BTreeMap<u64, Record>,
-    /// The seqs of the records the kept records hold for the index.
-    pub in_kept: &'a mut Vec<u64>,
-    /// The places of the records read back from the log.
-    pub places: &'a mut Vec<(u64, FramePlace)>,
 }
 
 #[cfg(test)]

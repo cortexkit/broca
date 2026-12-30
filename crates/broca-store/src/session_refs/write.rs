@@ -8,7 +8,7 @@ pub(crate) const CONNECTION_POISONED: &str = "run-index connection mutex poisone
 /// Whether the index has the alias count table. A standalone inventory can write into an index
 /// created before the count existed; startup creates the table and recounts, so such an index
 /// has nothing to keep in step.
-fn has_rule_table(conn: &Connection) -> Result<bool, rusqlite::Error> {
+pub(super) fn has_rule_table(conn: &Connection) -> Result<bool, rusqlite::Error> {
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='agent_data_session_ref_v2_rule')",
         [],

@@ -14,7 +14,7 @@ pub const RUN_NOW_MS: u64 = 1;
 
 /// Run `job` through the store loop over `provider` and `tools`, with every call allowed and
 /// the clock reading [`RUN_NOW_MS`]. With `pause_for_auth`, a fresh run pauses for sign-in at
-/// its start, as a run whose credential needs re-authentication does.
+/// its start and at the real time, as a run whose credential needs re-authentication does.
 pub async fn run_on_store<P, T>(
     job: StoreRunJob,
     out: &mpsc::Sender<OutputEvent>,
@@ -39,7 +39,14 @@ where
         control.pause_for_auth_at_start = pause_for_auth;
     }
     let result = async {
-        let now = || RUN_NOW_MS;
+        // The session actor reads the real clock, and ends a run whose sign-in pause is older
+        // than two weeks, so a paused run needs a real time.
+        let started_ms = if control.pause_for_auth_at_start.is_some() {
+            broca_core::clock::epoch_millis().expect("the clock is after 1970")
+        } else {
+            RUN_NOW_MS
+        };
+        let now = || started_ms;
         let seams = broca_session_loop::run::Seams {
             ordered: control.ordered_display.as_deref(),
             steer_yields: None,

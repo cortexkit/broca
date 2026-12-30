@@ -138,6 +138,43 @@ pub(super) fn normalize_oauth_policy_code(
     provider_code
 }
 
+/// Anthropic's refusal of a revoked OAuth sign-in: the 403 that is about the token, not about what
+/// its account may do. Published in https://github.com/anthropics/claude-code/issues/4007 and
+/// issues 9635 and 13350 there. Status, type and the whole sentence must match; every other
+/// `permission_error` keeps meaning that a valid sign-in isn't allowed to do this.
+pub(super) fn anthropic_sign_in_revoked(
+    status: u16,
+    family: Option<WireFamilyId>,
+    error: Option<&Value>,
+) -> bool {
+    let field = |name: &str| error.and_then(|error| error.get(name)?.as_str());
+    status == 403
+        && family == Some(WireFamilyId::AnthropicMessages)
+        && field("type") == Some("permission_error")
+        && field("code").is_none()
+        && field("message") == Some("OAuth token has been revoked. Please obtain a new token.")
+}
+
+/// The code of a refused key whose `code` says less than its `type`. DeepSeek answers one with a 401
+/// of type `authentication_error` and the code it puts on every refusal, `invalid_request_error`
+/// (https://github.com/droidrun/mobilerun/issues/28), which alone would read as a fault in the
+/// request. Status and type both say it is the key, so the type is the code. With any other
+/// status, type or code the provider's code stands.
+pub(super) fn rejected_key_code(
+    status: u16,
+    error: Option<&Value>,
+    provider_code: Option<String>,
+) -> Option<String> {
+    let error_type = error.and_then(|error| error.get("type")?.as_str());
+    if status == 401
+        && error_type == Some("authentication_error")
+        && provider_code.as_deref() == Some("invalid_request_error")
+    {
+        return error_type.map(str::to_owned);
+    }
+    provider_code
+}
+
 pub(super) fn extract_provider_code(text: &str) -> Option<String> {
     let body = parse_http_error_body(text)?;
     let error = body.get("error").filter(|v| v.is_object()).unwrap_or(&body);

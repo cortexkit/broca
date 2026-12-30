@@ -2,6 +2,7 @@
 
 use std::{collections::BTreeMap, time::Duration};
 
+use broca_core::clock::SleepAwareInstant;
 use cortexkit_role_routing::describe::{check_describe, RoleDescribe};
 
 use crate::account_routing::{RoutingClient, SubcRoutingTransport, ADMISSION_BUDGET};
@@ -49,7 +50,7 @@ const UNKNOWN_MAX_AGE: Duration = Duration::from_secs(5);
 
 struct Cached {
     route: Option<broca_subc::RouteHandle>,
-    read_at: tokio::time::Instant,
+    read_at: SleepAwareInstant,
     describe: Option<RoleDescribe>,
 }
 
@@ -63,7 +64,8 @@ struct State {
 /// re-registration) drops its description. Known descriptions refresh after one minute;
 /// failed refreshes keep the last description while its route remains open. Unknown answers
 /// are cached for five seconds to avoid probing an unavailable router at every quota-exhaustion
-/// event that might otherwise ask routing for another account.
+/// event that might otherwise ask routing for another account. Both ages count the time that the
+/// computer slept.
 #[derive(Default)]
 pub(crate) struct RoutingCapabilities(tokio::sync::Mutex<State>);
 
@@ -100,12 +102,11 @@ impl RoutingCapabilities {
                             .is_some_and(|route| transport.capability_route_is_open(route))
                 });
             if keep_known {
-                state.cached.as_mut().expect("kept description").read_at =
-                    tokio::time::Instant::now();
+                state.cached.as_mut().expect("kept description").read_at = SleepAwareInstant::now();
             } else {
                 state.cached = Some(Cached {
                     route,
-                    read_at: tokio::time::Instant::now(),
+                    read_at: SleepAwareInstant::now(),
                     describe,
                 });
             }

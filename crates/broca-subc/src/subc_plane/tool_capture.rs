@@ -3,7 +3,10 @@
 use super::*;
 use crate::content_v1::Versions;
 use base64::{engine::general_purpose::STANDARD, Engine};
-use broca_core::Mapped;
+use broca_core::{
+    tool_media::{ArrivedFile, ArrivedFiles},
+    Mapped,
+};
 use broca_protocol::{
     content::media_not_shown_marker, MediaKind, MediaMarkerReason, MediaRef, ToolOutputPart,
 };
@@ -24,12 +27,6 @@ pub(super) fn supplied_reference(block: &serde_json::Value) -> Option<MediaRef> 
     } else {
         None
     }
-}
-
-pub(super) struct PendingCapture {
-    index: usize,
-    bytes: Vec<u8>,
-    metadata: MediaRef,
 }
 
 fn blob(block: &serde_json::Value) -> Option<(&serde_json::Value, &str)> {
@@ -53,10 +50,7 @@ pub(super) fn blob_mime(block: &serde_json::Value) -> Option<&str> {
     )
 }
 
-fn pending_part(
-    block: &serde_json::Value,
-    index: usize,
-) -> (ToolOutputPart, Option<PendingCapture>) {
+fn pending_part(block: &serde_json::Value, index: usize) -> (ToolOutputPart, Option<ArrivedFile>) {
     let (source, field) = blob(block).expect("classified as capturable");
     let mime = source
         .get("mimeType")
@@ -87,7 +81,7 @@ fn pending_part(
     };
     (
         part,
-        bytes.map(|bytes| PendingCapture {
+        bytes.map(|bytes| ArrivedFile {
             index,
             bytes,
             metadata,
@@ -95,7 +89,7 @@ fn pending_part(
     )
 }
 
-pub(super) fn classify(id: &ToolCallId, raw: &serde_json::Value) -> (Mapped, Vec<PendingCapture>) {
+pub(super) fn classify(id: &ToolCallId, raw: &serde_json::Value) -> (Mapped, Vec<ArrivedFile>) {
     let content = raw.get("content").and_then(serde_json::Value::as_array);
     let Some(content) = content.filter(|blocks| blocks.iter().any(|block| blob(block).is_some()))
     else {
@@ -160,84 +154,72 @@ pub(super) fn classify(id: &ToolCallId, raw: &serde_json::Value) -> (Mapped, Vec
 pub(super) fn content_v1_captures(
     version: &mut Mapped,
     raw: &serde_json::Value,
-) -> Vec<PendingCapture> {
+) -> Vec<ArrivedFile> {
     let (captured, captures) = classify(&version.result.tool_call_id, raw);
     version.result.output = captured.result.output;
     version.notices = captured.notices;
     captures
 }
 
+/// Puts the files of a negotiated answer in their places in every version of it, each as a marker
+/// until it is captured, and returns the files of each version in the order of [`Versions::each`].
+/// `raw` is the reply as it came. `inputs` holds what each version was made from, which counts for a
+/// reply over the model's limits: `raw` still has the text that was cut there.
+pub(super) fn content_v1_files(
+    versions: &mut Versions,
+    raw: &serde_json::Value,
+    inputs: &[serde_json::Value],
+) -> Vec<Vec<ArrivedFile>> {
+    let cut = versions.cut.is_some();
+    versions
+        .each()
+        .zip(inputs)
+        .map(|(version, input)| content_v1_captures(version, if cut { input } else { raw }))
+        .collect()
+}
+
+/// The answer that the negotiated `reply` gives, with its files still to be captured
+/// ([`UncutResult::capture_files`]). `raw` is the same reply as it came, without
+/// `structuredContent`. For a reply without a file this is the answer of
+/// [`map_content_v1_result`](crate::content_v1::map_content_v1_result).
+pub(crate) fn answer_with_files(
+    id: &ToolCallId,
+    reply: &cortexkit_role_tool_provider::result::ToolResult,
+    raw: &serde_json::Value,
+) -> Result<UncutResult, crate::content_v1::MapError> {
+    let (versions, inputs) = crate::content_v1::map_content_v1_intake(id, reply)?;
+    let holds_file = raw
+        .get("content")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|blocks| {
+            blocks
+                .iter()
+                .any(|block| blob(block).is_some() || supplied_reference(block).is_some())
+        });
+    if !holds_file {
+        return Ok(versions.into());
+    }
+    let mut placed = versions.clone();
+    let files = ArrivedFiles::of_versions(content_v1_files(&mut placed, raw, &inputs));
+    if files.is_empty() {
+        // Only markers stand for its files, and no chat is needed for those.
+        return Ok(placed.into());
+    }
+    Ok(UncutResult::from(versions).with_files(placed.whole, placed.cut, files))
+}
+
 /// Captures the media of an answer and names them in every version of it. `captures` holds what each
-/// version has to capture, in the order of [`Versions::each`]: a cut keeps every file where it is,
-/// so they all name the same files in the same order, and each is stored once.
+/// version has to capture, in the order of [`Versions::each`].
 pub(super) async fn capture(
     ctx: &BatchCtx,
     mut versions: Versions,
-    captures: Vec<Vec<PendingCapture>>,
+    captures: Vec<Vec<ArrivedFile>>,
 ) -> Versions {
-    let mut captures = captures.into_iter();
-    let first = captures.next().unwrap_or_default();
-    let indices: Vec<Vec<usize>> = std::iter::once(first.iter().map(|file| file.index).collect())
-        .chain(captures.map(|files| files.iter().map(|file| file.index).collect()))
-        .collect();
-    let id = versions.whole.result.tool_call_id.clone();
-    let mut captured = Vec::with_capacity(first.len());
-    for pending in first {
-        captured.push(capture_one(ctx, &id, pending).await);
-    }
-    for (version, indices) in versions.each().zip(indices) {
-        let ToolOutput::Parts { parts } = &mut version.result.output else {
-            continue;
-        };
-        debug_assert_eq!(indices.len(), captured.len(), "a cut drops no file");
-        for (index, part) in indices.into_iter().zip(&captured) {
-            parts[index] = part.clone();
-            if matches!(part, ToolOutputPart::Media { .. }) {
-                version.notices.retain(|notice| *notice != index);
-            }
-        }
-    }
+    let captured = ArrivedFiles::of_versions(captures)
+        .capture(ctx, &versions.whole.result.tool_call_id)
+        .await;
+    captured.name_in(versions.each());
     versions
-}
-
-async fn capture_one(ctx: &BatchCtx, id: &ToolCallId, pending: PendingCapture) -> ToolOutputPart {
-    let captured = match &ctx.media_capture {
-        Some(handle) => {
-            handle
-                .capture(
-                    &ctx.batch_id,
-                    id,
-                    pending.bytes,
-                    pending.metadata.mime.clone(),
-                )
-                .await
-        }
-        None => Err(
-            match broca_core::media_validation::validate_media(
-                &pending.bytes,
-                &pending.metadata.mime,
-            ) {
-                Ok(media) => broca_core::tool_media::CaptureFailure {
-                    reason: MediaMarkerReason::StoreFailed,
-                    media: Some(media),
-                },
-                Err(reason) => broca_core::tool_media::CaptureFailure {
-                    reason,
-                    media: None,
-                },
-            },
-        ),
-    };
-    match captured {
-        Ok(media) => ToolOutputPart::Media { media },
-        Err(failure) => ToolOutputPart::Text {
-            text: media_not_shown_marker(
-                failure.media.as_ref().unwrap_or(&pending.metadata),
-                failure.reason,
-            )
-            .into(),
-        },
-    }
 }
 
 #[cfg(all(test, feature = "test-attachments"))]

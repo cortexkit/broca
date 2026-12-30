@@ -43,51 +43,37 @@ use output::Output;
 #[command(
     name = "broca-session",
     version,
-    about = "Drive a broca module's session.*/run.* surface as a client.",
-    long_about = "Drive a broca module's session.*/run.* surface as a client.\n\n\
-                  NOT A DEPLOYED BINARY. Unlike ck-broca there is no placed artifact for this \
-                  tool, so the copy you are running is whatever was last built from a checkout \
-                  -- possibly older than the daemon it is talking to, with no placement ritual \
-                  that would have told you. Compare `broca-session --version` against the \
-                  daemon's and rebuild from the matching tag if they differ; a stale copy's \
-                  own --help describes the behaviour of the build it came from, which is how \
-                  this paragraph came to exist."
+    about = "Look at and control the chats that Broca runs, from a terminal.",
+    long_about = "Look at and control the chats that Broca runs, from a terminal. It talks to the \
+                  running Broca over the CortexKit service.\n\n\
+                  It belongs to the Broca it was installed with: `broca-session --version` and \
+                  `ck-broca --version` should print the same version."
 )]
 struct Args {
-    /// Path to the subc daemon's connection file (subc-connection.json).
+    /// Path to the CortexKit service's connection file (subc-connection.json).
     #[arg(long)]
     subc: Option<PathBuf>,
-    /// The broca module id to bind (the ManagementSurface).
+    /// The module id of the Broca to talk to.
     #[arg(long, default_value = "broca")]
     module_id: String,
-    /// The session identity: project root, harness, session name.
+    /// The project folder that is part of the session's address (project folder, harness, name).
     #[arg(long, global = true)]
     project_root: Option<PathBuf>,
-    /// An OPAQUE key component: joined with U+001F into the log, lease, store and idempotency
-    /// keys, validated only for that separator.
-    ///
-    /// This default REACHES THE DAEMON as of v0.3.106. It did not before: until then
-    /// `SubcConnection::route_open_target` applied `to_subc_bind` to every target, so the
-    /// management leg was translated to the tool-module constant and an export fact from this
-    /// CLI read `harness=runner` however this flag was set. That translation is now scoped to
-    /// `RouteTarget::ToolProvider`, where the closed enum that motivated it actually lives.
-    ///
-    /// CONSEQUENCE FOR AN OPERATOR REOPENING AN OLD SESSION: a session this CLI created before
-    /// v0.3.106 is addressed under `runner`, because harness is joined into the log filename.
-    /// Passing `--harness runner` reopens it; the default now names a different lineage. 79
-    /// such sessions exist (measured 2026-09-20), 3 of which were ever reopened.
+    /// The harness that is part of the session's address (project folder, harness, name). Another
+    /// harness is another session. `read` with an id finds the harness itself; the other commands
+    /// use `broca` unless this names one.
     #[arg(long, global = true)]
     harness: Option<String>,
+    /// The session's name.
     #[arg(long, global = true, default_value = "")]
     session: String,
-    /// State root for reading the session-ref inventory (read-only; never migrates the store).
+    /// Broca's data folder, for finding a session by its id. It is only read.
     #[arg(long, global = true)]
     state_root: Option<PathBuf>,
-    /// Emit one JSON object per line instead of greppable markers.
+    /// Print one JSON object per line instead of text.
     #[arg(long)]
     json_events: bool,
-    /// How long to retry the management-surface bind while a supervised module is still
-    /// coming up (HELLO-registers async after subc binds). 0 = a single attempt.
+    /// How long to wait for a Broca that is still starting. 0 tries once.
     #[arg(long, default_value_t = 30000)]
     bind_timeout_ms: u64,
     #[command(subcommand)]
@@ -221,8 +207,7 @@ enum Cmd {
         #[arg(long)]
         scope: Option<broca_subc::carrier_scope::CarrierScope>,
     },
-    /// The combined single-turn flow: subscribe, send a prompt, drain the control stream to
-    /// the run's terminal. This is the single-client/single-turn proof.
+    /// Send one prompt and print what happens until its run ends.
     Run {
         #[command(flatten)]
         admission: AdmissionArgs,
@@ -265,11 +250,9 @@ enum Cmd {
         #[arg(long = "service-tier")]
         service_tier: Option<String>,
     },
-    /// Send one or more prompts back-to-back on a single bound connection (no re-bind between
-    /// them). A 2nd send while the 1st run is still active QUEUES on the active run instead of
-    /// starting a new one (a deterministic queue, with no client re-spawn between the sends).
-    /// This command only sends; it does not wait for the runs to finish (a separate observer
-    /// drains them).
+    /// Send one or more prompts, one after the other, over one connection. A prompt that arrives
+    /// while a run is active waits until that run ends. The command doesn't wait for the runs;
+    /// `subscribe` shows them.
     Send {
         #[command(flatten)]
         admission: AdmissionArgs,
@@ -309,10 +292,8 @@ enum Cmd {
         #[arg(long = "service-tier")]
         service_tier: Option<String>,
     },
-    /// A PURE OBSERVER: `session.subscribe` and drain the control stream, printing each
-    /// event, until `--until-runs` RunFinished events are seen (or the stream ends). Used to
-    /// prove fan-out (multiple observers on one session) and multi-turn replay (drain N
-    /// episodes). Does NOT send — a separate client (or `send`) drives the run.
+    /// `session.subscribe`: print a session's events until `--until-runs` runs have ended or the
+    /// stream ends. It sends nothing. Several listeners can follow one session.
     Subscribe {
         /// Where to attach: "start" (from seq 1) or "live" (the current tail).
         #[arg(long, default_value = "start")]
@@ -447,8 +428,8 @@ enum Cmd {
     /// totals, the setup parts sessions hold decoded and the caches; with `--json-events`, the
     /// reply as JSON. Operator only; the session identity is only the transport attachment.
     Memory,
-    /// `session.read`: one durable transcript page (lease-free; works on idle and
-    /// active sessions). Prints per-message role/ordinal/summary plus page timing.
+    /// `session.read`: one page of a session's stored messages, also while a run is active.
+    /// Prints each message's role, number and a summary, and how long the page took.
     Read {
         /// Task id or full session name; omit when using --session.
         id: Option<String>,
@@ -1875,8 +1856,15 @@ fn assistant_text(unit: &ControlUnit) -> Option<String> {
 /// different id, so this waits for the id to arrive on the wire instead of inferring it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RunTurnRefusal {
-    Pending { submission_id: String },
+    Pending {
+        submission_id: String,
+    },
+    /// Nobody can tell whether the message was delivered, so there is no run to follow.
+    DeliveryUnknown,
 }
+
+/// What a person is told about a message of which nobody can tell whether it was delivered.
+const DELIVERY_UNKNOWN: &str = "the session's storage was damaged, so broca can't tell whether this message was delivered; read the session before you write it again, since it may have run";
 
 impl std::fmt::Display for RunTurnRefusal {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1885,6 +1873,7 @@ impl std::fmt::Display for RunTurnRefusal {
                 formatter,
                 "not waiting for queued submission '{submission_id}': the session is busy, and the control stream carries run ids rather than submission ids, so this client would have to guess which started run is yours; use the send-only command, observe RunStarted to learn the run id, then poll run.status with 'status --run-id <run_id>'"
             ),
+            Self::DeliveryUnknown => formatter.write_str(DELIVERY_UNKNOWN),
         }
     }
 }
@@ -1897,11 +1886,12 @@ fn run_id_for_combined_turn(outcome: &SendOutcome) -> Result<&str, RunTurnRefusa
         SendOutcome::Pending { submission_id } => Err(RunTurnRefusal::Pending {
             submission_id: submission_id.clone(),
         }),
+        SendOutcome::DeliveryUnknown { .. } => Err(RunTurnRefusal::DeliveryUnknown),
     }
 }
 
-/// The combined single-turn flow: subscribe live, send, drain the control stream to this run's
-/// terminal, and print its control units. Returns 0 for Completed/MaxSteps, else 1.
+/// Subscribes from now on, sends the prompt, reads the control stream up to this run's end and
+/// prints its control units. Returns 0 for Completed/MaxSteps, else 1.
 async fn run_turn(
     client: &SessionClient,
     output: &mut Output,
@@ -2294,6 +2284,10 @@ fn emit_send_outcome(output: &mut Output, outcome: &SendOutcome) {
         SendOutcome::Pending { submission_id } => output.event(
             &serde_json::json!({"event": "send", "state": "pending", "submission_id": submission_id}),
             || format!("SEND state=pending submission_id={submission_id}"),
+        ),
+        SendOutcome::DeliveryUnknown { submission_id } => output.event(
+            &serde_json::json!({"event": "send", "state": "finished", "submission_id": submission_id, "delivered": {"as": "unknown"}}),
+            || format!("SEND state=finished delivered=unknown: {DELIVERY_UNKNOWN}"),
         ),
     }
 }
@@ -4321,6 +4315,16 @@ mod tests {
             lines,
             ["RUN_STATE_UNRECOGNIZED seq=4 state=paused run_id=ours reason=future_pause (this client does not know this reason)"]
         );
+    }
+
+    #[test]
+    fn combined_turn_follows_no_run_of_a_message_of_unknown_delivery() {
+        let outcome = SendOutcome::DeliveryUnknown {
+            submission_id: Some("submission-7".into()),
+        };
+        let refusal = run_id_for_combined_turn(&outcome).unwrap_err();
+        assert_eq!(refusal, RunTurnRefusal::DeliveryUnknown);
+        assert!(refusal.to_string().contains("can't tell whether"));
     }
 
     #[test]

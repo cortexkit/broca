@@ -5,12 +5,16 @@
 //! (`crate::store_status`).
 
 use broca_protocol::{DeliveryOrder, RunId, SubmissionRequest};
+use broca_session_loop::parts::PartReadError;
 use broca_session_loop::writer::Writer as _;
 use broca_session_store::backend::SessionBackend;
 use broca_session_store::idindex::IdKind;
 use broca_session_store::record::Record;
 
-use super::{finished, turn_receipt, warn_refusal, Keyed, StoreActor, READ_SEND_FAILED};
+use super::{
+    finished, read_failed, turn_receipt, warn_refusal, Keyed, StoreActor, READ_SEND_FAILED,
+    SEND_RECORD,
+};
 use crate::actor::{SendKey, SendOutcome};
 
 /// Compare against what the creating send supplied, not what the session selects today.
@@ -94,7 +98,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// what differs when it is not. A send that never started, a steer, or one queued and since
     /// settled is answered from its records too (`unstarted_retry`). A key that has not been used
     /// starts a run.
-    pub(super) async fn keyed(&mut self, send: KeyedSend<'_>) -> Result<Keyed, String> {
+    pub(super) async fn keyed(&mut self, send: KeyedSend<'_>) -> Result<Keyed, PartReadError> {
         let KeyedSend {
             run_id,
             key,
@@ -114,7 +118,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             session
                 .find_id(kind, &id)
                 .await
-                .map_err(|error| format!("{error:?}"))
+                .map_err(|error| PartReadError::session(&error))
         };
         let by_run = find(IdKind::RunId, run_id.0.clone()).await?;
         let submission = find(IdKind::SubmissionId, format!("sub-{}", run_id.0)).await?;
@@ -175,7 +179,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             (None, None) => true,
             (Some(earlier), Some(retry)) => {
                 serde_json::from_value::<broca_protocol::DeliveryOrder>(earlier.clone())
-                    .map_err(|error| format!("the send's recorded order: {error}"))
+                    .map_err(recorded_order_damaged)
                     .map(|earlier| crate::actor::same_order(retry, &earlier))?
             }
             _ => false,
@@ -283,12 +287,17 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         send_phase!(
             phases,
             SenderLookup,
-            crate::store_status::base_send_run_id(&self.session, send_id, self.deletion_generation)
-                .await
+            crate::store_status::base_send_run_id(
+                &self.session,
+                send_id,
+                self.deletion_generation,
+                self.forgotten_generation
+            )
+            .await
         )
         .map_err(|error| {
-            warn_refusal(&self.key, None, "resolve the send's run id", error);
-            SendOutcome::Error(READ_SEND_FAILED.into())
+            warn_refusal(&self.key, None, "resolve the send's run id", &error);
+            read_failed(&error, SEND_RECORD)
         })
     }
 
@@ -300,7 +309,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         base: &RunId,
         key: &SendKey,
         sender: Option<&broca_protocol::BindPrincipal>,
-    ) -> Result<RunId, String> {
+    ) -> Result<RunId, PartReadError> {
         match (sender, key.send_id()) {
             (Some(sender @ broca_protocol::BindPrincipal::Reserved { .. }), Some(send_id)) => {
                 #[cfg(test)]
@@ -312,6 +321,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     send_id,
                     sender,
                     self.deletion_generation,
+                    self.forgotten_generation,
                 )
                 .await
                 .map(|(run_id, _)| run_id)
@@ -335,7 +345,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         send: KeyedSend<'_>,
         holders: &[(u64, Record)],
         digest: String,
-    ) -> Result<Keyed, String> {
+    ) -> Result<Keyed, PartReadError> {
         let submission_id = format!("sub-{}", send.run_id.0);
         let queued = holders.iter().find_map(|(_, record)| match record {
             Record::QueuedSend(queued) if queued.submission_id == submission_id => Some(queued),
@@ -351,7 +361,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             (None, None) => true,
             (Some(earlier), Some(retry)) => {
                 let earlier = serde_json::from_value::<DeliveryOrder>(earlier.clone())
-                    .map_err(|error| format!("the send's recorded order: {error}"))?;
+                    .map_err(recorded_order_damaged)?;
                 crate::actor::same_order(retry, &earlier)
             }
             _ => false,
@@ -453,12 +463,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         own_run: &RunId,
         send_id: &str,
         legacy_steers: bool,
-    ) -> Result<Option<SendOutcome>, String> {
+    ) -> Result<Option<SendOutcome>, PartReadError> {
         if self.session.unsynced() {
             self.session
                 .sync()
                 .await
-                .map_err(|error| format!("{error:?}"))?;
+                .map_err(|error| PartReadError::session(&error))?;
         }
         let addr = broca_core::session_addr(&self.key);
         let reader = crate::store_status::Reader {
@@ -472,11 +482,14 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             session_name: &self.key.session,
             live_step: None,
         };
-        reader
+        Ok(reader
             .recorded_send_outcome(&self.session, own_run, send_id, legacy_steers)
-            .await
-            .map_err(|error| format!("{error:?}"))
+            .await?)
     }
+}
+
+fn recorded_order_damaged(error: serde_json::Error) -> PartReadError {
+    PartReadError::Damaged(format!("the send's recorded order: {error}"))
 }
 
 /// The string field `name` of a record's receipt.

@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::codec::DecodeErrorKind;
-use crate::record::EntryFacts;
+use crate::record::{Assistant, EntryFacts};
 use broca_records::move_fence::left::{Left, LeftSession};
 
 fn deployment() -> DeploymentKey {
@@ -45,6 +45,34 @@ fn input(run: &str, text: &str) -> Record {
         receipt_seq: None,
         pruned: Vec::new(),
         media: Vec::new(),
+    })
+}
+
+/// A reply with reasoning that the provider signed.
+fn signed_reply(run: &str) -> Record {
+    Record::Assistant(Assistant {
+        run_id: run.into(),
+        step_id: 1,
+        provider_message_id: broca_protocol::ids::MessageId(format!("reply-{run}")),
+        message: std::sync::Arc::new(Message::assistant_from(
+            vec![
+                ContentBlock::Reasoning {
+                    text: "visible reasoning".into(),
+                    signature: Some("the provider's signature".into()),
+                },
+                ContentBlock::Text {
+                    text: "answered".into(),
+                },
+            ],
+            broca_protocol::request::ModelHandle::new("p", "m"),
+        )),
+        usage: None,
+        written_at_ms: None,
+        last_content_at_ms: None,
+        tags_v1: None,
+        budget_finalize: None,
+        pruned: Vec::new(),
+        fallback_reasoning: Vec::new(),
     })
 }
 
@@ -243,6 +271,49 @@ fn a_session_continues_the_copy_it_left_behind() {
             .files
             .iter()
             .all(|(path, bytes)| later.files.get(path) == Some(bytes)));
+    });
+}
+
+/// The other computer compacted the chat: its cut took the provider's signature out of a reply
+/// that the copy here still has whole.
+#[test]
+fn a_session_continues_the_copy_it_left_behind_after_a_cut_took_a_signature() {
+    block_on(async {
+        let (here, there) = (Root::new(), Root::new());
+        let store = LocalBackend::new(&here.0);
+        let mut session = history(&store, &deployment()).await;
+        let answered = [
+            start("one"),
+            input("one", "asked"),
+            signed_reply("one"),
+            end("one"),
+        ];
+        session.append(&answered, true).await.unwrap();
+        session.close().await.unwrap();
+        let away = moved(&store, &there).await;
+        let before = held(&store).await;
+
+        let mut session = open(&away).await;
+        let next = [start("two"), input("two", "asked again"), end("two")];
+        let first = session.append(&next, true).await.unwrap();
+        session.seal(Some(first + 1), 200).await.unwrap();
+        let stored = session.records_from(0).await.unwrap();
+        let reply = stored.iter().find_map(|(_, record)| match record {
+            Record::Assistant(reply) => Some(reply),
+            _ => None,
+        });
+        assert_eq!(reply.unwrap().pruned.len(), 1, "the cut kept the signature");
+        session.close().await.unwrap();
+
+        let returning = export(&away).await;
+        assert!(returning
+            .continues(&before, &addr(), &deployment())
+            .await
+            .unwrap());
+        assert!(!before
+            .continues(&returning, &addr(), &deployment())
+            .await
+            .unwrap());
     });
 }
 

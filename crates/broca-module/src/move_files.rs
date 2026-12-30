@@ -41,7 +41,7 @@ impl RefKind {
     }
 }
 
-#[derive(Clone)]
+/// A plan holds a whole export, so it isn't `Clone`: a cut's plans are built once and shared.
 pub struct PlannedSession {
     pub kind: RefKind,
     /// Where a source cut appends its newest export in the device-local stream copy.
@@ -124,7 +124,6 @@ impl From<Vec<PlannedSession>> for MovePlans {
     }
 }
 
-#[derive(Clone)]
 pub struct MoveObservation {
     pub kind: RefKind,
     pub reference: String,
@@ -177,7 +176,6 @@ pub trait MoveDriver: Send + Sync {
         observations: &[MoveObservation],
     ) -> Result<Value, ErrorBody>;
 }
-#[derive(Clone)]
 struct LockedPlans {
     plans: Vec<PlannedSession>,
     unknown_refs: BTreeSet<String>,
@@ -188,7 +186,7 @@ struct LockedPlans {
 struct ArtifactGuard {
     _sessions: MoveSessionGuard,
     _leases: Vec<Box<dyn LeaseHandle>>,
-    cache: Arc<Mutex<HashMap<String, LockedPlans>>>,
+    cache: Arc<Mutex<HashMap<String, Arc<LockedPlans>>>>,
     cut_id: String,
 }
 impl Drop for ArtifactGuard {
@@ -205,11 +203,13 @@ pub struct FileCutArtifacts {
     refs: Arc<dyn broca_core::SessionRefIndex>,
     leases: broca_core::SessionLeaseStore,
     driver: Arc<dyn MoveDriver>,
-    plans: Arc<Mutex<HashMap<String, LockedPlans>>>,
+    plans: Arc<Mutex<HashMap<String, Arc<LockedPlans>>>>,
 }
 
 pub mod parts;
 pub mod store;
+#[cfg(test)]
+mod tests;
 
 fn unavailable(e: impl std::fmt::Display) -> ErrorBody {
     refusal("unavailable", e.to_string(), Value::Null)
@@ -299,6 +299,47 @@ fn foreign_owner(
         "session is frozen by another cut",
     )
 }
+
+/// Moves `plans` into the order in which `refs` names them. `op` decides whether every ref needs a
+/// plan; a plan for a ref that wasn't asked for is always refused.
+fn in_ref_order(
+    plans: Vec<PlannedSession>,
+    refs: &Refs,
+    op: Op,
+) -> Result<Vec<PlannedSession>, ErrorBody> {
+    let incomplete = || unavailable("resolved plans do not cover the entire cut ref set");
+    let place_of: HashMap<(&str, &str), usize> = refs
+        .iter()
+        .enumerate()
+        .map(|(place, r)| ((r.ref_kind.as_str(), r.r#ref.as_str()), place))
+        .collect();
+    let mut planned = vec![false; refs.len()];
+    let mut placed = Vec::with_capacity(plans.len());
+    for plan in plans {
+        let place = place_of
+            .get(&(plan.kind.name(), plan.reference.as_str()))
+            .copied()
+            .ok_or_else(incomplete)?;
+        planned[place] = true;
+        placed.push((place, plan));
+    }
+    if !matches!(op, Op::Abort | Op::Diverged | Op::Busy)
+        && (placed.len() != refs.len() || planned.contains(&false))
+    {
+        return Err(incomplete());
+    }
+    if placed.iter().any(|(_, plan)| !plan.matches_its_ref()) {
+        return Err(refusal(
+            "invalid_request",
+            "resolved session does not match its ref",
+            Value::Null,
+        ));
+    }
+    placed.sort_by_key(|(place, _)| *place);
+    placed.dedup_by_key(|(place, _)| *place);
+    Ok(placed.into_iter().map(|(_, plan)| plan).collect())
+}
+
 impl FileCutArtifacts {
     pub fn new(
         state_root: PathBuf,
@@ -315,7 +356,7 @@ impl FileCutArtifacts {
             plans: Arc::new(Mutex::new(HashMap::new())),
         }
     }
-    fn locked(&self, cut_id: &str) -> Result<LockedPlans, ErrorBody> {
+    fn locked(&self, cut_id: &str) -> Result<Arc<LockedPlans>, ErrorBody> {
         self.plans
             .lock()
             .unwrap()
@@ -381,38 +422,7 @@ impl CutArtifacts for FileCutArtifacts {
         op: Op,
     ) -> Result<Box<dyn CutGuard>, ErrorBody> {
         let resolved = self.driver.plan(cut_id, refs, others, op).await?;
-        let mut plans = resolved.sessions;
-        let references = serde_json::to_value(refs).map_err(unavailable)?;
-        let wanted = references
-            .as_array()
-            .ok_or_else(|| unavailable("invalid ref set"))?;
-        let names = |r: &Value, p: &PlannedSession| {
-            r["ref_kind"] == p.kind.name() && r["ref"] == p.reference
-        };
-        if (!matches!(op, Op::Abort | Op::Diverged) && wanted.len() != plans.len())
-            && op != Op::Busy
-            || (!matches!(op, Op::Abort | Op::Diverged)
-                && wanted.iter().any(|r| !plans.iter().any(|p| names(r, p))))
-                && op != Op::Busy
-            || plans.iter().any(|p| !wanted.iter().any(|r| names(r, p)))
-        {
-            return Err(unavailable(
-                "resolved plans do not cover the entire cut ref set",
-            ));
-        }
-        for plan in &plans {
-            if !plan.matches_its_ref() {
-                return Err(refusal(
-                    "invalid_request",
-                    "resolved session does not match its ref",
-                    Value::Null,
-                ));
-            }
-        }
-        plans = wanted
-            .iter()
-            .filter_map(|r| plans.iter().find(|p| names(r, p)).cloned())
-            .collect();
+        let plans = in_ref_order(resolved.sessions, refs, op)?;
         // Prepare, release and abort publish or remove the source's move markers. For
         // those, an idle actor whose writer owns its tenure closes that writer and hands
         // the still-held session lease to this guard before any marker changes. Every
@@ -513,13 +523,13 @@ impl CutArtifacts for FileCutArtifacts {
         }
         self.plans.lock().unwrap().insert(
             cut_id.to_owned(),
-            LockedPlans {
+            Arc::new(LockedPlans {
                 plans,
                 unknown_refs: resolved.unknown_refs,
                 busy,
                 open_actor,
                 observations,
-            },
+            }),
         );
         Ok(Box::new(ArtifactGuard {
             _sessions: sessions,
@@ -533,7 +543,7 @@ impl CutArtifacts for FileCutArtifacts {
         let locked = self.locked(&cut_id)?;
         let op = request.op();
         if op != Op::Abort {
-            if let Some(reason) = locked.busy {
+            if let Some(reason) = &locked.busy {
                 if matches!(op, Op::Export | Op::Release) {
                     return Err(unavailable(format!(
                         "source session is temporarily busy: {reason}"
@@ -548,7 +558,7 @@ impl CutArtifacts for FileCutArtifacts {
                             busy_ref(
                                 o.kind,
                                 &o.reference,
-                                o.busy_reason.as_deref().unwrap_or(&reason),
+                                o.busy_reason.as_deref().unwrap_or(reason),
                                 "session has pending work",
                             )
                         })
@@ -701,6 +711,10 @@ impl CutArtifacts for FileCutArtifacts {
             }
             let staged = self.store_staged(&cut_id, plan);
             if staged.exists() {
+                // Before the staging goes, so that an abort that stops here does it again.
+                if !plan.is_part() {
+                    self.take_back_address(&cut_id, plan);
+                }
                 std::fs::remove_dir_all(&staged).map_err(unavailable)?;
             }
             if plan.is_part() {

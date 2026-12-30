@@ -65,6 +65,13 @@ decision batches and `grants.db` holds consent grants. `broca-module` owns
 `late-results.db` for held calls and late-result intake. None of these stores holds
 a session's records; where they derive something from them, the records win.
 
+Model Runner keeps a damaged `system-one.db` in place and refuses decision requests until you
+repair the file or move it with any `system-one.db-wal`, `system-one.db-shm` and
+`system-one.db-journal` files, then restart Model Runner. Other requests still work. Model Runner sets
+aside damaged copies of the other three databases and starts with new ones. Health reports the
+replacement through the first 24 hours of starts; `ck doctor` reports the kept files for as long
+as they exist. See [the state root](data-model.md#1-the-state-root).
+
 **Decision batches** (`broca-module-serve`). System One's `classifier/v1` route
 serves batches without a session. Routing chooses the model when the caller
 omits it, using the minimum decision grade (`iq: 1`) to select the cheapest

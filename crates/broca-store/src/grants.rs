@@ -165,7 +165,6 @@ pub enum GrantKind {
 pub enum RevokeOutcome {
     Revoked,
     NotFound,
-    KeptRegranted,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -181,13 +180,18 @@ pub struct Grant {
     pub expires_at_ms: Option<i64>,
 }
 
-/// A caller processes a whole answers page before committing its cursor. An ended or unknown
-/// run supplies `run_live: false`, so a late run-only answer cannot create a live grant.
+/// A caller processes a whole answers page before committing its cursor. An ended run supplies
+/// `run_live: false`, so a late run-only answer cannot create a live grant. An answer settles its
+/// card for good, so a caller that can't tell whether the run has ended keeps a run-only answer
+/// back and reads it again later.
 pub struct CardAnswer {
     pub dedup_key: String,
     pub card_id: String,
     pub decision: Decision,
     pub run_live: bool,
+    /// When the person answered, if Approvals says so. An answer that is read later, because the
+    /// program was stopped meanwhile, still allows only the day that began then.
+    pub answered_at_ms: Option<i64>,
 }
 
 pub enum Decision {
@@ -201,6 +205,21 @@ pub enum Decision {
 pub struct LateDelivery {
     pub seq: u64,
     pub call: HeldCall,
+}
+
+/// What a caller's request to take a call back found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Withdrawal {
+    /// The caller has no recorded call under that key.
+    Unknown,
+    /// It has one, but under another scope, or under a later epoch of the same one.
+    AnotherScope,
+    Found {
+        /// The call as it is after the request: ended when it was still waiting, else unchanged.
+        call: Box<HeldCall>,
+        /// The key of its consent card, when this request ended the last call that waited on it.
+        unwanted_card: Option<String>,
+    },
 }
 
 pub struct GrantsStore {
@@ -617,36 +636,37 @@ impl GrantsStore {
         })
     }
 
-    /// Apply a queued revoke without removing a grant given again after the request.
-    pub fn apply_revoke(
-        &self,
-        id: &str,
-        requested_at_ms: i64,
-        now_ms: i64,
-    ) -> Result<RevokeOutcome> {
+    /// Remove the run grant `id`, whose run has provably ended, so it can never release a call
+    /// again. Unlike a revoke this keeps the card generation: nobody took a permission back, and
+    /// the same agent's cards in other runs stay valid.
+    pub fn forget_ended_run(&self, id: &str) -> Result<bool> {
+        self.write(|tx| {
+            let removed = tx.execute(
+                "DELETE FROM grants WHERE id=?1 AND json_extract(body,'$.kind')='run'",
+                [id],
+            )?;
+            Ok(removed > 0)
+        })
+    }
+
+    /// Apply a queued revoke. A grant has the id of the card that gave it, and no card's id is
+    /// given out twice, so the request always means the grant that is here, whatever the clocks
+    /// said when it was given and when it was taken back.
+    pub fn apply_revoke(&self, id: &str, now_ms: i64) -> Result<RevokeOutcome> {
         self.write(|tx| {
             // Like direct revoke, remove a stored run grant regardless of scope liveness:
             // it cannot authorize an ended run, and revocation need not call the scope owner.
             let row = tx
                 .query_row(
-                    "SELECT holder,provider,created_at_ms FROM grants
+                    "SELECT holder,provider FROM grants
                  WHERE id=?1 AND (expires_at_ms IS NULL OR expires_at_ms>?2)",
                     params![id, now_ms],
-                    |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, i64>(2)?,
-                        ))
-                    },
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
                 )
                 .optional()?;
-            let Some((holder, provider, created_at_ms)) = row else {
+            let Some((holder, provider)) = row else {
                 return Ok(RevokeOutcome::NotFound);
             };
-            if created_at_ms > requested_at_ms {
-                return Ok(RevokeOutcome::KeptRegranted);
-            }
             delete_grant(tx, id, &holder, &provider)?;
             Ok(RevokeOutcome::Revoked)
         })
@@ -745,12 +765,13 @@ impl GrantsStore {
                         card.state = CardState::Allowed;
                         let run = matches!(answer.decision, Decision::AllowRun);
                         if !run || answer.run_live {
+                            let answered_at = answer.answered_at_ms.map_or(now_ms, |at| at.min(now_ms));
                             let grant = Grant {
                                 id: answer.card_id.clone(), holder: card.agent_id.clone(), project: if always { card.project_id.clone() } else { None },
                                 provider: card.provider.clone(), kind: if run { GrantKind::Run } else if always { GrantKind::Always } else { GrantKind::Hours24 },
                                 scope: run.then(|| scope.clone()), source_card_id: answer.card_id.clone(),
                                 created_at_ms: now_ms,
-                                expires_at_ms: matches!(answer.decision, Decision::Allow24h).then(|| now_ms.saturating_add(24 * 60 * 60 * 1000)),
+                                expires_at_ms: matches!(answer.decision, Decision::Allow24h).then(|| answered_at.saturating_add(24 * 60 * 60 * 1000)),
                             };
                             tx.execute("INSERT INTO grants VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(source_card_id) DO NOTHING", params![grant.id, grant.holder, grant.project, grant.provider, if run { "run" } else if always { "always" } else { "24_hours" }, grant.scope.as_ref().map(encode).transpose()?, grant.source_card_id, grant.created_at_ms, grant.expires_at_ms, encode(&grant)?])?;
                         }
@@ -864,6 +885,69 @@ impl GrantsStore {
                 return Ok(false);
             }
             finalize(tx, row, FinalKind::NotStarted, body, true, now_ms, terminal)
+        })
+    }
+
+    /// End the call that `principal` raised under `call_key` if it still waits for consent, with
+    /// `body` as its result, and return it as it is then. `scope` is the asking route's scope: the
+    /// call's own, at the call's epoch or a later one, since the daemon opens no route under an
+    /// epoch that ended. [`Self::authorize`] moves only a waiting call, in a write transaction of
+    /// its own, so of a withdrawal and an approval that arrive together the first to commit wins.
+    pub fn withdraw(
+        &self,
+        principal: &str,
+        call_key: &str,
+        scope: Option<&ScopeIdentity>,
+        body: &str,
+        now_ms: i64,
+    ) -> Result<Withdrawal> {
+        self.terminal_write(|tx, terminal| {
+            let mut stmt = tx.prepare(
+                "SELECT body FROM held_calls WHERE json_extract(body,'$.call_key')=?1 AND admitted_at_ms>?2",
+            )?;
+            let mut calls = stmt
+                .query_map(
+                    params![call_key, now_ms.saturating_sub(RETENTION_MS)],
+                    |r| r.get::<_, String>(0),
+                )?
+                .map(|body| decode::<HeldCall>(&body?))
+                .collect::<Result<Vec<_>>>()?;
+            calls.retain(|call| broca_protocol::same_owner_string(&call.principal, principal));
+            if calls.is_empty() {
+                return Ok(Withdrawal::Unknown);
+            }
+            let permitted = calls.into_iter().filter(|call| {
+                scope.is_some_and(|scope| {
+                    broca_protocol::same_owner_string(&scope.owner, &call.scope.owner)
+                        && scope.scope_ref == call.scope.scope_ref
+                        && scope.scope_epoch >= call.scope.scope_epoch
+                })
+            });
+            // A key used again after its scope's epoch rose names the newer call.
+            let Some(call) =
+                permitted.max_by_key(|call| (call.scope.scope_epoch, call.admitted_at_ms))
+            else {
+                return Ok(Withdrawal::AnotherScope);
+            };
+            if !matches!(call.state, HeldState::Filing | HeldState::Held) {
+                return Ok(Withdrawal::Found {
+                    call: Box::new(call),
+                    unwanted_card: None,
+                });
+            }
+            let (batch_id, card) = (call.batch_id.clone(), call.dedup_key.clone());
+            finalize(tx, call, FinalKind::NotStarted, body, true, now_ms, terminal)?;
+            let call = read_call(tx, &batch_id, now_ms)?
+                .ok_or_else(|| GrantsError("withdrawn call disappeared".into()))?;
+            let still_waited_on: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM held_calls WHERE dedup_key=?1 AND state IN ('filing','held'))",
+                [&card],
+                |r| r.get(0),
+            )?;
+            Ok(Withdrawal::Found {
+                call: Box::new(call),
+                unwanted_card: (!still_waited_on).then_some(card),
+            })
         })
     }
 
@@ -1144,6 +1228,7 @@ mod revoke_tests {
                     card_id: id.into(),
                     decision,
                     run_live: true,
+                    answered_at_ms: None,
                 },
                 at,
             )
@@ -1151,27 +1236,19 @@ mod revoke_tests {
     }
 
     #[test]
-    fn durable_revoke_checks_row_liveness_and_time_and_advances_generation_once() {
+    fn durable_revoke_checks_row_liveness_and_advances_generation_once() {
         use RevokeOutcome::*;
         let store = GrantsStore::open_in_memory().unwrap();
         grant(&store, "older", "grant", Decision::AllowAlways, 10);
-        assert_eq!(store.apply_revoke("missing", 10, 20).unwrap(), NotFound);
-        assert_eq!(store.apply_revoke("grant", 10, 20).unwrap(), Revoked);
+        assert_eq!(store.apply_revoke("missing", 20).unwrap(), NotFound);
+        assert_eq!(store.apply_revoke("grant", 20).unwrap(), Revoked);
         assert_eq!(store.generation("agent", "provider").unwrap(), 1);
-        assert_eq!(store.apply_revoke("grant", 10, 21).unwrap(), NotFound);
+        assert_eq!(store.apply_revoke("grant", 21).unwrap(), NotFound);
         assert_eq!(store.generation("agent", "provider").unwrap(), 1);
         assert!(store.grants().unwrap().is_empty());
 
-        grant(&store, "newer", "grant", Decision::AllowAlways, 11);
-        assert_eq!(store.apply_revoke("grant", 10, 22).unwrap(), KeptRegranted);
-        assert_eq!(store.grants().unwrap()[0].created_at_ms, 11);
-        assert_eq!(store.generation("agent", "provider").unwrap(), 1);
-
         grant(&store, "timed", "expired", Decision::Allow24h, 0);
-        assert_eq!(
-            store.apply_revoke("expired", 100, 86_400_000).unwrap(),
-            NotFound
-        );
+        assert_eq!(store.apply_revoke("expired", 86_400_000).unwrap(), NotFound);
         assert_eq!(store.generation("agent", "provider").unwrap(), 1);
     }
 }
@@ -1376,6 +1453,9 @@ mod trust_id_tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod withdraw_tests;
 
 #[cfg(test)]
 mod terminal_tests {

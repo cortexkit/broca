@@ -1,10 +1,6 @@
 //! An in-process [`ToolPlane`] stub — the FIRST impl, used to prove the loop
 //! deterministically offline. It models the real subc dispatch contract (fence,
 //! batch lifecycle, result shape) so the real subc impl drops in beside it.
-//!
-//! It records a lifecycle log + per-id execution count so tests can assert batch
-//! bracketing, source ordering, and that the `tool_call_id` fence prevents
-//! double-execution.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -35,7 +31,7 @@ pub enum StubReply {
 
 type Handler = Box<dyn Fn(&ToolCall) -> StubReply + Send + Sync>;
 
-/// Recorded lifecycle events, in call order — for test assertions.
+/// Lifecycle events for tools managed within this process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StubEvent {
     BatchStarted {
@@ -48,25 +44,11 @@ pub enum StubEvent {
     BatchFinished,
 }
 
-#[derive(Default)]
-struct State {
-    fence: HashMap<ToolCallId, ToolResult>,
-    exec_count: HashMap<ToolCallId, u32>,
-    log: Vec<StubEvent>,
-    /// The error the next `batch_started` call returns instead of `Ok`; used once.
-    batch_start_error: Option<ToolPlaneError>,
-    /// The scope every batch context carried, in batch order.
-    batch_scopes: Vec<Option<broca_protocol::SessionScope>>,
-}
-
 /// In-process tool plane. Register handlers by tool name; unknown tools yield an
 /// `is_error` result (a tool the manifest shouldn't have admitted).
 pub struct StubToolPlane {
     handlers: HashMap<String, Handler>,
-    state: Mutex<State>,
-    /// The module every call reports as its dispatch target, as a subc plane reports the
-    /// module it routes the call to. `None` by default: an in-process plane routes to none.
-    dispatch_target: Option<String>,
+    fence: Mutex<HashMap<ToolCallId, ToolResult>>,
 }
 
 impl Default for StubToolPlane {
@@ -99,8 +81,7 @@ impl StubToolPlane {
     pub fn new() -> Self {
         Self {
             handlers: HashMap::new(),
-            state: Mutex::new(State::default()),
-            dispatch_target: None,
+            fence: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -109,32 +90,17 @@ impl StubToolPlane {
 impl ToolPlane for StubToolPlane {
     async fn batch_started(
         &self,
-        ctx: &BatchCtx,
-        calls: &[ToolCall],
+        _ctx: &BatchCtx,
+        _calls: &[ToolCall],
         _manifest: &ToolManifest,
     ) -> Result<(), ToolPlaneError> {
-        let call_ids = calls.iter().map(|c| c.tool_call_id.clone()).collect();
-        let mut state = self.state.lock().unwrap();
-        state.log.push(StubEvent::BatchStarted { call_ids });
-        state.batch_scopes.push(ctx.scope.clone());
-        match state.batch_start_error.take() {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
-    }
-
-    fn dispatch_target(&self, _ctx: &BatchCtx, _tool_call_id: &ToolCallId) -> Option<String> {
-        self.dispatch_target.clone()
+        Ok(())
     }
 
     async fn dispatch(&self, _ctx: &BatchCtx, call: &ToolCall) -> DispatchResult {
         // Fence: a repeated tool_call_id returns the prior result, no re-exec.
-        {
-            let mut st = self.state.lock().unwrap();
-            if let Some(prior) = st.fence.get(&call.tool_call_id).cloned() {
-                st.log.push(StubEvent::Fenced(call.tool_call_id.clone()));
-                return DispatchResult::Completed(prior.into());
-            }
+        if let Some(prior) = self.fence.lock().unwrap().get(&call.tool_call_id).cloned() {
+            return DispatchResult::Completed(prior.into());
         }
 
         let reply = match self.handlers.get(&call.tool_name) {
@@ -170,20 +136,14 @@ impl ToolPlane for StubToolPlane {
             }
         };
 
-        let mut st = self.state.lock().unwrap();
-        *st.exec_count.entry(call.tool_call_id.clone()).or_insert(0) += 1;
-        st.fence.insert(call.tool_call_id.clone(), result.clone());
-        st.log
-            .push(StubEvent::Dispatched(call.tool_call_id.clone()));
+        self.fence
+            .lock()
+            .unwrap()
+            .insert(call.tool_call_id.clone(), result.clone());
         DispatchResult::Completed(result.into())
     }
 
     async fn batch_finished(&self, _ctx: &BatchCtx) -> Result<(), ToolPlaneError> {
-        self.state
-            .lock()
-            .unwrap()
-            .log
-            .push(StubEvent::BatchFinished);
         Ok(())
     }
 }

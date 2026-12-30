@@ -31,7 +31,6 @@ use serde_json::{json, Value};
 
 /// What runs `session.restore_from_backup` for a daemon's new storage.
 pub struct StoreRestore {
-    registry: LineageRegistry,
     state_root: PathBuf,
     slot: Arc<StoreSlot>,
     leases: Arc<dyn broca_core::LeaseStore>,
@@ -39,15 +38,13 @@ pub struct StoreRestore {
 
 impl StoreRestore {
     /// The restore of the session store under `state_root`, opened with `slot`'s runtime, holding
-    /// a session through `registry` and `leases` while it writes.
+    /// a session through the calling registry and `leases` while it writes.
     pub fn new(
-        registry: LineageRegistry,
         state_root: &Path,
         slot: Arc<StoreSlot>,
         leases: Arc<dyn broca_core::LeaseStore>,
     ) -> Self {
         Self {
-            registry,
             state_root: state_root.to_path_buf(),
             slot,
             leases,
@@ -96,6 +93,7 @@ impl StoreRestore {
     /// Restores the session at `addr` in the root of `class`, and reports what it did.
     async fn restore_one(
         &self,
+        registry: &LineageRegistry,
         deployment: &DeploymentKey,
         class: StorageClass,
         addr: &SessionAddr,
@@ -190,14 +188,13 @@ impl StoreRestore {
         }
         // Restore waits for an actor to close on its own and does not break a live stream,
         // even when the stream is waiting in the registry rather than holding the actor open.
-        if let Some(reason) = self.registry.restore_subscriber_busy(&bind) {
+        if let Some(reason) = registry.restore_subscriber_busy(&bind) {
             return report.busy(reason);
         }
-        if let Some(state) = self.registry.slot_state(&bind) {
+        if let Some(state) = registry.slot_state(&bind) {
             return report.busy(&format!("an actor serves it ({state})"));
         }
-        let fence = match self
-            .registry
+        let fence = match registry
             .fence_for_restore(&bind, self.leases.as_ref())
             .await
         {
@@ -228,7 +225,12 @@ impl StoreRestore {
 
 #[async_trait::async_trait]
 impl StoreRestorer for StoreRestore {
-    async fn restore_from_backup(&self, key: &LineageKey, all: bool) -> Result<Value, MoveRefusal> {
+    async fn restore_from_backup(
+        &self,
+        registry: &LineageRegistry,
+        key: &LineageKey,
+        all: bool,
+    ) -> Result<Value, MoveRefusal> {
         let Some(runtime) = self.slot.runtime() else {
             return Err(MoveRefusal::new(
                 "store_unavailable",
@@ -238,10 +240,10 @@ impl StoreRestorer for StoreRestore {
         let deployment = runtime.deployment();
         let mut sessions = Vec::new();
         if !all {
-            self.registry.wait_for_session_close(key).await;
+            registry.wait_for_session_close(key).await;
         }
         for (class, addr) in self.targets(key, all)? {
-            sessions.push(self.restore_one(deployment, class, &addr).await);
+            sessions.push(self.restore_one(registry, deployment, class, &addr).await);
         }
         Ok(json!({ "sessions": sessions }))
     }

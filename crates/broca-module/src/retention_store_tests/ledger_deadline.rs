@@ -2,7 +2,7 @@
 
 use super::leaving::{mark_as_left, user_message};
 use super::*;
-use crate::store_reads::{StoreReadReply, StoreReadRequest};
+use crate::store_reads::query;
 use broca_protocol::content::{ContentBlock, Message, Role};
 use broca_session_store::record::{Fork, ForkEvent, HarnessFrozen, Retention, RetentionEvent};
 use broca_session_store::session::Carry;
@@ -583,7 +583,7 @@ async fn a_read_that_overlaps_an_open_keeps_no_view() {
     }
     let (runtime, registry, read_key) = (rig.runtime.clone(), rig.registry.clone(), key.clone());
     let read = tokio::spawn(async move {
-        let request = StoreReadRequest::Entries { from: 0, limit: 10 };
+        let request = query::Entries { from: 0, limit: 10 };
         runtime.read(&registry, &read_key, request).await
     });
     broca_test_support::wait_until("the read asked for its view", || async {
@@ -596,7 +596,7 @@ async fn a_read_that_overlaps_an_open_keeps_no_view() {
     let _actor = rig.registry.actor_for(&key).await.unwrap();
     assert_eq!(rig.runtime.views().usage(), (0, 0), "after the open");
     drop(slots);
-    let Ok(Some(StoreReadReply::Entries(Ok(entries)))) = read.await.unwrap() else {
+    let Ok(Some(Ok(entries))) = read.await.unwrap() else {
         panic!("the read is not answered");
     };
     assert_eq!(entries.len(), 4);

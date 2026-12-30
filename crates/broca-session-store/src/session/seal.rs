@@ -58,8 +58,6 @@ use super::{log_bind, Session, SessionError};
 /// pruning when its deletions come due, and the head write that ends a collection prunes them.
 pub const GRACE_MS: u64 = crate::backend::HEAD_VERSION_KEEP_MS;
 
-const PRUNE_CONTEXT: &[u8] = b"broca-prune-v1";
-
 /// What a seal wrote.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sealed {
@@ -252,26 +250,7 @@ impl<B: SessionBackend> Session<B> {
     /// `ViewApplied` naming the applied one. A seal that would lose either refuses before it
     /// writes anything.
     pub(super) fn check_views_carried(&self, carry: &Carry<'_>) -> Result<(), SessionError> {
-        let view = |slot: &crate::fold::operations::ViewSlot| {
-            carry.records.iter().any(|record| {
-                matches!(record, Record::View(view)
-                    if view.version == slot.version && view.checksum == slot.checksum)
-            })
-        };
-        let accepted = self.operations.view_accepted.as_ref().is_none_or(view);
-        let applied = self.operations.view_applied.as_ref().is_none_or(|applied| {
-            view(&applied.view)
-                && carry.records.iter().any(|record| {
-                    matches!(record, Record::ViewApplied(named)
-                        if named.version == applied.view.version
-                            && named.checksum == applied.view.checksum)
-                })
-        });
-        if accepted && applied {
-            Ok(())
-        } else {
-            Err(SessionError::ViewNotCarried)
-        }
+        views_carried(&self.operations, carry.records)
     }
 
     /// A change's new log starts from a checkpoint whose operational state must still name the
@@ -348,6 +327,7 @@ impl<B: SessionBackend> Session<B> {
                 durable: true,
             });
         }
+        self.await_observers().await;
         crate::metrics::sealed(&sealed);
         Ok(sealed)
     }
@@ -460,7 +440,7 @@ impl<B: SessionBackend> Session<B> {
             .as_ref()
             .filter(|run| run.finished.is_none())
             .map(|run| run.run_id.clone());
-        let prune_key = self.key.derive(PRUNE_CONTEXT);
+        let prune_key = crate::prune::session_key(&self.key);
         let transcript: Vec<(u64, Record)> = records
             .iter()
             .filter(|(seq, record)| below(*seq, record))
@@ -982,6 +962,35 @@ impl<B: SessionBackend> Session<B> {
             .await?;
         self.head = head;
         Ok(due.len())
+    }
+}
+
+/// Refuses `carried`, the ledger records a new open log starts with, when they lack a view that
+/// `operations` names. Every change that replaces the open log checks this first: a session whose
+/// log can't give it back a view it names can't go on.
+pub(super) fn views_carried(
+    operations: &Operations,
+    carried: &[Record],
+) -> Result<(), SessionError> {
+    let view = |slot: &crate::fold::operations::ViewSlot| {
+        carried.iter().any(|record| {
+            matches!(record, Record::View(view)
+                if view.version == slot.version && view.checksum == slot.checksum)
+        })
+    };
+    let accepted = operations.view_accepted.as_ref().is_none_or(view);
+    let applied = operations.view_applied.as_ref().is_none_or(|applied| {
+        view(&applied.view)
+            && carried.iter().any(|record| {
+                matches!(record, Record::ViewApplied(named)
+                    if named.version == applied.view.version
+                        && named.checksum == applied.view.checksum)
+            })
+    });
+    if accepted && applied {
+        Ok(())
+    } else {
+        Err(SessionError::ViewNotCarried)
     }
 }
 

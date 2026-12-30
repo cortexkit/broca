@@ -8,8 +8,10 @@ use broca_protocol::{
 };
 use serde_json::Value;
 
+#[cfg(feature = "live")]
 use crate::spec::WireFamilyId;
 
+#[cfg(feature = "live")]
 pub(crate) fn classify(
     family: WireFamilyId,
     status: u16,
@@ -45,6 +47,7 @@ fn apply(mut error: ProviderError, classified: Classified) -> ProviderError {
     error
 }
 
+#[cfg(feature = "live")]
 fn anthropic_messages(status: u16, body: &str) -> Classified {
     let body: Value = serde_json::from_str(body).ok()?;
     let error = body.get("error")?;
@@ -68,6 +71,7 @@ fn anthropic_messages(status: u16, body: &str) -> Classified {
     }
 }
 
+#[cfg(feature = "live")]
 fn anthropic_count(numbers: &str) -> Option<(u64, u64)> {
     let (observed, max) = numbers.split_once('>')?;
     let (images, documents) = observed.split_once('+')?;
@@ -91,15 +95,19 @@ fn bounds(pair: Option<(u64, u64)>) -> (Option<u64>, Option<u64>) {
         .map_or((None, None), |(max, actual)| (Some(max), Some(actual)))
 }
 
+#[cfg(feature = "live")]
 fn bedrock_converse(_status: u16, _body: &str) -> Classified {
     None
 }
+#[cfg(feature = "live")]
 fn gemini(_status: u16, _body: &str) -> Classified {
     None
 }
+#[cfg(feature = "live")]
 fn google_codeassist(_status: u16, _body: &str) -> Classified {
     None
 }
+#[cfg(feature = "live")]
 fn openai_chat(status: u16, body: &str) -> Classified {
     if status != 400 {
         return None;
@@ -107,9 +115,11 @@ fn openai_chat(status: u16, body: &str) -> Classified {
     let body: Value = serde_json::from_str(body).ok()?;
     openai_image_count(body.get("error")?)
 }
+#[cfg(feature = "live")]
 fn openai_responses(_status: u16, _body: &str) -> Classified {
     None
 }
+#[cfg(feature = "live")]
 fn openai_responses_chatgpt(_status: u16, _body: &str) -> Classified {
     None
 }

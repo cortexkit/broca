@@ -11,6 +11,7 @@ use async_trait::async_trait;
 use broca_core::provider::BeforeAttempt;
 use broca_provider::{build_provider_http_client, ProviderHttpClient};
 
+use super::send_once::{Answer, Sender, TIMED_OUT};
 use super::{ClassifierProvider, ProviderReply};
 
 // The credential types lived here before a second provider shared them.
@@ -108,9 +109,13 @@ impl ClassifierProvider for TypeSafe {
             Ok(secret) => secret,
             Err(error) => return error.into(),
         };
-        let mut request = self
-            .http
-            .without_response_decoding()
+        let sender = Sender {
+            http: &self.http,
+            limit: self.attempt_timeout,
+            retry_after: retry_after_ms,
+            timed_out: TIMED_OUT,
+        };
+        let mut request = sender
             .post(self.endpoint.clone())
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(body);
@@ -120,42 +125,20 @@ impl ClassifierProvider for TypeSafe {
             }
             request = request.bearer_auth(&secret.token);
         }
-        // The credential read above may have waited, so nothing is awaited between a yes here and
-        // the send.
-        if let Err(error) = self.http.ask_send_check().await {
-            return ProviderReply::Withheld(error.message);
-        }
-        let attempt = async {
-            let response = request.send().await?;
-            let status = response.status().as_u16();
-            let retry_after = retry_after_ms(response.headers());
-            let body = response.bytes().await?;
-            Ok::<_, reqwest::Error>((status, retry_after, body))
-        };
-        match tokio::time::timeout(self.attempt_timeout, attempt).await {
-            Err(_) => ProviderReply::Transport(format!(
-                "no reply within {} ms",
-                self.attempt_timeout.as_millis()
-            )),
-            // The URL is the public endpoint and carries no secret, but the error text is
-            // reduced to its kind anyway so nothing request-specific reaches a reply. A failure
-            // of this computer's proxy names the proxy.
-            // A connect error comes from the connector, before any request byte is written.
-            // A connect that timed out stays a transport failure, like every timeout.
-            Ok(Err(error)) if error.is_connect() && !error.is_timeout() => {
-                ProviderReply::Unconnected(broca_provider::proxy::why_unconnected(&error))
-            }
-            Ok(Err(error)) => ProviderReply::Transport(if error.is_timeout() {
-                "the request timed out".to_owned()
-            } else {
-                "the request failed in transport".to_owned()
-            }),
-            Ok(Ok((200, _, body))) => ProviderReply::AttributedAnswer {
-                body: body.to_vec(),
+        match sender.send_once(request.build()).await {
+            Err(failure) => *failure,
+            Ok(Answer {
+                status: 200, body, ..
+            }) => ProviderReply::AttributedAnswer {
+                body,
                 auth_selection: secret.as_ref().and_then(|s| s.auth_selection.clone()),
                 account_ref: secret.and_then(|s| s.account_id),
             },
-            Ok(Ok((status, retry_after_ms, _))) => ProviderReply::Status {
+            Ok(Answer {
+                status,
+                retry_after_ms,
+                ..
+            }) => ProviderReply::Status {
                 status,
                 retry_after_ms,
             },

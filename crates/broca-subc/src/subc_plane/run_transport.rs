@@ -1,4 +1,5 @@
 use super::*;
+use broca_core::clock::SleepAwareInstant;
 use broca_core::tool_plane::{CompatibleTool, FrozenProviderDeclarations, PlanManifest};
 use broca_fetch_plan::admit::{decode_transport_catalog, ToolCatalog, OPTIONAL_TOOL_BUDGET};
 use std::sync::LazyLock;
@@ -7,7 +8,8 @@ use std::sync::LazyLock;
 // catalog request ([`Key`]), even during an outage. A route failure clears the throttle so a
 // restarted provider can be read immediately. Past it, a run starts with the newest read and the
 // provider is read beside it ([`SubcToolPlane::read_beside`]), so a responsive provider's change
-// reaches the chat's next run; a provider started again since its last read is waited for.
+// reaches the chat's next run; a provider started again since its last read is waited for. The time
+// that the computer slept counts.
 const TRANSPORT_CACHE_TTL: Duration = Duration::from_secs(60);
 
 /// The most catalog requests whose answers are kept at once. Past it, the request no run has
@@ -38,8 +40,8 @@ struct Entry {
 #[derive(Default)]
 struct State {
     latest: Option<Arc<Snapshot>>,
-    last_success: Option<Instant>,
-    last_attempt: Option<Instant>,
+    last_success: Option<SleepAwareInstant>,
+    last_attempt: Option<SleepAwareInstant>,
     /// The start of the provider the last attempt found running.
     attempted: Option<Start>,
     /// What the session's latest run was given. A read beside that run replaces `latest`, never
@@ -49,11 +51,11 @@ struct State {
 
 impl State {
     fn attempt(&mut self, started: Option<Start>) {
-        self.last_attempt = Some(Instant::now());
+        self.last_attempt = Some(SleepAwareInstant::now());
         self.attempted = started;
     }
 
-    fn read(&mut self, snapshot: Snapshot, at: Instant) {
+    fn read(&mut self, snapshot: Snapshot, at: SleepAwareInstant) {
         self.latest = Some(Arc::new(snapshot));
         self.last_success = Some(at);
     }
@@ -332,7 +334,7 @@ pub(crate) fn keep_admitted(
     scope: Option<&SessionScope>,
     manifest: &PlanManifest,
     listed: Option<&crate::provider_catalog::ProviderCatalog>,
-    read_at: Instant,
+    read_at: SleepAwareInstant,
 ) {
     let Ok(dispatch) =
         ToolManifest::from_shared_tools(Arc::clone(&manifest.tools)).with_plan_manifest(manifest)
@@ -695,7 +697,7 @@ impl CatalogReader {
         match tokio::time::timeout_at(deadline, read).await {
             Ok(Ok(snapshot)) => {
                 let mut state = asked.slot.state.lock().unwrap();
-                state.read(snapshot, Instant::now());
+                state.read(snapshot, SleepAwareInstant::now());
                 Ok(())
             }
             Ok(Err(_)) => Err("lookup_failed"),

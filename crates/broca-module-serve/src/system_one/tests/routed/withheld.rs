@@ -320,7 +320,11 @@ async fn routed_classifier_relist_keeps_the_decision_and_prices_paid_answers_onc
     assert_eq!(reply["decision_id"], initial["decision_id"]);
     assert_eq!(rig.router.selects.load(Ordering::SeqCst), 1);
     assert_eq!(rig.cloudflare.received().len(), 2);
-    let row = service.store.lookup(STORE_ROLE, "routed").unwrap().unwrap();
+    let row = service
+        .store()
+        .lookup(STORE_ROLE, "routed")
+        .unwrap()
+        .unwrap();
     assert_eq!(row.trust_id.as_deref(), Some(B));
     assert_eq!(row.spent_nanos, 3_720);
 }
@@ -352,7 +356,11 @@ async fn routed_classifier_relist_without_a_usable_list_keeps_only_saved_work() 
         .await
         .unwrap_err();
     assert_list_unavailable(&serde_json::from_slice::<Value>(&refusal).unwrap());
-    assert!(service.store.lookup(STORE_ROLE, "fresh").unwrap().is_none());
+    assert!(service
+        .store()
+        .lookup(STORE_ROLE, "fresh")
+        .unwrap()
+        .is_none());
     assert_unreplaced(&rig, &service, &before);
 }
 
@@ -421,7 +429,11 @@ fn assert_list_unavailable(error: &Value) {
 }
 
 fn saved(service: &SystemOne) -> broca_store::system_one::StoredBatch {
-    service.store.lookup(STORE_ROLE, "routed").unwrap().unwrap()
+    service
+        .store()
+        .lookup(STORE_ROLE, "routed")
+        .unwrap()
+        .unwrap()
 }
 
 fn assert_unreplaced(

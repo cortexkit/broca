@@ -190,21 +190,24 @@ async fn seed_scoped(rig: &Rig, plan: &Value, run: &str, scope: broca_protocol::
     req.scope = scope;
     let outcome = rig
         .registry
-        .route_submission_with_order(
+        .route_submission(
             &rig.key,
-            RunId(run.into()),
-            req,
-            RunKind::FreshOrResume,
-            SendKey::Minted,
-            false,
-            broca_protocol::Delivery::Queue,
-            Some(frozen(plan)),
-            None,
-            None,
-            None,
-            None,
-            false,
-            None,
+            broca_module::session_cmd::ActorSend {
+                list_wait: Default::default(),
+                session_class: None,
+                retention: None,
+                stop_sequences_named: false,
+                conversation_key: None,
+                title: None,
+                run_id: Some(RunId(run.into())),
+                request: Box::new(req),
+                kind: RunKind::FreshOrResume,
+                key: SendKey::Minted,
+                skip_materialization: false,
+                delivery: broca_protocol::Delivery::Queue,
+                plan: Some(Box::new(frozen(plan))),
+                order: None,
+            },
         )
         .await
         .unwrap();

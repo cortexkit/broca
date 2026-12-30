@@ -124,6 +124,14 @@ impl StoreRuntime {
         })
     }
 
+    pub(crate) fn forgotten_generation(&self) -> Result<Option<u64>, OpenError> {
+        expired::forgotten(&StorageClass::Ephemeral.store_root(&self.state_root)).map_err(|error| {
+            OpenError::Open(format!(
+                "the session expiry counter could not be read: {error:?}"
+            ))
+        })
+    }
+
     /// The deadline [`Self::expiry_with_view`] decides for a session no actor holds, read without
     /// any deadline retention already knows.
     #[cfg(test)]
@@ -239,6 +247,9 @@ impl StoreRuntime {
             None => None,
         };
         let Some(view) = view else {
+            // The copy of a session that moved away can be deleted here. Its name stays held, so
+            // it is still refused as moved, never as gone.
+            self.check_absent(key, false)?;
             // A session found in its root and gone by now may have been deleted since the markers
             // were read, which then named no deletion.
             let markers = match class {
@@ -271,6 +282,16 @@ impl StoreRuntime {
                 ..current
             });
         };
+        // Nor is one expired by a clock that can't be believed: it isn't deleted then, so nobody
+        // may hear that it is gone. A released session is due by its owner's word.
+        if view.operations.released_at_ms.is_none()
+            && retention.is_some_and(|retention| !retention.clock_believed(now_ms))
+        {
+            return Ok(ExpiryRead {
+                view: Some(view),
+                ..current
+            });
+        }
         // A run this session never ran isn't expired with it. Only a session already due pays
         // for reading its records to tell.
         if let Some(run) = run {
@@ -312,7 +333,8 @@ impl StoreRuntime {
     /// loading a view of it: the one `retention` already knows there, else the one its ledger
     /// gives, which is then kept there. `None` when only a view can tell: the ledger doesn't
     /// read back cleanly at `position`, the session is moving, its frozen policy no longer
-    /// decodes, or its newest message may be newer than everything in its ledger.
+    /// decodes, its newest message may be newer than everything in its ledger, or a repair of its
+    /// log may have written that message.
     ///
     /// It doesn't look at whether the session was left, which gives it no deadline at any
     /// position: a caller that finds the deadline has come asks [`Self::deadline_of`], which does.
@@ -374,6 +396,14 @@ impl StoreRuntime {
             return session_deadline_at(&[], operations, None).ok();
         }
         let whole = ledger.whole_ledger().await.ok()?;
+        // Whether a repair's message counts depends on the time of the message before it, which
+        // may be sealed.
+        let repaired = whole.records.iter().any(|(_, record)| {
+            matches!(record, broca_session_store::record::Record::RecoveryCut(cut) if cut.loss_aware)
+        });
+        if timed && repaired {
+            return None;
+        }
         // The older retention seconds are decided by the ledger's records alone.
         let activity = if timed {
             whole.newest_activity_ms?

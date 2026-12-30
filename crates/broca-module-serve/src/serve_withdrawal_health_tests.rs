@@ -1,5 +1,11 @@
 use super::*;
 
+fn status(withdrawals: &serde_json::Value) -> subc_protocol::session::HealthStatus {
+    let mut faults = Faults::default();
+    health_reasons::note_failed_withdrawals(withdrawals, &mut faults);
+    faults.report(None).0
+}
+
 #[tokio::test]
 async fn scope_gone_withdrawals_do_not_degrade_health_but_other_failures_do() {
     /// No session store is installed, so recovery can't read a cancellation and asks nothing.
@@ -11,10 +17,7 @@ async fn scope_gone_withdrawals_do_not_degrade_health_but_other_failures_do() {
             &self,
             _: &broca_core::tool_plane::LateResultRegistration,
             _: bool,
-        ) -> (
-            cortexkit_role_tool_provider::withdraw::WithdrawVerdict,
-            serde_json::Value,
-        ) {
+        ) -> broca_module::held_withdrawals::Withdrawal {
             panic!("nothing is asked without a session store");
         }
     }
@@ -74,11 +77,11 @@ async fn scope_gone_withdrawals_do_not_degrade_health_but_other_failures_do() {
             withdrawals["scope_gone"], scope_gone,
             "{code}: {withdrawals}"
         );
-        let details: Vec<_> = held_withdrawal_health_detail(&withdrawals)
-            .into_iter()
-            .collect();
-        assert_eq!(health_status(&details), expected, "{withdrawals}");
+        assert_eq!(status(&withdrawals), expected, "{withdrawals}");
     }
     let error = serde_json::json!({"failed": 0, "error": "unreadable"});
-    assert!(held_withdrawal_health_detail(&error).is_some());
+    assert_eq!(
+        status(&error),
+        subc_protocol::session::HealthStatus::Degraded
+    );
 }

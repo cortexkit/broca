@@ -124,6 +124,10 @@ impl<T: Value> Value for Interned<T> {
     fn missing() -> Option<Self> {
         T::missing().map(Self::from)
     }
+    #[cfg(test)]
+    fn places(wanted: &str, at: &str, found: &mut Vec<String>) {
+        T::places(wanted, at, found);
+    }
 }
 
 impl Value for Interned<str> {

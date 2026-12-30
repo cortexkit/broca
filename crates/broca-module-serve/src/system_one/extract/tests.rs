@@ -198,7 +198,7 @@ async fn field_path_and_admission_vectors_refuse_before_writes_or_dispatch() {
         refusal: Refusal,
     }
     let rig = Rig::new().await;
-    let store = &rig.extractor().service.store;
+    let store = rig.extractor().service.store();
     for source in [vectors::FIELD_PATHS_JSON, vectors::ADMISSION_REFUSALS_JSON] {
         let file: File = serde_json::from_str(source).unwrap();
         for model in file.catalog {
@@ -381,7 +381,7 @@ async fn describe_and_reply_frame_vectors_use_the_admission_bounds() {
     assert!(rig
         .extractor()
         .service
-        .store
+        .store()
         .lookup(STORE_ROLE, &over.batch_id)
         .unwrap()
         .is_none());
@@ -572,7 +572,7 @@ async fn answer_too_large_is_retained_and_its_measured_spend_is_exported_once() 
     assert_eq!(
         rig.extractor()
             .service
-            .store
+            .store()
             .lookup(STORE_ROLE, &file.request.batch_id)
             .unwrap()
             .unwrap()
@@ -618,7 +618,7 @@ async fn batch_level_refusal_writes_no_batch_and_a_resend_can_be_admitted() {
     assert!(rig
         .extractor()
         .service
-        .store
+        .store()
         .lookup(STORE_ROLE, "access")
         .unwrap()
         .is_none());
@@ -638,6 +638,37 @@ async fn batch_level_refusal_writes_no_batch_and_a_resend_can_be_admitted() {
         json!({})
     );
     assert_eq!(rig.cloudflare.calls(state), 2);
+}
+
+/// A failure after Clairic may have run holds the batch's whole ceiling, although the item can be
+/// sent again: a repeat must not spend a second ceiling.
+#[tokio::test]
+async fn an_extraction_that_may_have_been_billed_holds_the_ceiling_on_a_resend() {
+    let rig = Rig::new().await;
+    let state = "broke off";
+    rig.cloudflare.script(
+        state,
+        vec![Answer::Error {
+            status: 500,
+            code: None,
+            retry_after_s: None,
+        }],
+    );
+    let params = json!({"batch_id":"broke-off", "model":CLAIRIC, "fields":{"total":{"type":"number"}},
+        "items":[{"state":state}], "max_cost_usd":nanos_to_usd(1_000_000)});
+    for code in [errors::PROVIDER_ERROR, errors::COST_EXCEEDED] {
+        let reply = rig.send(&params).await;
+        assert_eq!(reply.items[0].error.as_ref().unwrap().code, code);
+        assert_eq!(rig.cloudflare.calls(state), 1);
+        let stored = rig
+            .extractor()
+            .service
+            .store()
+            .lookup(STORE_ROLE, "broke-off")
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.spent_nanos, 1_000_000);
+    }
 }
 
 #[tokio::test]
@@ -675,7 +706,7 @@ async fn extract_resend_recovers_a_batch_held_past_startup() {
     );
     assert_eq!(
         service
-            .store
+            .store()
             .release_abandoned_within(std::time::Duration::ZERO)
             .unwrap(),
         (0, 1)
@@ -721,7 +752,7 @@ async fn runtime_admission_vectors_apply_to_held_batches_and_provider_refusals()
             let id = &request.batch_id;
             assert_eq!(
                 service
-                    .store
+                    .store()
                     .claim(&BatchClaim {
                         role: STORE_ROLE,
                         batch_id: id,
@@ -741,7 +772,7 @@ async fn runtime_admission_vectors_apply_to_held_batches_and_provider_refusals()
             assert_eq!(&rig.run(case.request.get()).await.unwrap_err(), expected);
             assert_eq!(rig.cloudflare.received().len(), dispatched);
             service
-                .store
+                .store()
                 .discard_fresh(STORE_ROLE, id, "another-process")
                 .unwrap();
             continue;
@@ -772,7 +803,7 @@ async fn runtime_admission_vectors_apply_to_held_batches_and_provider_refusals()
         assert_eq!(refusal.code, expected.code);
         assert_eq!(refusal.detail, expected.detail);
         assert!(service
-            .store
+            .store()
             .lookup(STORE_ROLE, request["batch_id"].as_str().unwrap())
             .unwrap()
             .is_none());
@@ -811,7 +842,7 @@ async fn an_extraction_keeps_the_id_of_the_list_that_priced_it() {
         })
         .to_string();
         let row_of = |rig: &Rig| {
-            let store = &rig.extractor().service.store;
+            let store = rig.extractor().service.store();
             store.lookup(STORE_ROLE, "listed").unwrap().unwrap()
         };
 

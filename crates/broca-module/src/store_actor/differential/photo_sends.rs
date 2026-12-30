@@ -287,21 +287,24 @@ async fn a_promoted_photo_joins_the_running_run_with_its_bytes() {
     };
     let queued = store
         .registry
-        .route_submission_with_order(
+        .route_submission(
             &store.key,
-            broca_protocol::RunId("r2".into()),
-            sent,
-            crate::executor::RunKind::FreshOrResume,
-            key,
-            false,
-            broca_protocol::Delivery::Queue,
-            None,
-            None,
-            None,
-            None,
-            None,
-            false,
-            None,
+            crate::session_cmd::ActorSend {
+                list_wait: Default::default(),
+                session_class: None,
+                retention: None,
+                stop_sequences_named: false,
+                conversation_key: None,
+                title: None,
+                run_id: Some(broca_protocol::RunId("r2".into())),
+                request: Box::new(sent),
+                kind: crate::executor::RunKind::FreshOrResume,
+                key,
+                skip_materialization: false,
+                delivery: broca_protocol::Delivery::Queue,
+                plan: None,
+                order: None,
+            },
         )
         .await
         .unwrap();

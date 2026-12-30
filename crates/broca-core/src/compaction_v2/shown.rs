@@ -73,7 +73,8 @@ fn next_render_plan(
     let view = next_request_view(state, entries, conditions, plan_version, step);
     let edits = view.map_or(&[][..], |view| view.edits.as_slice());
     let edits = render::edits_for_transcript(entries, edits);
-    render::plan(entries, &edits)
+    render::plan_at(plan_version.transcript(), entries, &edits)
+        .expect("a run's view plan version is supported")
         .map_err(|error| format!("next request render plan refused: {error:?}"))
 }
 

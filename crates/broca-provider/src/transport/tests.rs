@@ -26,6 +26,11 @@ use crate::{
         openai_responses_frozen_config, AnthropicMessages, BedrockConverse, Gemini,
         GoogleCodeAssist, OpenAiChat, OpenAiResponses, OpenAiResponsesChatgpt,
     },
+    google_rpc::{
+        parse_go_duration_millis, GOOGLE_RPC_DIMENSIONS_MAX_KEYS, GOOGLE_RPC_ERROR_INFO_TYPE,
+        GOOGLE_RPC_METADATA_MAX_KEYS, GOOGLE_RPC_QUOTA_FAILURE_TYPE, GOOGLE_RPC_RETRY_INFO_TYPE,
+        GOOGLE_RPC_VIOLATIONS_MAX,
+    },
     spec::WireFamilyId,
     wire::{AuthHandle, HttpMethod, HttpRequest, NormalizeError, StreamNormalizer, WireFamily},
 };
@@ -53,9 +58,7 @@ use super::{
     dump_files_to_delete, extract_provider_code, http_error, parse_retry_after_header,
     parse_retry_after_value, publish_completion, request_dump_filename, retry_delay, send_attempt,
     transport_error, write_dump_file, AttemptTrace, DumpFileMeta, DumpRetentionCaps, LiveProvider,
-    PreparedHttpRequest, ProviderHttpClient, RequestDigest, GOOGLE_RPC_DIMENSIONS_MAX_KEYS,
-    GOOGLE_RPC_ERROR_INFO_TYPE, GOOGLE_RPC_METADATA_MAX_KEYS, GOOGLE_RPC_QUOTA_FAILURE_TYPE,
-    GOOGLE_RPC_RETRY_INFO_TYPE, GOOGLE_RPC_VIOLATIONS_MAX, MAX_ERROR_BODY_BYTES,
+    PreparedHttpRequest, ProviderHttpClient, RequestDigest, MAX_ERROR_BODY_BYTES,
     MAX_HTTP_ERROR_BODY_READ_BYTES, STREAM_CONTENT_TIMEOUT, STREAM_IDLE_TIMEOUT,
 };
 use broca_core::Clock;
@@ -80,6 +83,12 @@ mod gemini_errors {
 #[path = "../transport_gemini_finish_tests.rs"]
 mod gemini_finish;
 
+#[path = "../transport_broken_off_answer_tests.rs"]
+mod broken_off_answer;
+
+#[path = "../transport_repeated_call_id_tests.rs"]
+mod repeated_call_id;
+
 mod anthropic_stream_errors {
     include!("../transport_anthropic_stream_error_tests.rs");
 }
@@ -94,6 +103,14 @@ mod request_invalid {
 
 mod model_retired {
     include!("../transport_model_retired_tests.rs");
+}
+
+mod glm_plan {
+    include!("../transport_glm_plan_tests.rs");
+}
+
+mod refused_credentials {
+    include!("../transport_refused_credential_tests.rs");
 }
 
 mod credential_hosts {
@@ -1072,38 +1089,6 @@ fn legacy_render_keeps_billing_only_metadata_absent() {
     );
 }
 
-#[test]
-#[ignore = "manual measurement of retained HTTP-wrapper sharing overhead"]
-fn legacy_http_wrapper_sharing_component_cost() {
-    const ITERATIONS: u128 = 100_000;
-    const SAMPLES: usize = 9;
-    let client = build_provider_http_client();
-    let mut allocation = Vec::with_capacity(SAMPLES);
-    let mut cloning = Vec::with_capacity(SAMPLES);
-    for _ in 0..SAMPLES {
-        let start = std::time::Instant::now();
-        for _ in 0..ITERATIONS {
-            std::hint::black_box(Arc::new(super::JournaledHttpClients {
-                clients: std::sync::OnceLock::new(),
-                builder: Box::new(super::provider_client_builder),
-            }));
-        }
-        allocation.push(start.elapsed().as_nanos() / ITERATIONS);
-        let start = std::time::Instant::now();
-        for _ in 0..ITERATIONS {
-            std::hint::black_box(Arc::clone(&client.journaled));
-        }
-        cloning.push(start.elapsed().as_nanos() / ITERATIONS);
-    }
-    allocation.sort_unstable();
-    cloning.sort_unstable();
-    assert!(client.journaled.clients.get().is_none());
-    // Isolate the retained sharing component, not TLS/client construction or a
-    // historical implementation. Each sample includes loop and drop overhead.
-    println!("legacy sharing component: os={} debug_assertions={} batches={SAMPLES} iterations_per_batch={ITERATIONS} arc_allocate_drop_median_batch_mean_ns={} arc_clone_drop_median_batch_mean_ns={}",
-        std::env::consts::OS, cfg!(debug_assertions), allocation[SAMPLES / 2], cloning[SAMPLES / 2]);
-}
-
 #[tokio::test]
 async fn journaled_render_attaches_speed_metadata_before_send() {
     let server = ScriptedServer::start(vec![ScriptResponse::Http {
@@ -1317,7 +1302,7 @@ async fn legacy_entry_points_match_wall_boundary_expectations() {
             assert_eq!(retries_used, Some(expected_count as u32 - 1));
             assert_eq!(server.request_bodies().len(), expected_count);
             assert!(
-                provider.client.journaled.clients.get().is_none(),
+                !provider.client.pools.journaled_opened(),
                 "legacy retry must not build journal-only HTTP pools"
             );
             assert_eq!(
@@ -4595,7 +4580,7 @@ fn classify_at_url(url: &str, status: u16, body: &str) -> ProviderError {
     let error = super::classify_http_error_in_family(status, body, None, None, Some(family), None);
     let error = classify_account_limit_exhausted(family, status, &headers, body, UNIX_EPOCH, error);
     let error = super::opencode_payment_required(url, status, error);
-    super::inception_payment_required(url, status, error)
+    super::empty_balance(url, status, error)
 }
 
 const INCEPTION_ACCOUNT_INACTIVE_BODY: &str = r#"{"error":{"message":"Account is inactive","type":"account_error","param":null,"code":"account_error"}}"#;
@@ -4648,6 +4633,63 @@ fn inception_billing_mapping_requires_402_and_the_exact_api_host() {
         let error = classify_at_url(url, status, INCEPTION_ACCOUNT_INACTIVE_BODY);
         let unchanged = classify_http_error(status, INCEPTION_ACCOUNT_INACTIVE_BODY, None, None);
         assert_eq!(error, unchanged, "{url} {status}");
+    }
+}
+
+/// DeepSeek's answer once the prepaid balance is used up.
+const DEEPSEEK_INSUFFICIENT_BALANCE_BODY: &str = r#"{"error":{"message":"Insufficient Balance","type":"unknown_error","param":null,"code":"invalid_request_error"}}"#;
+
+/// DeepSeek gives an empty balance the code of a malformed request. The error must say that the
+/// credit is used up: routing then stops choosing the key, and the person reads why.
+#[test]
+fn deepseek_402_is_billing_exhausted_although_its_code_says_invalid_request() {
+    for (url, body) in [
+        (
+            "https://api.deepseek.com/chat/completions",
+            DEEPSEEK_INSUFFICIENT_BALANCE_BODY,
+        ),
+        // The same without the envelope.
+        (
+            "https://api.deepseek.com/v1/chat/completions",
+            r#"{"message":"Insufficient Balance","type":"unknown_error","code":"invalid_request_error"}"#,
+        ),
+        (
+            "https://api.deepseek.com/anthropic/v1/messages",
+            "Payment Required",
+        ),
+    ] {
+        let error = classify_at_url(url, 402, body);
+        assert!(error.is_billing_exhausted(), "{url}: {error:?}");
+        assert_eq!(error.class, ErrorClass::Permanent);
+        assert_eq!(error.status, Some(402));
+        assert_eq!(error.resets_at_ms, None);
+        assert!(
+            error.message.contains(body),
+            "the provider's words are kept"
+        );
+    }
+}
+
+#[test]
+fn deepseek_billing_mapping_requires_402_and_the_exact_api_host() {
+    for (url, status) in [
+        ("https://api.example.com/v1/chat/completions", 402),
+        (
+            "https://api.deepseek.com.example.com/v1/chat/completions",
+            402,
+        ),
+        ("https://deepseek.com/v1/chat/completions", 402),
+        (
+            "https://api.deepseek.com@example.com/v1/chat/completions",
+            402,
+        ),
+        ("https://api.deepseek.com/chat/completions", 400),
+        ("https://api.deepseek.com/chat/completions", 429),
+    ] {
+        let error = classify_at_url(url, status, DEEPSEEK_INSUFFICIENT_BALANCE_BODY);
+        let unchanged = classify_http_error(status, DEEPSEEK_INSUFFICIENT_BALANCE_BODY, None, None);
+        assert_eq!(error, unchanged, "{url} {status}");
+        assert!(!error.is_billing_exhausted(), "{url} {status}");
     }
 }
 
@@ -5085,7 +5127,7 @@ fn a_malformed_quota_reset_delay_leaves_the_reset_unknown_but_still_classifies_t
 
 #[test]
 fn go_durations_parse_to_whole_milliseconds_rounding_up() {
-    let parse = super::parse_go_duration_millis;
+    let parse = parse_go_duration_millis;
     assert_eq!(parse("15m0.250000000s"), Some(900_250));
     assert_eq!(parse("1h30m"), Some(5_400_000));
     assert_eq!(parse("500ms"), Some(500));
@@ -5535,6 +5577,8 @@ pub(super) mod certificate;
 pub(super) mod computer_tls;
 #[path = "tests/computer_tls_certs.rs"]
 mod computer_tls_certs;
+#[path = "tests/http_pools.rs"]
+mod http_pools;
 #[path = "tests/network_retry.rs"]
 mod network_retry;
 #[path = "tests/offline_wait.rs"]

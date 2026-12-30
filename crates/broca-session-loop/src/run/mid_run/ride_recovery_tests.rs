@@ -1,5 +1,5 @@
 use super::*;
-use broca_session_store::record::{Attempt, RefreshApplied, ViewApplied};
+use broca_session_store::record::{Attempt, RefreshApplied, Resumed, StepStart, ViewApplied};
 
 fn applied_view(version: u64) -> Record {
     Record::ViewApplied(ViewApplied {
@@ -80,4 +80,72 @@ fn the_cut_after_an_over_limit_view_may_ask_once_more_until_a_request_is_sent() 
     assert_eq!(recovery_ride_in(&records, "run", 2), AfterApply::OverLimit);
     records.push((6, attempt(Some(10))));
     assert_eq!(recovery_ride_in(&records, "run", 2), AfterApply::None);
+}
+
+fn step_start(step_id: u64) -> Record {
+    Record::StepStart(StepStart {
+        run_id: "run".into(),
+        step_id,
+        mid: None,
+        started_at_ms: None,
+        account_ref: None,
+        steers: Vec::new(),
+    })
+}
+
+fn resumed() -> Record {
+    Record::Resumed(Resumed {
+        run_id: "run".into(),
+        resumed_from_seq: 1,
+        messages: 1,
+        model_steps: 1,
+        tool_results: 0,
+        redone: Vec::new(),
+        indeterminate: Vec::new(),
+    })
+}
+
+/// A step asks again for what a new step asks for only when the log shows, for every restart that
+/// cut it, that it had sent nothing.
+#[test]
+fn only_a_step_whose_every_cut_came_before_a_request_is_unsent() {
+    let pause = || restart_pause("run", 1);
+    // Each case ends with the start the resumed run has just written.
+    for (cut, unsent) in [
+        (vec![step_start(2), pause(), resumed()], true),
+        (
+            vec![step_start(2), pause(), resumed(), step_start(2), pause()],
+            true,
+        ),
+        // The pause came between two steps, or this is the step's only start.
+        (vec![step_start(1), pause(), resumed()], false),
+        (Vec::new(), false),
+        // An attempt was recorded, however it went.
+        (vec![step_start(2), attempt(Some(10)), pause()], false),
+        (vec![step_start(2), attempt(None), pause()], false),
+        // A crash, or a stop that didn't learn what became of the request.
+        (vec![step_start(2), resumed(), pause(), resumed()], false),
+        (vec![step_start(2), resumed()], false),
+        // One restart cut a request, another one came before the next.
+        (
+            vec![
+                step_start(2),
+                resumed(),
+                pause(),
+                resumed(),
+                step_start(2),
+                pause(),
+            ],
+            false,
+        ),
+    ] {
+        let mut records = cut.clone();
+        records.push(step_start(2));
+        let records: Vec<(u64, Record)> = (1..).zip(records).collect();
+        assert_eq!(
+            restarts_cut_it_unsent(&records, "run", 2),
+            unsent,
+            "{cut:?}"
+        );
+    }
 }

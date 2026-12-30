@@ -129,12 +129,13 @@ impl FallbackSend<'_> {
         let Some((budget, selection)) = spending(seams, admission) else {
             return true;
         };
-        let output = run_state(writer)
-            .last_step_usage
+        let last = run_state(writer).last_step_usage;
+        let output = last
             .and_then(|usage| usage.output_tokens)
             .unwrap_or_else(|| spend_limit::output_estimate(seams.provider, opts));
         let priced = spend_limit::Priced::fallback(admission, self.model, render);
-        let Some(estimate) = priced.first_send(budget, self.prompt_tokens, output, self.credited)
+        let Some(estimate) =
+            priced.first_send(budget, self.prompt_tokens, output, self.credited, last)
         else {
             return budget.owner_removed().await || refuse("its model has no usable price");
         };

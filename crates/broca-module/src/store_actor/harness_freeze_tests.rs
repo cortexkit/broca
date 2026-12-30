@@ -255,20 +255,22 @@ async fn harness_freeze_answers_strangers_to_an_imported_chat_as_before() {
             let (reply, answer) = oneshot::channel();
             commands
                 .send(LineageCmd::Send {
-                    list_wait: Default::default(),
-                    session_class: None,
-                    retention: None,
-                    stop_sequences_named: false,
-                    conversation_key: None,
-                    title: None,
-                    run_id: Some(broca_protocol::RunId("stranger".into())),
-                    request: Box::new(message),
-                    kind: crate::RunKind::FreshOrResume,
-                    key: SendKey::Minted,
-                    skip_materialization: false,
-                    delivery: broca_protocol::Delivery::Queue,
-                    plan: None,
-                    order: order.map(|order| Box::new(serde_json::from_value(order).unwrap())),
+                    send: crate::session_cmd::ActorSend {
+                        list_wait: Default::default(),
+                        session_class: None,
+                        retention: None,
+                        stop_sequences_named: false,
+                        conversation_key: None,
+                        title: None,
+                        run_id: Some(broca_protocol::RunId("stranger".into())),
+                        request: Box::new(message),
+                        kind: crate::RunKind::FreshOrResume,
+                        key: SendKey::Minted,
+                        skip_materialization: false,
+                        delivery: broca_protocol::Delivery::Queue,
+                        plan: None,
+                        order: order.map(|order| Box::new(serde_json::from_value(order).unwrap())),
+                    },
                     reply,
                 })
                 .unwrap();

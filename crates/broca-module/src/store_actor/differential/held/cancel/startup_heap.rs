@@ -117,21 +117,24 @@ async fn measure(group: &'static Group) {
                 .collect();
         }
         let result = original
-            .route_submission_with_order(
+            .route_submission(
                 &key,
-                RunId("seed".into()),
-                req,
-                RunKind::FreshOrResume,
-                SendKey::Minted,
-                false,
-                broca_protocol::Delivery::Queue,
-                None,
-                None,
-                None,
-                None,
-                Some("head".into()),
-                false,
-                None,
+                crate::session_cmd::ActorSend {
+                    list_wait: Default::default(),
+                    session_class: Some("head".into()),
+                    retention: None,
+                    stop_sequences_named: false,
+                    conversation_key: None,
+                    title: None,
+                    run_id: Some(RunId("seed".into())),
+                    request: Box::new(req),
+                    kind: RunKind::FreshOrResume,
+                    key: SendKey::Minted,
+                    skip_materialization: false,
+                    delivery: broca_protocol::Delivery::Queue,
+                    plan: None,
+                    order: None,
+                },
             )
             .await
             .unwrap();
@@ -388,21 +391,24 @@ async fn seed_restart_pause(dir: &Path, key: &BindIdentity, config: &FrozenRende
     resume_on_restart.on_restart = Some(broca_protocol::request::OnRestart::Resume);
     let run_id = RunId("r1".into());
     assert!(matches!(
-        seed.route_submission_with_order(
+        seed.route_submission(
             key,
-            run_id.clone(),
-            resume_on_restart,
-            RunKind::FreshOrResume,
-            SendKey::Minted,
-            false,
-            broca_protocol::Delivery::Queue,
-            None,
-            None,
-            None,
-            None,
-            None,
-            false,
-            None,
+            crate::session_cmd::ActorSend {
+                list_wait: Default::default(),
+                session_class: None,
+                retention: None,
+                stop_sequences_named: false,
+                conversation_key: None,
+                title: None,
+                run_id: Some(run_id.clone()),
+                request: Box::new(resume_on_restart),
+                kind: RunKind::FreshOrResume,
+                key: SendKey::Minted,
+                skip_materialization: false,
+                delivery: broca_protocol::Delivery::Queue,
+                plan: None,
+                order: None,
+            },
         )
         .await
         .unwrap(),

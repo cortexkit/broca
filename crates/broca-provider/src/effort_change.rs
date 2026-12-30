@@ -16,7 +16,13 @@
 //! for one run (Anthropic thinking that isn't adaptive, which refuses a per-message change) is a
 //! defect of that request path, not a reason to ride.
 
-use broca_protocol::request::CallOptions;
+use std::collections::hash_map::{Entry, HashMap};
+use std::rc::Rc;
+use std::sync::Arc;
+
+use broca_protocol::request::{CallOptions, EpisodeRenderInput};
+use serde::Deserialize as _;
+use serde_json::Value;
 
 use crate::families::anthropic_messages::follows_catalog_facts;
 use crate::policy::{ReasoningPolicy, SystemPromptPolicy};
@@ -177,6 +183,36 @@ pub(crate) struct EffortPlan {
     pub messages: Vec<EffortMessage>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many episode configs this thread decoded, so a test can show that runs sharing one
+    /// frozen config cost one decode.
+    pub(crate) static CONFIGS_DECODED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Each episode's frozen config, in the order of `episodes`; `None` when one doesn't read. The
+/// episodes that share one frozen config share its decoded form, so a history whose settings
+/// never changed decodes one config.
+pub(crate) fn episode_configs(
+    episodes: &[EpisodeRenderInput],
+) -> Option<Vec<Rc<FrozenRenderConfig>>> {
+    let mut decoded: HashMap<*const Value, Rc<FrozenRenderConfig>> = HashMap::new();
+    episodes
+        .iter()
+        .map(
+            |episode| match decoded.entry(Arc::as_ptr(&episode.frozen_config)) {
+                Entry::Occupied(known) => Some(Rc::clone(known.get())),
+                Entry::Vacant(new) => {
+                    #[cfg(test)]
+                    CONFIGS_DECODED.with(|count| count.set(count.get() + 1));
+                    let config = FrozenRenderConfig::deserialize(&*episode.frozen_config).ok()?;
+                    Some(Rc::clone(new.insert(Rc::new(config))))
+                }
+            },
+        )
+        .collect()
+}
+
 /// The per-message efforts an Anthropic request sends, read from its runs' frozen configs
 /// (`opts.render_episodes`, oldest first, the request's own run last). `None` when the request
 /// has no per-message effort to send, which renders the top-level effort as it always did.
@@ -186,7 +222,7 @@ pub(crate) struct EffortPlan {
 /// A run without an Anthropic effort (another family, or no effort variant) starts again too. The
 /// next run with an effort anchors the top level, unless it follows the catalog and only its
 /// effort is new: then the top level stays without one. Each later run whose effort differs from
-/// the one in force adds a per-message effort. A config that doesn't read gives no plan.
+/// the one in force adds a per-message effort. A recorded config that can't be decoded gives no plan.
 pub(crate) fn anthropic_plan(
     frozen: &FrozenRenderConfig,
     opts: &CallOptions,
@@ -194,17 +230,11 @@ pub(crate) fn anthropic_plan(
     if frozen.family_id != WireFamilyId::AnthropicMessages || !per_message_effort(frozen) {
         return None;
     }
-    let configs: Vec<FrozenRenderConfig> = opts
-        .render_episodes
-        .episodes
-        .iter()
-        .map(|episode| serde_json::from_value(episode.frozen_config.clone()))
-        .collect::<Result<_, _>>()
-        .ok()?;
+    let configs = episode_configs(&opts.render_episodes)?;
     // `None` while no run since the last reset has sent an effort: there is no top level to keep.
     let mut plan: Option<EffortPlan> = None;
     for (index, episode) in opts.render_episodes.episodes.iter().enumerate() {
-        let config = &configs[index];
+        let config: &FrozenRenderConfig = &configs[index];
         let Some(effort) = anthropic_effort(config) else {
             plan = Some(EffortPlan {
                 top_level: None,

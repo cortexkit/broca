@@ -15,7 +15,8 @@
 //!   they complete in.
 //! - A snapshot answers for [`LISTING_MAX_AGE`] after its list call started, and not after an
 //!   invalidation, until a listing that started after it is consumed. Past that age the answer
-//!   is unknown, so an outage never stretches an old answer.
+//!   is unknown, so an outage never stretches an old answer. The time that the computer slept
+//!   counts, so neither does a closed laptop.
 //! - A plan-covered answer the vault gave an end time (`charge_basis_until_ms`) is unknown from
 //!   that time on, read on the module's clock.
 //!
@@ -26,9 +27,10 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use broca_core::clock::SleepAwareInstant;
 use broca_core::ChargeBasis;
 use broca_subc::vault::{ScopedList, WatchAction, WatchNotice, WatchTracker};
-use tokio::time::{Duration, Instant};
+use tokio::time::Duration;
 
 use crate::account_routing::{ListingCache, LISTING_MAX_AGE};
 
@@ -63,7 +65,7 @@ struct BasisState {
 struct Snapshot {
     generation: u64,
     order: u64,
-    started: Instant,
+    started: SleepAwareInstant,
     view: String,
     rows: HashMap<String, Option<RowBasis>>,
 }
@@ -90,7 +92,7 @@ impl BasisState {
 pub struct ListTicket {
     generation: u64,
     order: u64,
-    started: Instant,
+    started: SleepAwareInstant,
 }
 
 impl ListingBasis {
@@ -110,7 +112,7 @@ impl ListingCache {
         ListTicket {
             generation: state.generation,
             order: state.next_order,
-            started: Instant::now(),
+            started: SleepAwareInstant::now(),
         }
     }
 
@@ -150,6 +152,8 @@ impl ListingCache {
             let state = self.basis.state.lock().unwrap();
             let snapshot = state.unsuperseded()?;
             if snapshot.started.elapsed() >= LISTING_MAX_AGE {
+                // Right after a sleep the refresher hasn't noticed yet that its listing is old.
+                self.basis.wanted.notify_one();
                 return None;
             }
             snapshot.rows.get(vault_id).copied().flatten()?

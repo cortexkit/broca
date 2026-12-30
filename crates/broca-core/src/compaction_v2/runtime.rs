@@ -24,8 +24,18 @@ use serde_json::value::RawValue;
 
 use super::{received::ReceivedView, views};
 
+/// How long Setup, a notice or a read of the provider's declarations may take.
 pub const CALL_DEADLINE: Duration = Duration::from_secs(2);
+/// How long a ride may take. The request it comes before rewrites the prompt cache anyway, so a
+/// view that arrives in this time saves writing a large prompt a second time, which costs more
+/// than the wait. The provider's answers for very large chats take a few seconds.
+pub const RIDE_DEADLINE: Duration = Duration::from_secs(15);
+/// The same for a ride after the prompt cache expired, when the provider may rebuild everything.
 pub const COLD_RIDE_DEADLINE: Duration = Duration::from_secs(30);
+/// How much of a ride's time goes to a Setup that got no answer. A provider that restarts is back
+/// within seconds, and without Setup it knows no session to answer a ride for. When it stays
+/// silent, the request goes out without a ride.
+const RIDE_SETUP_WAIT: Duration = Duration::from_secs(4);
 /// How long a run with no applied view keeps re-sending a Setup that got no answer before it
 /// ends `compaction_unavailable`. When the daemon restarts every module, broca resumes its runs
 /// while the provider may still be starting; it answers again within seconds. A refused Setup
@@ -286,6 +296,10 @@ struct Lane {
     /// didn't decode), as opposed to a refusal or an answer other than `ready`. Only such a
     /// Setup is worth sending again within the run: the provider may be restarting.
     setup_unanswered: bool,
+    /// Whoever waited for the latest Setup gave up before its answer or its deadline, as a run does
+    /// that somebody stops. Notices don't send another then: the one that tells of the stopped
+    /// run's end would wait for the same silent provider. The next request sends it.
+    setup_cut: bool,
 }
 
 impl Default for Lane {
@@ -294,6 +308,7 @@ impl Default for Lane {
             seq: 0,
             ready: false,
             setup_unanswered: false,
+            setup_cut: false,
             setup_due: true,
             setup_limits: None,
             detects_cache_expired: false,
@@ -552,23 +567,41 @@ impl Runtime {
     ) -> bool {
         let mut lane = self.lane.lock().await;
         let until = tokio::time::Instant::now() + UNANSWERED_SETUP_WAIT;
+        let attempts = self
+            .resend_unanswered_setup(&mut lane, plane, request, until)
+            .await;
+        if !lane.ready && lane.setup_unanswered {
+            tracing::warn!(
+                target: "broca.compaction",
+                attempts,
+                wait_s = UNANSWERED_SETUP_WAIT.as_secs(),
+                "compaction provider still gave no Setup answer; the run ends compaction_unavailable",
+            );
+        }
+        lane.ready
+    }
+
+    /// While the latest Setup got no answer, sends it again after a pause that doubles from 1 s to
+    /// 10 s. No attempt starts after `until`. Answers how many were made; `lane` says how the last
+    /// one went.
+    async fn resend_unanswered_setup(
+        &self,
+        lane: &mut Lane,
+        plane: &dyn Plane,
+        request: &SetupRequest,
+        until: tokio::time::Instant,
+    ) -> u32 {
         let mut pause = UNANSWERED_SETUP_FIRST_PAUSE;
         let mut attempts = 0u32;
         while !lane.ready && lane.setup_unanswered {
             let now = tokio::time::Instant::now();
             if now >= until {
-                tracing::warn!(
-                    target: "broca.compaction",
-                    attempts,
-                    wait_s = UNANSWERED_SETUP_WAIT.as_secs(),
-                    "compaction provider still gave no Setup answer; the run ends compaction_unavailable",
-                );
-                return false;
+                break;
             }
             tokio::time::sleep(pause.min(until - now)).await;
             pause = (pause * 2).min(UNANSWERED_SETUP_MAX_PAUSE);
             attempts += 1;
-            if self.setup_on(&mut lane, plane, request).await {
+            if self.setup_on(lane, plane, request).await {
                 tracing::info!(
                     target: "broca.compaction",
                     attempts,
@@ -576,7 +609,7 @@ impl Runtime {
                 );
             }
         }
-        lane.ready
+        attempts
     }
 
     /// Acquiring the lane first waits for the in-flight notice. Then every
@@ -603,7 +636,10 @@ impl Runtime {
     ) {
         let mut restarted = false;
         loop {
-            if !lane.ready && (!lane.setup_due || !self.setup_on(lane, plane, setup_request).await)
+            if !lane.ready
+                && (lane.setup_cut
+                    || !lane.setup_due
+                    || !self.setup_on(lane, plane, setup_request).await)
             {
                 return;
             }
@@ -688,6 +724,10 @@ impl Runtime {
 
     /// A ride cannot overtake either an in-flight notice or changes accumulated
     /// while it was unanswered. Only a reply that arrives by the deadline can supply a view.
+    ///
+    /// While the latest Setup is unanswered, the ride's time goes to sending it again first, for at
+    /// most [`RIDE_SETUP_WAIT`]. The ride gets what is left once Setup is accepted, and isn't sent
+    /// otherwise.
     pub async fn ride(
         &self,
         plane: &dyn Plane,
@@ -703,6 +743,31 @@ impl Runtime {
             request.applied_view.as_ref(),
         )
         .await;
+        let mut left = Duration::from_millis(request.deadline_ms);
+        if !lane.ready && lane.setup_unanswered {
+            let started = tokio::time::Instant::now();
+            let until = started + RIDE_SETUP_WAIT.min(left);
+            // An attempt cut by the end of this time leaves the lane as the attempt before it did.
+            let resent = self.resend_unanswered_setup(&mut lane, plane, setup_request, until);
+            let _ = tokio::time::timeout_at(until, resent).await;
+            // What changed meanwhile goes out before the ride, as above.
+            self.flush_locked(
+                &mut lane,
+                plane,
+                setup_request,
+                &request.conditions,
+                request.applied_view.as_ref(),
+            )
+            .await;
+            left = left.saturating_sub(started.elapsed());
+            if !lane.ready {
+                return if lane.setup_unanswered {
+                    RideReply::Unanswered
+                } else {
+                    RideReply::NoView
+                };
+            }
+        }
         #[derive(Deserialize)]
         struct RawRideAnswer {
             answer: String,
@@ -710,6 +775,7 @@ impl Runtime {
             view: Option<Box<RawValue>>,
         }
         let mut request = request.clone();
+        request.deadline_ms = left.as_millis() as u64;
         // A notice can require a new Setup, which may find a different declaration.
         if !lane.media_limits_declared {
             request
@@ -724,13 +790,7 @@ impl Runtime {
         request.conditions.system_tokens = None;
         request.conditions.tools_tokens = None;
         request.conditions.notes_tokens = None;
-        let answer = call_raw(
-            plane,
-            "compaction.ride",
-            &request,
-            Duration::from_millis(request.deadline_ms),
-        )
-        .await;
+        let answer = call_raw(plane, "compaction.ride", &request, left).await;
         match answer {
             Ok(raw) => match serde_json::from_str::<RawRideAnswer>(raw.get()) {
                 Ok(RawRideAnswer {
@@ -771,6 +831,8 @@ async fn setup(
     entry_speaks_for: &AtomicU8,
 ) -> bool {
     lane.seq = 0;
+    // Stays set when this future is dropped before its end.
+    lane.setup_cut = true;
     // The provider's declarations are read from the catalog at every Setup, before the Setup is
     // sent, so a provider that reads entries as soon as it is ready already sees them as
     // declared, and what they say holds for every call until the next Setup. A catalog that
@@ -837,6 +899,7 @@ async fn setup(
     };
     lane.detects_cache_expired = lane.ready && request.detects.contains(&RideCause::CacheExpired);
     lane.setup_due = false;
+    lane.setup_cut = false;
     lane.ready
 }
 

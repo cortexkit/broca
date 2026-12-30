@@ -29,8 +29,10 @@ mod classify;
 mod extract;
 pub(crate) use extract::extraction_refusal_body;
 mod images;
+mod lease;
 pub(crate) mod list_admission;
 mod routed;
+mod send_once;
 pub use images::ImageResolver;
 pub(crate) use images::PreparedImages;
 pub(crate) use routed::ToolRoute;
@@ -199,6 +201,8 @@ pub enum ProviderReply {
         status: u16,
         code: Option<u64>,
         retry_after_ms: Option<u64>,
+        /// The usage of a 200 whose envelope can't be used.
+        reported: Option<Box<ReportedErrorUsage>>,
     },
     /// An adapter-classified error. Provider codes remain diagnostic, separate from the
     /// role's error code; billing distinguishes rejected requests from possibly paid ones.
@@ -226,16 +230,40 @@ pub enum ProviderReply {
     /// the vault does not currently list it as billed per token. Nothing was sent.
     Unbillable(String),
     /// The check before the send held the request back, because the model list its batch was
-    /// priced from may not be used now. This attempt sent nothing.
+    /// priced from may not be used now, or because the lease of its account wasn't renewed. This
+    /// attempt sent nothing.
     Withheld(String),
 }
 
-/// Usage and attribution from a response whose answer could not be decoded.
+/// Usage and attribution from a response whose answer could not be used.
 #[derive(Clone, Debug)]
 pub struct ReportedErrorUsage {
     usage: cortexkit_role_classifier::reply::Usage,
     auth_selection: Option<String>,
     account_ref: Option<String>,
+}
+
+impl ReportedErrorUsage {
+    /// The usage in a provider's answer, `{answers, usage}`, whatever its answers look like: a
+    /// provider also bills an answer that broca can't use. `None` when it reports no count.
+    fn read(
+        answer: &[u8],
+        auth_selection: Option<String>,
+        account_ref: Option<String>,
+    ) -> Option<Box<Self>> {
+        #[derive(serde::Deserialize)]
+        struct Metered {
+            usage: Option<cortexkit_role_classifier::reply::Usage>,
+        }
+        let usage = serde_json::from_slice::<Metered>(answer).ok()?.usage?;
+        (!usage.is_empty()).then(|| {
+            Box::new(Self {
+                usage,
+                auth_selection,
+                account_ref,
+            })
+        })
+    }
 }
 
 /// One provider's classification endpoint.
@@ -413,7 +441,7 @@ pub struct SystemOne {
     routing: Option<Routing>,
     extractor: Option<extract::Extractor>,
     image_resolver: Option<Arc<dyn ImageResolver>>,
-    store: Arc<SystemOneStore>,
+    store: Option<Arc<SystemOneStore>>,
     /// The store role every batch this service claims, records and releases is keyed under.
     role: String,
     /// This process's name on a batch it holds, so a hold left by another process is told
@@ -528,7 +556,7 @@ impl SystemOne {
     /// A service over `store`. `in_flight` is the gauge each running batch call raises (the
     /// registry's `batches_in_flight_gauge`).
     pub fn new(
-        store: Arc<SystemOneStore>,
+        store: impl Into<Option<Arc<SystemOneStore>>>,
         owner: impl Into<String>,
         catalog: Arc<dyn BatchCatalog>,
         pins: Vec<ModelPin>,
@@ -539,7 +567,7 @@ impl SystemOne {
             routing: None,
             extractor: None,
             image_resolver: None,
-            store,
+            store: store.into(),
             role: STORE_ROLE.to_owned(),
             owner: owner.into(),
             catalog,
@@ -667,10 +695,11 @@ impl SystemOne {
                 credential::CredentialError::Unavailable(reason) => ToolSignIn::Unavailable(
                     format!("the sign-in for {credential_id} could not be resolved yet: {reason}"),
                 ),
-                credential::CredentialError::Refused(reason)
-                | credential::CredentialError::Unbillable(reason) => ToolSignIn::Ineligible(
-                    format!("the sign-in for {credential_id} could not be resolved: {reason}"),
-                ),
+                // Missing, or not the only one: the reason already says what to do.
+                credential::CredentialError::Refused(reason) => ToolSignIn::Missing(reason),
+                credential::CredentialError::Unbillable(reason) => ToolSignIn::Ineligible(format!(
+                    "the sign-in for {credential_id} could not be resolved: {reason}"
+                )),
             })?
             .ok_or_else(unchecked)?;
         if !credential::billed_per_token(self.tool_billing.as_ref(), &vault_id) {
@@ -700,23 +729,37 @@ impl SystemOne {
         })
     }
 
+    /// Discovery and consent still operate when the decision store could not be opened.
+    pub fn store_damaged(&self) -> bool {
+        self.store.is_none()
+    }
+
+    /// Keep discovery available when startup recovery found damage after opening the store.
+    pub fn without_damaged_store(mut self) -> Self {
+        self.store = None;
+        self.rebind_extractor();
+        self
+    }
+
+    fn store(&self) -> &Arc<SystemOneStore> {
+        self.store
+            .as_ref()
+            .expect("decision execution requires the batch store")
+    }
+
     fn flush_facts(&self) -> Result<(), String> {
         use broca_store::export_index::SystemOneFactEmission;
-        let Some(export) = &self.export else {
+        let (Some(export), Some(store)) = (&self.export, &self.store) else {
             return Ok(());
         };
         let state = || self.fact_flush.lock().unwrap_or_else(|p| p.into_inner());
         let (generation, pending, next) = {
             let mut state = state();
-            let generation = self.store.fact_generation();
+            let generation = store.fact_generation();
             if state.generation != Some(generation) {
                 #[cfg(test)]
                 self.fact_scans.fetch_add(1, Ordering::Relaxed);
-                state.pending = self
-                    .store
-                    .pending_facts()
-                    .map_err(|e| e.to_string())?
-                    .into();
+                state.pending = store.pending_facts().map_err(|e| e.to_string())?.into();
                 state.generation = Some(generation);
                 state.next = 0;
             }
@@ -770,7 +813,7 @@ impl SystemOne {
                     continue;
                 }
             }
-            self.store
+            store
                 .acknowledge_fact(&pending.fact.fact_id)
                 .map_err(|e| e.to_string())?;
             advance();
@@ -851,7 +894,7 @@ impl SystemOne {
         sessions: Arc<dyn crate::llm_tools::complete::Sessions>,
     ) -> crate::llm_tools::complete::Complete {
         crate::llm_tools::complete::Complete::new(
-            Arc::clone(&self.store),
+            self.store.clone(),
             self.owner.clone(),
             select,
             sessions,
@@ -918,11 +961,7 @@ impl SystemOne {
             .await
         }
         .await;
-        let spend = if dispatched {
-            crate::llm_tools::spend::Spend::Unknown
-        } else {
-            crate::llm_tools::spend::Spend::Nothing
-        };
+        let spend = crate::llm_tools::spend::Spend::unmarked(dispatched);
         answer.map_err(|refusal| spend.mark_undeclared(refusal))
     }
 
@@ -956,7 +995,10 @@ impl SystemOne {
         &self,
         batch_id: &str,
     ) -> Result<Option<broca_store::system_one::StoredBatch>, String> {
-        let store = Arc::clone(&self.store);
+        let store = self
+            .store
+            .clone()
+            .ok_or(crate::start_databases::DECISION_DB_DAMAGED)?;
         let (role, batch_id) = (self.role.clone(), batch_id.to_owned());
         let now = (self.clock)();
         tokio::task::spawn_blocking(move || store.lookup_live(&role, &batch_id, now))
@@ -969,7 +1011,7 @@ impl SystemOne {
         &self,
         batch_id: &str,
     ) -> Result<Option<broca_store::system_one::StoredBatch>, String> {
-        let (store, role, id) = (self.store.clone(), self.role.clone(), batch_id.to_owned());
+        let (store, role, id) = (self.store().clone(), self.role.clone(), batch_id.to_owned());
         tokio::task::spawn_blocking(move || store.lookup_for_routing_cleanup(&role, &id))
             .await
             .map_err(|error| error.to_string())?
@@ -985,7 +1027,7 @@ impl SystemOne {
     /// Release provably abandoned batches without disturbing a live owner. Call before serving.
     pub fn release_abandoned(&self) -> Result<usize, String> {
         self.flush_facts()?;
-        self.store.release_abandoned().map_err(|e| e.to_string())
+        self.store().release_abandoned().map_err(|e| e.to_string())
     }
 
     /// [`Self::release_abandoned`], waiting up to `wait` for an owner still holding its lock to
@@ -993,14 +1035,17 @@ impl SystemOne {
     /// it waits. Answers the batches released and those still claimed.
     pub fn release_abandoned_within(&self, wait: Duration) -> Result<(usize, usize), String> {
         self.flush_facts()?;
-        self.store
+        self.store()
             .release_abandoned_within(wait)
             .map_err(|e| e.to_string())
     }
 
     /// Delete batches past retention. Returns how many batches went.
     pub async fn sweep(&self) -> Result<usize, String> {
-        let store = Arc::clone(&self.store);
+        let store = self
+            .store
+            .clone()
+            .ok_or(crate::start_databases::DECISION_DB_DAMAGED)?;
         let now = (self.clock)();
         tokio::task::spawn_blocking(move || store.sweep(now))
             .await
@@ -1169,6 +1214,7 @@ impl SystemOne {
                 serde_json::value::to_raw_value(&self.describe_live().await)
                     .map_err(|e| error_body(INTERNAL_ERROR, &e.to_string()))
             }
+            OP_CLASSIFY_RUN if self.store_damaged() => Err(store_damaged_body()),
             OP_CLASSIFY_RUN => {
                 let scope = caller_scope(principal, send).map_err(|e| {
                     self.metrics
@@ -1217,6 +1263,9 @@ impl SystemOne {
         consumer: String,
         project_id: Option<String>,
     ) -> Result<Box<RawValue>, Vec<u8>> {
+        if self.store_damaged() {
+            return Err(store_damaged_body());
+        }
         self.spawn_batch_task(move |service| async move {
             if service.role == STORE_ROLE {
                 if let Some(reply) = routed::run(
@@ -1346,6 +1395,17 @@ pub(crate) fn internal_refusal(message: &str) -> Refusal {
     Refusal::new(INTERNAL_ERROR, message).with_detail(RefusalDetail::new(ErrorClass::Transient))
 }
 
+pub(crate) fn store_damaged_body() -> Vec<u8> {
+    serde_json::to_vec(
+        &subc_protocol::ErrorBody::new(
+            "store_damaged",
+            crate::start_databases::DECISION_DB_DAMAGED,
+        )
+        .with_detail(serde_json::json!({"class":"permanent", "retryable":false})),
+    )
+    .expect("the refusal encodes")
+}
+
 pub(crate) fn refusal_body(refusal: &Refusal) -> Vec<u8> {
     serde_json::to_vec(refusal).unwrap_or_else(|_| error_body(INTERNAL_ERROR, &refusal.message))
 }
@@ -1373,6 +1433,9 @@ mod single_request_tests;
 
 #[cfg(test)]
 mod proxy_tests;
+
+#[cfg(test)]
+mod send_once_tests;
 
 #[cfg(test)]
 pub(crate) mod test_sign_in;
@@ -1493,6 +1556,8 @@ pub(crate) enum ToolSignIn {
     /// The vault can't answer for the sign-in yet: its credential listing hasn't loaded, as
     /// right after a start, or the vault is unreachable. The same call can be repeated later.
     Unavailable(String),
+    /// No single key can be picked for the model: there is none, or there are several.
+    Missing(String),
     /// The sign-in isn't one a model tool may send with.
     Ineligible(String),
 }

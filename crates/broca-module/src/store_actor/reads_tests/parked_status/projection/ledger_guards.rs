@@ -102,6 +102,7 @@ async fn an_open_send_status_finds_a_sealed_empty_key_in_its_deletion_generation
             runs: vec![],
             history_version: None,
             policy_deleted: None,
+            released_at_ms: None,
         },
         keys::Cipher::XChaCha20Poly1305,
         &deployment_key(),
@@ -121,6 +122,7 @@ async fn an_open_send_status_finds_a_sealed_empty_key_in_its_deletion_generation
     let mut writer = m.writer().await;
     writer.seal(None, SEALED_MS).await.unwrap();
     writer.close().await.unwrap();
+    expired::raise_forgotten(&StorageClass::Ephemeral.store_root(&m.dir), GENERATION + 1).unwrap();
     let _actor = m.registry.actor_for(&m.key).await.unwrap();
 
     let request = StoreReadRequest::SendStatus {

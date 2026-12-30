@@ -456,12 +456,17 @@ async fn a_due_send_without_a_list_waits_as_for_any_missing_helper() {
 struct Told(Mutex<Vec<&'static str>>);
 
 impl SendStateSink for Told {
-    fn durable(&self, _: &BindIdentity, changes: Vec<SendStateChange>) {
+    fn durable(
+        &self,
+        _: &BindIdentity,
+        changes: Vec<SendStateChange>,
+    ) -> Option<broca_session_store::session::AppendWait> {
         let mut told = self.0.lock().unwrap();
         let of_s1 = changes
             .into_iter()
             .filter(|change| change.notice.send_id == "s1");
         told.extend(of_s1.map(|change| change.notice.state));
+        None
     }
 }
 
@@ -517,7 +522,7 @@ async fn one_record_ends_a_due_send_whose_list_may_not_be_used() {
             .actor(vec![], &["done"], Some(gate.clone()), false)
             .await;
         let told = Arc::<Told>::default();
-        let actor = actor.with_send_states(told.clone());
+        let actor = actor.with_send_states(told.clone()).await;
         let (sender, receiver) = mpsc::unbounded_channel();
         let serving = Serving {
             executor,

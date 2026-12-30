@@ -64,7 +64,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     ) {
         let started = std::time::Instant::now();
         let before = phases.preview.total + phases.recovery;
-        Box::pin(self.start_run_under_with_preview(
+        // Whoever asked for the run was told of a refusal already.
+        let _ = Box::pin(self.start_run_under_with_preview(
             start,
             drained,
             reply,
@@ -88,7 +89,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         mode: StoreRunMode,
         cancel: CancellationToken,
     ) {
-        Box::pin(self.start_run_under_with_preview(
+        // Whoever asked for the run was told of a refusal already.
+        let _ = Box::pin(self.start_run_under_with_preview(
             start,
             drained,
             reply,
@@ -99,6 +101,22 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         .await;
     }
 
+    /// [`Self::start_run`] for the session's paused run, which is to go on. The error is why its
+    /// preparation failed, with nothing written, and says whether the same can succeed later.
+    pub(super) async fn resume_run(&mut self, start: Start) -> Result<(), PartReadError> {
+        self.sign_in_open_owed = false;
+        self.sign_in_open_deadline = None;
+        Box::pin(self.start_run_under_with_preview(
+            start,
+            None,
+            None,
+            StoreRunMode::Resume,
+            CancellationToken::new(),
+            (None, &mut send_preview::SendPhases::default()),
+        ))
+        .await
+    }
+
     async fn start_run_under_with_preview(
         &mut self,
         start: Start,
@@ -107,7 +125,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         mode: StoreRunMode,
         cancel: CancellationToken,
         (mailbox, phases): (Option<&mut Commands>, &mut send_preview::SendPhases),
-    ) {
+    ) -> Result<(), PartReadError> {
         // The executor can write a RunStart even when spending pauses before the first dispatch.
         // Fence the fresh start before handing it over; a resumed run has already started.
         if mode == StoreRunMode::Fresh
@@ -118,9 +136,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     .is_some_and(service_tier::manifest_has_tier))
         {
             if let Err(error) = self.require_tier_floor().await {
-                self.refuse_run_preparation(&start.run_id, drained.as_ref(), reply, error)
-                    .await;
-                return;
+                return Err(self
+                    .refuse_run_preparation(&start.run_id, drained.as_ref(), reply, error)
+                    .await);
             }
         }
         let timing = RestartTiming::new(&self.key, &start.run_id.0, self.restart_admitting);
@@ -130,9 +148,23 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         phases.recovery += recovery_started.elapsed();
         timing.finish("track_recovery", started);
         if let Err(error) = recovery {
-            self.refuse_run_preparation(&start.run_id, drained.as_ref(), reply, error)
-                .await;
-            return;
+            if !self.only_ends(mode, &cancel) {
+                let error = PartReadError::Transient(if queued::disk_is_full(&error) {
+                    queued::no_room()
+                } else {
+                    format!("cannot register session recovery: {error}")
+                });
+                return Err(self
+                    .refuse_run_preparation(&start.run_id, drained.as_ref(), reply, error)
+                    .await);
+            }
+            tracing::warn!(
+                target: "lifecycle",
+                session = %self.key.session,
+                run_id = %start.run_id.0,
+                %error,
+                "a run is ended although its session could not be registered for recovery",
+            );
         }
         // A run is starting, so a timer armed for an account-limit pause no longer applies. A
         // run refused above leaves it armed: the pause it was built from still stands.
@@ -142,15 +174,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             timing
                 .measure("finish_pending_warm", self.finish_pending_warm())
                 .await;
-        } else if self.warm.as_ref().is_some_and(|warm| warm.idle_auto) {
-            let pending = self.warm.as_mut().expect("idle warm exists");
-            pending.task.abort();
-            let started = timing.start();
-            let result = send_phase!(phases, IdleWarmJoin, (&mut pending.task).await);
-            timing.finish("idle_warm_join", started);
-            let started = timing.start();
-            send_phase!(phases, IdleWarmFinish, self.finish_warm(result).await);
-            timing.finish("idle_warm_finish", started);
+        } else if let Some(warm) = self.warm.as_mut().filter(|warm| warm.idle_auto) {
+            // The run doesn't wait for a warm of the finished run before it. The provider bills a
+            // warm it accepted, so its end is still taken, beside this run or after it.
+            warm.overtaken = true;
         }
         if let Some(registry) = &self.registry {
             registry.stop_idle_warm(&self.key, "real_run");
@@ -189,26 +216,42 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let auth = request.auth.take();
         // A plan whose hooks a refresh changed governs the runs that start after it was accepted,
         // also while the rest of it still waits.
+        let only_ends = self.only_ends(mode, &cancel);
         let hooks = self.session_hook_plane().and_then(|plane| {
             let newer = match (mode, &manifest) {
-                (StoreRunMode::Fresh, Some(manifest)) => {
+                (StoreRunMode::Fresh, Some(manifest)) => read_checked(&self.parts, |parts| {
                     broca_session_loop::plan::newer_hooks_manifest(
                         self.session.operations(),
-                        &self.parts,
+                        parts,
                         Some(manifest),
-                    )?
-                }
+                    )
+                })?,
                 _ => None,
             };
             Ok((plane, newer))
         });
         let (hook_plane, hooks_manifest) = match hooks {
             Ok(hooks) => hooks,
+            // No hook is asked about a run that only ends.
+            Err(error) if only_ends => {
+                tracing::warn!(
+                    target: "lifecycle",
+                    session = %self.key.session,
+                    run_id = %run_id.0,
+                    %error,
+                    "a run is ended although the plan of its session's hooks could not be read",
+                );
+                (None, None)
+            }
             Err(error) => {
-                let error = format!("the plan of the run's hooks could not be read: {error}");
-                self.refuse_run_preparation(&run_id, drained.as_ref(), reply, error)
-                    .await;
-                return;
+                let text = format!("the plan of the run's hooks could not be read: {error}");
+                let error = match error {
+                    PartReadError::Transient(_) => PartReadError::Transient(text),
+                    PartReadError::Damaged(_) => PartReadError::Damaged(text),
+                };
+                return Err(self
+                    .refuse_run_preparation(&run_id, drained.as_ref(), reply, error)
+                    .await);
             }
         };
         let run_cache = match mode {
@@ -216,10 +259,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 match self.run_cache(request.cache.as_ref(), manifest.as_deref()) {
                     Ok(run_cache) => Some(run_cache),
                     Err(error) => {
-                        let error = format!("the run's cache policy could not be read: {error}");
-                        self.refuse_run_preparation(&run_id, drained.as_ref(), reply, error)
-                            .await;
-                        return;
+                        let error = PartReadError::Damaged(format!(
+                            "the run's cache policy could not be read: {error}"
+                        ));
+                        return Err(self
+                            .refuse_run_preparation(&run_id, drained.as_ref(), reply, error)
+                            .await);
                     }
                 }
             }
@@ -237,8 +282,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         );
         timing.finish("keep_warm_restore", started);
         // Every run's model steps carry a seal a graceful stop trips (`stop_for_shutdown`):
-        // keep-warm's, on which each send is noted, or a plain one. A run sealing a stopped run
-        // gets that run's seal, which holds the attempt the stop cut.
+        // keep-warm's, on which each send is noted, or one that keeps no request, since nothing
+        // sends it again. A run sealing a stopped run gets that run's seal, which holds the
+        // attempt the stop cut.
         let seal = match (&keep_warm, mode) {
             (_, StoreRunMode::Seal(_)) => self.stopped_seal.take(),
             (Some((driver, _)), _) => {
@@ -246,7 +292,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             }
             (None, _) => None,
         }
-        .unwrap_or_default();
+        .unwrap_or_else(broca_core::ShutdownSeal::stop_only);
         let one_shot = one_shot || self.one_shot_runs.contains(&run_id);
         // Nobody looks after a chat while its computer has no network, so it waits. The caller
         // of a one-shot run waits in a call with a deadline of its own.
@@ -330,6 +376,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             }
             _ => None,
         };
+        let provider_held_lifecycle = self.executor.provider_held_lifecycle();
+        if let (Some(lifecycle), false) = (
+            &provider_held_lifecycle,
+            matches!(mode, StoreRunMode::Seal(_)),
+        ) {
+            lifecycle.run_starts(&self.key);
+        }
         let control = RunControl {
             asked_by,
             sender_retry: mode != StoreRunMode::Fresh && reply.is_some(),
@@ -345,10 +398,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             accepting_drain: self
                 .registry
                 .as_ref()
+                .filter(|_| !crate::completion_session::is_completion_session(&self.key))
                 .map(|registry| registry.accepting_drain_signal()),
             step_progress: Some(Arc::clone(&step)),
             hook_plane,
-            provider_held_lifecycle: self.executor.provider_held_lifecycle(),
+            provider_held_lifecycle,
             compaction_plane: self.executor.compaction_plane(),
             compaction_session: Some(Arc::clone(&self.compaction_session)),
             display_sent_by: sent_by,
@@ -498,21 +552,45 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             steer_yields,
             seal,
         });
+        Ok(())
     }
 
-    /// Preparation can fail before the executor task exists to end a refused queued send.
+    /// Whether a run started in `mode` under `cancel` only brings the session's latest run to its
+    /// end. New work must not begin without its registration, which lets the next start find what
+    /// a crash cuts, or without the plan of its hooks. An end must be written all the same: a run
+    /// whose end is refused would hold its session until somebody opens it again.
+    fn only_ends(&self, mode: StoreRunMode, cancel: &CancellationToken) -> bool {
+        use broca_session_store::fold::operations::Resolution;
+        match mode {
+            StoreRunMode::Fresh => false,
+            StoreRunMode::Seal(_) => true,
+            _ => {
+                cancel.is_cancelled()
+                    || self.unfinished_run().is_some_and(|run| {
+                        run.cancel.is_some() || matches!(run.resolution(), Resolution::Idle(_))
+                    })
+            }
+        }
+    }
+
+    /// Preparation can fail before the executor task exists to end a refused queued send. Gives
+    /// `error` back for whoever tries the run again.
     async fn refuse_run_preparation(
         &mut self,
         run_id: &RunId,
         drained: Option<&Drained>,
         reply: Option<oneshot::Sender<SendOutcome>>,
-        error: String,
-    ) {
+        error: PartReadError,
+    ) -> PartReadError {
         self.held.clear();
         let outcome = if let Some(drained) = drained {
-            let refusal = broca_core::RunError::Config(error);
+            let refusal = match &error {
+                PartReadError::Transient(error) => broca_core::RunError::Transient(error.clone()),
+                PartReadError::Damaged(error) => broca_core::RunError::Config(error.clone()),
+            };
+            let start_by = self.vault_start_limit(&drained.submission);
             match self
-                .end_refused_drain(&drained.submission, run_id, refusal)
+                .settle_refused_send(&drained.submission, run_id, refusal, start_by)
                 .await
             {
                 Ok(()) => SendOutcome::Pending {
@@ -532,10 +610,19 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             }
         } else {
             tracing::error!(target: "lifecycle", run_id = %run_id.0, %error, "run refused before its preparation finished");
-            SendOutcome::Error(error)
+            queued::unprepared(&error)
         };
         if let Some(reply) = reply {
             let _ = reply.send(outcome);
         }
+        error
     }
+}
+
+/// What a person reads of a paused run that ended because `reason` keeps it from going on for good.
+pub(super) fn cannot_go_on(reason: &str) -> String {
+    format!(
+        "This turn can't go on: a stored part of its chat is damaged or missing. What it did so \
+         far is kept. ({reason})"
+    )
 }

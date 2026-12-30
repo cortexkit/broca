@@ -546,6 +546,7 @@ fn seed_grant(store: &GrantsStore, key: &str, at: i64) -> Grant {
                 card_id: format!("card-{key}"),
                 decision: Decision::Allow24h,
                 run_live: true,
+                answered_at_ms: None,
             },
             at,
         )
@@ -1020,6 +1021,7 @@ async fn every_manifest_management_operation_answers_or_names_its_role() {
         ("late_results", "tool-provider"),
         ("late_results.ack", "tool-provider"),
         ("tool.catalog", "tool-provider"),
+        ("tool.withdraw", "tool-provider"),
     ]);
     let manifest = broca_module_serve::manifest::manifest("broca");
     let operations = manifest
@@ -1185,6 +1187,7 @@ fn manifest_does_not_advertise_unimplemented_roles_or_operations() {
         "tool.catalog",
         "late_results",
         "late_results.ack",
+        "tool.withdraw",
         "permissions.list",
         "permissions.revoke",
     ] {

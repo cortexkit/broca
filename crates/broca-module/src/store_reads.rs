@@ -40,6 +40,7 @@ pub(crate) mod media_index;
 #[cfg(test)]
 pub(crate) mod media_tests;
 pub mod media_timing;
+pub(crate) mod query;
 pub mod turn;
 
 #[cfg(test)]
@@ -263,6 +264,9 @@ pub struct PageRequest {
     /// Leave out what only a row that came with its chat says beside its message. An export adds
     /// that itself, since it names a part by its position and not as a page does.
     pub without_imported_facts: bool,
+    /// The first message of the longer page that this one is a step of (see
+    /// `SessionReadRequest::page_from`).
+    pub page_from: Option<u64>,
 }
 
 impl PageRequest {
@@ -280,6 +284,7 @@ impl PageRequest {
             include_turn_end_word: req.include_turn_end_word,
             include_sealed: req.include_sealed,
             without_imported_facts: false,
+            page_from: req.page_from,
         }
     }
 }
@@ -438,13 +443,17 @@ pub(crate) fn mismatched() -> ServeError {
     )
 }
 
-/// A read's refusal as the registry's authorization paths report it, keeping its class.
+/// A read's refusal as the registry's authorization paths report it, keeping its class, and what
+/// it says of where the session is.
 pub(crate) fn open_error(error: ServeError) -> crate::registry::OpenError {
     use crate::registry::OpenError;
     match error {
         ServeError::Open(reason, Some(class)) => OpenError::Classified { reason, class },
         ServeError::Open(reason, None) => OpenError::Open(reason),
         ServeError::SessionLeft => OpenError::SessionLeft,
+        ServeError::SessionMoving { cut_id } => OpenError::SessionMoving { cut_id },
+        ServeError::SessionMoved { holder } => OpenError::SessionMoved { holder },
+        ServeError::SessionArchived { archive } => OpenError::SessionArchived { archive },
         other => OpenError::Open(format!("{other:?}")),
     }
 }

@@ -1,7 +1,8 @@
 //! The store actor's answer to `memory.report` (see `crate::memory_report`): its session's
-//! holders and its own, walked when asked. A running run's kept compaction transcript and its
-//! request in flight are reached through weak handles the run leaves (see
-//! `broca_session_loop::shared::RunWindow` and `InFlightStep::request`), held only for the walk.
+//! holders and its own, walked when asked. A running run's kept compaction transcript, the
+//! settings its earlier runs froze and its request in flight are reached through weak handles the
+//! run leaves (see `broca_session_loop::shared::RunWindow` and `InFlightStep::request`), held only
+//! for the walk.
 
 use broca_core::FirstEpisodeV1;
 use broca_protocol::request::{CallOptions, Tool};
@@ -12,7 +13,7 @@ use broca_wire::{MemoryHolders, MemorySession};
 use super::StoreActor;
 use crate::memory_report::{ActorMemory, SetupHeld};
 
-/// Why the rendered body of a request in flight is not reported.
+/// Why the rendered body of a request in flight is not reported, when its run keeps no copy.
 pub(crate) const BODY_UNTRACKED: &str = "not tracked yet";
 
 impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
@@ -21,6 +22,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let session = self.session.held_bytes();
         let run = self.run.as_ref();
         let window = run.and_then(|run| run.window.lock().ok().and_then(|slot| slot.clone()));
+        let settings = window.as_ref().map_or(0, |window| window.settings_bytes());
+        // The body of the last request, which a run that is kept warm holds to send it again.
+        let kept_request = run.map_or(0, |run| run.seal.kept_request_bytes());
         let compaction_entries = window
             .and_then(|window| window.held_bytes(&self.session.conversation))
             .unwrap_or(0);
@@ -45,7 +49,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 .iter()
                 .map(|run| std::mem::size_of_val(run) + run.0.heap_bytes())
                 .sum::<usize>()
-            + slots(&self.pending_views);
+            + slots(&self.pending_views)
+            + settings
+            + kept_request;
         let holders = MemoryHolders {
             messages: session.messages as u64,
             entry_facts: session.entry_facts as u64,
@@ -69,8 +75,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 run_in_progress: run.is_some(),
                 run_id: run.map(|run| run.run_id.0.clone()),
                 holders,
-                request_body_bytes: None,
-                request_body_untracked: request.is_some().then(|| BODY_UNTRACKED.to_owned()),
+                request_body_bytes: (kept_request > 0).then_some(kept_request as u64),
+                request_body_untracked: (request.is_some() && kept_request == 0)
+                    .then(|| BODY_UNTRACKED.to_owned()),
             },
             setup,
         }
@@ -82,10 +89,10 @@ fn slots<T>(vector: &Vec<T>) -> usize {
     vector.capacity() * std::mem::size_of::<T>()
 }
 
-/// A request's options, without its tool list, which the setup parts count. Its episode history
-/// for rendering counts at its inline size. A request's messages share their text and JSON with
-/// the session's window, which counts them, so the request counts only the leaves it holds alone,
-/// such as text its render rewrote.
+/// A request's options, without its tool list, which the setup parts count, and without the list
+/// of the window's runs and their settings, which counts with its run. A request's messages share
+/// their text and JSON with the session's window, which counts them, so the request counts only
+/// the leaves it holds alone, such as text its render rewrote.
 pub(super) fn request_bytes(options: &CallOptions) -> usize {
     let shared: usize = options
         .prompt

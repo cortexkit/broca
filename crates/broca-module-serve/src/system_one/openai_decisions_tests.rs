@@ -601,6 +601,12 @@ fn retry_after_dates_and_seconds_are_preserved_without_guessing() {
     }
 }
 
+/// Takes every OpenAI API key out of a test's listing, also the ones that carry an account's name.
+fn without_openai_keys(listing: &mut broca_subc::vault::ScopedList) {
+    let credentials = &mut listing.credentials;
+    credentials.retain(|row| !row.id.starts_with("apikey:openai"));
+}
+
 #[test]
 fn openai_uses_boot_url_and_row_based_vault_addressing() {
     let overrides = crate::provider_overrides::ProviderOverrides::parse(
@@ -624,15 +630,105 @@ fn openai_uses_boot_url_and_row_based_vault_addressing() {
         .find(|row| row.id == "apikey:openai")
         .unwrap()
         .clone();
-    labeled.id = "apikey:openai:ualtinokgmail".into();
+    labeled.id = "apikey:openai:work".into();
+    without_openai_keys(&mut listing);
     listing.credentials.push(labeled);
     cache.store(listing);
     let addressing = crate::VaultAddressing::new(cache);
     let key = crate::CredentialId::parse(CREDENTIAL_ID).unwrap();
     assert_eq!(
         addressing.vault_id_for(&key).unwrap().as_deref(),
-        Some("apikey:openai:ualtinokgmail")
+        Some("apikey:openai:work")
     );
+}
+
+/// Asking for the model with no OpenAI key, and with two, says what to do about it and names no
+/// key the person doesn't have.
+#[tokio::test]
+async fn a_missing_or_undecided_openai_key_is_refused_with_what_to_do() {
+    use super::test_sign_in::{Billing, SignIn};
+    use crate::llm_tools::held_images_tests::{principal, stamp};
+
+    let no_keys: &[&str] = &[];
+    let two_keys: &[&str] = &["apikey:openai:home", "apikey:openai:work"];
+    for (keys, expected) in [
+        (
+            no_keys,
+            "there is no active OpenAI API key that Model Runner may use. Add one with `ck auth \
+             login`, then try again.",
+        ),
+        (
+            two_keys,
+            "several OpenAI API keys fit (apikey:openai:home, apikey:openai:work) and this model \
+             can use only one. Save the one to use under the id 'apikey:openai', or turn off the \
+             others with `ck auth logout --id <key>`. Then try again.",
+        ),
+    ] {
+        let mut listing = crate::auth_routing::row_listing();
+        let row = listing
+            .credentials
+            .iter()
+            .find(|row| row.id == "apikey:openai")
+            .unwrap()
+            .clone();
+        without_openai_keys(&mut listing);
+        for id in keys {
+            let mut row = row.clone();
+            row.id = (*id).into();
+            listing.credentials.push(row);
+        }
+        let cache = Arc::new(crate::account_routing::ListingCache::default());
+        cache.store(listing);
+        let source = Arc::new(SignIn {
+            credential_id: CREDENTIAL_ID.into(),
+            addressing: Some(crate::VaultAddressing::new(cache)),
+            resolved: None,
+            account: None,
+        });
+        // Nothing listens there: a request that went out would fail with another message.
+        let client = OpenAiDecisions::new(
+            Some("http://127.0.0.1:9/v1"),
+            source,
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        let service = service(Arc::new(client), Some("decision"));
+
+        // The batch call, and the same model asked for through the tool.
+        let batch = service
+            .clone()
+            .spawn_legacy_call_for_test(params(), scope())
+            .await
+            .unwrap_err();
+        let billing = Billing::metered(keys);
+        let tools = Arc::new(crate::llm_tools::LlmTools::new(
+            Arc::new(service.fork_for_tools().with_tool_billing(billing.lookup())),
+            crate::config::LlmToolsConfig {
+                private_content_providers: vec!["openai".into()],
+            },
+            Arc::new(crate::llm_tools::NoPrivateContent),
+        ));
+        let tool = tools
+            .answer(
+                &serde_json::to_vec(&json!({"name":"llm_classify","call_key":"no-key",
+                    "arguments":{"model":OPENAI_DECISIONS,"questions":simple()["questions"],
+                        "item":{"state":"evidence"},"max_cost_usd":1.0}}))
+                .unwrap(),
+                Some(&principal()),
+                &stamp(),
+            )
+            .await
+            .unwrap_err();
+        for refusal in [&batch, &tool] {
+            let refusal: Value = serde_json::from_slice(refusal).unwrap();
+            assert!(
+                refusal["message"].as_str().unwrap().contains(expected),
+                "{refusal}"
+            );
+        }
+        let tool: Value = serde_json::from_slice(&tool).unwrap();
+        assert_eq!(tool["message"], expected);
+    }
 }
 
 const ALL_ANSWERS: &str = r#"{"model":"gpt-6-luna","answers":[{"name":"a_predicate","type":"predicate","probability":0.10},{"name":"b_choice","type":"choice","choice":"b","confidence":8.00e-1,"probabilities":[{"value":"a","probability":1e-3},{"value":"b","probability":0.999}]},{"name":"c_score","type":"score","score":1.00,"confidence":0.90,"probabilities":[{"value":0,"label":"0","probability":0.10},{"value":1,"label":"1","probability":9e-1}]}],"usage":{"input_tokens":1000000,"output_tokens":12,"input_tokens_details":{"cached_tokens":0,"cache_write_tokens":0}}}"#;

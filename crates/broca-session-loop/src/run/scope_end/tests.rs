@@ -38,6 +38,8 @@ struct Plane {
     waits: tokio::sync::Notify,
     /// The provider holds every call it gets.
     holds: bool,
+    /// The scope is gone for good when this call is about to be sent.
+    gives_up_at: Option<&'static str>,
     sent: Mutex<Vec<String>>,
     /// A person's cancel to deliver once the batch closes on the plane, after the plane gave
     /// up the run's scope.
@@ -115,6 +117,12 @@ impl ToolPlane for Plane {
     }
 
     async fn dispatch(&self, _: &BatchCtx, call: &ToolCall) -> DispatchResult {
+        if self.gives_up_at == Some(call.tool_call_id.0.as_str()) {
+            return DispatchResult::ScopeDrained {
+                reason: "scope_not_live".into(),
+                sent: false,
+            };
+        }
         self.sent.lock().unwrap().push(call.tool_call_id.0.clone());
         answer(&call.tool_call_id, "ran")
     }
@@ -125,7 +133,7 @@ impl ToolPlane for Plane {
         call: &ToolCall,
         key: DispatchKey<'_>,
     ) -> DispatchResult {
-        if !self.holds {
+        if !self.holds || self.gives_up_at == Some(call.tool_call_id.0.as_str()) {
             return self.dispatch(ctx, call).await;
         }
         let held = ProviderHeldReply {
@@ -151,6 +159,7 @@ impl ToolPlane for Plane {
 /// Hands over the late result of every held call at once, when there is one.
 struct Late {
     has_results: bool,
+    /// The calls whose provider was asked to stop because the run's scope ended.
     withdrawn: Mutex<Vec<String>>,
 }
 
@@ -173,6 +182,10 @@ impl ProviderHeldLifecycle for Late {
     }
 
     async fn withdraw_held(&self, call: &ProviderHeldReply) -> Result<(), String> {
+        panic!("nobody cancelled {}", call.tool_call_id.0)
+    }
+
+    async fn withdraw_after_scope_end(&self, call: &ProviderHeldReply) -> Result<(), String> {
         self.withdrawn
             .lock()
             .unwrap()
@@ -182,7 +195,10 @@ impl ProviderHeldLifecycle for Late {
 }
 
 /// Asks for its tool calls once, then answers.
-struct Model(Mutex<VecDeque<Vec<ContentBlock>>>);
+struct Model {
+    steps: Mutex<VecDeque<Vec<ContentBlock>>>,
+    render_config: Value,
+}
 
 impl Model {
     fn calling(calls: &[&str]) -> Self {
@@ -198,25 +214,57 @@ impl Model {
                 })
             })
             .collect();
+        Self::asking(calls, serde_json::json!({"render_config": "stateless"}))
+    }
+
+    fn asking(calls: Vec<ContentBlock>, render_config: Value) -> Self {
         let done = vec![ContentBlock::Text {
             text: "Done.".into(),
         }];
-        Self(Mutex::new([calls, done].into()))
+        Self {
+            steps: Mutex::new([calls, done].into()),
+            render_config,
+        }
+    }
+
+    /// A model whose runs serve the clock tools themselves. It asks for `work`, for an hour's
+    /// sleep and then for the time.
+    fn sleeping() -> Self {
+        use crate::persistent_tests::{chatgpt_mode, clock_call, sleep_call};
+        use broca_provider::persistent_reasoning::{self, PersistentReasoning, CURR_TIME_TOOL};
+        let mut frozen = broca_provider::families::openai_responses_chatgpt_frozen_config("m");
+        let mode = PersistentReasoning::Chatgpt(chatgpt_mode(NOW));
+        assert!(persistent_reasoning::freeze(&mut frozen, mode));
+        let calls = vec![
+            clock_call("c1", "work", serde_json::json!({})),
+            sleep_call("s2", 3_600_000),
+            clock_call("t3", CURR_TIME_TOOL, serde_json::json!({})),
+        ];
+        Self::asking(calls, serde_json::to_value(&frozen).unwrap())
     }
 
     fn requests_left(&self) -> usize {
-        self.0.lock().unwrap().len()
+        self.steps.lock().unwrap().len()
     }
 }
 
 #[async_trait::async_trait]
 impl Provider for Model {
+    fn render_config_blob(&self) -> Value {
+        self.render_config.clone()
+    }
+
     async fn step(
         &self,
         _: StepId,
         _: &CallOptions,
     ) -> tokio::sync::mpsc::Receiver<NormalizedEvent> {
-        let content = self.0.lock().unwrap().pop_front().expect("a scripted step");
+        let content = self
+            .steps
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("a scripted step");
         let finish_reason = match content[0] {
             ContentBlock::ToolCall(_) => FinishReason::ToolCalls,
             _ => FinishReason::Stop,
@@ -381,6 +429,25 @@ impl Chat {
             .unwrap()
     }
 
+    /// The chat as the next process finds it when a crash kept the first `kept` of its records.
+    async fn cut(&self, kept: usize) -> Self {
+        let mut cut = Self::new().await;
+        cut.parts.parts = self.parts.parts.clone();
+        let records = self.records().await;
+        cut.session.append(&records[..kept], true).await.unwrap();
+        cut
+    }
+
+    /// What opening the chat does with a run that a crash left running.
+    async fn seal(&mut self, model: &Model) -> Finished {
+        let (plane, held) = (Plane::default(), Late::new(false));
+        let seams = self.seams(model, &plane, &held, &Ends::default());
+        let cause = broca_core::seal::SealCause::CrashOrphan;
+        crate::run::seal(&mut self.session, &self.parts, &seams, cause)
+            .await
+            .unwrap()
+    }
+
     async fn records(&self) -> Vec<Record> {
         let records = self.session.open_log_records().await.unwrap();
         records.into_iter().map(|(_, record)| record).collect()
@@ -474,6 +541,30 @@ async fn a_persons_stop_during_the_wait_ends_the_run_cancelled() {
     assert!(plane.sent().is_empty());
     assert_eq!(chat.results().await.len(), 1, "the call isn't left open");
     assert_eq!(model.requests_left(), 1);
+}
+
+/// A drain and a person's stop reach the waiting run together. The stop wins over the pause for
+/// the restart, and the calls that were never sent get their results with the run's end.
+#[tokio::test]
+async fn a_persons_stop_that_comes_with_a_drain_leaves_no_call_open() {
+    let mut chat = Chat::new().await;
+    let model = Model::calling(&["c1", "c2"]);
+    let plane = Plane::starting([Start::Waits]);
+    let ends = Ends::default();
+    let (ended, ()) = tokio::join!(chat.run(&model, &plane, &ends, false), async {
+        waits(&plane).await;
+        ends.drain.cancel();
+        ends.cancel.cancel();
+    });
+    assert_eq!(
+        (ended.reason, ended.paused),
+        (RunFinishReason::Cancelled, None)
+    );
+    assert!(plane.sent().is_empty());
+    let results = chat.results().await;
+    let ids: Vec<&str> = results.iter().map(|(id, _, _)| id.as_str()).collect();
+    assert_eq!(ids, ["c1", "c2"]);
+    assert!(chat.session.conversation().open_tool_turn().is_none());
 }
 
 /// A run taken up again for a late result alone needs no route, so its plane is told that
@@ -667,5 +758,202 @@ async fn a_stop_or_drain_during_the_wait_leaves_a_held_batch_with_an_unsent_call
         let ended = chat.resume(&model, &next_plane, &Late::new(true)).await;
         assert_eq!(ended.reason, RunFinishReason::Completed, "drains: {drains}");
         assert_eq!(next_plane.sent(), ["c2"], "drains: {drains}");
+    }
+}
+
+/// The run gave up its scope in the middle of a batch, and the process ended before the run's end
+/// was written: right after the last result, or, as an earlier version could leave it, with the
+/// batch closed. The scope is back when the next process goes on. The run still ends, and the model
+/// isn't asked again.
+#[tokio::test]
+async fn a_run_that_gave_up_its_scope_ends_after_a_crash_even_if_the_scope_is_back() {
+    for sequential in [false, true] {
+        let mut chat = Chat::new().await;
+        let model = Model::calling(&["c1", "c2"]);
+        let plane = Plane {
+            gives_up_at: Some("c1"),
+            ..Default::default()
+        };
+        let ended = chat.run(&model, &plane, &Ends::default(), sequential).await;
+        assert_eq!(ended.reason, RunFinishReason::Error);
+        assert_eq!(chat.error().await["provider_code"], SCOPE_ENDED);
+        let records = chat.records().await;
+        let at = |wanted: fn(&Record) -> bool| records.iter().position(wanted).unwrap();
+        let closed = at(|record| matches!(record, Record::BatchEnd(_)));
+        let ended = at(|record| matches!(record, Record::RunEnd(_)));
+        for kept in [closed, ended] {
+            let label = format!("sequential: {sequential}, kept: {kept} of {closed} or {ended}");
+            let mut cut = chat.cut(kept).await;
+            let paused = cut.seal(&model).await;
+            assert_eq!(paused.paused, Some(PauseReason::Restart), "{label}");
+            let plane = Plane::default();
+            let ended = cut.resume(&model, &plane, &Late::new(false)).await;
+            assert_eq!(ended.reason, RunFinishReason::Error, "{label}");
+            assert_eq!(cut.error().await["provider_code"], SCOPE_ENDED, "{label}");
+            assert_eq!(cut.results().await.len(), 2, "{label}");
+            assert!(plane.sent().is_empty(), "{label}");
+            assert_eq!(model.requests_left(), 1, "{label}");
+            assert!(cut.session.conversation().open_tool_turn().is_none());
+        }
+    }
+}
+
+/// The same, with a call that a provider still held when the process ended. A late result that is
+/// there is stored, and otherwise the hold is closed and withdrawn.
+#[tokio::test]
+async fn a_held_call_of_a_run_that_gave_up_its_scope_is_closed_after_a_crash() {
+    let mut chat = Chat::new().await;
+    let model = Model::calling(&["c1", "c2"]);
+    let plane = Plane {
+        holds: true,
+        gives_up_at: Some("c1"),
+        ..Default::default()
+    };
+    let ended = chat.run(&model, &plane, &Ends::default(), false).await;
+    assert_eq!(ended.reason, RunFinishReason::Error);
+    let records = chat.records().await;
+    let at = |wanted: fn(&Record) -> bool| records.iter().position(wanted).unwrap();
+    let refused = at(|record| matches!(record, Record::ToolOutcome(_)));
+    let held = at(|record| matches!(record, Record::ToolHeld(_)));
+    let kept = refused.max(held) + 1;
+    let outcomes = records[..kept].iter();
+    let outcomes = outcomes.filter(|record| matches!(record, Record::ToolOutcome(_)));
+    assert_eq!(outcomes.count(), 1, "the held call has no result yet");
+    for there in [true, false] {
+        let mut cut = chat.cut(kept).await;
+        let (plane, late) = (Plane::default(), Late::new(there));
+        let ended = cut.resume(&model, &plane, &late).await;
+        assert_eq!(ended.reason, RunFinishReason::Error, "{there}");
+        assert_eq!(cut.error().await["provider_code"], SCOPE_ENDED, "{there}");
+        let results = cut.results().await;
+        let expected = match there {
+            true => CallOutcome::Completed,
+            false => CallOutcome::Unknown,
+        };
+        assert_eq!((results[1].0.as_str(), results[1].1), ("c2", expected));
+        let withdrawn = late.withdrawn.lock().unwrap().clone();
+        assert_eq!(withdrawn.is_empty(), there, "{withdrawn:?}");
+        assert_eq!(model.requests_left(), 1, "{there}");
+    }
+}
+
+/// Drives `run` to its end. The clock stands still, so a run that starts a sleep would never end.
+async fn without_sleeping(run: impl std::future::Future<Output = Finished>) -> Finished {
+    broca_test_support::wait_for("the run ends without a sleep", run, || "it sleeps".into()).await
+}
+
+fn started_sleeps(records: &[Record]) -> usize {
+    let sleeps = records.iter().filter(
+        |record| matches!(record, Record::ToolIntent(intent) if intent.wake_at_ms.is_some()),
+    );
+    sleeps.count()
+}
+
+/// The scope is gone when a batch with a sleep opens, or when its other call is about to be sent.
+/// The run ends at once: neither clock call runs, and each says so. After a kill right behind the
+/// refused call, the next process ends the run the same way, though the scope is back.
+#[tokio::test(start_paused = true)]
+async fn a_run_that_gives_up_its_scope_leaves_its_clock_calls() {
+    for at_open in [true, false] {
+        let mut chat = Chat::new().await;
+        let model = Model::sleeping();
+        let plane = match at_open {
+            true => Plane::starting([Start::Gone]),
+            false => Plane {
+                gives_up_at: Some("c1"),
+                ..Default::default()
+            },
+        };
+        let ends = Ends::default();
+        let ended = without_sleeping(chat.run(&model, &plane, &ends, false)).await;
+        assert_eq!(ended.reason, RunFinishReason::Error, "at open: {at_open}");
+        assert_eq!(chat.error().await["provider_code"], SCOPE_ENDED);
+        let records = chat.records().await;
+        assert_eq!(started_sleeps(&records), 0, "at open: {at_open}");
+        assert_left(&chat).await;
+        assert!(plane.sent().is_empty());
+        assert_eq!(model.requests_left(), 1, "at open: {at_open}");
+
+        if !at_open {
+            let refused = records
+                .iter()
+                .position(|record| matches!(record, Record::ToolOutcome(_)))
+                .unwrap();
+            let mut killed = chat.cut(refused + 1).await;
+            assert_eq!(killed.results().await.len(), 1);
+            let (plane, late) = (Plane::default(), Late::new(false));
+            let ended = without_sleeping(killed.resume(&model, &plane, &late)).await;
+            assert_eq!(ended.reason, RunFinishReason::Error);
+            assert_eq!(killed.error().await["provider_code"], SCOPE_ENDED);
+            assert_eq!(started_sleeps(&killed.records().await), 0);
+            assert_left(&killed).await;
+            assert!(plane.sent().is_empty());
+            assert_eq!(model.requests_left(), 1);
+        }
+    }
+}
+
+/// Each of the three calls [`Model::sleeping`] makes says that the scope was gone.
+async fn assert_left(chat: &Chat) {
+    let results = chat.results().await;
+    let ids: Vec<&str> = results.iter().map(|(id, _, _)| id.as_str()).collect();
+    assert_eq!(ids, ["c1", "s2", "t3"]);
+    for (id, _, text) in &results {
+        assert!(text.contains("scope_not_live"), "{id}: {text}");
+    }
+    assert!(chat.session.conversation().open_tool_turn().is_none());
+}
+
+/// A restart cut the sleep, and the scope is gone when the next process takes the run up. The
+/// sleep isn't waited for: it says for how long it slept, and the run ends.
+#[tokio::test(start_paused = true)]
+async fn a_started_sleep_ends_with_the_scope_of_its_run() {
+    let mut chat = Chat::new().await;
+    let model = Model::sleeping();
+    let plane = Plane::default();
+    let ends = Ends::default();
+    let (paused, ()) = tokio::join!(chat.run(&model, &plane, &ends, false), async {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        ends.stop.cancel();
+    });
+    assert_eq!(paused.paused, Some(PauseReason::Restart));
+    assert_eq!(started_sleeps(&chat.records().await), 1);
+    assert_eq!(chat.results().await.len(), 1);
+
+    let (plane, late) = (Plane::starting([Start::Gone]), Late::new(false));
+    let ended = without_sleeping(chat.resume(&model, &plane, &late)).await;
+    assert_eq!(ended.reason, RunFinishReason::Error);
+    assert_eq!(chat.error().await["provider_code"], SCOPE_ENDED);
+    let results = chat.results().await;
+    let [(_, _, ran), (_, _, slept), (_, _, not_run)] = &results[..] else {
+        panic!("{results:?}")
+    };
+    assert_eq!(ran, "ran");
+    assert_eq!(
+        *slept,
+        broca_provider::persistent_reasoning::sleep_stopped_output(0)
+    );
+    assert!(not_run.contains("scope_not_live"), "{not_run}");
+    assert!(plane.sent().is_empty());
+    assert_eq!(model.requests_left(), 1);
+}
+
+/// The session's folded state and the tool plane read the same codes as the end of a scope.
+#[test]
+fn the_stored_state_knows_every_code_of_an_ended_scope() {
+    for code in [
+        "scope_ended",
+        "scope_not_live",
+        "scope_parent_ended",
+        "scope_unsupported",
+        "scope_unverifiable",
+        "scope_epoch_mismatch",
+        "outcome_unknown",
+    ] {
+        assert_eq!(
+            broca_session_store::fold::operations::scope_has_ended(code),
+            scope_has_ended(code),
+            "{code}"
+        );
     }
 }

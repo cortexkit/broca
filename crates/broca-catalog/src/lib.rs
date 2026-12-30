@@ -1773,7 +1773,7 @@ mod tests {
                 text: "Hello".into(),
             }],
         }]);
-        let renderer = wire_family(family).expect("family is implemented");
+        let renderer = wire_family(family);
         let rendered = String::from_utf8(renderer.render(&frozen, &opts)).unwrap();
 
         assert!(
@@ -1876,7 +1876,7 @@ mod tests {
             ReasoningPolicy::AnthropicInterleaved { .. }
         ));
         let family = provider.wire_family;
-        let renderer = wire_family(family).expect("Anthropic family is implemented");
+        let renderer = wire_family(family);
 
         // A model that declares reasoning=false freezes ReasoningPolicy::None, NOT the
         // provider-wide interleaved shape.
@@ -2292,7 +2292,7 @@ mod tests {
                 catalog_frozen.project_id = Some("test-project".into());
             }
 
-            let renderer = wire_family(family).expect("family is implemented");
+            let renderer = wire_family(family);
             let mut helper_frozen = helper(family, model_id);
             if family == WireFamilyId::OpenAiResponsesChatgpt {
                 // Compare renderer shape at the fixture's explicit cap, not the helper's

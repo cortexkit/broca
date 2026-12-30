@@ -179,15 +179,14 @@ impl UploadAccess<'_> {
         tag: &UploadTag,
     ) -> Result<Result<UploadResolution, broca_session_store::session::SessionError>, ServeError>
     {
-        use crate::store_reads::{StoreReadReply, StoreReadRequest};
+        use crate::store_reads::query;
         use broca_session_store::session::SessionError;
 
         for repin in [true, false] {
-            let read = StoreReadRequest::UploadLink(tag.clone());
+            let read = query::UploadLink(tag.clone());
             match pinned.store.read(self.registry, self.session, read).await? {
-                Some(StoreReadReply::UploadLink(Err(SessionError::Moved))) if repin => continue,
-                Some(StoreReadReply::UploadLink(result)) => return Ok(result),
-                Some(_) => return Err(crate::store_reads::mismatched()),
+                Some(Err(SessionError::Moved)) if repin => continue,
+                Some(result) => return Ok(result),
                 None => return Err(ServeError::UnknownSession),
             }
         }
@@ -572,17 +571,19 @@ async fn read_medium(
     sha256: &str,
     generation: &crate::store_status::MediaReadGeneration,
 ) -> Result<Option<crate::store_reads::StoredMedia>, ServeError> {
-    use crate::store_reads::{StoreReadReply, StoreReadRequest};
-    let read = StoreReadRequest::Media {
-        sha256: sha256.to_owned(),
-        generation: generation.clone(),
-    };
-    match store.read(registry, session, read).await? {
-        Some(StoreReadReply::Media(media)) => media,
-        Some(_) => Err(crate::store_reads::mismatched()),
-        // The session's creation never committed, so no record names anything.
-        None => Ok(None),
-    }
+    use crate::store_reads::query;
+    // A missing session means its creation never committed, so no record names anything.
+    store
+        .read(
+            registry,
+            session,
+            query::Media {
+                sha256: sha256.to_owned(),
+                generation: generation.clone(),
+            },
+        )
+        .await?
+        .unwrap_or(Ok(None))
 }
 
 /// The reply to `request` for the medium `reference`, whose verified bytes are `bytes`: its size

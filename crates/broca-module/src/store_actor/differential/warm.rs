@@ -317,21 +317,24 @@ async fn side(
     first.model = broca_protocol::ModelHandle::new("anthropic", "claude-opus-4-8");
     let outcome = side
         .registry
-        .route_submission_with_order(
+        .route_submission(
             &side.key,
-            RunId("r1".into()),
-            first,
-            RunKind::FreshOrResume,
-            SendKey::Minted,
-            false,
-            broca_protocol::Delivery::Queue,
-            None,
-            None,
-            None,
-            None,
-            None,
-            false,
-            None,
+            crate::session_cmd::ActorSend {
+                list_wait: Default::default(),
+                session_class: None,
+                retention: None,
+                stop_sequences_named: false,
+                conversation_key: None,
+                title: None,
+                run_id: Some(RunId("r1".into())),
+                request: Box::new(first),
+                kind: RunKind::FreshOrResume,
+                key: SendKey::Minted,
+                skip_materialization: false,
+                delivery: broca_protocol::Delivery::Queue,
+                plan: None,
+                order: None,
+            },
         )
         .await
         .unwrap();
@@ -427,21 +430,24 @@ async fn an_automatic_session(
     first.cache = Some(serde_json::from_value(serde_json::json!({"keep_warm": "auto"})).unwrap());
     assert!(matches!(
         registry
-            .route_submission_with_order(
+            .route_submission(
                 &key,
-                RunId("r1".into()),
-                first,
-                RunKind::FreshOrResume,
-                SendKey::Minted,
-                false,
-                broca_protocol::Delivery::Queue,
-                None,
-                None,
-                None,
-                None,
-                class.map(str::to_owned),
-                false,
-                None,
+                crate::session_cmd::ActorSend {
+                    list_wait: Default::default(),
+                    session_class: class.map(str::to_owned),
+                    retention: None,
+                    stop_sequences_named: false,
+                    conversation_key: None,
+                    title: None,
+                    run_id: Some(RunId("r1".into())),
+                    request: Box::new(first),
+                    kind: RunKind::FreshOrResume,
+                    key: SendKey::Minted,
+                    skip_materialization: false,
+                    delivery: broca_protocol::Delivery::Queue,
+                    plan: None,
+                    order: None,
+                },
             )
             .await
             .unwrap(),

@@ -55,7 +55,9 @@ llm-runner's contract has it, it is refused like a denied call: `run.tool_calls`
 `refused`. Losing a tool route does not prove the run's scope ended. When the daemon
 says that the run's scope or its parent ended, the calls that weren't sent wait a minute for it to
 come back. When it doesn't, broca settles the batch, ends the run with the error `scope_ended`, and
-makes no further model request. A sent call doesn't wait, and its closed route ends no run. Caller cancellation, run stop
+makes no further model request. The batch's close and the run's end are one write. If broca stops
+after the calls have their results and before that write, the resumed run ends the same way, even if
+the scope is back by then. A sent call doesn't wait, and its closed route ends no run. Caller cancellation, run stop
 conditions, model request errors and runner or host shutdown also end a run independently of
 tool results.
 

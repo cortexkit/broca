@@ -42,5 +42,4 @@ broca-test-support = { path = "../broca-test-support" }
 # Tests of the paths that copy WAL bytes need a gated frame this build can read; see
 # `broca_wal::framing::TEST_KNOWN_FEATURE`.
 broca-records = { path = "../broca-records", features = ["fs-override"] }
-async-trait.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

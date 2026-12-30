@@ -28,7 +28,7 @@ use broca_protocol::{
         ToolCall, ToolOutput,
     },
     display::DisplayEvent,
-    error::ProviderError,
+    error::{ErrorClass, ProviderError},
     ids::{MessageId, ToolCallId},
     provider::{NormalizedEvent, ProviderControl},
     request::{CallOptions, Tool, ToolChoice},
@@ -828,13 +828,29 @@ fn convert_tool_choice(tc: &ToolChoice, name_map: &crate::tool_name_alias::ToolN
 
 /// An in-progress tool call assembled from streamed deltas. The provider's `index`
 /// identifies the current call when an id is absent; a non-empty id can open another
-/// ordered entry when it conflicts with the latest call at that index.
+/// ordered entry when it conflicts with the latest call at that index, and so can the start of
+/// another call under the same id ([`Self::is_followed_by`]).
 #[derive(Default)]
 struct ToolCallBuf {
     index: u64,
     id: String,
     name: String,
     arguments: String,
+}
+
+impl ToolCallBuf {
+    /// Whether a delta that names this call by its id or index starts another one. A provider may
+    /// repeat the name in every delta of a call. So the same name starts a call only when it
+    /// brings a new JSON object after a complete one.
+    fn is_followed_by(&self, name: &str, arguments: &str) -> bool {
+        if name.is_empty() || self.name.is_empty() {
+            return false;
+        }
+        name != self.name
+            || (arguments.trim_start().starts_with('{')
+                && self.arguments.trim_end().ends_with('}')
+                && serde_json::from_str::<serde::de::IgnoredAny>(&self.arguments).is_ok())
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -848,7 +864,8 @@ enum ReplyPart {
 /// and tool-call argument fragments normally accumulate by index (id+name arrive in the
 /// first fragment, `arguments`
 /// stream as string fragments). Some OpenAI-compatible providers reuse an index for
-/// parallel calls, so non-empty ids take precedence over that index when they differ.
+/// parallel calls, so non-empty ids take precedence over that index when they differ. Others give
+/// two calls one id. They stay two calls, and the run answers the second with an error.
 /// The assembled message is emitted on `finish()` (EOF), after either a non-null
 /// finish reason or the `[DONE]` sentinel confirms the response completed. Usage is
 /// taken from the optional trailing usage chunk.
@@ -1183,48 +1200,52 @@ impl OpenAiChatNormalizer {
 
         if let Some(tcs) = delta.get("tool_calls").and_then(|t| t.as_array()) {
             for tc in tcs {
+                // A delta without an index belongs to the first call.
                 let index = tc.get("index").and_then(Value::as_u64).unwrap_or(0);
                 let id = tc
                     .get("id")
                     .and_then(Value::as_str)
                     .filter(|id| !id.is_empty());
-                let slot = self.tool_call_slot(index, id);
+                let function = |member: &str| {
+                    tc.get("function")
+                        .and_then(|function| function.get(member))
+                        .and_then(Value::as_str)
+                };
+                let name = function("name").unwrap_or_default();
+                let arguments = function("arguments");
+                let slot = self.tool_call_slot(index, id, name, arguments.unwrap_or_default());
                 self.display_parts
                     .reserve((2, slot as u64), "openai_chat", self.step_id, out);
                 let buf = &mut self.tool_calls[slot];
                 if let Some(id) = id {
                     buf.id = id.to_owned();
                 }
-                if let Some(func) = tc.get("function") {
-                    if let Some(name) = func.get("name").and_then(Value::as_str) {
-                        if !name.is_empty() {
-                            buf.name = name.to_owned();
-                        }
-                    }
-                    if let Some(args) = func.get("arguments").and_then(Value::as_str) {
-                        buf.arguments.push_str(args);
-                        self.arguments_guard.stream(
-                            slot as u64,
-                            &buf.id,
-                            &buf.name,
-                            &buf.arguments,
-                            args,
-                        );
-                        let tcid = ToolCallId(buf.id.clone());
-                        self.display_parts.delta(
-                            (2, slot as u64),
-                            DisplayEvent::ToolInputDelta {
-                                mid: None,
-                                part: None,
-                                tool_call_id: tcid,
-                                tool_name: crate::normalize::known_name(&buf.name),
-                                delta: args.to_owned(),
-                            },
-                            "openai_chat",
-                            self.step_id,
-                            out,
-                        );
-                    }
+                if !name.is_empty() {
+                    buf.name = name.to_owned();
+                }
+                if let Some(args) = arguments {
+                    buf.arguments.push_str(args);
+                    self.arguments_guard.stream(
+                        slot as u64,
+                        &buf.id,
+                        &buf.name,
+                        &buf.arguments,
+                        args,
+                    );
+                    let tcid = ToolCallId(buf.id.clone());
+                    self.display_parts.delta(
+                        (2, slot as u64),
+                        DisplayEvent::ToolInputDelta {
+                            mid: None,
+                            part: None,
+                            tool_call_id: tcid,
+                            tool_name: crate::normalize::known_name(&buf.name),
+                            delta: args.to_owned(),
+                        },
+                        "openai_chat",
+                        self.step_id,
+                        out,
+                    );
                 }
             }
         }
@@ -1232,32 +1253,31 @@ impl OpenAiChatNormalizer {
         Ok(())
     }
 
-    fn tool_call_slot(&mut self, index: u64, id: Option<&str>) -> usize {
-        if let Some(id) = id {
-            if let Some(slot) = self
-                .tool_calls
+    /// The position of the call that a delta continues or starts.
+    fn tool_call_slot(
+        &mut self,
+        index: u64,
+        id: Option<&str>,
+        name: &str,
+        arguments: &str,
+    ) -> usize {
+        let calls = &self.tool_calls;
+        let same_index = calls.iter().rposition(|call| call.index == index);
+        let continued = match id {
+            None => same_index,
+            // By the protocol the index says which call a delta belongs to. So a tool named under
+            // an index that no call has yet is another call, also with the id of an earlier one:
+            // taken for that one, it would give it arguments that the model meant for this call.
+            _ if same_index.is_none() && !name.is_empty() => None,
+            // The id wins over a wrong index. Where two calls have the same id, the index tells
+            // them apart. An id can also arrive after the first delta of its call.
+            Some(id) => calls
                 .iter()
-                .position(|buf| !buf.id.is_empty() && buf.id == id)
-            {
-                return slot;
-            }
-        }
-        let current = self.tool_calls.iter().rposition(|buf| buf.index == index);
-        if let Some(id) = id {
-            if let Some(slot) = current {
-                // An absent current id is still compatible with the first id that arrives;
-                // only two concrete, different ids identify separate calls.
-                if !self.tool_calls[slot].id.is_empty() && self.tool_calls[slot].id != id {
-                    self.tool_calls.push(ToolCallBuf {
-                        index,
-                        id: id.to_owned(),
-                        ..ToolCallBuf::default()
-                    });
-                    return self.tool_calls.len() - 1;
-                }
-            }
-        }
-        if let Some(slot) = current {
+                .rposition(|call| call.id == id && call.index == index)
+                .or_else(|| calls.iter().rposition(|call| call.id == id))
+                .or_else(|| same_index.filter(|slot| calls[*slot].id.is_empty())),
+        };
+        if let Some(slot) = continued.filter(|slot| !calls[*slot].is_followed_by(name, arguments)) {
             return slot;
         }
         self.tool_calls.push(ToolCallBuf {
@@ -1424,6 +1444,20 @@ impl OpenAiChatNormalizer {
         if let Some(evidence) = &self.response_evidence {
             evidence.lock().unwrap().observe_usage(u, self.usage);
         }
+    }
+
+    fn step_finished(&mut self, finish_reason: FinishReason) -> NormalizedEvent {
+        NormalizedEvent::Control(ProviderControl::StepFinished {
+            raw_finish_reason: self.raw_finish_reason.take(),
+            step_id: self.step_id,
+            usage: self.usage,
+            finish_reason,
+            service_tier_used: self.service_tier_used.clone(),
+            speed_used: self.speed_used.clone(),
+            // No non-Anthropic family reports a server-side fallback or per-model usage.
+            served_model: None,
+            usage_iterations: None,
+        })
     }
 
     fn assemble_message(
@@ -1605,6 +1639,12 @@ impl StreamNormalizer for OpenAiChatNormalizer {
             Some(finish_reason) => finish_reason,
             None => FinishReason::Other,
         };
+        if finish_reason == FinishReason::Error {
+            // The provider says that it broke the answer off. Without a message and `Finished`
+            // the transport asks again, as for a stream that was cut in transit.
+            out.push(self.step_finished(finish_reason));
+            return Ok(out);
+        }
         let message = self.assemble_message(&mut out)?;
         let finish_reason = if self.arguments_guard.fired() {
             FinishReason::Length
@@ -1614,17 +1654,7 @@ impl StreamNormalizer for OpenAiChatNormalizer {
         out.extend(self.arguments_guard.events(&self.response_evidence));
         out.extend([
             NormalizedEvent::Control(ProviderControl::AssistantMessage { message }),
-            NormalizedEvent::Control(ProviderControl::StepFinished {
-                raw_finish_reason: self.raw_finish_reason.take(),
-                step_id: self.step_id,
-                usage: self.usage,
-                finish_reason,
-                service_tier_used: self.service_tier_used.clone(),
-                speed_used: self.speed_used.clone(),
-                // No non-Anthropic family reports a server-side fallback or per-model usage.
-                served_model: None,
-                usage_iterations: None,
-            }),
+            self.step_finished(finish_reason),
             NormalizedEvent::Control(ProviderControl::Finished {
                 usage: self.usage,
                 finish_reason,
@@ -1659,16 +1689,25 @@ fn openai_chat_stream_error(envelope: &Value) -> Option<ProviderError> {
         .and_then(Value::as_str)
         .unwrap_or("OpenAI Chat stream reported an error")
         .to_owned();
+    // A prompt that is too long is recognized as it is over HTTP, before any generic code.
+    let overflow_code = crate::normalize::context_overflow_code(
+        WireFamilyId::OpenAiChat,
+        provider_code,
+        &message,
+        status,
+    );
     // A stated status classifies the error as the same refusal over HTTP would be. Without one,
     // a code or type the shared table knows keeps its class (an `invalid_request_error` type
     // with an unfamiliar code is still a request fault), and any other code follows the
     // Responses stream rule: transient unless known to be unrecoverable.
     let class = match status {
+        _ if overflow_code.is_some() => ErrorClass::ContextOverflow,
         Some(_) => classify_error_with_status_defaults(provider_code, status),
         None => crate::normalize::classify_error(provider_code, None)
             .or_else(|| crate::normalize::classify_error(error_type, None))
             .unwrap_or_else(|| crate::normalize::openai_stream_error_class(provider_code)),
     };
+    let provider_code = overflow_code.or(provider_code);
 
     Some(ProviderError {
         provider_details: None,
@@ -1745,6 +1784,9 @@ fn nonnegative_number_or_string(value: &Value) -> Option<f64> {
 
 fn map_finish_reason(fr: &str) -> FinishReason {
     match fr {
+        // DeepSeek (the first two) and Z.ai document these for an answer they had to break off.
+        // They come on a 200 stream, where an HTTP status can't say it any more.
+        "insufficient_system_resource" | "aborted" | "network_error" => FinishReason::Error,
         "stop" => FinishReason::Stop,
         "length" => FinishReason::Length,
         "tool_calls" | "function_call" => FinishReason::ToolCalls,

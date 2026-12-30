@@ -238,6 +238,50 @@ async fn llm_extract_route_replies_and_samples() {
 }
 
 #[tokio::test]
+async fn llm_extract_keeps_the_program_result_when_a_second_copy_would_not_fit() {
+    let rig = Rig::new().await;
+    let tools = tools(&rig);
+    let state = "\"".repeat(510_000);
+    let mut args = arguments(&state, 10.0);
+    let mut answers = json!({});
+    let answer = json!({"type":"number", "value":123, "extra":"\"".repeat(4_070)});
+    assert!(answer.to_string().len() <= MAX_ANSWER_BYTES as usize);
+    for i in 0..8 {
+        let name = format!("field{i}");
+        args["fields"][&name] = json!({"type":"number"});
+        answers[&name] = answer.clone();
+    }
+    answers["total"] = json!({"type":"number", "value":123});
+    rig.script_ok(
+        &state,
+        &answers.to_string(),
+        r#", "usage":{"input_tokens":10}"#,
+    );
+
+    let reply = call(&tools, "large-result", args.clone()).await.unwrap();
+    let limit = cortexkit_role_tool_provider::result::MAX_RESULT_BYTES;
+    assert!(reply.get().len() < limit, "{} bytes", reply.get().len());
+    let decoded: Value = serde_json::from_str(reply.get()).unwrap();
+    let data = &decoded["structuredContent"];
+    assert!(data["state_text"].as_str() == Some(state.as_str()));
+    assert!(data["answers"] == answers);
+    assert_eq!(data["cost_usd"], 0.0000011);
+    let text = decoded["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("structuredContent"));
+    let duplicated = json!({
+        "content":[{"type":"text", "text":data.to_string()}], "structuredContent":data
+    });
+    assert!(duplicated.to_string().len() >= limit);
+    let replay = call(&tools, "large-result", args).await.unwrap();
+    assert!(replay.get() == reply.get());
+    assert_eq!(rig.cloudflare.received().len(), 1);
+    assert_eq!(
+        rig.export.read_export_page(None, 100).unwrap().facts.len(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn llm_extract_retries_an_unverified_run_without_a_card() {
     let rig = Rig::new().await;
     {
@@ -554,7 +598,7 @@ async fn an_extraction_tool_call_keeps_the_id_of_the_list_that_priced_it() {
         let extractor = service.tool_extractor().unwrap();
         let stored = extractor
             .service
-            .store
+            .store()
             .lookup("llm.extract", &batch_id)
             .unwrap()
             .unwrap();

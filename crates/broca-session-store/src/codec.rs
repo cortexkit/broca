@@ -163,6 +163,31 @@ pub trait Value: Sized {
     fn missing() -> Option<Self> {
         None
     }
+
+    /// Adds `at` to `found` if this type is the one named `wanted`, and otherwise the fields below
+    /// it that hold such a value, each after a dot. The declaring macros go through the fields of
+    /// a type; a type with an encoding of its own counts as one value.
+    #[cfg(test)]
+    #[doc(hidden)]
+    fn places(wanted: &str, at: &str, found: &mut Vec<String>) {
+        if Self::NAME == wanted {
+            found.push(at.to_owned());
+        }
+    }
+}
+
+/// [`Value::places`] for the values of a map.
+#[cfg(test)]
+#[doc(hidden)]
+pub trait MapPlaces {
+    fn places(wanted: &str, at: &str, found: &mut Vec<String>);
+}
+
+#[cfg(test)]
+impl<K, V: Value> MapPlaces for std::collections::BTreeMap<K, V> {
+    fn places(wanted: &str, at: &str, found: &mut Vec<String>) {
+        V::places(wanted, at, found);
+    }
 }
 
 #[cfg(test)]
@@ -997,6 +1022,10 @@ impl<T: Value> Value for Box<T> {
     fn missing() -> Option<Self> {
         T::missing().map(Box::new)
     }
+    #[cfg(test)]
+    fn places(wanted: &str, at: &str, found: &mut Vec<String>) {
+        T::places(wanted, at, found);
+    }
 }
 
 /// A value shared between holders in memory (a message the conversation and the kept records
@@ -1015,5 +1044,9 @@ impl<T: Value> Value for std::sync::Arc<T> {
     }
     fn missing() -> Option<Self> {
         T::missing().map(std::sync::Arc::new)
+    }
+    #[cfg(test)]
+    fn places(wanted: &str, at: &str, found: &mut Vec<String>) {
+        T::places(wanted, at, found);
     }
 }

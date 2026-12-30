@@ -1,12 +1,14 @@
-//! Fresh direct Claude Opus 5.6 and Sonnet 5.6 episodes freeze the thinking-binding renderer
-//! version, and their requests bind the signed reasoning they send back.
+//! Fresh direct Claude episodes freeze the renderer version that follows the catalog's facts.
+//! On a model whose `preserved_reasoning` is true, Opus 5.6 and Sonnet 5.6 here, their requests
+//! bind the signed reasoning they send back.
 
 use super::client_plan::{resolve_thinking_episode, with_thinking_catalog, ADAPTIVE_ONLY_MODELS};
 use super::*;
 use broca_protocol::gateway::{GatewayEndpoint, GatewayScheme};
 use broca_protocol::request::ModelHandle;
 use broca_provider::families::{
-    ANTHROPIC_RENDERER_VERSION, ANTHROPIC_THINKING_BINDING_RENDERER_VERSION,
+    ANTHROPIC_CATALOG_FACTS_RENDERER_VERSION, ANTHROPIC_RENDERER_VERSION,
+    ANTHROPIC_THINKING_BINDING_RENDERER_VERSION,
 };
 use broca_provider::wire::{AuthHandle, HttpRequest};
 use serde_json::{json, Value};
@@ -112,7 +114,7 @@ fn assert_thinking_episode_binds(wire_model: &str, method: AuthMethod, effort: O
     let resolved = resolve_thinking_episode(wire_model, method, effort, None).unwrap();
     assert_eq!(
         resolved.provider.renderer_version(),
-        ANTHROPIC_THINKING_BINDING_RENDERER_VERSION,
+        ANTHROPIC_CATALOG_FACTS_RENDERER_VERSION,
         "{label}"
     );
     let frozen = frozen_of(&resolved);
@@ -191,7 +193,7 @@ fn assert_thinking_episode_binds(wire_model: &str, method: AuthMethod, effort: O
 fn direct_claude_56_thinking_episodes_bind_signed_reasoning() {
     with_thinking_catalog(Some("high"), || {
         for wire_model in ADAPTIVE_ONLY_MODELS {
-            // OAuth omits the effort (adaptive default) or names one.
+            // A sign-in that names no effort sends the catalog's default.
             assert_thinking_episode_binds(wire_model, AuthMethod::Oauth, None);
             assert_thinking_episode_binds(wire_model, AuthMethod::Oauth, Some("high"));
             // An API key thinks only with an explicit effort.
@@ -210,7 +212,7 @@ fn direct_claude_56_api_key_without_effort_sends_no_thinking() {
                 resolve_thinking_episode(wire_model, AuthMethod::ApiKey, None, None).unwrap();
             assert_eq!(
                 resolved.provider.renderer_version(),
-                ANTHROPIC_THINKING_BINDING_RENDERER_VERSION
+                ANTHROPIC_CATALOG_FACTS_RENDERER_VERSION
             );
             let frozen = frozen_of(&resolved);
             let v5 = at_default_version(&frozen);
@@ -321,10 +323,10 @@ fn claude_56_keeps_a_binding_the_thinking_already_names() {
     });
 }
 
-/// A run recorded at either version resumes at the version it recorded, with its own bytes:
-/// version 5 never binds, version 6 binds as it did.
+/// A run resumes at the version it recorded, with its own bytes: version 5 never binds, version
+/// 6 binds as it did, and version 7 by the catalog's fact.
 #[test]
-fn claude_56_recorded_v5_and_v6_episodes_resume_with_their_bytes() {
+fn claude_56_recorded_episodes_resume_with_their_bytes() {
     with_thinking_catalog(Some("high"), || {
         for wire_model in ADAPTIVE_ONLY_MODELS {
             for (method, effort) in [
@@ -333,10 +335,12 @@ fn claude_56_recorded_v5_and_v6_episodes_resume_with_their_bytes() {
                 (AuthMethod::ApiKey, None),
             ] {
                 let fresh = resolve_thinking_episode(wire_model, method, effort, None).unwrap();
-                let v6 = frozen_of(&fresh);
-                let v5 = at_default_version(&v6);
+                let v7 = frozen_of(&fresh);
+                let v5 = at_default_version(&v7);
+                let mut v6 = v7.clone();
+                v6.renderer_version = ANTHROPIC_THINKING_BINDING_RENDERER_VERSION;
                 let (first, later) = first_and_later(wire_model, signed("sig-1"));
-                for recorded in [v5, v6] {
+                for recorded in [v5, v6, v7] {
                     let blob = serde_json::to_value(&recorded).unwrap();
                     let resumed =
                         resolve_thinking_episode(wire_model, method, effort, Some(&recorded))
@@ -357,7 +361,7 @@ fn claude_56_recorded_v5_and_v6_episodes_resume_with_their_bytes() {
                     let bound = sent["thinking"].get("block_binding").is_some();
                     assert_eq!(
                         bound,
-                        recorded.renderer_version == ANTHROPIC_THINKING_BINDING_RENDERER_VERSION
+                        recorded.renderer_version != ANTHROPIC_RENDERER_VERSION
                             && (effort.is_some() || method == AuthMethod::Oauth),
                         "{wire_model}/{method:?}/{effort:?} v{}",
                         recorded.renderer_version
@@ -368,17 +372,17 @@ fn claude_56_recorded_v5_and_v6_episodes_resume_with_their_bytes() {
     });
 }
 
-/// Other models, a company gateway's key on the same model, and a run with no stated method
-/// keep the default version and its requests.
+/// A direct run on a model whose catalog row doesn't promise to keep signed reasoning sends no
+/// binding. A company gateway's key and a run with no stated method keep the default version.
 #[test]
-fn only_direct_claude_56_episodes_take_the_binding_version() {
+fn only_direct_claude_episodes_follow_the_catalog_facts() {
     with_thinking_catalog(Some("high"), || {
         for method in [AuthMethod::Oauth, AuthMethod::ApiKey] {
             let other =
                 resolve_thinking_episode("claude-opus-5", method, Some("high"), None).unwrap();
             assert_eq!(
                 other.provider.renderer_version(),
-                ANTHROPIC_RENDERER_VERSION
+                ANTHROPIC_CATALOG_FACTS_RENDERER_VERSION
             );
             let (_, later) = first_and_later("claude-opus-5", signed("sig-1"));
             let sent = body(&other.provider.render_request(&later));
@@ -433,7 +437,7 @@ fn only_direct_claude_56_episodes_take_the_binding_version() {
     ] {
         let mut frozen = broca_provider::families::anthropic_frozen_config("claude-opus-5-6");
         frozen.renderer_version = ANTHROPIC_RENDERER_VERSION;
-        freeze_thinking_binding_version(&mut frozen, provider, method);
+        freeze_catalog_facts_version(&mut frozen, provider, method);
         assert_eq!(
             frozen.renderer_version, ANTHROPIC_RENDERER_VERSION,
             "{provider}/{method:?}"

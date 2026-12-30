@@ -81,21 +81,22 @@ pub fn describe_reply() -> describe::DescribeReply {
     .expect("the contract's own feature name is valid")
 }
 
-/// What this build writes data as, of every kind: the newest record-fields floor it writes.
-/// `describe` declares it, and `prepare` names it for each item. A mover compares the two as text
-/// before it archives anything, so both take it from here.
+/// What this build declares that it writes data as, of every kind: the newest record-fields floor
+/// it raises for every session. A single session can need a newer reader than that, which its head
+/// says and `import` checks. `describe` declares it, and `prepare` names it for each item. A mover
+/// compares the two as text before it archives anything, so both take it from here.
 pub fn written_format() -> String {
     floor_format(broca_records::floor::newest_record_fields_feature())
 }
 
-/// The format string of a record-fields floor (`broca_records::floor`). The name's `/` becomes `-`,
-/// so `record-fields/v2` is declared as `broca/record-fields-v2`.
+/// The format string of a floor name (`broca_records::floor`). The name's `/` becomes `-`, so
+/// `record-fields/v2` is declared as `broca/record-fields-v2`.
 fn floor_format(floor: &str) -> String {
     format!("broca/{}", floor.replace('/', "-"))
 }
 
-/// The formats `describe` declares: each kind of `written` in the one this build writes, and every
-/// record-fields floor this build knows as readable.
+/// The formats `describe` declares: each kind of `written` in the one this build writes, and those
+/// it reads in a session (`broca_records::floor::session_formats_read`).
 fn formats(written: &[&str]) -> describe::Formats {
     let writes = written_format();
     describe::Formats::new(
@@ -103,7 +104,7 @@ fn formats(written: &[&str]) -> describe::Formats {
             .iter()
             .map(|kind| ((*kind).to_owned(), writes.clone()))
             .collect(),
-        broca_records::floor::record_fields_features()
+        broca_records::floor::session_formats_read()
             .into_iter()
             .map(floor_format)
             .collect(),

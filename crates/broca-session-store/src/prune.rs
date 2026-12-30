@@ -50,6 +50,14 @@ crate::message! {
     }
 }
 
+const SESSION_CONTEXT: &[u8] = b"broca-prune-v1";
+
+/// The key under which the stubs of a session are made, from the session's data key. The data key
+/// goes along when the session moves, so every computer makes the same stub of the same payload.
+pub(crate) fn session_key(key: &crate::keys::DataKey) -> [u8; 32] {
+    key.derive(SESSION_CONTEXT)
+}
+
 /// HMAC-SHA256: the keyed digest of a removed payload, and how subkeys are derived.
 pub(crate) fn keyed_digest(key: &[u8; 32], payload: &[u8]) -> Digest {
     let mut inner = Sha256::new();

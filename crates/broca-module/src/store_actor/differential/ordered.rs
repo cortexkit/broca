@@ -46,6 +46,7 @@ cipher_tests!(
     a_rides_marks_are_kept_alike,
     an_idle_start_sends_marks_are_kept_alike,
     broca_delivers_a_late_notice_for_a_provider_its_plan_does_not_name,
+    a_released_sessions_note_waits_only_for_its_last_run,
 );
 
 /// The session's owner.
@@ -268,20 +269,22 @@ impl Pair {
         let (reply, answer) = oneshot::channel();
         self.commands
             .send(LineageCmd::Send {
-                list_wait: Default::default(),
-                session_class: None,
-                retention: None,
-                stop_sequences_named: false,
-                conversation_key: None,
-                title: None,
-                run_id: Some(RunId(run_id.into())),
-                request: Box::new(request),
-                kind: RunKind::FreshOrResume,
-                key,
-                skip_materialization: false,
-                delivery,
-                plan: plan.map(Box::new),
-                order: order.map(Box::new),
+                send: crate::session_cmd::ActorSend {
+                    list_wait: Default::default(),
+                    session_class: None,
+                    retention: None,
+                    stop_sequences_named: false,
+                    conversation_key: None,
+                    title: None,
+                    run_id: Some(RunId(run_id.into())),
+                    request: Box::new(request),
+                    kind: RunKind::FreshOrResume,
+                    key,
+                    skip_materialization: false,
+                    delivery,
+                    plan: plan.map(Box::new),
+                    order: order.map(Box::new),
+                },
                 reply,
             })
             .unwrap();
@@ -750,6 +753,73 @@ async fn a_superseded_send_and_one_outliving_its_run_are_recorded_alike(cipher: 
     );
 }
 
+/// The session's owner releases it during a run while a note waits that can only ride on a tool
+/// batch. The run can still take the note, so it stays queued until the run has ended. No other run
+/// comes after that one, so then the note is taken back.
+async fn a_released_sessions_note_waits_only_for_its_last_run(cipher: Cipher) {
+    let pair = Pair::new(hello(), true, cipher).await;
+    pair.first("r1").await;
+    let order = json!({"modes": ["tool_result"]});
+    let note = pair
+        .send("q1", from(module(AFT), "a note"), Some(order), None, None)
+        .await;
+    assert!(matches!(note, SendOutcome::Pending { .. }), "{note:?}");
+    let (reply, answer) = oneshot::channel();
+    pair.commands
+        .send(LineageCmd::Release {
+            principal: Some(core()),
+            scope: Default::default(),
+            expect: None,
+            reply,
+        })
+        .unwrap();
+    let released = answer.await.unwrap();
+    assert!(
+        matches!(&released, crate::actor::ReleaseOutcome::Released(state)
+            if *state == cortexkit_role_llm_runner::session_retention::ReleaseState::pending()),
+        "{released:?}"
+    );
+    // The sends still queued, and those taken back, as the session's storage has them.
+    let stored = || async {
+        let backend = pair.backend.snapshot();
+        let address = SessionAddr(store::ADDR.into());
+        let session = Session::load(&backend, address, &store::triple(), &store::deployment())
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        let queued: Vec<_> = (session.operations.queue.iter())
+            .map(|pending| pending.submission_id.clone())
+            .collect();
+        let records = session
+            .open_log_records()
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        let retracted: Vec<_> = records
+            .into_iter()
+            .filter_map(|(_, record)| match record {
+                Record::Retraction(retraction) => Some(retraction),
+                _ => None,
+            })
+            .collect();
+        Ok::<_, String>((queued, retracted))
+    };
+    let (queued, retracted) = stored().await.unwrap();
+    assert_eq!(queued, ["sub-q1"]);
+    assert!(retracted.is_empty(), "{retracted:?}");
+    pair.release();
+    let retracted = broca_test_support::wait_until("the note is taken back", || async {
+        let (queued, retracted) = stored().await?;
+        if queued.is_empty() {
+            Ok(retracted)
+        } else {
+            Err(format!("{queued:?}"))
+        }
+    })
+    .await;
+    assert_eq!(retracted.len(), 1);
+    assert_eq!(retracted[0].submission_id, "sub-q1");
+    assert!(retracted[0].failure.is_none() && retracted[0].ended.is_none());
+}
+
 /// Two senders' notes queued while a run runs both ride on the next run's tool batch: each is
 /// one `notice_delivered` and one notice on the results message carrying it, read alike.
 async fn two_rides_on_one_batch_are_two_notices_alike(cipher: Cipher) {
@@ -1109,6 +1179,31 @@ async fn a_queued_ordered_sends_retry_is_answered_alike(cipher: Cipher) {
     pair.idle().await;
     let (_, queue, _) = pair.assert_alike().await;
     assert_eq!(queue, vec!["sub-r-k1".to_owned()], "the keyed send waits");
+}
+
+/// A `steer` from another module that the session's plan lets send here is stored as the ordered list
+/// that it stands for (`[steer, idle_start]`), without the word `steer`. Sent again under its id it is
+/// still recognised as the same send. Sent again as a plain message it is another one.
+#[tokio::test]
+async fn a_named_senders_waiting_steer_is_recognised_when_it_is_repeated() {
+    let pair = Pair::new(hello(), true, Cipher::None).await;
+    pair.first("r1").await;
+    let send = |delivery| {
+        let request = from(module(MC), "steered in");
+        pair.send_as("r-k1", request, delivery, None, None, Some("k1"))
+    };
+    for _ in 0..2 {
+        let waits = send(Delivery::Steer).await;
+        assert!(matches!(waits, SendOutcome::Pending { .. }), "{waits:?}");
+    }
+    let differing = "delivery";
+    assert_eq!(
+        send(Delivery::Queue).await,
+        SendOutcome::SendIdReuse { differing }
+    );
+    pair.release();
+    pair.release();
+    pair.idle().await;
 }
 
 /// A plan-named sender's string `delivery`: `steer` from a sender granted `idle_start` joins the
@@ -1604,6 +1699,40 @@ async fn notice_yield_admits_owner_and_peer_but_not_an_unmarked_sender() {
         futures::FutureExt::now_or_never(signals.steer_yield_after(1)),
         Some(SteerYield::UrgentNotice)
     );
+    pair.release();
+    pair.release();
+    pair.idle().await;
+}
+
+/// A notice that waits for the running turn is another send when its repeat asks for `yield` and it
+/// didn't, or the other way round. The repeat hears that, and no call is asked to hand back for it.
+#[tokio::test]
+async fn a_waiting_notice_repeated_with_another_yield_is_another_send() {
+    let pair = Pair::new(reading(), true, Cipher::None).await;
+    let reply = pair
+        .send("r1", scoped("first"), None, Some(urgent_plan()), None)
+        .await;
+    assert!(matches!(reply, SendOutcome::Active { .. }), "{reply:?}");
+    let notice = |urgent: bool| {
+        let mut request = marked(from(module("voice"), "a notice"), json!({"notice": true}));
+        request.urgent_yield = urgent;
+        request
+    };
+    let steer = || Some(json!({"modes": ["steer"]}));
+    for (key, urgent, handed_back) in [("calm", false, 0), ("urgent", true, 1)] {
+        let run = format!("r-{key}");
+        for _ in 0..2 {
+            let waits = pair
+                .send(&run, notice(urgent), steer(), None, Some(key))
+                .await;
+            assert!(matches!(waits, SendOutcome::Pending { .. }), "{waits:?}");
+        }
+        let changed = pair
+            .send(&run, notice(!urgent), steer(), None, Some(key))
+            .await;
+        assert_eq!(changed, SendOutcome::SendIdReuse { differing: "yield" });
+        assert_eq!(steer_yields(&pair), handed_back, "{key}");
+    }
     pair.release();
     pair.release();
     pair.idle().await;

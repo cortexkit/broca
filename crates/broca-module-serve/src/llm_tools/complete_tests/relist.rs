@@ -188,6 +188,132 @@ async fn completion_relist_joins_a_started_key_without_refreshing_its_price() {
     assert_eq!(stored.spent_nanos, 105_000);
 }
 
+/// A run started under the key on another model than the approved one. The approval can't use it,
+/// but the run may have cost money, so the refusal must not say that nothing was spent.
+#[tokio::test]
+async fn completion_relist_leaves_the_cost_of_a_run_on_another_model_unknown() {
+    let root = broca_test_support::scratch_root().join("completion-relist-other-model");
+    std::fs::create_dir_all(&root).unwrap();
+    let trust = TestTrust::open(&root, verified(A));
+    let lists = Arc::new(Lists {
+        refreshed: AtomicBool::new(false),
+        stalls: false,
+    });
+    let list = SendList::new(trust.reader.clone(), lists);
+    let sessions = FakeSessions::ending(vec![completed("Blue", Some(10), Some(5))]);
+    // The run starts, and its end can't be read, so the key has no recorded outcome.
+    *sessions.read_errors.lock().unwrap() = 1;
+    let rig = rig_with_list(
+        &root,
+        "first",
+        FakeSelect::answering(Ok(route("anthropic", "claude-sonnet", Some(metered())))),
+        sessions.clone(),
+        list,
+    );
+    rig.call(text_call(), Some(KEY)).await.unwrap_err();
+    assert_eq!(sessions.sent().len(), 1);
+    let mut approved = approved_call(&rig);
+    let mut route: Value = serde_json::from_str(&approved.frozen_row).unwrap();
+    route["model"]["model"] = json!("claude-opus");
+    approved.frozen_row = route.to_string();
+    let refused = refusal(
+        &rig.complete
+            .approved(approved, &flow_scope())
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(refused["code"], "no_route");
+    assert_eq!(refused["detail"]["cost_unknown"], true, "{refused}");
+    assert!(refused["detail"].get("no_spend").is_none(), "{refused}");
+    assert_eq!(sessions.sent().len(), 1);
+}
+
+/// A queued send that ended undelivered is the key's outcome, also when the record is resumed after
+/// the model list changed: the repeat neither says the call is still running nor prices it again.
+#[tokio::test]
+async fn completion_relist_records_a_queued_send_that_was_never_delivered() {
+    for (index, (seen, sent)) in withdrawal::undelivered_ends()
+        .into_iter()
+        .zip(withdrawal::undelivered_ends())
+        .enumerate()
+    {
+        let (root, list, _, _) = prepared(&format!("undelivered-{index}"), false).await;
+        let sessions = Arc::new(FakeSessions {
+            status_refusal: Mutex::new(Some(seen)),
+            ..Default::default()
+        });
+        sessions.refusals.lock().unwrap().push_back(sent);
+        let rig = rig_with_list(
+            &root,
+            "second",
+            FakeSelect::answering(Err(RoutingCallError::Unavailable(
+                "do not price an ended send".into(),
+            ))),
+            sessions.clone(),
+            list,
+        );
+        let first = rig.call(text_call(), Some(KEY)).await.unwrap_err();
+        let answer = refusal(&first);
+        assert_eq!(answer["detail"]["no_spend"], true, "{index}: {answer}");
+        let saved = row(&rig);
+        assert_eq!(saved.outcomes.len(), 1, "{index}");
+        assert_eq!(saved.spent_nanos, 0, "{index}");
+        let again = rig.call(text_call(), Some(KEY)).await.unwrap_err();
+        assert_eq!(again, first, "{index}");
+        assert_eq!(row(&rig).outcomes.len(), 1, "{index}");
+        assert!(rig.select.asked.lock().unwrap().is_empty());
+        assert!(sessions.sent().is_empty());
+        assert!(sessions.refusals.lock().unwrap().is_empty());
+    }
+}
+
+/// The prepared call as the person approved it, on the route its record holds.
+fn approved_call(rig: &Rig) -> Approved {
+    let call = admit(
+        Some(&principal()),
+        &flow_scope(),
+        &arguments(text_call()),
+        Some(KEY),
+    )
+    .unwrap();
+    Approved {
+        batch_id: held_batch_id(&call.key),
+        batch_scope: call.scope,
+        principal: Some(principal()),
+        request: call.identity,
+        args_digest: call.digest,
+        frozen_row: row(rig).frozen_row,
+    }
+}
+
+/// The person's approval stands for the model it named. A call that still runs on that model isn't
+/// asked about again, whether its model list is the one it was held with or a newer one.
+#[tokio::test]
+async fn completion_relist_runs_an_approved_call_on_its_model() {
+    for newer in [false, true] {
+        let tag = format!("approved-{newer}");
+        let (root, list, _, trust) = prepared(&tag, false).await;
+        if !newer {
+            trust.answer(Some(verified(A)));
+        }
+        let rig = rig_with_list(
+            &root,
+            "approved",
+            FakeSelect::answering(Ok(route("anthropic", "claude-sonnet", Some(metered())))),
+            FakeSessions::ending(vec![completed("Blue", Some(10), Some(5))]),
+            list,
+        );
+        let approved = approved_call(&rig);
+        let answer = rig.complete.approved(approved, &flow_scope()).await;
+        assert!(answer.unwrap().get().contains("Blue"), "{tag}");
+        assert_eq!(rig.sessions.sent().len(), 1, "{tag}");
+        let asked = rig.select.asked.lock().unwrap().len();
+        assert_eq!(asked, usize::from(newer), "{tag}");
+        let list_id = if newer { B } else { A };
+        assert_eq!(row(&rig).trust_id.as_deref(), Some(list_id), "{tag}");
+    }
+}
+
 #[tokio::test]
 async fn completion_relist_cannot_substitute_another_model_under_approval() {
     let (root, list, _, _) = prepared("approval", false).await;
@@ -198,21 +324,7 @@ async fn completion_relist_cannot_substitute_another_model_under_approval() {
         Arc::new(FakeSessions::default()),
         list,
     );
-    let call = admit(
-        Some(&principal()),
-        &flow_scope(),
-        &arguments(text_call()),
-        Some(KEY),
-    )
-    .unwrap();
-    let approved = Approved {
-        batch_id: held_batch_id(&call.key),
-        batch_scope: call.scope,
-        principal: Some(principal()),
-        request: call.identity,
-        args_digest: call.digest,
-        frozen_row: row(&rig).frozen_row,
-    };
+    let approved = approved_call(&rig);
     let refused = refusal(
         &rig.complete
             .approved(approved, &flow_scope())

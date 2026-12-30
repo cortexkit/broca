@@ -15,7 +15,8 @@
 //!
 //! A crash part way leaves at most logs and objects that no head names, which nothing reads.
 //! Afterwards reads stay expired through the marker, while the next send may start a new
-//! session carrying the marker's counter floors.
+//! session carrying the marker's counter floors. Forgetting an address commits its index row
+//! removal before unlinking the marker, which is the evidence for retrying the whole operation.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
@@ -26,7 +27,7 @@ use broca_session_store::backend::{HeadStamp, LocalBackend, SessionAddr};
 use broca_session_store::fold::operations::Operations;
 use broca_session_store::head::{self, SessionTriple};
 use broca_session_store::keys::Cipher;
-use broca_session_store::record::Record;
+use broca_session_store::record::{Placement, Record};
 use broca_session_store::session::{Position, Session, SessionError};
 
 use super::{policy_of, PolicyEvent, RetentionService};
@@ -35,6 +36,8 @@ use crate::store_open::StoreRuntime;
 
 #[path = "retention_store_counters.rs"]
 pub(crate) mod counters;
+#[path = "retention_store_forget.rs"]
+mod forget;
 #[path = "retention_store_held.rs"]
 mod held;
 #[path = "retention_store_deadlines.rs"]
@@ -67,15 +70,37 @@ pub(super) struct StoreRetention {
     loaded: std::sync::atomic::AtomicBool,
     /// Whether `deadlines` changed since it was last kept.
     changed: std::sync::atomic::AtomicBool,
+    /// The forks a pass found with something to settle, until a full pass hands them on
+    /// ([`RetentionService::take_unsettled_forks`]).
+    unsettled_forks: Mutex<HashSet<BindIdentity>>,
+    /// The forks handed on since this process started. A fork that owes spend is deleted only when
+    /// it is named here, however long ago it was due: Model Runner may have been off since then, and
+    /// nothing has tried to write the spend yet.
+    handed_on_forks: Mutex<HashSet<BindIdentity>>,
     /// The sessions being deleted now, under their lease.
     deleting: Mutex<HashSet<BindIdentity>>,
     /// The sessions whose damaged log a pass is repairing now, under their lease.
     repairing: Mutex<HashSet<BindIdentity>>,
-    /// Sessions that were due when their damaged log was repaired, by address: the position the
-    /// repair left, and the deadline from before it. Their records say another deadline there,
-    /// since the repair's own are the newest. Kept in memory only: after a restart such a session
-    /// is decided by its records, and stays for its whole time from the repair on.
-    repaired: Mutex<HashMap<String, (Position, u64)>>,
+    /// Where the next full pass resumes listing expired addresses.
+    forget_after: tokio::sync::Mutex<String>,
+}
+
+/// How long a fork's session is kept past its time while the usage export lacks what one of its
+/// questions spent. The export refuses a write only for as long as its disk or its database is in
+/// trouble. A week outlasts that, and a fork whose spend can never be written still goes.
+const OWED_FORK_SPEND_KEPT_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+
+/// Until when the session holding `records` is kept because it is a fork's and what one of its
+/// questions spent isn't in the usage export; `None` for any other session.
+fn owed_fork_spend_until_ms(records: &[(u64, Record)]) -> Option<u64> {
+    let fork = crate::fork_state::ForkState::fold(records.iter().map(|(_, record)| record));
+    fork.ok()
+        .flatten()
+        .filter(crate::fork_state::ForkState::spend_owed)
+        .map(|fork| {
+            fork.retained_until_ms()
+                .saturating_add(OWED_FORK_SPEND_KEPT_MS)
+        })
 }
 
 /// Marks a session as being deleted (or repaired, in the other set) for as long as it lives,
@@ -182,15 +207,64 @@ pub(crate) fn policy_event(record: &Record) -> Option<PolicyEvent> {
 /// seconds ([`store_policy`]). A release ends either sooner. `None` when nothing makes it due
 /// or a harness move is holding the session.
 /// A frozen policy that no longer decodes is refused: nothing a reader can't decide is deleted.
+///
+/// A repair of a damaged log that may have lost records tells the model so in a message. A session
+/// whose deadline had come by then stays due: that message alone gives it no new time. It counts
+/// as activity when the repair also ended a run or a queued send, since such work had kept the
+/// session from coming due.
 pub(crate) fn session_deadline(
     records: &[(u64, Record)],
     operations: &Operations,
 ) -> Result<Option<u64>, String> {
-    let activity = records
-        .iter()
-        .filter_map(|(_, record)| record.activity_ms())
-        .max();
+    let mut activity = None;
+    let mut rest = records;
+    while let Some(((_, record), later)) = rest.split_first() {
+        rest = later;
+        if let Some(repaired_at) = idle_repair_at(record, later) {
+            let before = session_deadline_at(records, operations, activity)?;
+            if before.is_some_and(|deadline| deadline <= repaired_at) {
+                // The message's facts follow it and carry its time.
+                if let Some(((_, Record::EntryFacts(_)), after)) = later.split_first() {
+                    rest = after;
+                }
+                continue;
+            }
+        }
+        activity = activity.max(record.activity_ms());
+    }
     session_deadline_at(records, operations, activity)
+}
+
+/// When a repair that ended no work wrote `record`, its message to the model, which the records
+/// `later` follow; `None` for any other record.
+fn idle_repair_at(record: &Record, later: &[(u64, Record)]) -> Option<u64> {
+    let Record::Input(input) = record else {
+        return None;
+    };
+    if input.placement != Placement::DamageNotice {
+        return None;
+    }
+    let ended_work = later
+        .iter()
+        .map(|(_, record)| record)
+        .take_while(|record| {
+            // What a repair writes after its message, in the same batch.
+            matches!(
+                record,
+                Record::EntryFacts(_)
+                    | Record::View(_)
+                    | Record::ViewApplied(_)
+                    | Record::ToolOutcome(_)
+                    | Record::SendEnded(_)
+                    | Record::RunEnd(_)
+            )
+        })
+        .any(|record| match record {
+            Record::RunEnd(end) => end.by_repair(),
+            Record::SendEnded(ended) => ended.by_repair(),
+            _ => false,
+        });
+    input.written_at_ms.filter(|_| !ended_work)
 }
 
 /// [`session_deadline`] of a session whose records carry `activity` as their newest time, from
@@ -224,13 +298,17 @@ pub(crate) fn session_deadline_at(
     ))
 }
 
-/// The records [`store_policy`] reads, without the messages a send carries. `None` for any
-/// other record.
+/// The records [`store_policy`] reads, without the messages a send carries, and those that say
+/// that the log was repaired. `None` for any other record.
 pub(crate) fn deadline_record(mut record: Record) -> Option<Record> {
     match &mut record {
         Record::QueuedSend(send) => send.input = Vec::new(),
         Record::Steer(steer) => steer.input = Vec::new(),
-        Record::RunStart(_) | Record::RunEnd(_) | Record::Pause(_) | Record::Fork(_) => {}
+        Record::RunStart(_)
+        | Record::RunEnd(_)
+        | Record::Pause(_)
+        | Record::Fork(_)
+        | Record::RecoveryCut(_) => {}
         _ => return None,
     }
     Some(record)
@@ -275,7 +353,8 @@ fn described(error: impl std::fmt::Debug) -> String {
 }
 
 impl RetentionService {
-    /// Checks and deletes a stored session while its opener or actor still holds the lease.
+    /// Checks and deletes a stored session while its opener or actor still holds the lease. One that
+    /// is due only by a clock that can't be believed is kept.
     pub(crate) async fn delete_store_under_lease(
         &self,
         runtime: &StoreRuntime,
@@ -303,11 +382,12 @@ impl RetentionService {
             &addr,
             key,
             &crate::store_open::triple(key),
-            now_ms,
+            (now_ms, self.clock_believed(now_ms)),
             None,
         )
         .await
     }
+
     /// Whether retention is deleting the session `key` from the session store now, while holding
     /// its lease. An open that finds the lease held waits for this deletion rather than refusing
     /// the send.
@@ -564,6 +644,7 @@ impl RetentionService {
         let Ok(_lease) = self.lease(&key) else {
             return Ok(());
         };
+        let _deleting = Deleting::start(&self.store.deleting, &key);
         broca_records::move_fence::unlink(
             &runtime
                 .state_root()
@@ -573,6 +654,7 @@ impl RetentionService {
         .map_err(|error| error.to_string())?;
         if backend.finish_deletion(addr).map_err(described)? {
             broca_provider::transport::cache_evidence_files::remove(runtime.state_root(), &addr.0);
+            self.forget_released(runtime, &key, addr)?;
             tracing::info!(target: "retention", session = %addr.0,
                 "finished a deletion a crash had cut short");
         }
@@ -616,6 +698,9 @@ impl RetentionService {
         );
         if broca_core::session_addr(&key) != addr.0 {
             return Err("the session's head names a session filed under another address".into());
+        }
+        if crate::fork_answer::fork_of(&key).is_some() {
+            Box::pin(self.note_unsettled_fork(runtime, backend, addr, &key, &triple)).await;
         }
         // Decided first without the lease, so a session that hasn't expired costs no lease.
         let decided = self
@@ -667,13 +752,66 @@ impl RetentionService {
                 addr,
                 &key,
                 &triple,
-                now_ms,
+                // The pass asked about the clock before it began.
+                (now_ms, true),
                 Some(slot),
             )
             .await;
         drop(deleting);
         drop(lease);
         Ok(deleted?.then_some(key))
+    }
+
+    /// Notes the fork whose session is `key` when its records leave something to settle. One that
+    /// can't be read is passed over: deciding its deadline, which follows, says why.
+    async fn note_unsettled_fork(
+        &self,
+        runtime: &StoreRuntime,
+        backend: &LocalBackend,
+        addr: &SessionAddr,
+        key: &BindIdentity,
+        triple: &SessionTriple,
+    ) {
+        let deployment = runtime.deployment();
+        let Ok(Some(position)) = Session::stored_position(backend, addr, deployment).await else {
+            return;
+        };
+        let view = closed_view_load::load(
+            &addr.0,
+            "retention.fork",
+            Session::view_at(backend, addr.clone(), triple, deployment, &position),
+        );
+        let Ok(view) = view.await else {
+            return;
+        };
+        let Ok(records) = view.records_from(0).await else {
+            return;
+        };
+        let fork = crate::fork_state::ForkState::fold(records.iter().map(|(_, record)| record));
+        if matches!(fork, Ok(Some(fork)) if fork.unsettled()) {
+            self.store
+                .unsettled_forks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key.clone());
+        }
+    }
+
+    /// The forks that passes found with something to settle since this was last asked.
+    pub(crate) fn take_unsettled_forks(&self) -> HashSet<BindIdentity> {
+        let forks = std::mem::take(
+            &mut *self
+                .store
+                .unsettled_forks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        self.store
+            .handed_on_forks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(forks.iter().cloned());
+        forks
     }
 
     /// Whether the session at `addr` is decided as kept without reading it: its head file still
@@ -757,9 +895,6 @@ impl RetentionService {
     /// The deadline retention found for the session at `addr` when it was read at `position`:
     /// `None` when none was found there, else whether that position gives it a deadline.
     pub(crate) fn kept_deadline(&self, addr: &str, position: &Position) -> Option<Option<u64>> {
-        if let Some(deadline) = self.repaired_deadline(addr, position) {
-            return Some(Some(deadline));
-        }
         self.store
             .deadlines
             .lock()
@@ -894,6 +1029,8 @@ impl RetentionService {
 
     /// Deletes the session `key` at `addr` when, read again now under its lease, its policy has
     /// expired at or before `now_ms`. Returns whether it was deleted. The caller holds the lease.
+    /// When the clock isn't `believed`, only a released session goes: its owner said so, and not
+    /// the clock.
     #[allow(clippy::too_many_arguments)]
     async fn delete_expired_store_session(
         &self,
@@ -903,7 +1040,7 @@ impl RetentionService {
         addr: &SessionAddr,
         key: &BindIdentity,
         triple: &SessionTriple,
-        now_ms: u64,
+        (now_ms, believed): (u64, bool),
         slot: Option<closed_view_load::Slot>,
     ) -> Result<bool, String> {
         let state_root = runtime.state_root();
@@ -949,15 +1086,14 @@ impl RetentionService {
         if harness_freeze_blocks_deletion(&view.operations).is_some() {
             return Ok(false);
         }
+        if !believed && view.operations.released_at_ms.is_none() {
+            return Ok(false);
+        }
         let records = view
             .records_from(0)
             .await
             .map_err(|error| self.unreadable_store_session(addr, error))?;
-        let deadline = match self.repaired_deadline(&addr.0, &position) {
-            Some(deadline) => Some(deadline),
-            None => session_deadline(&records, &view.operations)?,
-        };
-        let Some(deadline) = deadline else {
+        let Some(deadline) = session_deadline(&records, &view.operations)? else {
             return Ok(false);
         };
         if deadline > now_ms {
@@ -966,9 +1102,25 @@ impl RetentionService {
         // Spend not exported yet is recorded only in the session; it expires once the export
         // has it, which the session's next opening or run end retries. A runtime that exports no
         // spend never will, so there owed spend doesn't hold the session back: waiting would keep
-        // a session that can't be deleted, which every later send to it would open again.
-        if runtime.billing().is_some() && !view.operations.billing_owed.is_empty() {
-            return Ok(false);
+        // a session that can't be deleted, which every later send to it would open again. The
+        // same holds for spend that no export can ever take.
+        if runtime.billing().is_some() {
+            if owes_exportable_spend(runtime, class, key, &view, &records).await? {
+                return Ok(false);
+            }
+            if let Some(until_ms) = owed_fork_spend_until_ms(&records) {
+                let tried = self
+                    .store
+                    .handed_on_forks
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains(key);
+                if now_ms < until_ms || !tried {
+                    return Ok(false);
+                }
+                tracing::warn!(target: "retention", session = %addr.0, expired_at_ms = deadline,
+                    "a fork is deleted although what it spent could not be written to the usage export; spending limits count that much too little");
+            }
         }
         self.remove_read_session(
             runtime,
@@ -984,6 +1136,11 @@ impl RetentionService {
             policy_deleted(&view.operations),
         )
         .await?;
+        self.store
+            .handed_on_forks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key);
         tracing::info!(target: "retention", session = %addr.0, expired_at_ms = deadline,
             "expired session deleted from the new storage");
         Ok(true)
@@ -1067,10 +1224,15 @@ impl RetentionService {
         if !operations.queue.is_empty() {
             return Ok(OperatorDeletion::Busy("sends are queued"));
         }
-        if !operations.billing_owed.is_empty() {
+        let records = view.records_from(0).await.map_err(described)?;
+        if owes_exportable_spend(runtime, class, key, &view, &records).await? {
             return Ok(OperatorDeletion::Busy("a run's spend is not exported yet"));
         }
-        let records = view.records_from(0).await.map_err(described)?;
+        if owed_fork_spend_until_ms(&records).is_some_and(|until_ms| now_ms < until_ms) {
+            return Ok(OperatorDeletion::Busy(
+                "a fork question's spend is not exported yet",
+            ));
+        }
         self.remove_read_session(
             runtime,
             &backend,
@@ -1160,6 +1322,7 @@ impl RetentionService {
                     .collect(),
                 history_version: Some(view.head().history_version),
                 policy_deleted: policy_deleted.then_some(true),
+                released_at_ms: view.operations.released_at_ms,
             },
             view.head().cipher(),
             deployment,
@@ -1204,7 +1367,6 @@ impl RetentionService {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&addr.0);
-        self.forget_repaired_deadline(&addr.0);
         self.unreadable
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1215,8 +1377,34 @@ impl RetentionService {
         }
         broca_provider::transport::cache_evidence_files::remove(state_root, &addr.0);
         crate::diagnostics::retention_deleted(key);
+        if view.operations.released_at_ms.is_some() {
+            self.forget_released(runtime, key, addr)?;
+        }
         Ok(())
     }
+}
+
+/// Whether the session `key`, read as `view` in the root of `class`, holds spend that an export
+/// can still take ([`crate::store_billing::owes_exportable_spend`]). Nothing but the export says
+/// whether it holds a cache warm recorded after its run was billed, so those among `records`, all of
+/// the session's, are inserted here, and only one that couldn't be is still owed.
+async fn owes_exportable_spend(
+    runtime: &StoreRuntime,
+    class: StorageClass,
+    key: &BindIdentity,
+    view: &broca_session_store::session::SessionView<&LocalBackend>,
+    records: &[(u64, Record)],
+) -> Result<bool, String> {
+    let parts = runtime.parts_for(class, view.head().cipher());
+    let keys_pending = runtime.deployment().has_pending_keys();
+    if crate::store_billing::owes_exportable_spend(view, key, parts, keys_pending).await? {
+        return Ok(true);
+    }
+    let Some(billing) = runtime.billing() else {
+        return Ok(false);
+    };
+    let exported = billing.insert_late_warms(view, key, parts, records).await;
+    Ok(!exported)
 }
 
 /// The part of a stored compaction record that numbers notices: records written by the earlier
@@ -1243,10 +1431,10 @@ pub(crate) fn harness_freeze_blocks_deletion(operations: &Operations) -> Option<
 }
 
 /// Whether the session still has something to do, which keeps it from coming due. A frozen
-/// session starts no run by itself, so a queued send that waits for one will wait forever there,
-/// and holds nothing.
+/// session starts no run by itself, and a released one takes no send that could start one. So a
+/// queued send that waits for another send's run will wait forever there, and holds nothing.
 pub(crate) fn has_work(operations: &Operations) -> bool {
-    let frozen = operations.harness_freeze.is_some();
+    let over = operations.harness_freeze.is_some() || operations.released_at_ms.is_some();
     operations
         .run
         .as_ref()
@@ -1254,7 +1442,7 @@ pub(crate) fn has_work(operations: &Operations) -> bool {
         || operations
             .queue
             .iter()
-            .any(|pending| !frozen || crate::store_open::left::starts_a_run(pending))
+            .any(|pending| !over || crate::store_open::left::starts_a_run(pending))
 }
 
 /// Checks the machine-move fence before loading the view. A retained moved head refuses new

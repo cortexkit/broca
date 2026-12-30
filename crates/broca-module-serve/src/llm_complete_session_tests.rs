@@ -10,8 +10,10 @@ impl broca_module_serve::llm_tools::complete::Select for OneRoute {
     async fn select(
         &self,
         _request: &cortexkit_role_routing::select::SelectRequest,
-    ) -> Result<cortexkit_role_routing::select::SelectAnswer, broca_module_serve::account_routing::RoutingCallError>
-    {
+    ) -> Result<
+        cortexkit_role_routing::select::SelectAnswer,
+        broca_module_serve::account_routing::RoutingCallError,
+    > {
         Ok(self.0.clone())
     }
 }
@@ -125,10 +127,19 @@ async fn llm_complete_runs_one_tool_free_run_through_the_session_runtime() {
     };
     let scope = completion_scope(&basal);
     let arguments = completion_arguments();
-    let call = || complete.answer(Some(&basal), &scope, &arguments, Some("k1"), &AnyProvider, None);
-    let answer = call().await.unwrap_or_else(|body| {
-        panic!("the call was refused: {}", String::from_utf8_lossy(&body))
-    });
+    let call = || {
+        complete.answer(
+            Some(&basal),
+            &scope,
+            &arguments,
+            Some("k1"),
+            &AnyProvider,
+            None,
+        )
+    };
+    let answer = call()
+        .await
+        .unwrap_or_else(|body| panic!("the call was refused: {}", String::from_utf8_lossy(&body)));
     let result: serde_json::Value = serde_json::from_str(answer.get()).unwrap();
     assert_eq!(result["text"], "done");
     assert_eq!(
@@ -218,7 +229,14 @@ async fn completion_after_partial_stream(retry_refused: bool) -> serde_json::Val
     let scope = completion_scope(&basal);
     let arguments = completion_arguments();
     let call = || {
-        complete.answer(Some(&basal), &scope, &arguments, Some("retry"), &AnyProvider, None)
+        complete.answer(
+            Some(&basal),
+            &scope,
+            &arguments,
+            Some("retry"),
+            &AnyProvider,
+            None,
+        )
     };
     let answer = call().await;
     assert_eq!(
@@ -227,20 +245,28 @@ async fn completion_after_partial_stream(retry_refused: bool) -> serde_json::Val
         "one partial stream and one retry",
     );
     let body = answer.expect_err("an attempt's estimated cost is not a measured result");
-    assert_eq!(call().await.unwrap_err(), body, "same key replays the refusal");
-    assert_eq!(http.requests.lock().unwrap().len(), 2, "replay sends nothing");
+    assert_eq!(
+        call().await.unwrap_err(),
+        body,
+        "same key replays the refusal"
+    );
+    assert_eq!(
+        http.requests.lock().unwrap().len(),
+        2,
+        "replay sends nothing"
+    );
     drop(complete);
     rig.close().await;
     broca_test_support::remove_rig_dir(root);
     serde_json::from_slice(&body).unwrap()
 }
 
+/// While broca finishes its work before a restart, a completion runs and is answered, as a model
+/// call without a session is. The restarted broca answers a repeat of the key from its record.
 #[tokio::test]
-async fn llm_complete_reports_no_spend_only_after_withdrawing_a_restart_queued_send() {
-    use broca_session_store::record::Record;
-    if !run_catalog_drift_child(
-        "llm_complete_reports_no_spend_only_after_withdrawing_a_restart_queued_send",
-    ) {
+async fn llm_complete_runs_while_broca_finishes_its_work_before_a_restart() {
+    if !run_catalog_drift_child("llm_complete_runs_while_broca_finishes_its_work_before_a_restart")
+    {
         return;
     }
     let _catalog = install_queued_ultrafast_catalog();
@@ -258,57 +284,104 @@ async fn llm_complete_reports_no_spend_only_after_withdrawing_a_restart_queued_s
         let (basal, scope, arguments) = (&basal, &scope, &arguments);
         async move {
             complete
-                .answer(Some(basal), scope, arguments, Some("restart"), &AnyProvider, None)
+                .answer(
+                    Some(basal),
+                    scope,
+                    arguments,
+                    Some("restart"),
+                    &AnyProvider,
+                    None,
+                )
                 .await
+                .unwrap_or_else(|body| {
+                    panic!("the call was refused: {}", String::from_utf8_lossy(&body))
+                })
         }
     };
     rig.registry
         .begin_accepting_drain(broca_core::clock::epoch_millis().unwrap() + 60_000);
-    let answer = call(&complete).await.unwrap_err();
-    let refusal: serde_json::Value = serde_json::from_slice(&answer).unwrap();
-    assert_eq!(refusal["detail"]["no_spend"], true, "{refusal}");
-    assert_eq!(refusal["detail"]["class"], "transient", "{refusal}");
-    assert!(http.requests.lock().unwrap().is_empty());
-    let session = rig
-        .registry
-        .open_sessions()
-        .into_iter()
-        .find(|key| key.session.starts_with("llm-complete:"))
-        .unwrap();
+    let answer = call(&complete).await;
+    let result: serde_json::Value = serde_json::from_str(answer.get()).unwrap();
+    assert_eq!(result["text"], "done", "{result}");
+    assert_eq!(http.requests.lock().unwrap().len(), 1);
     drop(complete);
     rig.close().await;
 
     let reopened = TierServeRig::start(&root, &http.url).await;
     let complete = completion_on(&root, &reopened.registry);
-    // Open the actor in the replacement runtime so it can recover any remaining queued send.
-    reopened.registry.route_warm(&session, None).await.unwrap();
-    broca_test_support::wait_until("the queued completion is withdrawn or has run", || async {
-        let view = reopened.runtime.current_view(&session).await.unwrap().unwrap();
-        if view
-            .open_log_records()
-            .await
-            .unwrap()
-            .iter()
-            .any(|(_, record)| matches!(record, Record::Retraction(_) | Record::RunEnd(_)))
-        {
-            Ok(())
-        } else {
-            Err("the completion's submission is still unsettled".into())
-        }
-    })
-    .await;
-    assert_eq!(
-        call(&complete).await.unwrap_err(),
-        answer,
-        "the key replays the stored refusal",
-    );
-    assert_eq!(
-        http.requests.lock().unwrap().len(),
-        0,
-        "a no_spend completion ran after restart",
-    );
+    assert_eq!(call(&complete).await.get(), answer.get());
+    assert_eq!(http.requests.lock().unwrap().len(), 1, "the call ran twice");
     drop(complete);
     reopened.close().await;
+    broca_test_support::remove_rig_dir(root);
+}
+
+/// A completion that started before the restart and doesn't end in time is cut like any other run.
+/// Its caller is told to repeat the key, the run isn't cancelled, and the restarted broca finishes
+/// it and answers the repeat.
+#[tokio::test]
+async fn llm_complete_cut_by_a_restart_is_answered_after_it() {
+    if !run_catalog_drift_child("llm_complete_cut_by_a_restart_is_answered_after_it") {
+        return;
+    }
+    let _catalog = install_queued_ultrafast_catalog();
+    let root = fresh_vault_root("llm-complete-cut");
+    let release = Arc::new(tokio::sync::Notify::new());
+    let http = tier_http_fixture(vec![None, None], false, Some(release.clone())).await;
+    let sent = || http.requests.lock().unwrap().len();
+    let basal = broca_protocol::BindPrincipal::Reserved {
+        module_id: "basal".into(),
+    };
+    let call = |complete: &Arc<broca_module_serve::llm_tools::complete::Complete>| {
+        let (complete, basal) = (complete.clone(), basal.clone());
+        async move {
+            let (scope, arguments) = (completion_scope(&basal), completion_arguments());
+            complete
+                .answer(
+                    Some(&basal),
+                    &scope,
+                    &arguments,
+                    Some("cut"),
+                    &AnyProvider,
+                    None,
+                )
+                .await
+        }
+    };
+
+    let first = TierServeRig::start(&root, &http.url).await;
+    let complete = completion_on(&root, &first.registry);
+    first
+        .registry
+        .begin_accepting_drain(broca_core::clock::epoch_millis().unwrap() + 60_000);
+    let cut = tokio::spawn(call(&complete));
+    drop(complete);
+    broca_test_support::wait_until("the completion's model call", || {
+        std::future::ready(
+            (sent() == 1)
+                .then_some(())
+                .ok_or_else(|| "not sent".to_owned()),
+        )
+    })
+    .await;
+    first.close().await;
+    let refused = cut.await.unwrap().expect_err("the run was cut");
+    let refused: serde_json::Value = serde_json::from_slice(&refused).unwrap();
+    assert_eq!(refused["detail"]["class"], "transient", "{refused}");
+    assert_eq!(refused["detail"]["cost_unknown"], true, "{refused}");
+    release.notify_one();
+
+    let second = TierServeRig::start(&root, &http.url).await;
+    second.registry.enable_restart_resumes();
+    let complete = completion_on(&root, &second.registry);
+    let answer = call(&complete).await.unwrap_or_else(|body| {
+        panic!("the repeat was refused: {}", String::from_utf8_lossy(&body))
+    });
+    let answer: serde_json::Value = serde_json::from_str(answer.get()).unwrap();
+    assert_eq!(answer["text"], "done", "{answer}");
+    assert_eq!(sent(), 2, "the cut request and its one resend");
+    drop(complete);
+    second.close().await;
     broca_test_support::remove_rig_dir(root);
 }
 
@@ -383,8 +456,8 @@ impl AwaitingKey {
 #[tokio::test]
 async fn llm_complete_repeated_before_the_key_loads_still_gets_its_runs_answer() {
     if !run_catalog_drift_child(
-"llm_complete_repeated_before_the_key_loads_still_gets_its_runs_answer",
-) {
+        "llm_complete_repeated_before_the_key_loads_still_gets_its_runs_answer",
+    ) {
         return;
     }
     let _catalog = install_queued_ultrafast_catalog();
@@ -400,7 +473,14 @@ async fn llm_complete_repeated_before_the_key_loads_still_gets_its_runs_answer()
         async move {
             let (scope, arguments) = (completion_scope(&basal), completion_arguments());
             complete
-                .answer(Some(&basal), &scope, &arguments, Some("k1"), &AnyProvider, None)
+                .answer(
+                    Some(&basal),
+                    &scope,
+                    &arguments,
+                    Some("k1"),
+                    &AnyProvider,
+                    None,
+                )
                 .await
         }
     };
@@ -409,7 +489,11 @@ async fn llm_complete_repeated_before_the_key_loads_still_gets_its_runs_answer()
     let complete = completion_on(&root, &first.registry);
     let cut = tokio::spawn(call(&complete));
     broca_test_support::wait_until("the completion's model call", || {
-        std::future::ready((sent() == 1).then_some(()).ok_or_else(|| "not sent".to_owned()))
+        std::future::ready(
+            (sent() == 1)
+                .then_some(())
+                .ok_or_else(|| "not sent".to_owned()),
+        )
     })
     .await;
     // The process stops: the call's caller is cut off, and the run pauses for the restart.
@@ -424,7 +508,11 @@ async fn llm_complete_repeated_before_the_key_loads_still_gets_its_runs_answer()
     let early = call(&complete).await.expect_err("the key hasn't loaded");
     second.load_key().await;
     broca_test_support::wait_until("the resumed run's model call", || {
-        std::future::ready((sent() == 2).then_some(()).ok_or_else(|| "not sent".to_owned()))
+        std::future::ready(
+            (sent() == 2)
+                .then_some(())
+                .ok_or_else(|| "not sent".to_owned()),
+        )
     })
     .await;
 
@@ -457,9 +545,7 @@ async fn llm_complete_approved_before_a_restart_runs_once_the_key_loads() {
     use broca_store::grants::{
         Card, CardAnswer, CardState, Decision, GrantsStore, HeldState, HoldRequest, ScopeIdentity,
     };
-    if !run_catalog_drift_child(
-"llm_complete_approved_before_a_restart_runs_once_the_key_loads",
-) {
+    if !run_catalog_drift_child("llm_complete_approved_before_a_restart_runs_once_the_key_loads") {
         return;
     }
     let _catalog = install_queued_ultrafast_catalog();
@@ -526,6 +612,7 @@ async fn llm_complete_approved_before_a_restart_runs_once_the_key_loads() {
                 card_id: "card-1".into(),
                 decision: Decision::Allow24h,
                 run_live: true,
+                answered_at_ms: None,
             },
             now(),
         )
@@ -569,7 +656,10 @@ async fn llm_complete_approved_before_a_restart_runs_once_the_key_loads() {
         broca_store::system_one::SystemOneStore::open(root.join("system-one.db")).unwrap();
     broca_test_support::wait_until("the first attempt to end", || async {
         records
-            .lookup(broca_module_serve::llm_tools::complete::STORE_ROLE, "approved-key")
+            .lookup(
+                broca_module_serve::llm_tools::complete::STORE_ROLE,
+                "approved-key",
+            )
             .unwrap()
             .is_some_and(|record| !record.running)
             .then_some(())
@@ -590,7 +680,11 @@ async fn llm_complete_approved_before_a_restart_runs_once_the_key_loads() {
     })
     .await;
     let settled = row().final_result.unwrap();
-    assert!(!settled.is_error, "the approved call never ran: {}", settled.body);
+    assert!(
+        !settled.is_error,
+        "the approved call never ran: {}",
+        settled.body
+    );
     let answer: serde_json::Value = serde_json::from_str(&settled.body).unwrap();
     assert_eq!(answer["text"], "done");
     assert_eq!(http.requests.lock().unwrap().len(), 1);
@@ -623,19 +717,36 @@ async fn llm_complete_asks_routing_for_the_account_its_decision_priced() {
         serde_json::json!({"agent_id":"model-tool-agent","run_id":"model-tool-run"}),
     )
     .with_parent(Some(subc_protocol::scope::ScopeParent::new(
-        subc_protocol::Principal::Reserved { module_id: OWNER.into() }, "parent", 7,
+        subc_protocol::Principal::Reserved {
+            module_id: OWNER.into(),
+        },
+        "parent",
+        7,
     )))
     .with_parent_state(Some(subc_protocol::scope::ParentState::Linked));
     let scopes = DaemonScopes(vec![expected.clone()]);
     let (conn, requests, _, router) = routing_socket(&root, scopes.clone()).await;
-    let mut live = auth_hint_executor(&root, &daemon, Arc::new(AuthHintRouting::default()), &http.url).await;
+    let mut live = auth_hint_executor(
+        &root,
+        &daemon,
+        Arc::new(AuthHintRouting::default()),
+        &http.url,
+    )
+    .await;
     live.plane = Arc::new(SubcToolPlane::new(conn.clone(), "unused"));
     live.plane.set_scope_describer(Arc::new(scopes));
-    live.routing = Some(Arc::new(broca_module_serve::account_routing::RoutingClient::new(
-        Arc::new(broca_module_serve::account_routing::SubcRoutingTransport::new(
-            conn, Some(ROUTER.into()), BindIdentity::new(&root, "broca", "accounts"),
-        )), Default::default(),
-    )));
+    live.routing = Some(Arc::new(
+        broca_module_serve::account_routing::RoutingClient::new(
+            Arc::new(
+                broca_module_serve::account_routing::SubcRoutingTransport::new(
+                    conn,
+                    Some(ROUTER.into()),
+                    BindIdentity::new(&root, "broca", "accounts"),
+                ),
+            ),
+            Default::default(),
+        ),
+    ));
     let key = |id: &str, account: &str| {
         serde_json::json!({"id": id, "type": "apikey", "categories": ["llm"], "serves": ["openai"],
             "state": "active", "record_version": 1, "operations": ["read"],
@@ -677,7 +788,9 @@ async fn llm_complete_asks_routing_for_the_account_its_decision_priced() {
     };
     let scope = broca_protocol::SendScope::Stamped(broca_protocol::BindScope {
         scope: broca_protocol::SessionScope {
-            owner: broca_protocol::BindPrincipal::Reserved { module_id: OWNER.into() },
+            owner: broca_protocol::BindPrincipal::Reserved {
+                module_id: OWNER.into(),
+            },
             agent_id_frozen: false,
             scope_ref: "model-tool-run".into(),
             scope_epoch: 7,
@@ -689,7 +802,9 @@ async fn llm_complete_asks_routing_for_the_account_its_decision_priced() {
         owner_authorized: true,
         kind: broca_protocol::ScopeKind::Ephemeral,
         parent: Some(Box::new(broca_protocol::ScopeParent {
-            owner: broca_protocol::BindPrincipal::Reserved { module_id: OWNER.into() },
+            owner: broca_protocol::BindPrincipal::Reserved {
+                module_id: OWNER.into(),
+            },
             scope_ref: "parent".into(),
             scope_epoch: 7,
         })),
@@ -724,20 +839,44 @@ async fn llm_complete_asks_routing_for_the_account_its_decision_priced() {
             .with_poll(Duration::from_millis(10)),
         );
         // The stand-in routing refuses every account, so nothing reaches the provider.
-        let refused = complete.answer(Some(&basal), &scope, &arguments, Some(call_key), &AnyProvider, None)
+        let refused = complete
+            .answer(
+                Some(&basal),
+                &scope,
+                &arguments,
+                Some(call_key),
+                &AnyProvider,
+                None,
+            )
             .await;
         let refusal = refused.expect_err(call_key);
-        assert!(requests.lock().unwrap().iter().any(|request| {
-            request.params["decision_id"].as_str().is_some_and(|id| {
-                id == if call_key == "k-subscription" { "decision-subscription" } else { "decision-pooled" }
-            })
-        }), "{call_key} was refused before reaching account routing: {}", String::from_utf8_lossy(&refusal));
+        assert!(
+            requests.lock().unwrap().iter().any(|request| {
+                request.params["decision_id"].as_str().is_some_and(|id| {
+                    id == if call_key == "k-subscription" {
+                        "decision-subscription"
+                    } else {
+                        "decision-pooled"
+                    }
+                })
+            }),
+            "{call_key} was refused before reaching account routing: {}",
+            String::from_utf8_lossy(&refusal)
+        );
     }
     {
         let requests = requests.lock().unwrap();
-        assert_eq!(requests.len(), 2, "one account admission for each tool call");
-        assert!(requests.iter().all(|request| request.stamp.as_ref() == Some(&expected)),
-            "llm_complete account admissions did not carry the caller's run stamp: {requests:?}");
+        assert_eq!(
+            requests.len(),
+            2,
+            "one account admission for each tool call"
+        );
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.stamp.as_ref() == Some(&expected)),
+            "llm_complete account admissions did not carry the caller's run stamp: {requests:?}"
+        );
         let asked = |decision: &str| {
             requests
                 .iter()
@@ -748,10 +887,16 @@ async fn llm_complete_asks_routing_for_the_account_its_decision_priced() {
         };
         let subscription = asked("decision-subscription");
         assert!(subscription.get("pool").is_none(), "{subscription}");
-        assert!(subscription.get("requested_account").is_none(), "{subscription}");
+        assert!(
+            subscription.get("requested_account").is_none(),
+            "{subscription}"
+        );
         let pooled = asked("decision-pooled");
         assert_eq!(pooled["pool"], "keys");
-        assert_eq!(pooled["requested_account"]["credential_id"], "apikey:openai:b");
+        assert_eq!(
+            pooled["requested_account"]["credential_id"],
+            "apikey:openai:b"
+        );
         let mut offered: Vec<_> = pooled["candidates"]["accounts"]
             .as_array()
             .unwrap()

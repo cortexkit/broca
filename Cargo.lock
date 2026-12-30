@@ -437,7 +437,7 @@ checksum = "dc0b364ead1874514c8c2855ab558056ebfeb775653e7ae45ff72f28f8f3166c"
 
 [[package]]
 name = "broca-bench"
-version = "0.4.301"
+version = "0.4.302"
 dependencies = [
  "broca-protocol",
  "broca-replay",
@@ -451,12 +451,11 @@ dependencies = [
 
 [[package]]
 name = "broca-catalog"
-version = "0.4.301"
+version = "0.4.302"
 dependencies = [
  "base64 0.22.1",
  "broca-catalog",
  "broca-core",
- "broca-module-serve",
  "broca-owner-only",
  "broca-protocol",
  "broca-provider",
@@ -474,7 +473,7 @@ dependencies = [
 
 [[package]]
 name = "broca-ck"
-version = "0.4.301"
+version = "0.4.302"
 dependencies = [
  "broca-protocol",
  "serde",
@@ -485,7 +484,7 @@ dependencies = [
 
 [[package]]
 name = "broca-core"
-version = "0.4.301"
+version = "0.4.302"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -503,6 +502,7 @@ dependencies = [
  "cortexkit-tokens",
  "futures",
  "getrandom 0.3.4",
+ "rustix",
  "serde",
  "serde_jcs",
  "serde_json",
@@ -514,7 +514,7 @@ dependencies = [
 
 [[package]]
 name = "broca-diagnostics"
-version = "0.4.301"
+version = "0.4.302"
 dependencies = [
  "serde",
  "tokio",
@@ -522,7 +522,7 @@ dependencies = [
 
 [[package]]
 name = "broca-fetch-plan"
-version = "0.4.301"
+version = "0.4.302"
 dependencies = [
  "async-trait",
  "broca-protocol",
@@ -543,7 +543,7 @@ dependencies = [
 
 [[package]]
 name = "broca-heap-profile"
-version = "0.4.301"
+version = "0.4.302"
 dependencies = [
  "broca-owner-only",
  "serde",
@@ -552,11 +552,11 @@ dependencies = [
 
 [[package]]
 name = "broca-memory-relief"
-version = "0.4.301"
+version = "0.4.302"
 
 [[package]]
 name = "broca-module"
-version = "0.4.301"
+version = "0.4.302"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -580,7 +580,6 @@ dependencies = [
  "cortexkit-compaction-view",
  "cortexkit-role-compaction",
  "cortexkit-role-llm-runner 0.10.85",
- "cortexkit-role-llm-runner 0.7.48",
  "cortexkit-role-step-transform-provider",
  "cortexkit-role-tool-provider",
  "cortexkit-usage-steps",
@@ -592,14 +591,13 @@ dependencies = [
  "sha2",
  "subc-protocol",
  "tokio",
- "tokio-tungstenite",
  "tokio-util",
  "tracing",
 ]
 
 [[package]]
 name = "broca-module-serve"
-version = "0.4.301"
+version = "0.4.302"
 dependencies = [
  "async-nats",
  "async-trait",
@@ -662,7 +660,6 @@ dependencies = [
  "reqwest",
  "rusqlite",
  "rustix",
- "rustls",
  "serde",
  "serde_jcs",
  "serde_json",
@@ -685,7 +682,7 @@ dependencies = [
 
 [[package]]
 name = "broca-neutral"
-version = "0.4.301"
+version = "0.4.302"
 dependencies = [
  "base64 0.22.1",
  "broca-protocol",
@@ -703,7 +700,7 @@ dependencies = [
 
 [[package]]
 name = "broca-owner-only"
-version = "0.4.301"
+version = "0.4.302"
 dependencies = [
  "subc-os",
  "windows-sys 0.61.2",
@@ -711,7 +708,7 @@ dependencies = [
 
 [[package]]
 name = "broca-protocol"
-version = "0.4.301"
+version = "0.4.302"
 dependencies = [
  "cortexkit-anthropic-policy",
  "cortexkit-bus-naming",
@@ -731,7 +728,7 @@ dependencies = [
 
 [[package]]
 name = "broca-provider"
-version = "0.4.301"
+version = "0.4.302"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -763,7 +760,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "subc-protocol",
  "subc-transport",
  "tokio",
  "tokio-rustls",
@@ -778,7 +774,7 @@ dependencies = [
 
 [[package]]
 name = "broca-records"
-version = "0.4.301"
+version = "0.4.302"
 dependencies = [
  "broca-owner-only",
  "broca-protocol",
@@ -791,7 +787,7 @@ dependencies = [
 
 [[package]]
 name = "broca-replay"
-version = "0.4.301"
+version = "0.4.302"
 dependencies = [
  "broca-protocol",
  "rustix",
@@ -803,7 +799,7 @@ dependencies = [
 
 [[package]]
 name = "broca-session-loop"
-version = "0.4.301"
+version = "0.4.302"
 dependencies = [
  "async-trait",
  "broca-core",
@@ -829,7 +825,7 @@ dependencies = [
 
 [[package]]
 name = "broca-session-store"
-version = "0.4.301"
+version = "0.4.302"
 dependencies = [
  "broca-memory-relief",
  "broca-owner-only",
@@ -853,7 +849,7 @@ dependencies = [
 
 [[package]]
 name = "broca-store"
-version = "0.4.301"
+version = "0.4.302"
 dependencies = [
  "async-trait",
  "broca-core",
@@ -876,7 +872,7 @@ dependencies = [
 
 [[package]]
 name = "broca-store-contention-tests"
-version = "0.4.301"
+version = "0.4.302"
 dependencies = [
  "broca-core",
  "broca-protocol",
@@ -887,7 +883,7 @@ dependencies = [
 
 [[package]]
 name = "broca-subc"
-version = "0.4.301"
+version = "0.4.302"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -895,7 +891,6 @@ dependencies = [
  "broca-diagnostics",
  "broca-fetch-plan",
  "broca-module",
- "broca-module-serve",
  "broca-protocol",
  "broca-provider",
  "broca-records",
@@ -925,7 +920,7 @@ dependencies = [
 
 [[package]]
 name = "broca-test-support"
-version = "0.4.301"
+version = "0.4.302"
 dependencies = [
  "broca-core",
  "broca-owner-only",
@@ -945,7 +940,7 @@ dependencies = [
 
 [[package]]
 name = "broca-wire"
-version = "0.4.301"
+version = "0.4.302"
 dependencies = [
  "broca-core",
  "broca-protocol",
@@ -1092,7 +1087,7 @@ dependencies = [
 
 [[package]]
 name = "ck-import"
-version = "0.4.301"
+version = "0.4.302"
 dependencies = [
  "broca-core",
  "broca-module",
@@ -1113,15 +1108,15 @@ dependencies = [
 
 [[package]]
 name = "ck-session-import"
-version = "0.4.301"
+version = "0.4.302"
 dependencies = [
  "base64 0.22.1",
- "broca-module-serve",
  "broca-owner-only",
  "broca-protocol",
  "broca-provider",
  "broca-records",
  "broca-test-support",
+ "broca-wire",
  "cortexkit-cli-output",
  "cortexkit-role-llm-runner 0.10.85",
  "rusqlite",
@@ -1359,9 +1354,9 @@ checksum = "1b3a29ed8ee311b6ca8cca4696c19a96ca6bcced035e1d61c920ab8005f41a5e"
 
 [[package]]
 name = "cortexkit-compaction-view"
-version = "0.7.0"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9399a44d57dd9d77a26bd2808327b1ed2e4b8c994c3aca559510af9b6837055a"
+checksum = "e7fe687f613c1d05633faeeda68e8967414bda8707d3f95c7312c5d639910de7"
 dependencies = [
  "cortexkit-role-compaction",
  "serde",
@@ -1663,9 +1658,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-routing"
-version = "0.10.9"
+version = "0.10.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b4df1762da56d7f02049b22a3da65d709e85903a79b87ad70e7950264b430195"
+checksum = "43f2ec095a8795be301ce8c344648e6a3e1d7122a2e2ec5566f6211635ead341"
 dependencies = [
  "cortexkit-role-budget",
  "cortexkit-role-media",
@@ -4210,9 +4205,9 @@ dependencies = [
 
 [[package]]
 name = "subc-client-rs"
-version = "0.52.28"
+version = "0.52.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb75829e7206f03670b44eab5411cce8a38f36b480b4cba92c1e1048c5087396"
+checksum = "f56e60b4379d4e4ac0afd169ca1895c92460eb7dba3d3106de1b76a7fdc95b53"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -4245,9 +4240,9 @@ dependencies = [
 
 [[package]]
 name = "subc-control"
-version = "0.52.21"
+version = "0.52.26"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c46e604ea3eef234f4f72a8c780d81b8c154443c57ac6316d77b9cf3ddf2858c"
+checksum = "7d177ab3875ef702a112261d8ee26c6c8a1a1d14dd6a349ce7152c743cbaf026"
 dependencies = [
  "serde",
  "serde_json",
@@ -4299,9 +4294,9 @@ dependencies = [
 
 [[package]]
 name = "subc-protocol"
-version = "0.40.14"
+version = "0.40.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "547263fd07fc55b350dcfdc7cebd0e605073414fda843dabe53ee545fdb4cb49"
+checksum = "45863bc3b1fd803dff02d0d95122dd75362b9645ab219e16037b32e39bbff11b"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -4312,9 +4307,9 @@ dependencies = [
 
 [[package]]
 name = "subc-transport"
-version = "0.20.3"
+version = "0.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8646f879a0c1a2558204dd02ef98ec151f0a88e2d4a231ca3b0868d6662a95d8"
+checksum = "74f7f25e28c5fd81cebe422f689795b24ef6929a15da727f1b7a24303c66e304"
 dependencies = [
  "getrandom 0.2.17",
  "hmac",

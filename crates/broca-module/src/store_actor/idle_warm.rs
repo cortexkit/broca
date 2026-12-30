@@ -15,55 +15,39 @@ fn frozen_keep_warm(start: &RunStart) -> KeepWarm {
 }
 
 impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> super::StoreActor<B> {
-    /// Newest first, no farther back than the last real model attempt.
+    /// Newest first, through the last model attempt or restore. Billing does not reset warm caps.
     pub(super) async fn idle_warm_records(&self) -> Result<Vec<(u64, Record)>, String> {
         self.session
-            .ledger_tail_until(|record| matches!(record, Record::Attempt(_)))
+            .ledger_tail_until(|record| {
+                matches!(record, Record::Attempt(_) | Record::RestoreBoundary(_))
+            })
             .await
             .map_err(|error| format!("warm_history: {error:?}"))
     }
 
-    pub(super) async fn bill_recorded_idle_warms(&self) {
+    /// Exports what the cache warms cost that were recorded after their runs were billed, since a
+    /// failed insert or a crash can have left them out: those since the session last recorded a run
+    /// billed, automatic and manual alike. Notes whether any is still owed.
+    pub(super) async fn bill_recorded_idle_warms(&mut self) {
         let Some(billing) = &self.billing else { return };
-        let Some(run) = self
+        let records = self
             .session
-            .operations()
-            .run
-            .as_ref()
-            .filter(|run| run.finished.is_some())
-        else {
-            return;
+            .ledger_tail_until(|record| matches!(record, Record::Billed(_)))
+            .await;
+        let exported = match records {
+            Ok(records) => {
+                billing
+                    .insert_late_warms(&self.session, &self.key, &self.parts, &records)
+                    .await
+            }
+            Err(error) => {
+                tracing::warn!(target: "cache_warm", session = %broca_core::session_addr(&self.key), ?error, "could not recover warm spend facts");
+                false
+            }
         };
-        let run_id = run.run_id.as_str();
-        let Ok(records) = self
-            .session
-            .ledger_tail_until(|record| match record {
-                Record::Billed(billed) => billed.run_id == run_id,
-                Record::RunStart(start) => start.run_id == run_id,
-                _ => false,
-            })
-            .await
-        else {
-            return;
-        };
-        let after_billed =
-            matches!(records.last(), Some((_, Record::Billed(billed))) if billed.run_id == run_id);
-        // Automatic and manual warms alike: each is exported as its own fact.
-        let late_warm = records
-            .iter()
-            .any(|(_, record)| matches!(record, Record::Warmed(warm) if warm.run_id == run_id));
-        if !after_billed || !late_warm {
-            return;
-        }
-        // A warm can arrive after the latest run's Billed record. Recover a crash between that
-        // warm's durable write and its spend insert, without touching already-settled older runs.
-        if let Err(error) = billing
-            .insert(&self.session, &self.key, &self.parts, run_id)
-            .await
-        {
-            tracing::warn!(target: "cache_warm", session = %broca_core::session_addr(&self.key), %error, "could not recover warm spend facts");
-        }
+        self.late_warms_owed = !exported;
     }
+
     pub(super) async fn idle_warm_due(&self) -> Result<u64, String> {
         if self.run.is_some() || self.stopping || self.close_when_idle {
             return Err("run_active_or_closing".into());
@@ -134,8 +118,9 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> su
         let (mut spent, mut warms) = (0.0, 0_u32);
         for (_, record) in &records {
             match record {
-                Record::Attempt(_) => break,
-                Record::Warmed(warm) => {
+                Record::Attempt(_) | Record::RestoreBoundary(_) => break,
+                // A warm this run overtook refreshed the earlier run's request.
+                Record::Warmed(warm) if warm.run_id == run.run_id => {
                     if warm.usage.cached_input_tokens == Some(0) {
                         return Err("no_cache_read".into());
                     }

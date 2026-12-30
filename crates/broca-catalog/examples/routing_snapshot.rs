@@ -27,7 +27,7 @@ mod gated {
             .map(str::to_owned);
         frozen.project_id = Some("parity-only".into());
         Some(
-            broca_provider::registry::wire_family(family)?
+            broca_provider::registry::wire_family(family)
                 .endpoint(&frozen, &broca_provider::wire::AuthHandle::None, Vec::new())
                 .url,
         )

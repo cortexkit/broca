@@ -178,12 +178,61 @@ pub(super) async fn recovery_ride<W: Writer>(
     cut_step: Option<u64>,
 ) -> Result<AfterApply, LoopError> {
     let step = run_state(writer).completed_steps + 1;
-    if cut_step != Some(step) || admission.mid_run.replay.is_empty() {
+    if cut_step != Some(step) {
         return Ok(AfterApply::None);
     }
     let run_id = &admission.run_id;
-    let records = writer.open_run_tail(run_id, 0).await?;
-    Ok(recovery_ride_in(&records, run_id, step))
+    if !admission.mid_run.replay.is_empty() {
+        let records = writer.open_run_tail(run_id, 0).await?;
+        let owed = recovery_ride_in(&records, run_id, step);
+        if owed != AfterApply::None {
+            return Ok(owed);
+        }
+    }
+    // The whole open log, not its part from the run's start on: a compaction cut during the run
+    // moves that start to a segment, while the unfinished step's records stay in the open log.
+    let records = writer.open_log_records().await?;
+    Ok(if restarts_cut_it_unsent(&records, run_id, step) {
+        AfterApply::Unsent
+    } else {
+        AfterApply::None
+    })
+}
+
+/// Whether the restarts that cut step `step` all came before it sent a request, for instance while
+/// it waited for its compaction provider. An orderly stop then writes the restart pause right after
+/// the step's start. An attempt in between says that a request went out. So may a resume entry
+/// before the pause: a crash's recovery writes one, and so does a stop that lost sight of a
+/// request (`sealing::seal_run`).
+fn restarts_cut_it_unsent(records: &[(u64, Record)], run_id: &str, step: u64) -> bool {
+    let (mut started, mut cut) = (false, false);
+    let mut running = false;
+    for (_, record) in records {
+        match record {
+            Record::StepStart(start) if start.run_id == run_id && start.step_id == step => {
+                if running {
+                    return false;
+                }
+                (started, running) = (true, true);
+            }
+            Record::Pause(pause) if started && pause.run_id == run_id => {
+                if pause.reason != PauseReason::Restart {
+                    return false;
+                }
+                (cut, running) = (true, false);
+            }
+            Record::Resumed(resumed) if running && resumed.run_id == run_id => return false,
+            Record::Attempt(attempt)
+                if attempt.run_id == run_id
+                    && attempt.step_id == step
+                    && crate::writer::is_cut_attempt(record) =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    cut
 }
 
 fn recovery_ride_in(records: &[(u64, Record)], run_id: &str, step: u64) -> AfterApply {

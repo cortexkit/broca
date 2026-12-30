@@ -1,18 +1,21 @@
 //! How the runs of this process's sessions ended or paused, for `diagnostics.findings`.
 //!
 //! The findings report runs that ended in an error, runs interrupted other than by a restart,
-//! and runs still paused for sign-in or an account limit. Each session reports its own runs
-//! here from its records once a barrier has made them durable, the way it reports run events
-//! (see [`crate::store_run_events`]), so no outcome names a record a crash could take back.
+//! and runs still paused until a person acts or an account has quota again. Each session reports
+//! its own runs here from its records once a barrier has made them durable, the way it reports
+//! run events (see [`crate::store_run_events`]), so no outcome names a record a crash could take
+//! back.
 //!
 //! The outcomes live in memory ([`crate::diagnostics::RUN_OUTCOMES`]), so what they cover
 //! starts when the process started. A run paused before then is reported when its session
 //! opens (see [`paused_at_open`]); one whose session stays closed is not.
 
 use broca_protocol::{PauseReason, ProviderError, RunFinishReason};
+use broca_session_loop::freeze::{held_for_person, needs_person, person_pause};
 use broca_session_loop::writer::Writer;
 use broca_session_store::backend::SessionBackend;
-use broca_session_store::record::{Record, RunStart};
+use broca_session_store::fold::operations::Run;
+use broca_session_store::record::{Pause, Record, RunStart};
 use broca_session_store::session::{Appended, Session};
 
 use crate::diagnostics::{bounded, Ring, RingEvent};
@@ -45,10 +48,17 @@ pub enum OutcomeKind {
     },
     /// The run ended `interrupted`, with the reason its end recorded.
     Interrupted { reason: Option<String> },
-    /// The run paused for sign-in (`AuthRequired`) or an account limit (`AccountLimit`).
-    /// Pauses for a restart or a held tool call need nobody to act and aren't reported.
-    Paused { reason: PauseReason },
-    /// A run reported paused started a step again or ended without an error or interruption.
+    /// The run paused for sign-in (`AuthRequired`), a spending limit (`SpendLimit`) or a held
+    /// tool call that waits for a person (`ToolHeld`), or for an account's limit
+    /// (`AccountLimit`). Pauses for a restart or for any other held call need nobody to act and
+    /// aren't reported. `asked_at_ms` says since when a card or a sign-in window asks the person,
+    /// when the pause waits for the answer: for a held call and for a spending limit that asks.
+    Paused {
+        reason: PauseReason,
+        asked_at_ms: Option<i64>,
+    },
+    /// A run reported paused started a step again, paused for a reason that isn't reported, or
+    /// ended without an error or interruption.
     Resumed,
 }
 
@@ -77,12 +87,31 @@ impl RingEvent for RunOutcome {
     }
 }
 
-/// Whether a pause for `reason` is reported: only one somebody has to act on.
-fn reported(reason: PauseReason) -> bool {
-    matches!(
-        reason,
-        PauseReason::AuthRequired | PauseReason::AccountLimit
-    )
+/// Whether a pause of `run` for `reason` is reported: one that only a person ends, and the wait for
+/// an account's limit. That one ends by itself, but it can take days, and another account or a
+/// higher limit ends it sooner.
+fn reported(reason: PauseReason, run: Option<&Run>) -> bool {
+    reason == PauseReason::AccountLimit || needs_person(reason, run)
+}
+
+/// Why the unfinished `run` is paused, when that is reported.
+fn reported_pause(run: &Run) -> Option<PauseReason> {
+    let paused = run.paused.filter(|reason| reported(*reason, Some(run)));
+    paused.or_else(|| person_pause(run))
+}
+
+/// Since when a person is asked about the pause of `run` for `reason`, whose record is `pause`. A
+/// spending limit's card may have been declined since: only the budget's owner knows that.
+fn asked_at_ms(reason: PauseReason, pause: &Pause, run: Option<&Run>) -> Option<i64> {
+    let asked = match reason {
+        PauseReason::ToolHeld => run.and_then(held_for_person),
+        PauseReason::SpendLimit => {
+            let limit = pause.spend_limit.as_ref()?;
+            limit.detail.card_id.as_ref().and(pause.ts_ms)
+        }
+        _ => None,
+    };
+    asked.and_then(|at| i64::try_from(at).ok())
 }
 
 /// The credential id an auth selection (a run start's, or an account move's) names.
@@ -130,13 +159,14 @@ struct Recorder {
 }
 
 impl Recorder {
-    fn appended(&mut self, appended: Appended<'_>) {
+    /// Takes in what the session appended. `latest` is its latest run with these records.
+    fn appended(&mut self, appended: Appended<'_>, latest: Option<&Run>) {
         match appended {
             Appended::Records {
                 records, durable, ..
             } => {
                 for record in records {
-                    self.project(record);
+                    self.project(record, latest);
                 }
                 if durable {
                     self.release();
@@ -158,7 +188,7 @@ impl Recorder {
         }
     }
 
-    fn project(&mut self, record: &Record) {
+    fn project(&mut self, record: &Record, latest: Option<&Run>) {
         if let Record::StepStart(start) = record {
             if let Some(run) = self.run.as_mut().filter(|run| run.run_id == start.run_id) {
                 run.step = Some(start.step_id);
@@ -179,13 +209,25 @@ impl Recorder {
                 }
                 return;
             }
-            Record::Pause(pause) if reported(pause.reason) => (
-                &pause.run_id,
-                pause.ts_ms,
-                OutcomeKind::Paused {
-                    reason: pause.reason,
-                },
-            ),
+            Record::Pause(pause) => {
+                let run = latest.filter(|run| run.run_id == pause.run_id);
+                let kind = if reported(pause.reason, run) {
+                    OutcomeKind::Paused {
+                        reason: pause.reason,
+                        asked_at_ms: asked_at_ms(pause.reason, pause, run),
+                    }
+                } else if self
+                    .run
+                    .as_ref()
+                    .is_some_and(|run| run.run_id == pause.run_id && run.paused)
+                {
+                    // The person has answered, and the run waits for something else now.
+                    OutcomeKind::Resumed
+                } else {
+                    return;
+                };
+                (&pause.run_id, pause.ts_ms, kind)
+            }
             Record::StepStart(start)
                 if self
                     .run
@@ -286,7 +328,7 @@ fn observe_into<B: SessionBackend>(
         if let Some(selection) = &run.refrozen_auth {
             open.credential = credential_of(selection);
         }
-        open.paused = run.paused.is_some_and(reported);
+        open.paused = run.paused.is_some() && reported_pause(run).is_some();
         Some(open)
     });
     let mut recorder = Recorder {
@@ -295,21 +337,24 @@ fn observe_into<B: SessionBackend>(
         run,
         unsynced: Vec::new(),
     };
-    session.add_append_observer(Box::new(move |appended| recorder.appended(appended)));
+    session.add_folded_append_observer(Box::new(move |appended, _, operations| {
+        recorder.appended(appended, operations.run.as_ref())
+    }));
 }
 
-/// The outcome to report for `session`'s latest run when the session opens: its pause, when it
-/// is paused for sign-in or an account limit, dated by its pause record. A pause from before
-/// this process started is otherwise never reported.
+/// The outcome to report for `session`'s latest run when the session opens: its pause, when that
+/// is one to report ([`reported_pause`]), dated by its pause record. A pause from before this
+/// process started is otherwise never reported.
 pub async fn paused_at_open<B: SessionBackend>(
     session: &Session<B>,
 ) -> Result<Option<RunOutcome>, String> {
-    let Some(run) = session.operations().run.as_ref().filter(|run| {
-        run.finished.is_none()
-            && run.cancel.is_none()
-            && !run.seeded
-            && run.paused.is_some_and(reported)
-    }) else {
+    let run = session.operations().run.as_ref();
+    let Some(run) = run.filter(|run| run.finished.is_none() && run.cancel.is_none() && !run.seeded)
+    else {
+        return Ok(None);
+    };
+    // A run without a pause goes on, also while a call of it is held.
+    let Some(reason) = run.paused.and_then(|_| reported_pause(run)) else {
         return Ok(None);
     };
     let Some(start) = run.start.as_ref() else {
@@ -319,7 +364,6 @@ pub async fn paused_at_open<B: SessionBackend>(
         .newest_pause(&run.run_id)
         .await
         .map_err(|error| format!("{error:?}"))?
-        .filter(|(_, pause)| reported(pause.reason))
     else {
         return Err("the paused run has no pause record".into());
     };
@@ -337,7 +381,8 @@ pub async fn paused_at_open<B: SessionBackend>(
         model: open.model,
         credential: open.credential,
         kind: OutcomeKind::Paused {
-            reason: pause.reason,
+            reason,
+            asked_at_ms: asked_at_ms(reason, &pause, Some(run)),
         },
     }))
 }

@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use cortexkit_doctor::runner;
@@ -8,6 +9,9 @@ use cortexkit_lease::{FileLeaseStore, LeaseKey, LeaseStore};
 use rusqlite::{config::DbConfig, Connection};
 
 use super::{snapshot, Fixture};
+
+#[path = "../common/interrupted_sqlite.rs"]
+mod interrupted_sqlite;
 
 fn new(name: &str) -> (Fixture, PathBuf) {
     let fixture = Fixture::new(name);
@@ -85,8 +89,19 @@ fn clean_stopped_stores_have_no_store_findings() {
         drop(create_database(&state.join(file)));
     }
     assert!(check(&fixture, Mode::Full).is_empty());
+}
+
+#[test]
+fn damaged_decision_store_is_a_distinct_read_only_doctor_error() {
+    let (fixture, state) = new("damaged-decisions");
     fs::write(state.join("system-one.db"), b"not sqlite").unwrap();
-    expect_corruption(&fixture, Severity::Error);
+    for mode in [Mode::Quick, Mode::Full] {
+        let findings = check(&fixture, mode);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].id().as_str(), "store.damaged_decisions");
+        assert_eq!(findings[0].severity(), Severity::Error);
+        assert_eq!(findings[0].summary(), "Model Runner refuses decision requests: repair the damaged system-one.db file or move it with any system-one.db-wal, system-one.db-shm and system-one.db-journal files, then restart Model Runner.");
+    }
 }
 
 #[test]
@@ -171,6 +186,84 @@ fn an_interrupted_journal_is_not_replayed_or_reported_as_damage() {
         check(&fixture, Mode::Full),
         [NotRead::InterruptedWrite.finding()]
     );
+}
+
+#[test]
+fn doctor_does_not_call_a_growing_commit_damaged_while_its_writer_is_running() {
+    for name in ["system-one.db", "late-results.db"] {
+        let (fixture, state) = new(&format!("live-commit-{name}"));
+        let path = state.join(name);
+        drop(create_database(&path));
+        let committed = fs::read(&path).unwrap();
+        let (cut, journal) = interrupted_sqlite::growing_commit_cut(&committed);
+        let journal_path = path.with_extension("db-journal");
+
+        // Keep this descriptor open throughout the simulated commit. Closing another handle to
+        // the database in the writer process can release SQLite's locks on Unix.
+        let mut bytes = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch("BEGIN EXCLUSIVE; SELECT body FROM fixture;")
+            .unwrap();
+        fs::write(&journal_path, &journal).unwrap();
+        bytes.write_all(&cut).unwrap();
+        assert!(findings(&fixture, Mode::Quick).is_empty());
+        assert_eq!(findings(&fixture, Mode::Full), [NotRead::InUse.finding()]);
+
+        // Release the writer without recovery so Doctor also sees the same cut with no lock.
+        drop(connection);
+        drop(bytes);
+        assert_eq!(fs::read(&path).unwrap(), cut);
+        assert_eq!(fs::read(&journal_path).unwrap(), journal);
+        assert!(check(&fixture, Mode::Quick).is_empty());
+        assert_eq!(
+            check(&fixture, Mode::Full),
+            [NotRead::InterruptedWrite.finding()]
+        );
+
+        let connection = Connection::open(&path).unwrap();
+        let body: String = connection
+            .query_row("SELECT body FROM fixture", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(body, "checkpointed");
+        drop(connection);
+        assert_eq!(fs::read(&path).unwrap(), committed);
+        assert!(!journal_path.exists());
+        assert!(check(&fixture, Mode::Quick).is_empty());
+        assert!(check(&fixture, Mode::Full).is_empty());
+    }
+}
+
+#[test]
+fn rollback_store_probe_leaves_wal_mode_files_alone() {
+    use broca_module_serve::start_databases::database_damaged_read_only;
+    for name in ["system-one.db", "late-results.db"] {
+        let (fixture, state) = new(&format!("wal-probe-{name}"));
+        let path = state.join(name);
+        leave_wal(&path);
+        let wal = path.with_extension("db-wal");
+        let shm = path.with_extension("db-shm");
+        assert_eq!(fs::read(&path).unwrap()[18..20], [2, 2]);
+        assert!(wal.exists() && shm.exists());
+        for remove in [None, Some(shm), Some(wal)] {
+            if let Some(remove) = remove {
+                fs::remove_file(remove).unwrap();
+            }
+            let before = snapshot::take(&fixture.root).unwrap();
+            assert!(!database_damaged_read_only(&path, false));
+            assert!(!database_damaged_read_only(&path, true));
+            assert_eq!(snapshot::take(&fixture.root).unwrap(), before);
+            assert!(check(&fixture, Mode::Quick).is_empty());
+        }
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[28..32].copy_from_slice(&u32::MAX.to_be_bytes());
+        fs::write(&path, bytes).unwrap();
+        let before = snapshot::take(&fixture.root).unwrap();
+        // Even a suspicious main file cannot be diagnosed if opening it would create a WAL.
+        assert!(!database_damaged_read_only(&path, false));
+        assert!(!database_damaged_read_only(&path, true));
+        assert_eq!(snapshot::take(&fixture.root).unwrap(), before);
+    }
 }
 
 #[test]

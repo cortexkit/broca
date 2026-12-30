@@ -16,6 +16,12 @@ pub(super) async fn finish_preparation<W: Writer, P, T>(
         crate::compaction::Send::Unavailable(message) => {
             compaction_unavailable(writer, seams, admission, &message).await?
         }
+        // A stop while the run waits for its compaction provider ends it as a stop in the model's
+        // wait does. A process that stops leaves the step to the restart, which asks again.
+        crate::compaction::Send::Stopped if seams.cancel.is_cancelled() => {
+            finish(writer, seams, &admission.run_id, RunFinishReason::Cancelled).await?
+        }
+        crate::compaction::Send::Stopped => pause_before_batch(writer, seams, admission).await?,
         crate::compaction::Send::OverflowRideUnanswered if entering.is_some() => {
             close_out::overflow_ride_unanswered(writer, admission, seams, entering).await?
         }

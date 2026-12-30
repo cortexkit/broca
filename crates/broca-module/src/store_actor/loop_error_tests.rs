@@ -14,7 +14,7 @@ use broca_session_loop::LoopError;
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, Notify};
 
-use super::tests::{request, text_step, Caller};
+use super::tests::{copy_state_without_leases, request, text_step, Caller};
 use crate::actor::{SendKey, SendOutcome};
 use crate::executor::{
     RunExecutor, RunKind, StoreRunEnd, StoreRunError, StoreRunJob, StoreRunMode,
@@ -271,21 +271,24 @@ impl Side {
     ) -> Result<SendOutcome, crate::registry::OpenError> {
         let request = self.caller.shape(run_id, &key, request(text));
         self.registry
-            .route_submission_with_order(
+            .route_submission(
                 &self.key,
-                RunId(run_id.into()),
-                request,
-                RunKind::FreshOrResume,
-                key,
-                false,
-                broca_protocol::Delivery::Queue,
-                None,
-                None,
-                None,
-                None,
-                None,
-                false,
-                None,
+                crate::session_cmd::ActorSend {
+                    list_wait: Default::default(),
+                    session_class: None,
+                    retention: None,
+                    stop_sequences_named: false,
+                    conversation_key: None,
+                    title: None,
+                    run_id: Some(RunId(run_id.into())),
+                    request: Box::new(request),
+                    kind: RunKind::FreshOrResume,
+                    key,
+                    skip_materialization: false,
+                    delivery: broca_protocol::Delivery::Queue,
+                    plan: None,
+                    order: None,
+                },
             )
             .await
     }
@@ -489,26 +492,29 @@ async fn an_idle_start_send_routing_cant_admit_yet_is_pending_on_both_surfaces_a
     let request = side.caller.shape("r1", &key, request("first"));
     let sent = side
         .registry
-        .route_submission_with_order(
+        .route_submission(
             &side.key,
-            RunId("r1".into()),
-            request,
-            RunKind::FreshOrResume,
-            key,
-            false,
-            broca_protocol::Delivery::Queue,
-            None,
-            None,
-            None,
-            None,
-            None,
-            false,
-            Some(broca_protocol::DeliveryOrder {
-                modes: vec![broca_protocol::DeliveryMode::IdleStart],
-                dedupe_key: None,
-                expires_at_ms: None,
-                template: None,
-            }),
+            crate::session_cmd::ActorSend {
+                list_wait: Default::default(),
+                session_class: None,
+                retention: None,
+                stop_sequences_named: false,
+                conversation_key: None,
+                title: None,
+                run_id: Some(RunId("r1".into())),
+                request: Box::new(request),
+                kind: RunKind::FreshOrResume,
+                key,
+                skip_materialization: false,
+                delivery: broca_protocol::Delivery::Queue,
+                plan: None,
+                order: Some(Box::new(broca_protocol::DeliveryOrder {
+                    modes: vec![broca_protocol::DeliveryMode::IdleStart],
+                    dedupe_key: None,
+                    expires_at_ms: None,
+                    template: None,
+                })),
+            },
         )
         .await
         .expect("the session opens");
@@ -667,29 +673,6 @@ async fn a_temporary_admission_failure_keeps_the_pause_for_a_later_resume() {
     assert!(side.registry.stop_and_seal().await);
 }
 
-/// Copies the state root `from` to `to` as a stopped process leaves it: every file but the
-/// leases, which name the stopped process.
-fn copy_state(from: &std::path::Path, to: &std::path::Path) {
-    fn copy(from: &std::path::Path, to: &std::path::Path) {
-        if std::fs::metadata(from).unwrap().is_dir() {
-            std::fs::create_dir_all(to).unwrap();
-            for entry in std::fs::read_dir(from).unwrap() {
-                let entry = entry.unwrap();
-                copy(&entry.path(), &to.join(entry.file_name()));
-            }
-        } else {
-            std::fs::copy(from, to).unwrap();
-        }
-    }
-    std::fs::create_dir_all(to).unwrap();
-    for entry in std::fs::read_dir(from).unwrap() {
-        let entry = entry.unwrap();
-        if entry.file_name() != "leases" {
-            copy(&entry.path(), &to.join(entry.file_name()));
-        }
-    }
-}
-
 /// A run already started, with its caller's cancel recorded for its next boundary and no end:
 /// its process stopped while the run's model call ran. The session's next open resumes the run,
 /// and here the executor refuses that resume at admission, `temporary`ly or not. The run isn't
@@ -738,7 +721,7 @@ async fn a_refused_resume_of_a_started_run_ends_it_before_the_next_run(temporary
     .await;
     // The process stops here, with r1's model call still running: its state root as it lies.
     let stopped = scratch_dir();
-    copy_state(&side.dir, &stopped);
+    copy_state_without_leases(&side.dir, &stopped);
     original.fail.notify_one();
     side.until_state("r1", "error").await;
     assert!(side.registry.stop_and_seal().await);
@@ -818,6 +801,16 @@ async fn a_temporarily_refused_resume_of_a_started_run_ends_it_before_the_next_r
     a_refused_resume_of_a_started_run_ends_it_before_the_next_run(true).await;
 }
 
+/// The sender hears that the disk is full, and may send the same message again.
+#[cfg(feature = "test-clock")]
+#[track_caller]
+fn assert_no_room(refused: &SendOutcome) {
+    assert!(
+        matches!(refused, SendOutcome::Transient(text) if text.starts_with("disk_full: ")),
+        "{refused:?}"
+    );
+}
+
 /// One write to a chat fails because the disk is full. The send it belonged to is refused, and
 /// once the disk has room again the next send runs, in the same process and with the chat still
 /// open.
@@ -842,7 +835,7 @@ async fn a_session_whose_write_failed_serves_the_next_send() {
 
     broca_session_store::backend::fill_disk_for_next_append_for_test();
     let refused = side.send("r2", "written to a full disk").await;
-    assert!(matches!(refused, SendOutcome::Error(_)), "{refused:?}");
+    assert_no_room(&refused);
 
     let sent = side.send("r3", "third").await;
     assert!(
@@ -884,7 +877,7 @@ async fn a_failed_write_during_a_run_loses_no_acknowledged_send() {
 
     broca_session_store::backend::fill_disk_for_next_append_for_test();
     let refused = side.send("r3", "written to a full disk").await;
-    assert!(matches!(refused, SendOutcome::Error(_)), "{refused:?}");
+    assert_no_room(&refused);
     executor.fail.notify_one();
 
     broca_test_support::wait_until("the actor closes", || async {
@@ -1043,7 +1036,7 @@ async fn a_new_session_whose_first_write_failed_serves_the_next_send() {
         }
         broca_session_store::backend::fill_disk_for_next_append_for_test();
         let refused = side.send("r1", "written to a full disk").await;
-        assert!(matches!(refused, SendOutcome::Error(_)), "{refused:?}");
+        assert_no_room(&refused);
         drop(handle);
         side.until_closed().await;
         assert_eq!(side.registry.reopens_for_test(), 0, "watched={watched}");

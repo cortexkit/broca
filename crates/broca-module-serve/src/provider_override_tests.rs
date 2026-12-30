@@ -340,10 +340,11 @@ fn run_catalog_drift_child_with(test_name: &str, configure: impl FnOnce(&mut std
         .env(CHILD, "1");
     configure(&mut command);
     let output = command.output().unwrap();
+    // Rust also exits successfully when an outdated exact name selects no test.
+    let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
+        output.status.success() && stdout.lines().any(|line| line.starts_with("test result: ok. 1 passed;")),
+        "expected exactly one passing child test for {test_name}\n{stdout}\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
     false

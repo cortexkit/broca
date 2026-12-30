@@ -3,7 +3,7 @@
 
 use super::ledger_deadline::{kept, message, CLASS, DAY_MS};
 use super::*;
-use crate::store_reads::{StoreReadReply, StoreReadRequest};
+use crate::store_reads::query;
 use broca_session_store::keys::Cipher;
 use broca_session_store::session::SessionError;
 use cortexkit_role_llm_runner::session_retention::Keep;
@@ -92,10 +92,10 @@ async fn seed(
 
 /// What a read of the chat's messages answers: how many there are, or the refusal.
 async fn read(rig: &Rig, key: &BindIdentity) -> Result<usize, String> {
-    let request = StoreReadRequest::Entries { from: 0, limit: 10 };
+    let request = query::Entries { from: 0, limit: 10 };
     match rig.runtime.read(&rig.registry, key, request).await {
-        Ok(Some(StoreReadReply::Entries(Ok(entries)))) => Ok(entries.len()),
-        Ok(Some(_)) => panic!("another read was answered"),
+        Ok(Some(Ok(entries))) => Ok(entries.len()),
+        Ok(Some(Err(error))) => panic!("the entries read failed: {error:?}"),
         Ok(None) => Err("no chat".into()),
         Err(error) => Err(format!("{error:?}")),
     }
@@ -213,6 +213,29 @@ async fn a_damaged_chat_that_is_due_is_refused_and_deleted_as_an_undamaged_one()
     }
     assert_eq!(rig.service.unreadable_sessions(), 0);
     assert!(rig.registry.stop_and_seal().await);
+}
+
+/// The process ends after a read had a due chat repaired and before a pass deletes it. The next
+/// one still refuses the chat and deletes it: the repair gave it no new time.
+#[tokio::test]
+async fn a_due_chat_stays_due_when_the_process_ends_after_its_repair() {
+    let at_ms = now_ms() - 2 * DAY_MS;
+    for limit in LIMITS {
+        let rig = Rig::new("damaged-restart", Duration::from_secs(600)).await;
+        let records = chat(limit, at_ms);
+        let cipher = Cipher::XChaCha20Poly1305;
+        let key = seed(&rig, "due", cipher, &records, at_ms, Damage::Unconfirmed).await;
+        let refused = read(&rig, &key).await.unwrap_err();
+        assert!(rig.registry.stop_and_seal().await);
+
+        let idle = Duration::from_secs(600);
+        let mut next = Rig::at(rig.root.clone(), idle, Arc::new(NoRuns)).await;
+        next.borrowed_root = true;
+        assert_eq!(read(&next, &key).await, Err(refused), "{limit:?}");
+        assert_eq!(next.registry.sweep_once(now_ms()).await.unwrap(), 1);
+        assert!(!next.holds(&key), "{limit:?}");
+        assert!(next.registry.stop_and_seal().await);
+    }
 }
 
 /// A chat whose damage lies in confirmed bytes is refused by a read, an open and a pass, which

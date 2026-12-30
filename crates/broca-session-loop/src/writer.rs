@@ -14,11 +14,12 @@ mod refresh_commit;
 pub use refresh_commit::RidingRefresh;
 
 use broca_core::cache_warm::SentRequestFacts;
+use broca_protocol::tags::ReplyCleaning;
 use broca_session_store::backend::SessionBackend;
 use broca_session_store::fold::conversation::Conversation;
 use broca_session_store::fold::operations::Operations;
 use broca_session_store::idindex::IdKind;
-use broca_session_store::record::{MediaObject, Record};
+use broca_session_store::record::{MediaObject, Placement, Record};
 use broca_session_store::session::{
     is_cut_boundary, is_floor_anchor, MediaError, NewInputMedia, Session, SessionError,
 };
@@ -134,6 +135,7 @@ pub trait Writer {
     async fn send_records(&mut self, submission_id: &str) -> Result<Vec<Record>, SessionError>;
 
     /// Load only the account's newest accepted send, stopping at the cache lifetime boundary.
+    /// `account` is what `broca_records::account_identity::evidence_account` names.
     /// Writers without a readable ledger leave the evidence unknown rather than claiming none.
     async fn accepted_send(
         &self,
@@ -147,9 +149,8 @@ pub trait Writer {
     /// it. A writer shared with other appenders (the session actor appends steers and queued
     /// sends during a run) calls `build` and appends its batch with nothing in between, so the
     /// batch can't miss a record another appender added. `build` also gets the seq the batch's
-    /// first record will take, so a record in it can name another. An empty batch appends nothing. A
-    /// batch that ends or pauses the run is appended with a barrier whatever `barrier` says: a
-    /// run's end is durable before anyone learns of it.
+    /// first record will take, so a record in it can name another. An empty batch appends nothing.
+    /// Some batches are appended with a barrier whatever `barrier` says (see [`must_be_durable`]).
     async fn append_with(
         &mut self,
         build: &mut (dyn for<'s> FnMut(&'s Conversation, &'s Operations, u64) -> Vec<Record>
@@ -205,6 +206,13 @@ pub trait Writer {
     /// ([`crate::freeze::keeps_run`]) then stay where they are.
     fn started_unfrozen(&self) -> bool {
         false
+    }
+
+    /// The rule by which reads clean part numbers out of the assistant messages placed through
+    /// this writer (`EntryFacts::reply_cleaning`), so their live words are cleaned the same way.
+    /// `None` when they aren't cleaned, as for a writer that adds no entry facts.
+    fn reply_cleaning(&self) -> Option<ReplyCleaning> {
+        None
     }
 
     fn set_step_plan_display(&mut self, _plan: Option<&broca_records::record::PlanManifest>) {}
@@ -760,8 +768,35 @@ impl<B: SessionBackend> Writer for Session<B> {
         since_ms: u64,
     ) -> Result<broca_core::provider::AcceptedSendEvidence, SessionError> {
         use broca_core::provider::AcceptedSendEvidence;
+        use broca_records::account_identity::is_unnamed_credential;
         let mut evidence = AcceptedSendEvidence::None;
+        // An attempt on an API key names no account, and only a run's start and its later
+        // selections say which key it was. Reading backwards, that is known at once for the
+        // newest selection, and for older ones only at the record that made it.
+        let mut on_this_key = self.operations.run.as_ref().and_then(|run| {
+            let started = || run.start.as_ref()?.auth_selection.as_ref();
+            Some(is_unnamed_credential(
+                run.refrozen_auth.as_ref().or_else(started)?,
+                account,
+            ))
+        });
+        let mut unnamed = None;
         self.ledger_tail_until(|record| {
+            let selected = match record {
+                Record::RunStart(start) => Some(start.auth_selection.as_ref()),
+                Record::AuthRefrozen(refrozen) => Some(Some(&refrozen.auth_selection)),
+                _ => None,
+            };
+            if let Some(selected) = selected {
+                on_this_key = None;
+                let sent: Option<u64> = unnamed.take();
+                if let Some(sent) = sent.filter(|_| {
+                    selected.is_some_and(|selected| is_unnamed_credential(selected, account))
+                }) {
+                    evidence = AcceptedSendEvidence::At(sent);
+                    return true;
+                }
+            }
             let Record::Attempt(attempt) = record else {
                 return false;
             };
@@ -770,18 +805,23 @@ impl<B: SessionBackend> Writer for Session<B> {
                 evidence = AcceptedSendEvidence::NoneWithinWindow;
                 return true;
             }
-            if attempt.served_account_ref.as_deref().is_some_and(|served| {
-                broca_records::account_identity::same_account(served, account)
-            }) && attempt
+            let accepted = attempt
                 .http_status
-                .is_some_and(|status| (200..300).contains(&status))
-            {
-                if let Some(sent) = attempt.sent_at_ms {
-                    evidence = AcceptedSendEvidence::At(sent);
-                    return true;
-                }
+                .is_some_and(|status| (200..300).contains(&status));
+            let Some(sent) = attempt.sent_at_ms.filter(|_| accepted) else {
+                return false;
+            };
+            let by_account = match attempt.served_account_ref.as_deref() {
+                Some(served) => broca_records::account_identity::same_account(served, account),
+                None => on_this_key.unwrap_or_else(|| {
+                    unnamed.get_or_insert(sent);
+                    false
+                }),
+            };
+            if by_account {
+                evidence = AcceptedSendEvidence::At(sent);
             }
-            false
+            by_account
         })
         .await?;
         Ok(evidence)
@@ -827,7 +867,7 @@ impl<B: SessionBackend> Writer for Session<B> {
     ) -> Result<Vec<Record>, SessionError> {
         let mut records = build(&self.conversation, &self.operations, self.next_seq());
         if !records.is_empty() {
-            let barrier = barrier || ends_run(&records);
+            let barrier = barrier || must_be_durable(&records);
             self.record_tool_outcome_watermarks(&mut records)?;
             Session::append(self, &records, barrier).await?;
         }
@@ -1045,8 +1085,19 @@ impl<B: SessionBackend> Writer for Session<B> {
 /// that renders the whole window offline, such as a rebuild of a recorded request; it holds the
 /// window's full content only while the copy lives.
 pub async fn whole_conversation<W: Writer>(writer: &W) -> Result<Conversation, SessionError> {
+    let released = writer.conversation().released_ordinals();
+    conversation_restoring(writer, released).await
+}
+
+/// A copy of `writer`'s conversation with the released window messages at `ordinals` read back
+/// and held whole, for a reader of only part of the window. Every other message stays as the
+/// writer keeps it.
+pub(crate) async fn conversation_restoring<W: Writer>(
+    writer: &W,
+    ordinals: Vec<u64>,
+) -> Result<Conversation, SessionError> {
     let mut conversation = writer.conversation().clone();
-    for ordinal in conversation.released_ordinals() {
+    for ordinal in ordinals {
         let whole = writer.window_message_whole(ordinal).await?;
         if !conversation.restore(ordinal, whole) {
             return Err(SessionError::Fold(format!(
@@ -1057,11 +1108,19 @@ pub async fn whole_conversation<W: Writer>(writer: &W) -> Result<Conversation, S
     Ok(conversation)
 }
 
-/// Whether `records` end or pause the run, so their batch must be durable when appended.
-pub fn ends_run(records: &[Record]) -> bool {
-    records
-        .iter()
-        .any(|record| matches!(record, Record::RunEnd(_) | Record::Pause(_)))
+/// Whether the batch `records` must be durable when appended, whatever its writer asked: it ends
+/// or pauses the run, or it places a message that waited into the running turn. Listeners hear of
+/// a record only once it is durable. Without this they would hear of a person's message only when
+/// the step ends, after the words of the reply to it.
+pub fn must_be_durable(records: &[Record]) -> bool {
+    records.iter().any(|record| match record {
+        Record::RunEnd(_) | Record::Pause(_) => true,
+        Record::Input(input) => matches!(
+            input.placement,
+            Placement::Steer | Placement::Delivered | Placement::DeliveredTurnSystem
+        ),
+        _ => false,
+    })
 }
 
 pub struct SigningConfig {

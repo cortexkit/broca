@@ -374,7 +374,7 @@ async fn boot_serves_reads_but_fences_writes_when_a_cut_is_unreadable() {
 }
 
 #[tokio::test]
-async fn activation_registers_installed_ref_before_acknowledgment() {
+async fn import_registers_the_ref_before_acknowledgment() {
     let (rig, params, _) = incoming_rig("projection-activation").await;
     let reference = params["refs"][0]["ref"].as_str().unwrap();
     assert!(rig
@@ -385,18 +385,21 @@ async fn activation_registers_installed_ref_before_acknowledgment() {
         .is_empty());
     let mut wire = Wire::new(&rig, entorhinal(), true).await;
     wire.call("import", params.clone()).await.unwrap();
+    let imported = rig.index.session_refs([reference].into_iter()).unwrap();
+    assert_eq!(imported.sessions[reference].1, rig.session("incoming"));
+    let held = |session: &BindIdentity| {
+        let runtime = rig.registry.store_runtime().unwrap();
+        runtime.holds(session).unwrap()
+    };
     assert!(
-        rig.index
-            .session_refs([reference].into_iter())
-            .unwrap()
-            .sessions
-            .is_empty(),
+        !held(&rig.session("incoming")),
         "staging is not a held local session"
     );
     wire.call("activate", params.clone()).await.unwrap();
     let found = rig.index.session_refs([reference].into_iter()).unwrap();
     assert!(found.complete);
     let session = &found.sessions[reference].1;
+    assert!(held(session));
     rig.registry.check_move(session, true).unwrap();
     assert!(!rig.stored(session).is_empty());
     let reopened = rig.reopen().await;
@@ -411,15 +414,15 @@ async fn activation_registers_installed_ref_before_acknowledgment() {
     );
 }
 
-/// A session a move installs while the session-ref index can't take its row is unknown, never
-/// absent, until boot repairs the index; then it is found like any other.
+/// A session a move brings and installs while the session-ref index can't take its row is unknown,
+/// never absent, until boot repairs the index; then it is found like any other.
 #[tokio::test]
 async fn locked_store_admission_is_unknown_until_boot_repairs_gap() {
     let (rig, params, _) = incoming_rig("store-outage").await;
     let mut wire = Wire::new(&rig, entorhinal(), true).await;
-    wire.call("import", params.clone()).await.unwrap();
     let blocker = rusqlite::Connection::open(rig.root.join("run-index.db")).unwrap();
     blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+    wire.call("import", params.clone()).await.unwrap();
     wire.call("activate", params.clone()).await.unwrap();
     assert!(rig
         .root

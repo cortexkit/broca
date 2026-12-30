@@ -4,6 +4,7 @@
 use broca_session_store::fold::operations::{Operations, Resolution, Run};
 
 use broca_session_loop::freeze::keeps_run;
+use broca_session_loop::run::only_ends;
 
 use crate::executor::StoreRunMode;
 
@@ -12,15 +13,20 @@ use crate::executor::StoreRunMode;
 /// after a cut (`broca_session_loop::run::continues_after_cut`), or resume it to its end. `None`
 /// leaves it as it is: a sign-in/account pause, or one waiting on calls a provider holds. A
 /// restart pause has a resume mode whose actor waits for registration readiness. A held batch
-/// with every result already durable resumes to finish its barrier. A read of the session that
-/// no actor holds predicts the run's end from this same decision (`store_status`), so what it
-/// serves is what the next open records. `kept` says that a freeze for a move to another harness
+/// with every result already durable resumes to finish its barrier. A run that gave up its scope
+/// before the crash resumes only to end (`broca_session_loop::run::only_ends`): nothing it waits
+/// for could let it go on, and the calls that providers still hold are withdrawn with that end.
+/// A read of the session that no actor holds predicts the run's end from this same decision
+/// (`store_status`), so what it serves is what the next open records. `kept` says that a freeze for a move to another harness
 /// keeps the run until it is lifted (`broca_session_loop::freeze::keeps_run`).
 pub(crate) fn recovery_mode(run: &Run, kept: bool) -> Option<StoreRunMode> {
     if kept {
         return super::harness_freeze::recovery_mode(run);
     }
     if run.finished.is_none() && run.cancel.is_some() {
+        return Some(StoreRunMode::Resume);
+    }
+    if only_ends(run) {
         return Some(StoreRunMode::Resume);
     }
     match run.resolution() {
@@ -54,10 +60,12 @@ pub(crate) fn pause_interrupt_waits(operations: &Operations) -> bool {
 
 /// Whether opening the session leaves its run waiting on held calls, and records that when no
 /// pause says so yet. A run that a freeze keeps for a sign-in or a spending limit stays in that
-/// pause: what it needs first is the person.
+/// pause: what it needs first is the person. One that gave up its scope waits for nothing, unless
+/// a freeze keeps it.
 pub(super) fn waits_on_hold(run: &Run, kept: bool) -> bool {
     use broca_protocol::PauseReason;
     matches!(run.resolution(), Resolution::ProviderHeld(waiting) if !waiting.is_empty())
+        && (kept || !only_ends(run))
         && !(kept
             && matches!(
                 run.paused,

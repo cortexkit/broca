@@ -119,7 +119,7 @@ impl SubcToolPlane {
                     };
                 }
                 return DispatchResult::NotSent {
-                    reason: error.to_string(),
+                    reason: tool_refusals::model_not_sent_reason(error),
                 };
             }
         };
@@ -186,7 +186,7 @@ impl SubcToolPlane {
                 };
             }
             return DispatchResult::NotSent {
-                reason: error.to_string(),
+                reason: tool_refusals::model_not_sent_reason(error),
             };
         }
         if let Some(refusal) = unusable() {
@@ -272,6 +272,8 @@ fn yieldable(manifest: &ToolManifest, provider: &str, tool: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::subc_plane::tests::refusal_intake_tests::run_one;
+    use broca_session_store::record::CallOutcome;
     use serde_json::{json, Value};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -317,6 +319,8 @@ mod tests {
         target_missing_on_first_catalog: bool,
         fail_first_provider_catalog: bool,
         oversize_refusal: bool,
+        open_refusal: Option<Value>,
+        call_refusal: Option<Value>,
     }
 
     #[async_trait]
@@ -347,6 +351,11 @@ mod tests {
             assert_eq!(bind.harness, "runner");
             assert_eq!(bind.session, "session");
             assert!(scope.is_none());
+            if let Some(refusal) = &self.open_refusal {
+                return Err(ConnError::Rejected(crate::connection::decode_error_body(
+                    &serde_json::to_vec(refusal).unwrap(),
+                )));
+            }
             Ok(RouteHandle::synthetic(7))
         }
 
@@ -409,7 +418,7 @@ mod tests {
             let body = if self.code == "fed_peer_away bare text" {
                 self.code.as_bytes().to_vec()
             } else {
-                serde_json::to_vec(&error).unwrap()
+                serde_json::to_vec(self.call_refusal.as_ref().unwrap_or(&error)).unwrap()
             };
             let refusal = if self.daemon_origin {
                 crate::connection::daemon_tool_refusal_for_test(&body)
@@ -458,6 +467,24 @@ mod tests {
         target: &str,
         format: Option<&str>,
     ) -> (Value, ToolManifest, BatchCtx) {
+        let (fixture, manifest) = routed_plan(target, format);
+        let tools = ToolManifest::from_shared_tools(manifest.tools.clone())
+            .with_plan_manifest(&manifest)
+            .unwrap();
+        let ctx = BatchCtx {
+            batch_id: BatchId("batch".into()),
+            bind: BindIdentity::new("/project", "runner", "session"),
+            run_id: RunId("run".into()),
+            scope: None,
+            media_capture: None,
+        };
+        (fixture, tools, ctx)
+    }
+
+    fn routed_plan(
+        target: &str,
+        format: Option<&str>,
+    ) -> (Value, broca_records::record::PlanManifest) {
         let mut fixture: Value = serde_json::from_str(
             cortexkit_role_llm_runner::vectors::file("tool-routes.json").unwrap(),
         )
@@ -474,18 +501,7 @@ mod tests {
         if let Some(format) = format {
             plan["fetches"][0]["declarations_frozen"]["result_formats"] = json!({"read":format});
         }
-        let manifest: broca_records::record::PlanManifest = serde_json::from_value(plan).unwrap();
-        let tools = ToolManifest::from_shared_tools(manifest.tools.clone())
-            .with_plan_manifest(&manifest)
-            .unwrap();
-        let ctx = BatchCtx {
-            batch_id: BatchId("batch".into()),
-            bind: BindIdentity::new("/project", "runner", "session"),
-            run_id: RunId("run".into()),
-            scope: None,
-            media_capture: None,
-        };
-        (fixture, tools, ctx)
+        (fixture, serde_json::from_value(plan).unwrap())
     }
 
     fn call(input: Value) -> ToolCall {
@@ -496,6 +512,102 @@ mod tests {
             thought_signature: None,
             provider_state: None,
         }
+    }
+
+    #[tokio::test]
+    async fn routed_provider_refusal_projects_model_text_but_stores_full_detail() {
+        const LOCAL_TARGET: &str = "alternate-aft";
+        let pins = json!({
+            "tool":"read",
+            "expected":"tp1:read:923b083c9bcab2e3d3e07c7d9b4401688ad9f3d5e2c2f0c48fcd43052bdcb71b:1",
+            "current":format!("tp1:read:{}:2", "b".repeat(64)),
+            "nested":{"causes":["nested tool data"]},
+        });
+        let mut with_causes = pins.clone();
+        with_causes["causes"] = json!(["app only"]);
+        let code = "tool_major_changed";
+        for detail in [pins.clone(), with_causes] {
+            let conn = Arc::new(FedConnection {
+                target: Some(LOCAL_TARGET),
+                call_refusal: Some(
+                    json!({"code":code,"message":"Read changed major","detail":detail}),
+                ),
+                ..Default::default()
+            });
+            let plane = SubcToolPlane::with_connection(conn.clone(), "aft");
+            let (fixture, plan) = routed_plan(LOCAL_TARGET, None);
+            let (result, outcome) =
+                run_one(&plane, plan, call(fixture["model_arguments"].clone())).await;
+            let expected = ToolOutput::Error {
+                message: "Read changed major\n\nRan on laptop.".into(),
+                module: Some(LOCAL_TARGET.into()),
+                code: Some(code.into()),
+                detail: Some(pins.to_string()),
+                nothing_sent: None,
+                retry: None,
+            };
+            assert!(result.is_error);
+            assert_eq!(result.output.model_text(), expected.model_text());
+            assert_eq!(outcome.outcome, CallOutcome::Completed);
+            assert_eq!(outcome.reason.as_deref(), Some(code));
+            assert_eq!(
+                outcome.detail.unwrap().parse(),
+                json!({
+                    "provider":LOCAL_TARGET,"refusal":detail,"routed_target":true,
+                })
+            );
+            assert_eq!(conn.attempts.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn fed_unknown_outcome_keeps_model_text_and_is_not_resent() {
+        let plain = json!({"code":"fed_deadline","message":"refused"});
+        let mut with_causes = plain.clone();
+        with_causes["detail"] = json!({"causes":["app only"],"other":"not previously rendered"});
+        for body in [plain, with_causes] {
+            let conn = Arc::new(FedConnection {
+                call_refusal: Some(body),
+                ..Default::default()
+            });
+            let plane = SubcToolPlane::with_connection(conn.clone(), "aft");
+            let (fixture, plan) = routed_plan(TARGET, None);
+            let call = call(fixture["model_arguments"].clone());
+            let expected = broca_core::tool_results::live_outcome_unknown_result(
+                &call.tool_call_id,
+                "fed_deadline — refused",
+            );
+            let (result, outcome) = run_one(&plane, plan, call).await;
+            assert!(result.is_error);
+            assert_eq!(result.output.model_text(), expected.output.model_text());
+            assert_eq!(outcome.outcome, CallOutcome::Unknown);
+            assert!(outcome.detail.is_none());
+            assert_eq!(conn.attempts.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn routed_role_refusal_during_open_keeps_its_not_sent_text() {
+        let (fixture, plan) = routed_plan(TARGET, None);
+        let mut refusal = serde_json::to_value(
+            cortexkit_role_tool_provider::errors::tool_role_not_declared(None),
+        )
+        .unwrap();
+        refusal["detail"]["causes"] = json!(["app only"]);
+        let conn = Arc::new(FedConnection {
+            open_refusal: Some(refusal),
+            ..Default::default()
+        });
+        let plane = SubcToolPlane::with_connection(conn.clone(), "aft");
+        let (result, outcome) =
+            run_one(&plane, plan, call(fixture["model_arguments"].clone())).await;
+        assert!(result.is_error);
+        assert_eq!(
+            result.output.model_text(),
+            r#"tool not dispatched: permanent tool-provider refusal: tool_role_not_declared — {"declared":null,"role":"tool-provider"}"#
+        );
+        assert_eq!(outcome.outcome, CallOutcome::NotDispatched);
+        assert_eq!(conn.attempts.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

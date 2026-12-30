@@ -1,11 +1,17 @@
 //! Resolve route claims through the durable identity inventory before opening a session.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use broca_protocol::BindIdentity;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 use crate::{session_refs, SessionInventory, SqliteStore};
+
+mod damaged;
+pub(crate) mod several;
+
+pub use several::take_back;
 
 /// The owner and `ref` of the scope whose stamped `route.bind` reserved a new session address;
 /// admission defines and compares it, and this inventory records it.
@@ -59,7 +65,7 @@ pub(crate) fn read_scope_reservation(
     .transpose()
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SessionAddressError {
     Ambiguous,
     Invalid(String),
@@ -73,6 +79,8 @@ pub enum InventoryUnavailable {
     StoreError(String),
     WaitExpired,
     MigrationFailed(String),
+    /// A move is bringing the chat here and hasn't put it in place yet.
+    SessionMoving,
 }
 
 impl InventoryUnavailable {
@@ -83,6 +91,7 @@ impl InventoryUnavailable {
             Self::StoreError(_) => "store_error",
             Self::WaitExpired => "wait_expired",
             Self::MigrationFailed(_) => "migration_failed",
+            Self::SessionMoving => "session_moving",
         }
     }
 }
@@ -108,6 +117,7 @@ impl std::fmt::Display for InventoryUnavailable {
             Self::StoreError(message) => write!(f, "store error: {message}"),
             Self::WaitExpired => f.write_str("inventory readiness wait expired"),
             Self::MigrationFailed(message) => write!(f, "inventory migration failed: {message}"),
+            Self::SessionMoving => f.write_str("a move is bringing this session here"),
         }
     }
 }
@@ -138,14 +148,20 @@ fn require_no_gap(root: Option<&Path>) -> Result<(), SessionAddressError> {
     Ok(())
 }
 
-fn require_complete(conn: &Connection, root: Option<&Path>) -> Result<(), SessionAddressError> {
+/// Refuses unless a pair the index doesn't name is a new one, as far as it can tell: every
+/// stored session is in the index except the damaged chats at the addresses it answers.
+fn require_discovered(
+    conn: &Connection,
+    root: Option<&Path>,
+) -> Result<BTreeSet<String>, SessionAddressError> {
     require_no_gap(root)?;
-    if !session_refs::projection_complete(conn).map_err(SessionAddressError::store_error)? {
-        return Err(SessionAddressError::Unavailable(
+    match session_refs::discovery(conn).map_err(SessionAddressError::store_error)? {
+        session_refs::Discovery::Complete => Ok(BTreeSet::new()),
+        session_refs::Discovery::OnlyDamaged(damaged) => Ok(damaged),
+        session_refs::Discovery::Unfinished => Err(SessionAddressError::Unavailable(
             InventoryUnavailable::IncompleteInventory,
-        ));
+        )),
     }
-    Ok(())
 }
 
 fn known_identity(
@@ -153,7 +169,7 @@ fn known_identity(
     bind: &BindIdentity,
 ) -> Result<Option<BindIdentity>, SessionAddressError> {
     let mut query = conn
-        .prepare(
+        .prepare_cached(
             "SELECT DISTINCT s.project_root FROM agent_data_session_ref_v2 v
          JOIN agent_data_session_ref s ON s.address=v.address
          WHERE v.session_ref=?1 AND s.harness=?2 AND s.session=?3 LIMIT 2",
@@ -196,21 +212,77 @@ fn read_existing(
         .map_err(SessionAddressError::store_error)?;
     let found = known_identity(&tx, bind)?;
     // A recorded pair is positive evidence even while discovery is being
-    // repaired. Only absence needs a complete inventory before it can be used.
-    if found.is_none() {
-        require_complete(&tx, root)?;
-    }
+    // repaired. Only absence needs a finished discovery before it can be used.
+    let damaged = match found {
+        Some(_) => BTreeSet::new(),
+        None => require_discovered(&tx, root)?,
+    };
     tx.commit().map_err(SessionAddressError::store_error)?;
     if found.is_none() {
         require_no_gap(root)?;
+        damaged::require_still_damaged(root, &damaged)?;
     }
     Ok(found)
 }
 
 impl SessionInventory {
+    /// Confirm the address of a creating send while its session lease is held. An existing row
+    /// costs just a read snapshot. If forgetting removed the reservation, compete with new binds
+    /// for the name without ever writing it at a different address than the opener leased.
+    pub fn reserve_for_creation(
+        &self,
+        bind: &BindIdentity,
+        reservation: Option<&ScopeReservation>,
+    ) -> Result<(), SessionAddressError> {
+        let mut conn =
+            crate::lock_connection(&self.conn).map_err(SessionAddressError::store_error)?;
+        let root = conn
+            .path()
+            .and_then(|path| Path::new(path).parent())
+            .map(Path::to_path_buf);
+        let check = |current: BindIdentity| {
+            if &current == bind {
+                Ok(())
+            } else {
+                Err(SessionAddressError::Ambiguous)
+            }
+        };
+        if let Some(current) = read_existing(&mut conn, root.as_deref(), bind)? {
+            return check(current);
+        }
+        if let Some(root) = &root {
+            several::refuse_arriving(root, bind)?;
+        }
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(SessionAddressError::store_error)?;
+        if let Some(current) = known_identity(&tx, bind)? {
+            return check(current);
+        }
+        let damaged = require_discovered(&tx, root.as_deref())?;
+        let damaged = damaged::damaged_chat(&tx, &damaged, bind, Some(&bind.project_root))?;
+        if let Some(current) = &damaged {
+            check(current.clone())?;
+        }
+        bind.validate_keyable()
+            .map_err(SessionAddressError::Invalid)?;
+        let address = broca_core::session_addr(bind);
+        session_refs::insert(&tx, &address, bind).map_err(SessionAddressError::store_error)?;
+        if let Some(reservation) = reservation.filter(|_| damaged.is_none()) {
+            record_scope_reservation(&tx, &address, reservation)
+                .map_err(SessionAddressError::store_error)?;
+        }
+        require_no_gap(root.as_deref())?;
+        tx.commit().map_err(SessionAddressError::store_error)?;
+        require_no_gap(root.as_deref())
+    }
+
     /// Existing pairs use a read snapshot, without competing for SQLite's writer
     /// lock. Only an absent pair takes a writer transaction and rechecks discovery
     /// before reserving its first root across connections and processes.
+    ///
+    /// A pair with several roots resolves to the one its chat is stored under, when exactly one
+    /// is, and the others go. While a move brings the pair's chat here, no root is reserved for it.
     ///
     /// `reservation` is the stamp of a scoped bind. It is recorded only when this call
     /// reserves a new pair, in the same transaction; resolving an existing pair writes nothing.
@@ -226,8 +298,16 @@ impl SessionInventory {
             .path()
             .and_then(|path| Path::new(path).parent())
             .map(Path::to_path_buf);
-        if let Some(existing) = read_existing(&mut conn, root.as_deref(), bind)? {
-            return Ok(existing);
+        match read_existing(&mut conn, root.as_deref(), bind) {
+            Ok(Some(existing)) => return Ok(existing),
+            Ok(None) => {}
+            Err(SessionAddressError::Ambiguous) => {
+                return several::resolve(&mut conn, root.as_deref(), bind);
+            }
+            Err(error) => return Err(error),
+        }
+        if let Some(root) = &root {
+            several::refuse_arriving(root, bind)?;
         }
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -239,12 +319,18 @@ impl SessionInventory {
                 return Ok(identity);
             }
             None => {
-                require_complete(&tx, root.as_deref())?;
-                let identity = BindIdentity::new(
-                    stamped_workdir.unwrap_or_else(|| new_unscoped_storage_root()),
-                    &bind.harness,
-                    &bind.session,
-                );
+                let damaged = require_discovered(&tx, root.as_deref())?;
+                let own = damaged::damaged_chat(&tx, &damaged, bind, stamped_workdir)?;
+                // The app's own damaged chat gets its row, so opening it reports the damage. It
+                // isn't a new chat, so no scope reserves it.
+                let reservation = reservation.filter(|_| own.is_none());
+                let identity = own.unwrap_or_else(|| {
+                    BindIdentity::new(
+                        stamped_workdir.unwrap_or_else(|| new_unscoped_storage_root()),
+                        &bind.harness,
+                        &bind.session,
+                    )
+                });
                 identity
                     .validate_keyable()
                     .map_err(SessionAddressError::Invalid)?;

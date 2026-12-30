@@ -240,3 +240,52 @@ fn cut_write_excludes_a_peer_rebuild_until_the_cut_lands() {
         "a peer rebuild ran concurrently"
     );
 }
+
+/// What the versions before the files of waiting imports do with the index, when one of them starts
+/// on a state root that has such files: a lookup reads the file named by the ref alone, the end of
+/// a cut removes the files that hold the cut's id, and a boot removes every file.
+#[test]
+fn an_older_version_is_not_held_up_by_the_files_of_waiting_imports() {
+    let state_root = broca_test_support::scratch_root().join("fence-older-version");
+    let cuts = state_root.join("agent-data/cuts");
+    std::fs::create_dir_all(&cuts).unwrap();
+    rebuild(&state_root).unwrap();
+    let session = "0123456789abcdef0123456789abcdef";
+    // The longest name there is.
+    let part = format!("p1.0123456789abcdef.{}", "a".repeat(64));
+    let cut_id = "c".repeat(32);
+    let imported = serde_json::json!({
+        "step": "imported",
+        "intent": null,
+        "refs": [
+            {"ref_kind": "broca-session", "ref": session},
+            {"ref_kind": "broca-sealed-part", "ref": part},
+        ],
+    });
+    atomic_json(&state_root, &cuts.join(format!("{cut_id}.json")), &imported).unwrap();
+    let names = || {
+        let mut names: Vec<_> = std::fs::read_dir(root(&state_root))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name != "ready")
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(
+        names(),
+        [format!("{session}.{cut_id}"), format!("{part}.{cut_id}")]
+    );
+    for reference in [session, part.as_str()] {
+        assert_eq!(check(&state_root, reference).unwrap(), Some(None));
+    }
+    for name in names() {
+        let named = read_json::<String>(&root(&state_root).join(name)).unwrap();
+        assert_eq!(named.as_deref(), Some(cut_id.as_str()));
+    }
+    assert!(peer_rebuild(&state_root).unwrap());
+    assert!(names().is_empty());
+    // And this version finds the import again when it is back.
+    rebuild(&state_root).unwrap();
+    assert_eq!(names().len(), 2);
+}

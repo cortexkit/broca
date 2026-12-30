@@ -89,7 +89,18 @@ impl RoutingAdmission {
         run_id: &str,
         wire_mode_present: bool,
     ) -> Result<Self, InvalidRoutingAdmission> {
-        Self::validate(&value, run_id, wire_mode_present)?;
+        let saved = Self::validate(&value, run_id, wire_mode_present)?;
+        // Version 0.4.291 cannot resume Flex, Priority or Spot from a spending
+        // pause. Accept these levels on replay only, not on a new pause.
+        if saved
+            .params
+            .service_tier
+            .as_deref()
+            .and_then(broca_protocol::LogicalServiceTier::parse)
+            .is_some_and(|level| level.is_exact_only())
+        {
+            return Err(InvalidRoutingAdmission);
+        }
         Ok(Self(value.into()))
     }
 
@@ -118,7 +129,7 @@ impl RoutingAdmission {
             || params
                 .service_tier
                 .as_deref()
-                .is_some_and(|tier| !matches!(tier, "standard" | "fast" | "ultrafast"))
+                .is_some_and(|level| broca_protocol::LogicalServiceTier::parse(level).is_none())
             || params.candidates.view_digest.is_empty()
             || params
                 .candidates

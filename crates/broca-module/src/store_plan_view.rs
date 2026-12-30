@@ -30,18 +30,10 @@ pub async fn serve(
     store: &StoreRuntime,
     key: &BindIdentity,
 ) -> Result<PlanViewResponse, Error> {
-    match store
-        .read(
-            registry,
-            key,
-            crate::store_reads::StoreReadRequest::PlanView,
-        )
+    store
+        .read(registry, key, crate::store_reads::query::PlanView)
         .await?
-    {
-        Some(crate::store_reads::StoreReadReply::PlanView(reply)) => reply,
-        None => Err(Error::NoPlan),
-        Some(_) => Err(crate::store_reads::mismatched().into()),
-    }
+        .unwrap_or(Err(Error::NoPlan))
 }
 
 pub(crate) async fn build<B: SessionBackend>(

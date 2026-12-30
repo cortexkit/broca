@@ -250,6 +250,7 @@ pub(super) fn encode(
         turn_end_word,
         imported_display,
         changed_by,
+        reply_cleaning: None,
     };
     check_own_send(&facts).map_err(|error| unsupported(ordinal, error.to_string()))?;
     Ok(facts)

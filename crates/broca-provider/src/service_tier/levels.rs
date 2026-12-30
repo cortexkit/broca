@@ -268,6 +268,7 @@ pub(crate) fn frozen_twin_level(frozen: &FrozenRenderConfig) -> Option<LogicalSe
         })
 }
 
+#[cfg(feature = "live")]
 pub(super) fn frozen_body_level(
     frozen: &FrozenRenderConfig,
     route: TierRoute<'_>,

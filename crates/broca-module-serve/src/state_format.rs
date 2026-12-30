@@ -48,11 +48,19 @@ pub(crate) fn open_run_index(
                 broca_records::floor::USAGE_FACTS_FEATURE
             )
         })?;
-    databases
-        .open(&root.join("run-index.db"), |path| {
-            broca_store::SqliteStore::open(path)
-        })
-        .map_err(|error| format!("open run index: {error}"))
+    let path = root.join("run-index.db");
+    let store = databases
+        .open(&path, |path| broca_store::SqliteStore::open(path))
+        .map_err(|error| format!("open run index: {error}"))?;
+    match store.check_copy(&path) {
+        Ok(true) => tracing::warn!(target: "store", path = %path.display(),
+            "the run index is older than the chats beside it, so the chats are listed again"),
+        Ok(false) => {}
+        // The index works without it; only a copy put back before the next start isn't noticed.
+        Err(error) => tracing::warn!(target: "store", path = %path.display(), %error,
+            "the run index could not be checked for being an older copy"),
+    }
+    Ok(store)
 }
 
 #[cfg(test)]
@@ -121,6 +129,44 @@ mod tests {
         // A second start finds the name present and opens the same index.
         drop(open_run_index(&root, &StartDatabases::begin(std::time::Duration::ZERO)).unwrap());
         assert_eq!(read_floor(&floor).unwrap().len(), 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The index says that it lists every chat. An older copy that is put back says so too, although
+    /// the chats made since are missing from it, so the start has them listed again.
+    #[test]
+    fn an_older_run_index_put_back_lists_the_chats_again() {
+        use broca_core::{SessionInventory as _, SessionRefResolver as _};
+        let root = broca_test_support::scratch_root()
+            .join(format!("older-run-index-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("copy")).unwrap();
+        let open = || open_run_index(&root, &StartDatabases::begin(std::time::Duration::ZERO));
+        let copy = |from: &Path, to: &Path| {
+            for name in ["run-index.db", "run-index.db-wal", "run-index.db-shm"] {
+                let _ = std::fs::remove_file(to.join(name));
+                if from.join(name).exists() {
+                    std::fs::copy(from.join(name), to.join(name)).unwrap();
+                }
+            }
+        };
+        let store = open().unwrap();
+        store.rebuild_inventory(&root).unwrap();
+        assert!(store.resolve_refs(&[]).unwrap().complete);
+        drop(store);
+        copy(&root, &root.join("copy"));
+        let store = open().unwrap();
+        assert!(store.resolve_refs(&[]).unwrap().complete);
+        drop(store);
+
+        copy(&root.join("copy"), &root);
+        let store = open().unwrap();
+        assert!(!store.resolve_refs(&[]).unwrap().complete);
+        store.rebuild_inventory(&root).unwrap();
+        drop(store);
+        let store = open().unwrap();
+        assert!(store.resolve_refs(&[]).unwrap().complete);
+        drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }
 

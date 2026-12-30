@@ -823,6 +823,9 @@ fn service_tiers() -> cortexkit_role_llm_runner::service_tier::ServiceTiers {
 ///
 /// A `reason` comes with a send that ended `not_delivered` when its run was due. That run has a
 /// status of its own, so the reply names it too: a queued submission is `sub-<run id>`.
+///
+/// An outcome of `finished` is a send of which a damaged session leaves unknown whether it was
+/// delivered. The receipt says so, and no run is named, since none is known.
 pub fn ordered_send_ended_reply(
     submission_id: &str,
     outcome: &str,
@@ -830,6 +833,10 @@ pub fn ordered_send_ended_reply(
 ) -> cortexkit_role_llm_runner::send::SendReply {
     let reply =
         cortexkit_role_llm_runner::send::SendReply::new(outcome).with_submission_id(submission_id);
+    if outcome == cortexkit_role_llm_runner::send::states::FINISHED {
+        use cortexkit_role_llm_runner::send::{delivered_as, Delivered};
+        return reply.with_delivered(Delivered::new(delivered_as::UNKNOWN));
+    }
     let Some(reason) = reason else {
         return reply;
     };
@@ -1450,8 +1457,9 @@ mod pinned_reply_bytes {
             let delivered = match &role.delivered {
                 None => None,
                 Some(d) if d.r#ref.is_some() && d.is_delivered() => Some(d.clone()),
-                // `pending` and `unknown` are never answered by a guaranteed runner, and broca
-                // always gives a `ref` on a delivered receipt.
+                // `pending` is never answered by a guaranteed runner, and `unknown` only for a
+                // queued send of a damaged session, by `ordered_send_ended_reply`. Broca always
+                // gives a `ref` on a delivered receipt.
                 Some(_) => continue,
             };
             if delivered.is_some() && role.run_id.is_none() {
@@ -1523,6 +1531,47 @@ mod pinned_reply_bytes {
             );
         }
     }
+
+    /// A queued send of which nobody can tell whether it was delivered answers as the contract
+    /// records it, beside its submission. Broca's own type reads that answer as what it is, not as
+    /// a run that ended.
+    #[test]
+    fn a_send_of_unknown_delivery_answers_the_contracts_reply() {
+        let vectors = role_vectors("send-status.json");
+        let recorded = vectors["replies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|case| case["name"] == UNKNOWN_DELIVERY)
+            .unwrap();
+        let mut expected = recorded["reply"].clone();
+        expected["submission_id"] = "sub-r1".into();
+        let reply = crate::ordered_send_ended_reply("sub-r1", "finished", None);
+        let encoded = serde_json::to_value(&reply).unwrap();
+        assert_eq!(encoded, expected);
+
+        for (answer, submission) in [(&encoded, Some("sub-r1")), (&recorded["reply"], None)] {
+            let read: crate::SendResult = serde_json::from_value(answer.clone()).unwrap();
+            assert_eq!(
+                read,
+                crate::SendResult::DeliveryUnknown {
+                    submission_id: submission.map(str::to_owned),
+                    delivered: Delivered::new(delivered_as::UNKNOWN),
+                }
+            );
+            assert_eq!(&serde_json::to_value(&read).unwrap(), answer);
+        }
+        // A finished reply that names no run and has no receipt of unknown delivery is refused.
+        for malformed in [
+            r#"{"state":"finished"}"#,
+            r#"{"state":"finished","reason":"completed"}"#,
+            r#"{"state":"finished","run_id":"run-1"}"#,
+        ] {
+            assert!(serde_json::from_str::<crate::SendResult>(malformed).is_err());
+        }
+    }
+
+    const UNKNOWN_DELIVERY: &str = "delivery not confirmed, and the run it was handed to not known";
 
     /// broca's `role.describe` passes the role's consumer check, and states its steer receipt
     /// policy exactly as the role's canonical `guaranteed` vector spells it.

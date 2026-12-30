@@ -136,7 +136,7 @@ async fn extractor_refuses_a_remote_image_before_checking_the_model_list() {
     assert!(!catalog.installed_b.load(Ordering::Acquire));
     assert_eq!(rig.sent(), 0);
     assert!(service
-        .store
+        .store()
         .lookup(role(Kind::Extract), "invalid")
         .unwrap()
         .is_none());
@@ -157,7 +157,11 @@ async fn classifier_and_extractor_relist_only_unanswered_items() {
         assert!(reply["items"][1]["answers"].is_object(), "{reply}");
         assert_eq!(reply["cost_usd"].as_f64(), Some(0.0000044));
         assert_eq!(rig.sent(), 2);
-        let stored = service.store.lookup(role(kind), "batch").unwrap().unwrap();
+        let stored = service
+            .store()
+            .lookup(role(kind), "batch")
+            .unwrap()
+            .unwrap();
         assert_eq!(stored.trust_id.as_deref(), Some(B));
         assert_eq!(stored.spent_nanos, 4_400);
         assert!(stored.frozen_row.contains(&NEW_RATE.to_string()));
@@ -198,7 +202,11 @@ async fn classifier_and_extractor_relist_recheck_service_and_ceiling() {
                 assert_eq!(code(&resumed), "cost_exceeded");
             }
             assert_eq!(rig.sent(), 1);
-            let stored = service.store.lookup(role(kind), "batch").unwrap().unwrap();
+            let stored = service
+                .store()
+                .lookup(role(kind), "batch")
+                .unwrap()
+                .unwrap();
             assert_eq!(stored.trust_id.as_deref(), Some(A));
             assert_eq!(stored.spent_nanos, 1_100);
         }
@@ -229,7 +237,7 @@ async fn classifier_and_extractor_stop_waiting_for_a_relist() {
         assert_eq!(rig.sent(), 1);
         assert_eq!(
             service
-                .store
+                .store()
                 .lookup(role(kind), "batch")
                 .unwrap()
                 .unwrap()
@@ -249,7 +257,11 @@ async fn named_classifier_relist_without_a_usable_list_keeps_only_saved_work() {
         ..verified(A)
     });
     let (service, _) = reopen(&rig, Some(NEW_RATE), false);
-    let before = service.store.lookup(STORE_ROLE, "batch").unwrap().unwrap();
+    let before = service
+        .store()
+        .lookup(STORE_ROLE, "batch")
+        .unwrap()
+        .unwrap();
     let replay = batch_items(
         service.clone(),
         kind,
@@ -265,8 +277,16 @@ async fn named_classifier_relist_without_a_usable_list_keeps_only_saved_work() {
         assert_eq!(item["error"]["message"], list_admission::UNAVAILABLE);
     }
     assert_eq!(rig.sent(), 1);
-    assert!(service.store.lookup(STORE_ROLE, "fresh").unwrap().is_none());
-    let after = service.store.lookup(STORE_ROLE, "batch").unwrap().unwrap();
+    assert!(service
+        .store()
+        .lookup(STORE_ROLE, "fresh")
+        .unwrap()
+        .is_none());
+    let after = service
+        .store()
+        .lookup(STORE_ROLE, "batch")
+        .unwrap()
+        .unwrap();
     assert_eq!(after.frozen_row, before.frozen_row);
     assert_eq!(after.trust_id.as_deref(), Some(A));
     assert_eq!(after.outcomes, before.outcomes);
@@ -352,7 +372,11 @@ async fn named_classifier_relist_checks_spend_before_replacing_the_row() {
     let (rig, _) = prepared(kind, "spent", cap).await;
     kind.succeeds(&rig.cloudflare);
     let (service, _) = reopen(&rig, Some(NEW_RATE), false);
-    let before = service.store.lookup(STORE_ROLE, "batch").unwrap().unwrap();
+    let before = service
+        .store()
+        .lookup(STORE_ROLE, "batch")
+        .unwrap()
+        .unwrap();
     let refusal = batch_result(
         service.clone(),
         kind,
@@ -364,7 +388,11 @@ async fn named_classifier_relist_checks_spend_before_replacing_the_row() {
     .unwrap_err();
     assert_eq!(refusal["code"], "cost_exceeded");
     assert_eq!(rig.sent(), 1);
-    let after = service.store.lookup(STORE_ROLE, "batch").unwrap().unwrap();
+    let after = service
+        .store()
+        .lookup(STORE_ROLE, "batch")
+        .unwrap()
+        .unwrap();
     assert_eq!(after.frozen_row, before.frozen_row);
     assert_eq!(after.trust_id.as_deref(), Some(A));
     assert_eq!(after.outcomes, before.outcomes);

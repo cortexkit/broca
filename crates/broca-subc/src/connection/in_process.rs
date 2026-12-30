@@ -193,6 +193,20 @@ impl InProcessModuleEnd {
         }
     }
 
+    /// The channel of the next route the connection closes. Frames before its Goodbye are skipped.
+    pub(crate) async fn next_closed_route(&mut self) -> u16 {
+        loop {
+            let frame = self
+                .write_rx
+                .recv()
+                .await
+                .expect("the connection keeps its writer open");
+            if frame.header.ty == FrameType::Goodbye {
+                return frame.header.channel;
+            }
+        }
+    }
+
     /// Answer `request` with a Response carrying `body`. False when nobody is waiting any more
     /// (the caller already gave up), which is how a late reply looks on a real socket.
     pub(crate) fn reply(&self, request: &Frame, body: Vec<u8>) -> bool {

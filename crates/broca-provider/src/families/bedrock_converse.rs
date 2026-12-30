@@ -1736,6 +1736,11 @@ impl BedrockStreamNormalizer {
             return Ok(Vec::new());
         }
         self.emitted_final = true;
+        if self.finish_reason == FinishReason::Error {
+            // The provider says that it couldn't produce the answer. Without a message and
+            // `Finished` the transport asks again, as for a stream that was cut in transit.
+            return Ok(vec![self.step_finished()]);
+        }
         let message = self.assemble_message()?;
         let mut events: Vec<_> = self
             .arguments_guard
@@ -1743,17 +1748,7 @@ impl BedrockStreamNormalizer {
             .collect();
         events.extend([
             NormalizedEvent::Control(ProviderControl::AssistantMessage { message }),
-            NormalizedEvent::Control(ProviderControl::StepFinished {
-                raw_finish_reason: self.stop_reason.take(),
-                step_id: self.step_id,
-                usage: self.usage.with_complete_cache_write_lifetimes(),
-                finish_reason: self.finish_reason,
-                service_tier_used: self.service_tier_used.clone(),
-                speed_used: None,
-                // No non-Anthropic family reports a server-side fallback or per-model usage.
-                served_model: None,
-                usage_iterations: None,
-            }),
+            self.step_finished(),
             NormalizedEvent::Control(ProviderControl::Finished {
                 usage: self.usage.with_complete_cache_write_lifetimes(),
                 finish_reason: self.finish_reason,
@@ -1761,6 +1756,20 @@ impl BedrockStreamNormalizer {
             }),
         ]);
         Ok(events)
+    }
+
+    fn step_finished(&mut self) -> NormalizedEvent {
+        NormalizedEvent::Control(ProviderControl::StepFinished {
+            raw_finish_reason: self.stop_reason.take(),
+            step_id: self.step_id,
+            usage: self.usage.with_complete_cache_write_lifetimes(),
+            finish_reason: self.finish_reason,
+            service_tier_used: self.service_tier_used.clone(),
+            speed_used: None,
+            // No non-Anthropic family reports a server-side fallback or per-model usage.
+            served_model: None,
+            usage_iterations: None,
+        })
     }
 
     fn assemble_message(&mut self) -> Result<AssistantMessage, NormalizeError> {
@@ -1925,9 +1934,10 @@ fn number_field(value: &Value, keys: &[&str]) -> Option<u64> {
 fn map_stop_reason(reason: &str) -> FinishReason {
     match reason {
         "end_turn" | "stop_sequence" => FinishReason::Stop,
-        "max_tokens" => FinishReason::Length,
+        "max_tokens" | "model_context_window_exceeded" => FinishReason::Length,
         "tool_use" => FinishReason::ToolCalls,
         "guardrail_intervened" | "content_filtered" => FinishReason::ContentFilter,
+        "malformed_model_output" | "malformed_tool_use" => FinishReason::Error,
         _ => FinishReason::Other,
     }
 }
@@ -2468,10 +2478,10 @@ mod tests {
         );
     }
 
-    /// A filtered stop ends the step as filtered, while a normal turn end still ends it
-    /// as a stop: both share the `messageStop` stop-reason mapping.
+    /// A filtered stop ends the step as filtered, a full output or context window as cut at a
+    /// length limit, and a normal turn end as a stop.
     #[test]
-    fn guardrail_and_content_filtered_stop_reasons_finish_as_content_filter() {
+    fn filtered_and_length_stop_reasons_finish_as_such() {
         fn step_finish_reason(stop_reason: &str) -> FinishReason {
             let mut body = Vec::new();
             body.extend(test_event_stream_message(
@@ -2517,6 +2527,9 @@ mod tests {
             );
         }
         assert_eq!(step_finish_reason("end_turn"), FinishReason::Stop);
+        for stop_reason in ["max_tokens", "model_context_window_exceeded"] {
+            assert_eq!(step_finish_reason(stop_reason), FinishReason::Length);
+        }
     }
 }
 

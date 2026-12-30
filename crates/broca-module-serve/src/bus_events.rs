@@ -11,9 +11,13 @@ use broca_protocol::{
     send_states::SendStateNotice,
     BindIdentity,
 };
+use broca_session_store::session::AppendWait;
 use broca_store::{
-    bus_events::RunEventStore,
-    bus_events::{drain_bus_event, BusPublisher, DrainResult, Metrics},
+    bus_events::{
+        next_publication, BusPublisher, DrainResult, Metrics, OutboxBatches, RunEventBatch,
+        RunEventStore,
+    },
+    StoreError,
 };
 use cortexkit_bus_naming::AccountNames;
 use std::{
@@ -24,6 +28,7 @@ use std::{
     },
     time::Duration,
 };
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 static METRICS: OnceLock<Arc<Metrics>> = OnceLock::new();
@@ -130,154 +135,288 @@ pub fn health() -> serde_json::Value {
 /// The run events of sessions kept in the session store (see [`broca_module::store_run_events`]),
 /// on their way to the outbox.
 ///
-/// A session's writer hands each durable batch's events here, and they are recorded in the
-/// outbox there and then, before the writer goes on. So a run's `run.ended` is in the outbox
-/// before its end can retire the session's recovery registration, and a crash can lose it only
-/// between the barrier and that write. Recording needs the machine account, which is known once
-/// the bus has connected; until then the events wait here, in order, and the publisher's loop
-/// records them. Once any wait, later ones queue behind them, keeping each session's order.
+/// A session's writer hands each durable batch's events here, and its append returns once they are
+/// recorded in the outbox. So a run's `run.ended` is in the outbox before its end can retire the
+/// session's recovery registration, and a crash can lose it only between the barrier and that
+/// write. Recording needs the machine account, which is known once the bus has connected; until
+/// then the events wait here, in order, and the publisher's loop records them. Once any wait,
+/// later ones queue behind them, keeping each session's order.
+///
+/// The outbox is in a database with one connection, which other parts of the module use too, and
+/// a commit there takes tens of milliseconds. So no session writes it on its own thread, which
+/// other sessions share: one job off the async threads commits what every session has handed over
+/// since the commit before it.
 pub struct StoreRunEvents {
-    store: Arc<dyn RunEventStore>,
-    waiting: Mutex<Waiting<WaitingEvents>>,
-    /// Send state notices (see [`broca_module::store_send_states`]) that wait for the account,
-    /// oldest first, each batch with the module each notice is for.
-    waiting_sends: Mutex<Waiting<Vec<(String, SendStateNotice)>>>,
-    /// Route facts the ends of routed runs owe routing (see [`broca_module::store_run_events`])
-    /// that wait for the account, oldest batch first.
-    waiting_facts: Mutex<Waiting<RouteFacts>>,
+    recorder: Arc<Recorder>,
     /// Each session's epoch and the seq of its last durable record, which a `run.progress`
     /// beat carries as its `seq`.
     positions: Mutex<HashMap<BindIdentity, (String, u64)>>,
 }
 
+/// What waits for the outbox, and the store it goes to.
+struct Recorder {
+    store: Arc<dyn RunEventStore>,
+    waiting: Mutex<Waiting>,
+    #[cfg(test)]
+    commits: std::sync::atomic::AtomicUsize,
+}
+
 /// Route facts, each its event id and its event body.
 type RouteFacts = Vec<(String, Vec<u8>)>;
 
-struct WaitingEvents {
-    session: BindIdentity,
-    epoch: String,
-    events: Vec<RunEvent>,
-}
-
-/// The most batches that wait for the account. Past it the oldest are dropped: a module that
-/// can't reach the bus for that long has readers on their fallback polls already.
+/// The most batches of each kind that wait for the account. Past it the oldest are dropped: a
+/// module that can't reach the bus for that long has readers on their fallback polls already.
 const STORE_EVENTS_WAITING_CAP: usize = 10_000;
 
-/// Batches that wait for the account, oldest first.
-///
-/// The publisher's loop records them one at a time, taking each out of the queue and recording
-/// it with the lock released, so a session writer that hands over a new batch meanwhile waits
-/// for at most one queue operation rather than for the whole backlog's store writes.
-struct Waiting<T> {
-    batches: VecDeque<T>,
-    /// The loop has taken the oldest batch out to record it. Until it is recorded or put
-    /// back, new batches queue behind it rather than being recorded ahead of it.
-    draining: bool,
+/// The most batches of each kind that one commit records, so that a long backlog doesn't hold the
+/// connection for as long as it takes.
+const BATCHES_PER_COMMIT: usize = 256;
+
+/// What waits to be recorded.
+#[derive(Default)]
+struct Waiting {
+    run_events: Line<RunEventBatch>,
+    /// Send state notices (see [`broca_module::store_send_states`]), each with the module it is
+    /// for.
+    send_states: Line<Vec<(String, SendStateNotice)>>,
+    /// Route facts the ends of routed runs owe routing (see [`broca_module::store_run_events`]).
+    route_facts: Line<RouteFacts>,
+    /// A job records them, and goes on until none wait.
+    recording: bool,
 }
 
-impl<T> Default for Waiting<T> {
+impl Waiting {
+    fn is_empty(&self) -> bool {
+        self.run_events.batches.is_empty()
+            && self.send_states.batches.is_empty()
+            && self.route_facts.batches.is_empty()
+    }
+}
+
+/// Batches of one kind, oldest first.
+struct Line<T> {
+    batches: VecDeque<HandedOver<T>>,
+    /// How many batches before them the job has taken out to record.
+    taken: usize,
+}
+
+struct HandedOver<T> {
+    batch: T,
+    /// The append that handed the batch over waits until this is dropped.
+    waits: Option<oneshot::Sender<()>>,
+}
+
+impl<T> Default for Line<T> {
     fn default() -> Self {
         Self {
             batches: VecDeque::new(),
-            draining: false,
+            taken: 0,
         }
     }
 }
 
-impl<T> Waiting<T> {
-    /// Nothing waits, so a writer may record its batch itself without overtaking an older one.
-    fn idle(&self) -> bool {
-        self.batches.is_empty() && !self.draining
-    }
-
+impl<T> Line<T> {
     /// Queues `batch` behind the rest: `true` when the oldest still queued was dropped to stay
-    /// within [`STORE_EVENTS_WAITING_CAP`]. A batch the loop has taken out counts toward it.
-    fn push(&mut self, batch: T) -> bool {
-        let dropped = self.batches.len() + usize::from(self.draining) >= STORE_EVENTS_WAITING_CAP
+    /// within [`STORE_EVENTS_WAITING_CAP`]. The batches the job has taken out count toward it.
+    fn push(&mut self, batch: T, waits: Option<oneshot::Sender<()>>) -> bool {
+        let dropped = self.batches.len() + self.taken >= STORE_EVENTS_WAITING_CAP
             && self.batches.pop_front().is_some();
-        self.batches.push_back(batch);
+        self.batches.push_back(HandedOver { batch, waits });
         dropped
     }
+
+    /// Takes out what the next commit records.
+    fn take(&mut self) -> (Vec<T>, Vec<oneshot::Sender<()>>) {
+        let count = self.batches.len().min(BATCHES_PER_COMMIT);
+        self.taken = count;
+        let mut waits = Vec::new();
+        let batches = self
+            .batches
+            .drain(..count)
+            .map(|handed| {
+                waits.extend(handed.waits);
+                handed.batch
+            })
+            .collect();
+        (batches, waits)
+    }
+
+    /// Puts back what was taken out and not recorded, and lets every append that waits go on.
+    fn put_back(&mut self, left: Vec<T>) {
+        self.taken = 0;
+        for handed in &mut self.batches {
+            handed.waits = None;
+        }
+        for batch in left.into_iter().rev() {
+            self.batches.push_front(HandedOver { batch, waits: None });
+        }
+    }
 }
 
-/// Records the batches waiting in `queue` with `record`, oldest first, holding the lock only to
-/// take each out and, when its recording fails, to put it back at the front. Returns how many
-/// are left waiting: zero once all are recorded.
-fn record_queue<T>(
-    queue: &Mutex<Waiting<T>>,
-    what: &str,
-    mut record: impl FnMut(&mut T) -> Result<bool, broca_store::StoreError>,
-) -> usize {
-    loop {
-        let mut batch = {
-            let mut waiting = queue.lock().unwrap();
-            match waiting.batches.pop_front() {
-                Some(batch) => {
-                    waiting.draining = true;
-                    batch
-                }
-                None => {
-                    waiting.draining = false;
-                    return 0;
+/// The one job that records what waits. Dropped before it finished (the store refused a batch or
+/// doesn't know the account, the runtime stops, or a write panics), it leaves what it didn't
+/// record for the publisher's next pass.
+struct Job {
+    recorder: Arc<Recorder>,
+    taken: OutboxBatches,
+    /// The appends that wait for `taken`.
+    waits: Vec<oneshot::Sender<()>>,
+    finished: bool,
+}
+
+impl Job {
+    fn new(recorder: &Arc<Recorder>) -> Self {
+        Self {
+            recorder: Arc::clone(recorder),
+            taken: OutboxBatches::default(),
+            waits: Vec::new(),
+            finished: false,
+        }
+    }
+
+    /// Records what waits, oldest first, until nothing does: `false` while the account isn't
+    /// known or a recording failed, leaving the rest waiting.
+    fn run(mut self) -> bool {
+        while self.take() {
+            #[cfg(test)]
+            self.recorder.commits.fetch_add(1, Ordering::SeqCst);
+            let events = self.taken.run_events.len();
+            let recorded = self
+                .recorder
+                .store
+                .record_batches(&mut self.taken, now_ms());
+            LIVENESS.store_batches_recorded.fetch_add(
+                (events - self.taken.run_events.len()) as u64,
+                Ordering::Relaxed,
+            );
+            match recorded {
+                Ok(true) => self.waits.clear(),
+                Ok(false) => return false,
+                Err(error) => {
+                    tracing::warn!(
+                        target: "bus",
+                        %error,
+                        "could not record waiting entries; retrying on the next pass",
+                    );
+                    return false;
                 }
             }
+        }
+        self.finished = true;
+        true
+    }
+
+    /// Takes out what the next commit records. With nothing left the job is over, which the lock
+    /// makes one step with finding that out: a batch handed over later starts the next job.
+    fn take(&mut self) -> bool {
+        let mut waiting = self.recorder.waiting.lock().unwrap();
+        let (run_events, for_events) = waiting.run_events.take();
+        let (send_states, for_sends) = waiting.send_states.take();
+        let (route_facts, for_facts) = waiting.route_facts.take();
+        let any = !(run_events.is_empty() && send_states.is_empty() && route_facts.is_empty());
+        waiting.recording = any;
+        if !any {
+            LIVENESS.store_batches_waiting.store(0, Ordering::Relaxed);
+        }
+        self.taken = OutboxBatches {
+            run_events,
+            send_states,
+            route_facts,
         };
-        let recorded = record(&mut batch);
-        if let Err(error) = &recorded {
-            tracing::warn!(
-                target: "bus",
-                %error,
-                queue = what,
-                "could not record waiting entries; retrying on the next pass",
-            )
+        self.waits = for_events;
+        self.waits.extend(for_sends);
+        self.waits.extend(for_facts);
+        any
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
         }
-        if !matches!(recorded, Ok(true)) {
-            let mut waiting = queue.lock().unwrap();
-            waiting.batches.push_front(batch);
-            waiting.draining = false;
-            return waiting.batches.len();
+        let Ok(mut waiting) = self.recorder.waiting.lock() else {
+            return;
+        };
+        let left = std::mem::take(&mut self.taken);
+        waiting.run_events.put_back(left.run_events);
+        waiting.send_states.put_back(left.send_states);
+        waiting.route_facts.put_back(left.route_facts);
+        waiting.recording = false;
+        LIVENESS
+            .store_batches_waiting
+            .store(waiting.run_events.batches.len() as u64, Ordering::Relaxed);
+    }
+}
+
+impl Recorder {
+    /// Hands `batch` to the line that `line` picks. A batch dropped to make room is counted in
+    /// `dropped` and logged with its `kind`. Returns what the append waits for, unless the batch
+    /// is left to the publisher's loop.
+    fn hand_over<T>(
+        self: &Arc<Self>,
+        line: fn(&mut Waiting) -> &mut Line<T>,
+        batch: T,
+        kind: &'static str,
+        dropped: &AtomicU64,
+    ) -> Option<AppendWait> {
+        let mut waiting = self.waiting.lock().unwrap();
+        // With batches waiting and no job, the last one failed or the account isn't known: the
+        // publisher's loop tries again.
+        let starts = !waiting.recording && waiting.is_empty();
+        waiting.recording |= starts;
+        let recording = waiting.recording;
+        let line = line(&mut waiting);
+        // Behind a backlog, the append would wait for all of it.
+        let soon = recording && line.batches.len() < BATCHES_PER_COMMIT;
+        let (waits, recorded) = soon.then(oneshot::channel).unzip();
+        if line.push(batch, waits) {
+            dropped.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(target: "bus", kind, "too many batches wait for the bus; dropping the oldest");
         }
+        if !recording {
+            LIVENESS
+                .store_batches_waiting
+                .store(waiting.run_events.batches.len() as u64, Ordering::Relaxed);
+        }
+        drop(waiting);
+        if starts {
+            let job = Job::new(self);
+            broca_diagnostics::spawn_blocking(broca_diagnostics::JobKind::StoreWrite, move || {
+                job.run()
+            });
+        }
+        let recorded = recorded?;
+        Some(Box::pin(async move {
+            // The job drops its end, whether the batch is recorded or left to the loop.
+            let _ = recorded.await;
+        }))
+    }
+
+    /// Records the batches waiting, unless a job does already: `false` when it leaves some.
+    fn record_waiting(self: &Arc<Self>) -> bool {
+        {
+            let mut waiting = self.waiting.lock().unwrap();
+            if waiting.recording || waiting.is_empty() {
+                return !waiting.recording;
+            }
+            waiting.recording = true;
+        }
+        Job::new(self).run()
     }
 }
 
 impl StoreRunEvents {
     pub fn new(store: Arc<dyn RunEventStore>) -> Arc<Self> {
         Arc::new(Self {
-            store,
-            waiting: Mutex::default(),
-            waiting_sends: Mutex::default(),
-            waiting_facts: Mutex::default(),
+            recorder: Arc::new(Recorder {
+                store,
+                waiting: Mutex::default(),
+                #[cfg(test)]
+                commits: Default::default(),
+            }),
             positions: Mutex::default(),
         })
-    }
-
-    /// Records the batches waiting, oldest first: `false` while the account isn't known or a
-    /// recording failed, leaving the rest waiting.
-    fn record_waiting(&self, now_ms: u64) -> bool {
-        let events = record_queue(&self.waiting, "run events", |batch| {
-            let recorded = self.store.record_run_events(
-                &batch.session,
-                &batch.epoch,
-                &mut batch.events,
-                now_ms,
-            );
-            if matches!(recorded, Ok(true)) {
-                LIVENESS
-                    .store_batches_recorded
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-            recorded
-        });
-        LIVENESS
-            .store_batches_waiting
-            .store(events as u64, Ordering::Relaxed);
-        let sends = record_queue(&self.waiting_sends, "send state notices", |batch| {
-            self.store.record_send_states(batch, now_ms)
-        });
-        let facts = record_queue(&self.waiting_facts, "route facts", |batch| {
-            self.store.record_route_facts(batch, now_ms)
-        });
-        events == 0 && sends == 0 && facts == 0
     }
 
     /// The session's epoch and last durable seq, while its writer has told one.
@@ -299,33 +438,23 @@ impl broca_module::store_send_states::SendStateSink for StoreRunEvents {
         &self,
         _session: &BindIdentity,
         changes: Vec<broca_module::store_send_states::SendStateChange>,
-    ) {
+    ) -> Option<AppendWait> {
         let changes: Vec<(String, SendStateNotice)> = changes
             .into_iter()
             .map(|change| (change.sender, change.notice))
             .collect();
-        let mut waiting = self.waiting_sends.lock().unwrap();
-        if waiting.idle() {
-            match self.store.record_send_states(&changes, now_ms()) {
-                Ok(true) => return,
-                Ok(false) => {}
-                Err(error) => {
-                    tracing::warn!(target: "bus", %error, "could not record send state notices; they wait for the publisher's next pass");
-                }
-            }
-        }
-        if waiting.push(changes) {
-            LIVENESS
-                .send_state_batches_dropped
-                .fetch_add(1, Ordering::Relaxed);
-            tracing::warn!(target: "bus", "too many send state batches wait for the bus; dropping the oldest");
-        }
+        self.recorder.hand_over(
+            |waiting| &mut waiting.send_states,
+            changes,
+            "send state notices",
+            &LIVENESS.send_state_batches_dropped,
+        )
     }
 }
 
 impl crate::route_facts::RouteFactOutbox for StoreRunEvents {
     fn settle(&self, fact_id: &str) {
-        if let Err(error) = self.store.settle_route_fact(fact_id, now_ms()) {
+        if let Err(error) = self.recorder.store.settle_route_fact(fact_id, now_ms()) {
             tracing::warn!(target: "bus", %error, fact_id, "could not settle a stored route fact; the drain will publish it, and routing applies it once");
         }
     }
@@ -336,7 +465,7 @@ impl broca_module::store_run_events::RunEventSink for StoreRunEvents {
         &self,
         _session: &BindIdentity,
         ends: Vec<broca_module::store_run_events::RoutedRunEnd>,
-    ) {
+    ) -> Option<AppendWait> {
         let facts: RouteFacts = ends
             .into_iter()
             .filter_map(|end| {
@@ -357,24 +486,14 @@ impl broca_module::store_run_events::RunEventSink for StoreRunEvents {
             })
             .collect();
         if facts.is_empty() {
-            return;
+            return None;
         }
-        let mut waiting = self.waiting_facts.lock().unwrap();
-        if waiting.idle() {
-            match self.store.record_route_facts(&facts, now_ms()) {
-                Ok(true) => return,
-                Ok(false) => {}
-                Err(error) => {
-                    tracing::warn!(target: "bus", %error, "could not record route facts; they wait for the publisher's next pass");
-                }
-            }
-        }
-        if waiting.push(facts) {
-            LIVENESS
-                .route_fact_batches_dropped
-                .fetch_add(1, Ordering::Relaxed);
-            tracing::warn!(target: "bus", "too many route fact batches wait for the bus; dropping the oldest");
-        }
+        self.recorder.hand_over(
+            |waiting| &mut waiting.route_facts,
+            facts,
+            "route facts",
+            &LIVENESS.route_fact_batches_dropped,
+        )
     }
 
     fn durable(
@@ -382,46 +501,26 @@ impl broca_module::store_run_events::RunEventSink for StoreRunEvents {
         session: &BindIdentity,
         epoch: &str,
         through: u64,
-        mut events: Vec<RunEvent>,
-    ) {
+        events: Vec<RunEvent>,
+    ) -> Option<AppendWait> {
         self.positions
             .lock()
             .unwrap()
             .insert(session.clone(), (epoch.to_owned(), through));
         if events.is_empty() {
-            return;
+            return None;
         }
-        let mut waiting = self.waiting.lock().unwrap();
-        if waiting.idle() {
-            match self
-                .store
-                .record_run_events(session, epoch, &mut events, now_ms())
-            {
-                Ok(true) => {
-                    LIVENESS
-                        .store_batches_recorded
-                        .fetch_add(1, Ordering::Relaxed);
-                    return;
-                }
-                Ok(false) => {}
-                Err(error) => {
-                    tracing::warn!(target: "bus", %error, "could not record run events; they wait for the publisher's next pass");
-                }
-            }
-        }
-        if waiting.push(WaitingEvents {
+        let batch = RunEventBatch {
             session: session.clone(),
             epoch: epoch.to_owned(),
             events,
-        }) {
-            LIVENESS
-                .store_batches_dropped
-                .fetch_add(1, Ordering::Relaxed);
-            tracing::warn!(target: "bus", "too many run event batches wait for the bus; dropping the oldest");
-        }
-        LIVENESS
-            .store_batches_waiting
-            .store(waiting.batches.len() as u64, Ordering::Relaxed);
+        };
+        self.recorder.hand_over(
+            |waiting| &mut waiting.run_events,
+            batch,
+            "run events",
+            &LIVENESS.store_batches_dropped,
+        )
     }
 }
 
@@ -454,11 +553,55 @@ pub fn now_ms() -> u64 {
 /// Longest a single pass of the publisher loop spends publishing from the outbox.
 const DRAIN_SLICE: Duration = Duration::from_millis(200);
 
+/// Runs `work` on `store` off the async threads: it waits for a connection that every other user
+/// of the database takes too, and a write waits for the drive.
+async fn off_runtime<T: Send + 'static>(
+    store: &Arc<dyn RunEventStore>,
+    kind: broca_diagnostics::JobKind,
+    work: impl FnOnce(&dyn RunEventStore) -> Result<T, StoreError> + Send + 'static,
+) -> Result<T, StoreError> {
+    let store = Arc::clone(store);
+    broca_diagnostics::spawn_blocking(kind, move || work(store.as_ref()))
+        .await
+        .map_err(|error| StoreError::BusEvent(format!("the outbox task failed: {error}")))?
+}
+
+/// Publishes the next publication in `store` through `bus`, if there is one.
+async fn publish_next(
+    store: &Arc<dyn RunEventStore>,
+    bus: &dyn BusPublisher,
+) -> Result<DrainResult, StoreError> {
+    let now = now_ms();
+    let next = off_runtime(store, broca_diagnostics::JobKind::StoreRead, move |store| {
+        next_publication(store, now)
+    });
+    let Some(event) = next.await? else {
+        return Ok(DrainResult::Empty);
+    };
+    match bus.publish(&event).await {
+        Ok(receipt) => {
+            let acknowledged =
+                move |store: &dyn RunEventStore| store.acknowledge_bus_event(&event, receipt, now);
+            off_runtime(store, broca_diagnostics::JobKind::StoreWrite, acknowledged).await?;
+            Ok(DrainResult::Published)
+        }
+        Err(_) => {
+            store
+                .bus_metrics()
+                .bus_publish_failures
+                .fetch_add(1, Ordering::Relaxed);
+            Ok(DrainResult::Retry)
+        }
+    }
+}
+
 pub struct Service {
     pub store: Arc<dyn RunEventStore>,
     pub registry: LineageRegistry,
     pub connector: Arc<dyn BusConnector>,
     pub store_events: Arc<StoreRunEvents>,
+    /// Ends the wait after a failed connection.
+    pub try_again: Arc<tokio::sync::Notify>,
     pub stop: CancellationToken,
 }
 
@@ -469,6 +612,7 @@ impl Service {
             registry,
             connector,
             store_events,
+            try_again,
             stop,
         } = self;
         let _ = METRICS.set(store.bus_metrics_arc());
@@ -488,7 +632,16 @@ impl Service {
             let mut prune_at = tokio::time::Instant::now();
             let mut tick = tokio::time::interval(Duration::from_millis(250));
             loop {
-                tokio::select! {_ = stop.cancelled()=>break,_ = tick.tick()=>{}}
+                tokio::select! {
+                    _ = stop.cancelled() => break,
+                    _ = try_again.notified() => {
+                        if publisher.is_none() {
+                            retry_at = tokio::time::Instant::now();
+                            backoff = Duration::from_secs(1);
+                        }
+                    }
+                    _ = tick.tick() => {}
+                }
                 LIVENESS.pass_started();
                 let now = now_ms();
                 if publisher.is_none() && tokio::time::Instant::now() >= retry_at {
@@ -507,7 +660,12 @@ impl Service {
                                 .event_subject("broca", name, 1)
                                 .map_err(|_| "bus naming client refuses dotted run events")?;
                         }
-                        store.enable_bus_events(account.account())?;
+                        let name = account.account().to_owned();
+                        off_runtime(&store, broca_diagnostics::JobKind::StoreRead, move |store| {
+                            store.enable_bus_events(&name).map_err(StoreError::BusEvent)
+                        })
+                        .await
+                        .map_err(|error| error.to_string())?;
                         if !account_known {
                             tracing::info!(target: "bus", account = account.account(), "run events armed: the machine account is known, so durable runs' events are now recorded and published");
                         }
@@ -540,15 +698,20 @@ impl Service {
                     retry_at = tokio::time::Instant::now();
                 }
                 if account_known {
-                    let events = Arc::clone(&store_events);
+                    let recorder = Arc::clone(&store_events.recorder);
                     let _ = broca_diagnostics::spawn_blocking(
                         broca_diagnostics::JobKind::StoreWrite,
-                        move || events.record_waiting(now),
+                        move || recorder.record_waiting(),
                     )
                     .await;
                 }
                 if tokio::time::Instant::now() >= prune_at {
-                    let _ = store.prune_bus_events(now);
+                    let s = store.clone();
+                    let _ = broca_diagnostics::spawn_blocking(
+                        broca_diagnostics::JobKind::StoreWrite,
+                        move || s.prune_bus_events(now),
+                    )
+                    .await;
                     prune_at = tokio::time::Instant::now() + Duration::from_secs(60);
                 }
                 if let Some(bus) = publisher.as_ref() {
@@ -585,7 +748,7 @@ impl Service {
                         // backlog clears at the broker's pace rather than a fixed count per pass.
                         let drain_started = tokio::time::Instant::now();
                         while drain_started.elapsed() < DRAIN_SLICE {
-                            match drain_bus_event(store.as_ref(), bus.as_ref(), now_ms()).await {
+                            match publish_next(&store, bus.as_ref()).await {
                                 Ok(DrainResult::Published) => {
                                     backoff = Duration::from_secs(1);
                                 }
@@ -646,13 +809,17 @@ impl Service {
                                         max_content_gap_ms: step.max_content_gap_ms,
                                     },
                                 };
-                                if let Ok(Some(event)) =
+                                let kind = broca_diagnostics::JobKind::StoreWrite;
+                                let retained = off_runtime(&store, kind, move |store| {
                                     store.retain_bus_progress(&session, &epoch, &event, now)
-                                {
+                                });
+                                if let Ok(Some(event)) = retained.await {
                                     match bus.publish(&event).await {
                                         Ok(receipt) => {
-                                            let _ =
-                                                store.acknowledge_bus_event(&event, receipt, now);
+                                            let _ = off_runtime(&store, kind, move |store| {
+                                                store.acknowledge_bus_event(&event, receipt, now)
+                                            })
+                                            .await;
                                         }
                                         Err(_) => {
                                             store
@@ -709,8 +876,8 @@ pub(crate) mod tests {
     /// machine account is known they wait, in order; once it is, the first pass records them,
     /// and later ones are recorded as they arrive. Each is published with the id, subject and
     /// headers prefrontal checks.
-    #[test]
-    fn store_run_events_wait_for_the_account_then_publish_in_order() {
+    #[tokio::test]
+    async fn store_run_events_wait_for_the_account_then_publish_in_order() {
         use broca_module::store_run_events::RunEventSink;
         use broca_protocol::RunFinishReason;
         use cortexkit_bus_trait::PublishReceipt;
@@ -730,7 +897,7 @@ pub(crate) mod tests {
             detail,
         };
         let epoch = "0123456789abcdef0123456789abcdef";
-        events.durable(
+        let left = events.durable(
             &session,
             epoch,
             2,
@@ -743,7 +910,9 @@ pub(crate) mod tests {
                 },
             )],
         );
-        events.durable(&session, epoch, 5, Vec::new());
+        left.expect("the first batch finds out that the account isn't known")
+            .await;
+        assert!(events.durable(&session, epoch, 5, Vec::new()).is_none());
         assert!(
             store.pending_bus_event().unwrap().is_none(),
             "nothing is recorded before the account is known"
@@ -751,10 +920,10 @@ pub(crate) mod tests {
         assert_eq!(events.position(&session), Some((epoch.to_owned(), 5)));
         store.enable_bus_events("box_test").unwrap();
         assert!(
-            events.record_waiting(now_ms()),
+            events.recorder.record_waiting(),
             "the account is known: nothing waits"
         );
-        events.durable(
+        let recorded = events.durable(
             &session,
             epoch,
             9,
@@ -769,6 +938,7 @@ pub(crate) mod tests {
                 },
             )],
         );
+        recorded.expect("the append waits for its events").await;
         let mut published = Vec::new();
         while let Some(publication) = store.pending_bus_event().unwrap() {
             store
@@ -836,14 +1006,45 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// A [`SqliteStore`] that runs a hook once, inside the next run event write.
+    /// A [`SqliteStore`] that runs a hook once, inside the next write of handed-over batches, and
+    /// notes which threads use it.
     struct HookedStore {
         inner: Arc<SqliteStore>,
         hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        /// What the next write is refused with.
+        refusal: Mutex<Option<&'static str>>,
+        /// Each use and the thread it ran on.
+        used_on: Mutex<Vec<(&'static str, std::thread::ThreadId)>>,
+    }
+
+    impl HookedStore {
+        fn new(inner: SqliteStore) -> Arc<Self> {
+            Arc::new(Self {
+                inner: Arc::new(inner),
+                hook: Mutex::default(),
+                refusal: Mutex::default(),
+                used_on: Mutex::default(),
+            })
+        }
+
+        fn used(&self, how: &'static str) {
+            let thread = std::thread::current().id();
+            self.used_on.lock().unwrap().push((how, thread));
+        }
+
+        /// Holds the next write, as a long commit would, until the returned sender is dropped.
+        fn hold_next_write(&self) -> std::sync::mpsc::Sender<()> {
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            *self.hook.lock().unwrap() = Some(Box::new(move || {
+                let _ = held.recv();
+            }));
+            release
+        }
     }
 
     impl RunEventStore for HookedStore {
         fn enable_bus_events(&self, account: &str) -> Result<(), String> {
+            self.used("enable");
             self.inner.enable_bus_events(account)
         }
         fn bus_metrics(&self) -> &Metrics {
@@ -871,6 +1072,7 @@ pub(crate) mod tests {
         fn pending_bus_event(
             &self,
         ) -> Result<Option<broca_store::bus_events::Publication>, broca_store::StoreError> {
+            self.used("select");
             self.inner.pending_bus_event()
         }
         fn acknowledge_bus_event(
@@ -879,6 +1081,7 @@ pub(crate) mod tests {
             receipt: cortexkit_bus_trait::PublishReceipt,
             now_ms: u64,
         ) -> Result<(), broca_store::StoreError> {
+            self.used("acknowledge");
             self.inner.acknowledge_bus_event(event, receipt, now_ms)
         }
         fn skip_stale_bus_events(
@@ -888,34 +1091,23 @@ pub(crate) mod tests {
             self.inner.skip_stale_bus_events(now_ms)
         }
         fn prune_bus_events(&self, now_ms: u64) -> Result<usize, broca_store::StoreError> {
+            self.used("prune");
             self.inner.prune_bus_events(now_ms)
         }
-        fn record_run_events(
+        fn record_batches(
             &self,
-            session: &BindIdentity,
-            epoch: &str,
-            events: &mut [RunEvent],
+            batches: &mut OutboxBatches,
             now_ms: u64,
         ) -> Result<bool, broca_store::StoreError> {
+            self.used("record");
             let hook = self.hook.lock().unwrap().take();
             if let Some(hook) = hook {
                 hook();
             }
-            RunEventStore::record_run_events(self.inner.as_ref(), session, epoch, events, now_ms)
-        }
-        fn record_send_states(
-            &self,
-            changes: &[(String, SendStateNotice)],
-            now_ms: u64,
-        ) -> Result<bool, broca_store::StoreError> {
-            RunEventStore::record_send_states(self.inner.as_ref(), changes, now_ms)
-        }
-        fn record_route_facts(
-            &self,
-            facts: &[(String, Vec<u8>)],
-            now_ms: u64,
-        ) -> Result<bool, broca_store::StoreError> {
-            RunEventStore::record_route_facts(self.inner.as_ref(), facts, now_ms)
+            if let Some(refusal) = self.refusal.lock().unwrap().take() {
+                return Err(broca_store::StoreError::BusEvent(refusal.into()));
+            }
+            self.inner.record_batches(batches, now_ms)
         }
         fn settle_route_fact(
             &self,
@@ -937,26 +1129,10 @@ pub(crate) mod tests {
         }
     }
 
-    /// A session writer that hands over a batch while the publisher's loop records a backlog
-    /// waits for no more than one queue operation, not for every store write of the backlog,
-    /// and its batch is still recorded after the backlog.
-    #[test]
-    fn a_writer_does_not_wait_for_the_whole_waiting_backlog() {
-        use broca_module::store_run_events::RunEventSink;
-        let root = broca_test_support::scratch_root().join(format!("store-backlog-{}", now_ms()));
-        std::fs::create_dir_all(&root).unwrap();
-        let sqlite = Arc::new(SqliteStore::open(root.join("run-index.db")).unwrap());
-        let store = Arc::new(HookedStore {
-            inner: sqlite.clone(),
-            hook: Mutex::default(),
-        });
-        let events = StoreRunEvents::new(store.clone());
-        let session = BindIdentity::new(&root, "broca", "s1");
-        let session_ref = broca_core::session_refs::agent_session_ref(&session);
-        let epoch = "0123456789abcdef0123456789abcdef";
-        let started = move |seq: u64| RunEvent {
+    fn started(session: &BindIdentity, seq: u64) -> RunEvent {
+        RunEvent {
             v: 1,
-            session_ref: session_ref.clone(),
+            session_ref: broca_core::session_refs::agent_session_ref(session),
             run_id: "r1".into(),
             seq,
             at_ms: now_ms(),
@@ -965,63 +1141,128 @@ pub(crate) mod tests {
                 start_mid: None,
                 system_mid: None,
             },
-        };
-        for seq in 1..=3 {
-            events.durable(&session, epoch, seq, vec![started(seq)]);
         }
-        sqlite.enable_bus_events("box_test").unwrap();
-        // While the loop writes the oldest waiting batch, a writer hands over another.
-        let writer_waited = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let writer = Arc::new(Mutex::new(None));
-        *store.hook.lock().unwrap() = Some(Box::new({
-            let (events, session, writer_waited, writer) = (
-                events.clone(),
-                session.clone(),
-                writer_waited.clone(),
-                writer.clone(),
-            );
-            let batch = vec![started(4)];
-            move || {
-                let (done, finished) = std::sync::mpsc::channel();
-                *writer.lock().unwrap() = Some(std::thread::spawn(move || {
-                    events.durable(&session, epoch, 4, batch);
-                    let _ = done.send(());
-                }));
-                // The bound only separates "queued at once" from "blocked until the loop
-                // finished": a writer that queues returns in microseconds.
-                if finished.recv_timeout(Duration::from_secs(5)).is_err() {
-                    writer_waited.store(true, Ordering::SeqCst);
-                }
-            }
-        }));
-        assert!(events.record_waiting(now_ms()), "nothing is left waiting");
-        let writer = writer.lock().unwrap().take().expect("the hook ran");
-        writer.join().unwrap();
-        assert!(
-            !writer_waited.load(Ordering::SeqCst),
-            "a writer waited behind the whole backlog's store writes"
-        );
-        assert!(events.record_waiting(now_ms()), "nothing is left waiting");
-        let mut seqs = Vec::new();
-        while let Some(publication) = sqlite.pending_bus_event().unwrap() {
-            sqlite
-                .acknowledge_bus_event(
-                    &publication,
-                    cortexkit_bus_trait::PublishReceipt::new(1, false),
-                    now_ms(),
-                )
+    }
+
+    /// Publishes everything in `store` and returns each run event's session and seq in order.
+    fn drained(store: &SqliteStore) -> Vec<(String, String)> {
+        let mut drained = Vec::new();
+        while let Some(publication) = store.pending_bus_event().unwrap() {
+            let receipt = cortexkit_bus_trait::PublishReceipt::new(1, false);
+            store
+                .acknowledge_bus_event(&publication, receipt, now_ms())
                 .unwrap();
-            seqs.push(publication.headers["seq"].clone());
+            drained.push((
+                publication.headers["session_ref"].clone(),
+                publication.headers["seq"].clone(),
+            ));
         }
-        assert_eq!(seqs, ["1", "2", "3", "4"], "batches are recorded in order");
-        let _ = std::fs::remove_dir_all(&root);
+        drained
+    }
+
+    /// While a commit runs, the sessions that have something for the outbox don't hold up the
+    /// thread they share. What gathered meanwhile takes one more commit, in the order it came,
+    /// and each append that waits goes on once its events are recorded.
+    #[tokio::test]
+    async fn sessions_that_record_at_the_same_time_share_a_commit_and_block_no_thread() {
+        use broca_module::store_run_events::RunEventSink;
+        use futures::FutureExt;
+        let store = HookedStore::new(SqliteStore::open_in_memory().unwrap());
+        store.inner.enable_bus_events("box_test").unwrap();
+        let events = StoreRunEvents::new(store.clone());
+        let release = store.hold_next_write();
+        let mut appends = Vec::new();
+        let mut expected = Vec::new();
+        for seq in 1..=2 {
+            for n in 0..50 {
+                let session = BindIdentity::new("/test", "broca", format!("s{n}"));
+                let event = started(&session, seq);
+                expected.push((event.session_ref.clone(), seq.to_string()));
+                let wait = events.durable(&session, &format!("epoch-{n}"), seq, vec![event]);
+                appends.push(wait.expect("the append waits for its events"));
+            }
+        }
+        for append in &mut appends {
+            assert_eq!(append.now_or_never(), None, "nothing is recorded yet");
+        }
+        drop(release);
+        futures::future::join_all(appends).await;
+        let commits = events.recorder.commits.load(Ordering::SeqCst);
+        assert!(commits <= 2, "{commits} commits for a hundred appends");
+        assert_eq!(drained(&store.inner), expected);
+    }
+
+    /// Batches that the store can't record stay, in order, and hold up no append: the publisher's
+    /// next pass records them.
+    #[tokio::test]
+    async fn a_failed_recording_lets_the_appends_go_on_and_keeps_their_events() {
+        use broca_module::store_run_events::RunEventSink;
+        let store = HookedStore::new(SqliteStore::open_in_memory().unwrap());
+        store.inner.enable_bus_events("box_test").unwrap();
+        let events = StoreRunEvents::new(store.clone());
+        let session = BindIdentity::new("/test", "broca", "s1");
+        *store.refusal.lock().unwrap() = Some("the drive is full");
+        let mut appends = Vec::new();
+        for seq in 1..=3 {
+            appends.extend(events.durable(&session, "epoch", seq, vec![started(&session, seq)]));
+        }
+        futures::future::join_all(appends).await;
+        let recorded = broca_test_support::wait_until("the backlog is recorded", || {
+            let recorded = events.recorder.record_waiting();
+            std::future::ready(recorded.then_some(()).ok_or_else(|| "waiting".to_owned()))
+        });
+        recorded.await;
+        let seqs: Vec<_> = drained(&store.inner)
+            .into_iter()
+            .map(|(_, seq)| seq)
+            .collect();
+        assert_eq!(seqs, ["1", "2", "3"]);
+    }
+
+    /// An append that comes behind a long backlog doesn't wait for all of it, and its batch is
+    /// still recorded after the backlog.
+    #[tokio::test]
+    async fn an_append_does_not_wait_for_a_whole_backlog() {
+        use broca_module::store_run_events::RunEventSink;
+        let store = HookedStore::new(SqliteStore::open_in_memory().unwrap());
+        let events = StoreRunEvents::new(store.clone());
+        let session = BindIdentity::new("/test", "broca", "s1");
+        let last = 2 * BATCHES_PER_COMMIT as u64 + 1;
+        let hand_over = |seq| events.durable(&session, "epoch", seq, vec![started(&session, seq)]);
+        hand_over(1).expect("the first finds no account").await;
+        for seq in 2..last {
+            assert!(
+                hand_over(seq).is_none(),
+                "without an account nothing is recorded"
+            );
+        }
+        store.inner.enable_bus_events("box_test").unwrap();
+        let release = store.hold_next_write();
+        let recorder = Arc::clone(&events.recorder);
+        let pass = tokio::task::spawn_blocking(move || recorder.record_waiting());
+        broca_test_support::wait_until("the pass writes", || {
+            let writes = store.hook.lock().unwrap().is_none();
+            std::future::ready(writes.then_some(()).ok_or_else(|| "not yet".to_owned()))
+        })
+        .await;
+        assert!(
+            hand_over(last).is_none(),
+            "the append would wait for the backlog"
+        );
+        drop(release);
+        assert!(pass.await.unwrap(), "nothing is left waiting");
+        let seqs: Vec<_> = drained(&store.inner)
+            .into_iter()
+            .map(|(_, seq)| seq.parse::<u64>().unwrap())
+            .collect();
+        assert_eq!(seqs, (1..=last).collect::<Vec<_>>());
     }
 
     /// Send state and route fact batches dropped at the waiting cap are counted in health, as
     /// run event batches are: the dropped batches existed only in memory, so a count is the
     /// only lasting sign of the loss.
-    #[test]
-    fn dropped_send_state_and_route_fact_batches_are_counted_in_health() {
+    #[tokio::test]
+    async fn dropped_send_state_and_route_fact_batches_are_counted_in_health() {
         use broca_module::{
             store_run_events::{RoutedRunEnd, RunEventSink},
             store_send_states::{SendStateChange, SendStateSink},
@@ -1060,6 +1301,147 @@ pub(crate) mod tests {
         assert_eq!(health["bus_route_fact_batches_dropped"], 1, "{health}");
     }
 
+    /// An opener that opens no session.
+    struct Absent;
+
+    #[async_trait]
+    impl broca_module::registry::LineageOpener for Absent {
+        fn store_slot(&self) -> &Arc<broca_module::store_open::StoreSlot> {
+            static SLOT: OnceLock<Arc<broca_module::store_open::StoreSlot>> = OnceLock::new();
+            SLOT.get_or_init(|| {
+                Arc::new(broca_module::store_open::StoreSlot::awaiting_key(
+                    std::path::Path::new("/nonexistent-broca-test-store"),
+                    1,
+                ))
+            })
+        }
+        async fn open(
+            &self,
+            _: &BindIdentity,
+            _: u64,
+            _: broca_module::registry::RegistryHandle,
+        ) -> Result<broca_module::registry::ActorHandle, broca_module::registry::OpenError>
+        {
+            Err(broca_module::registry::OpenError::Open(
+                "this test opens no session".into(),
+            ))
+        }
+    }
+
+    /// A bus that acknowledges everything.
+    struct Acknowledging;
+
+    #[async_trait]
+    impl BusPublisher for Acknowledging {
+        async fn publish(
+            &self,
+            _: &broca_store::bus_events::Publication,
+        ) -> Result<cortexkit_bus_trait::PublishReceipt, String> {
+            Ok(cortexkit_bus_trait::PublishReceipt::new(1, false))
+        }
+    }
+
+    #[async_trait]
+    impl BusConnector for Acknowledging {
+        async fn connect(&self) -> Result<BusConnection, String> {
+            Ok(BusConnection {
+                publisher: Arc::new(Acknowledging),
+                account: AccountNames::derive("box_test").unwrap(),
+                refresh_at_ms: u64::MAX,
+            })
+        }
+    }
+
+    /// The run index has one connection, and its writes wait for the drive. So the service uses it
+    /// on blocking threads only: on the thread that carries its task, it would hold up every other
+    /// task there.
+    #[tokio::test]
+    async fn the_service_uses_the_run_index_off_the_async_threads() {
+        use broca_module::store_run_events::RunEventSink;
+        let store = HookedStore::new(SqliteStore::open_in_memory().unwrap());
+        let store_events = StoreRunEvents::new(store.clone());
+        let session = BindIdentity::new("/test", "broca", "s1");
+        let left = store_events.durable(&session, "epoch", 1, vec![started(&session, 1)]);
+        left.expect("the first finds no account").await;
+        let stop = CancellationToken::new();
+        let service = Service {
+            store: store.clone(),
+            registry: LineageRegistry::new(Arc::new(Absent)),
+            connector: Arc::new(Acknowledging),
+            store_events,
+            try_again: Arc::default(),
+            stop: stop.clone(),
+        }
+        .spawn();
+        // The runtime of this test has one thread, this one, and the service's task runs on it.
+        broca_test_support::wait_until("the event is published", || {
+            let used = store.used_on.lock().unwrap().clone();
+            let published = used.iter().any(|(how, _)| *how == "acknowledge");
+            std::future::ready(published.then_some(()).ok_or_else(|| format!("{used:?}")))
+        })
+        .await;
+        stop.cancel();
+        service.await.unwrap();
+        let used = store.used_on.lock().unwrap().clone();
+        for how in ["enable", "record", "prune", "select", "acknowledge"] {
+            assert!(used.iter().any(|(used, _)| *used == how), "{how}: {used:?}");
+        }
+        let this = std::thread::current().id();
+        assert!(used.iter().all(|(_, thread)| *thread != this), "{used:?}");
+    }
+
+    /// Refuses every connection until `open`.
+    #[derive(Default)]
+    struct Closed {
+        open: std::sync::atomic::AtomicBool,
+        connected: std::sync::atomic::AtomicBool,
+        tries: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl BusConnector for Closed {
+        async fn connect(&self) -> Result<BusConnection, String> {
+            self.tries.fetch_add(1, Ordering::SeqCst);
+            if !self.open.load(Ordering::SeqCst) {
+                return Err("closed".into());
+            }
+            self.connected.store(true, Ordering::SeqCst);
+            Acknowledging.connect().await
+        }
+    }
+
+    /// After a long outage the service tries once a minute. Turns that start before its next try
+    /// aren't reported, so it connects at once when it's told that what it waited for is there.
+    #[tokio::test(start_paused = true)]
+    async fn the_service_connects_at_once_when_told_to_try_again() {
+        let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+        let connector = Arc::new(Closed::default());
+        let try_again = Arc::new(tokio::sync::Notify::new());
+        let stop = CancellationToken::new();
+        let service = Service {
+            store: store.clone(),
+            registry: LineageRegistry::new(Arc::new(Absent)),
+            connector: connector.clone(),
+            store_events: StoreRunEvents::new(store),
+            try_again: try_again.clone(),
+            stop: stop.clone(),
+        }
+        .spawn();
+        // Its tries come after 1, 2, 4 seconds and so on, up to a minute.
+        tokio::time::sleep(Duration::from_secs(200)).await;
+        let tries = connector.tries.load(Ordering::SeqCst);
+        connector.open.store(true, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(connector.tries.load(Ordering::SeqCst), tries, "it waits");
+        assert!(!connector.connected.load(Ordering::SeqCst));
+
+        try_again.notify_one();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(connector.connected.load(Ordering::SeqCst));
+        stop.cancel();
+        service.await.unwrap();
+    }
+
     #[tokio::test(start_paused = true)]
     async fn bus_progress_throttle_is_per_run_at_least_two_minutes() {
         let mut throttle = ProgressThrottle::default();
@@ -1071,18 +1453,36 @@ pub(crate) mod tests {
         assert!(!throttle.due("a", now + Duration::from_secs(121)));
     }
 
+    /// A failed write says so in one fixed sentence, with the error as a field.
     #[test]
-    fn record_queue_warns_with_fixed_message_and_queue_and_error_fields() {
-        let mut waiting = Waiting::default();
-        waiting.push(7u32);
-        let queue = Mutex::new(waiting);
+    fn a_failed_recording_warns_with_the_error_as_a_field() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        store.enable_bus_events("box_test").unwrap();
+        let store = HookedStore::new(store);
+        *store.refusal.lock().unwrap() = Some("bus write failed");
+        let events = StoreRunEvents::new(store);
+        let session = BindIdentity::new("/test", "broca", "s1");
+        let batch = RunEventBatch {
+            session: session.clone(),
+            epoch: "epoch".into(),
+            events: vec![started(&session, 1)],
+        };
+        let mut waiting = events.recorder.waiting.lock().unwrap();
+        waiting.run_events.push(batch, None);
+        drop(waiting);
         let capture = broca_test_support::LogCapture::new();
-        capture.in_scope(|| {
-            let left = record_queue(&queue, "run events", |_| {
-                Err(broca_store::StoreError::BusEvent("bus write failed".into()))
-            });
-            assert_eq!(left, 1);
-        });
+        capture.in_scope(|| assert!(!events.recorder.record_waiting()));
+        assert_eq!(
+            events
+                .recorder
+                .waiting
+                .lock()
+                .unwrap()
+                .run_events
+                .batches
+                .len(),
+            1
+        );
         let events: Vec<_> = capture
             .events()
             .into_iter()
@@ -1093,10 +1493,6 @@ pub(crate) mod tests {
         assert_eq!(
             events[0].message(),
             "could not record waiting entries; retrying on the next pass"
-        );
-        assert_eq!(
-            events[0].fields.get("queue").map(String::as_str),
-            Some("run events")
         );
         assert!(events[0]
             .fields

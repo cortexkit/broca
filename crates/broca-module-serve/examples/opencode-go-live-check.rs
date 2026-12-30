@@ -295,8 +295,7 @@ fn resolve_case(
     let format = resolution.family.clone();
     let base_url = resolution.base_url.clone();
     let wire_model = resolution.wire_model.clone();
-    let family =
-        wire_family(family_id).ok_or_else(|| format!("no wire family for {family_id:?}"))?;
+    let family = wire_family(family_id);
     let mut frozen: FrozenRenderConfig =
         serde_json::from_value(resolution.provider.render_config_blob())
             .map_err(|error| format!("decode resolved render config: {error}"))?;

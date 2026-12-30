@@ -411,6 +411,39 @@ mod tests {
         );
     }
 
+    /// The two minutes that the provider asked for passed while the computer slept. The wait ends at
+    /// the wake, once, and only the time awake counts against the limit on retries.
+    #[tokio::test(start_paused = true)]
+    async fn a_retry_delay_that_passed_in_a_sleep_ends_at_the_wake() {
+        let progress = progress(true);
+        let seal = seal(&progress);
+        let (tx, _rx) = mpsc::channel(8);
+        let cancel = CancellationToken::new();
+        let clock = RetryClock::default();
+        let backoff = Backoff {
+            seal: &seal,
+            cancel: &cancel,
+            tx: &tx,
+            clock: &clock,
+        };
+        let mut error = transport_error("too many requests");
+        error.status = Some(429);
+        let started = Instant::now();
+        let watcher = tokio::spawn(broca_core::clock::watch_for_wakes());
+        let evening = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            broca_core::clock::pretend_sleep(Duration::from_secs(8 * 60 * 60));
+        });
+        let spent = backoff
+            .wait(Some("r1"), &error, Duration::from_secs(120), 2)
+            .await
+            .expect("nothing stopped the step");
+        assert!(started.elapsed() < Duration::from_secs(20), "{spent:?}");
+        assert_eq!(spent, started.elapsed());
+        evening.await.unwrap();
+        watcher.abort();
+    }
+
     #[tokio::test]
     async fn run_awaits_transport_cancel_drops_the_in_memory_wait() {
         let progress = progress(true);

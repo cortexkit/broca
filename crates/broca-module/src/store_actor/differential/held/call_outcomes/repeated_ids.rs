@@ -155,21 +155,24 @@ impl Side {
             .collect();
         let sent = self
             .registry
-            .route_submission_with_order(
+            .route_submission(
                 &self.key,
-                RunId("r2".into()),
-                request,
-                RunKind::FreshOrResume,
-                SendKey::Minted,
-                false,
-                broca_protocol::Delivery::Queue,
-                None,
-                None,
-                None,
-                None,
-                None,
-                false,
-                None,
+                crate::session_cmd::ActorSend {
+                    list_wait: Default::default(),
+                    session_class: None,
+                    retention: None,
+                    stop_sequences_named: false,
+                    conversation_key: None,
+                    title: None,
+                    run_id: Some(RunId("r2".into())),
+                    request: Box::new(request),
+                    kind: RunKind::FreshOrResume,
+                    key: SendKey::Minted,
+                    skip_materialization: false,
+                    delivery: broca_protocol::Delivery::Queue,
+                    plan: None,
+                    order: None,
+                },
             )
             .await
             .unwrap();

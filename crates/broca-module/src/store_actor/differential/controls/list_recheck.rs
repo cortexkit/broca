@@ -31,15 +31,15 @@ impl SendListCheck for List {
     }
 }
 
-/// A [`Noter`] that answers once the test lets it. With `takes_out` it replaces the whole message
-/// instead of noting something in front of it.
+/// A [`Noter`] that answers once the test lets it, with `answers` instead of its note if that is
+/// given.
 #[derive(Default)]
-struct SlowNoter {
+pub(super) struct SlowNoter {
     noter: Noter,
-    takes_out: bool,
-    slow: AtomicBool,
-    asked: Notify,
-    answer: Notify,
+    answers: Option<Value>,
+    pub(super) slow: AtomicBool,
+    pub(super) asked: Notify,
+    pub(super) answer: Notify,
 }
 
 #[async_trait]
@@ -56,15 +56,14 @@ impl HookPlane for SlowNoter {
             self.answer.notified().await;
         }
         let noted = self.noter.hook(provider, bind, scope, call).await?;
-        if !self.takes_out {
-            return Ok(noted);
-        }
-        let ops = json!([{"op": "replace", "block": 0, "value": "[hidden]"}]);
-        Ok(serde_json::from_value(json!({"answer": "ops", "ops": ops})).unwrap())
+        Ok(match &self.answers {
+            Some(answer) => serde_json::from_value(answer.clone()).unwrap(),
+            None => noted,
+        })
     }
 }
 
-fn send(
+pub(super) fn send(
     pair: &Pair,
     wait: &SendListWait,
     delivery: Delivery,
@@ -73,27 +72,29 @@ fn send(
     let (reply, answer) = oneshot::channel();
     let order = order.map(|modes| serde_json::from_value(json!({ "modes": modes })).unwrap());
     let command = LineageCmd::Send {
-        list_wait: wait.clone(),
-        session_class: None,
-        retention: None,
-        stop_sequences_named: false,
-        conversation_key: None,
-        title: Some("new words".into()),
-        run_id: Some(RunId("new".into())),
-        request: Box::new(untooled("new words")),
-        kind: RunKind::FreshOrResume,
-        key: SendKey::Minted,
-        skip_materialization: false,
-        delivery,
-        plan: None,
-        order: order.map(Box::new),
+        send: crate::session_cmd::ActorSend {
+            list_wait: wait.clone(),
+            session_class: None,
+            retention: None,
+            stop_sequences_named: false,
+            conversation_key: None,
+            title: Some("new words".into()),
+            run_id: Some(RunId("new".into())),
+            request: Box::new(untooled("new words")),
+            kind: RunKind::FreshOrResume,
+            key: SendKey::Minted,
+            skip_materialization: false,
+            delivery,
+            plan: None,
+            order: order.map(Box::new),
+        },
         reply,
     };
     assert!(pair.commands.send(command).is_ok());
     answer
 }
 
-async fn stored(pair: &Pair) -> Vec<(u64, Record)> {
+pub(super) async fn stored(pair: &Pair) -> Vec<(u64, Record)> {
     let (triple, deployment) = (store::triple(), store::deployment());
     let address = SessionAddr(store::ADDR.into());
     let view = Session::view(pair.backend, address, &triple, &deployment);
@@ -179,8 +180,193 @@ async fn a_send_whose_list_ends_while_its_hooks_run_is_not_written() {
     }
 }
 
-/// A plan whose module `noter` the person allowed to change messages.
-fn taking_plan() -> Arc<PlanManifest> {
+/// A slow hook that only looks at the message is asked once, however often the send is decided.
+/// Asked again each time, it would outlast every check of the list, and the send would never go out.
+#[tokio::test]
+async fn a_hook_that_changes_nothing_is_asked_once() {
+    for (delivery, order) in [
+        (Delivery::Interrupt, None),
+        (Delivery::Queue, None),
+        (Delivery::Queue, Some(&["idle_start"][..])),
+    ] {
+        let list = Arc::new(List(Mutex::new((true, "a"))));
+        let noter = Arc::new(SlowNoter {
+            answers: Some(json!({"answer": "pass"})),
+            ..SlowNoter::default()
+        });
+        let planes = Planes {
+            hooks: Some(noter.clone()),
+            send_list: Some(list.clone()),
+            ..Planes::default()
+        };
+        let pair = Pair::new(super::super::hello(), true, planes).await;
+        let plan = noting_plan("pass");
+        let first = pair.send("r1", untooled("first"), Some(&plan), Delivery::Queue);
+        assert!(matches!(first.await, SendOutcome::Active { .. }));
+
+        noter.slow.store(true, Ordering::SeqCst);
+        let wait = SendListWait::default();
+        let answer = send(&pair, &wait, delivery, order);
+        noter.asked.notified().await;
+        list.becomes(false, "a");
+        noter.answer.notify_one();
+        assert_eq!(answer.await.unwrap(), SendOutcome::WaitsForList);
+
+        // A second question would now be answered at once, and only the count would show it.
+        noter.slow.store(false, Ordering::SeqCst);
+        list.becomes(true, "a");
+        let answer = send(&pair, &wait, delivery, order).await.unwrap();
+        assert!(matches!(answer, SendOutcome::Pending { .. }), "{answer:?}");
+        assert_eq!(noter.noter.calls(), 2, "one for each of the two sends");
+        drop(wait);
+        pair.release();
+        pair.release();
+        pair.idle().await;
+    }
+}
+
+/// A `pre_user` plane that notes whom it asks. `guard` takes a message's words out; every other
+/// module lets it through. While `ends` is set, the model list can't be used once a hook was asked.
+struct Guarded {
+    list: Arc<List>,
+    ends: AtomicBool,
+    asked: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl HookPlane for Guarded {
+    async fn hook(
+        &self,
+        provider: &str,
+        _: &BindIdentity,
+        _: Option<&SessionScope>,
+        _: HookCall,
+    ) -> Result<HookAnswer, HookUnavailable> {
+        self.asked.lock().unwrap().push(provider.to_owned());
+        if self.ends.load(Ordering::SeqCst) {
+            self.list.becomes(false, "a");
+        }
+        let answer = match provider {
+            "guard" => json!({
+                "answer": "ops",
+                "ops": [{"op": "replace", "block": 0, "value": "[hidden]"}],
+            }),
+            _ => json!({"answer": "pass"}),
+        };
+        Ok(serde_json::from_value(answer).unwrap())
+    }
+}
+
+/// `plan` as another plan that the chat's owner sends later, with every member that a plan must have:
+/// a run reads them again when it applies the plan.
+fn later(plan: &PlanManifest) -> PlanManifest {
+    let mut body: Value = serde_json::from_str(plan.plan.as_json_text()).unwrap();
+    let steps = body["step_transform_items"].clone();
+    let composition = json!({
+        "providers": [{"provider": steps[0]["provider"], "tools": []}],
+        "step_transform_items": steps,
+    });
+    let digest = cortexkit_role_tool_provider::catalog::composition_digest(&composition).unwrap();
+    body["tool_items"] = json!([]);
+    body["system_text_items"] = json!([]);
+    body["composition_digest"] = digest.into();
+    body["composition"] = composition;
+    PlanManifest {
+        plan: OpaqueJson::from_json_text(body.to_string()).unwrap(),
+        plan_identity: "plan-2".into(),
+        ..plan.clone()
+    }
+}
+
+/// While a message waits for its model list, the person lets a module take passwords out of their
+/// messages, or takes that back. The message is decided again and goes through the hooks of the new
+/// plan, with the words that the person wrote. When the new plan has the same hooks, what they
+/// answered still counts, and none is asked twice.
+#[tokio::test]
+async fn hooks_that_changed_while_a_send_waits_are_asked_about_it() {
+    let noting = noting_plan("pass");
+    let guarding = taking_plan("guard");
+    let same = {
+        let mut same = later(&noting);
+        same.system_text = "you are a careful worker".into();
+        same
+    };
+    for (first_plan, next, asked, hidden) in [
+        (&noting, later(&guarding), &["noter", "guard"][..], true),
+        (&guarding, later(&noting), &["guard", "noter"][..], false),
+        (&noting, same, &["noter"][..], false),
+    ] {
+        for (delivery, order) in [
+            (Delivery::Interrupt, None),
+            (Delivery::Queue, None),
+            (Delivery::Queue, Some(&["idle_start"][..])),
+        ] {
+            let list = Arc::new(List(Mutex::new((true, "a"))));
+            let hooks = Arc::new(Guarded {
+                list: list.clone(),
+                ends: AtomicBool::new(false),
+                asked: Mutex::default(),
+            });
+            let planes = Planes {
+                hooks: Some(hooks.clone()),
+                send_list: Some(list.clone()),
+                ..Planes::default()
+            };
+            let pair = Pair::new(super::super::hello(), true, planes).await;
+            let first = pair.send("r1", untooled("first"), Some(first_plan), Delivery::Queue);
+            assert!(matches!(first.await, SendOutcome::Active { .. }));
+            hooks.asked.lock().unwrap().clear();
+
+            hooks.ends.store(true, Ordering::SeqCst);
+            let wait = SendListWait::default();
+            let answer = send(&pair, &wait, delivery, order).await.unwrap();
+            assert_eq!(answer, SendOutcome::WaitsForList);
+            hooks.ends.store(false, Ordering::SeqCst);
+            let (reply, answer) = oneshot::channel();
+            let refresh = LineageCmd::SessionRefresh {
+                generation: 1,
+                policy: "immediately".into(),
+                manifest: Box::new(next.clone()),
+                refetch: Vec::new(),
+                system_note: None,
+                reply,
+            };
+            assert!(pair.commands.send(refresh).is_ok());
+            let answer = answer.await.unwrap();
+            assert!(
+                matches!(answer, crate::actor::SessionRefreshOutcome::Accepted { .. }),
+                "{answer:?}"
+            );
+
+            list.becomes(true, "a");
+            let answer = send(&pair, &wait, delivery, order).await.unwrap();
+            assert!(matches!(answer, SendOutcome::Pending { .. }), "{answer:?}");
+            let label = format!("{delivery:?}, {order:?}, {asked:?}");
+            assert_eq!(*hooks.asked.lock().unwrap(), asked, "{label}");
+            let mut waits = stored(&pair).await;
+            waits.retain(|(_, record)| matches!(record, Record::QueuedSend(_)));
+            let waits = format!("{waits:?}");
+            assert_eq!(waits.contains("[hidden]"), hidden, "{label}");
+            assert_eq!(waits.contains("new words"), !hidden, "{label}");
+            drop(wait);
+            pair.release();
+            pair.release();
+            pair.idle().await;
+            let words = if hidden { "[hidden]" } else { "new words" };
+            drop(pair.commands);
+            let ended = Ended {
+                session: pair.served.await.unwrap(),
+                store: pair.store,
+                parts: pair.parts,
+            };
+            let prompt = ended.prompts().pop().unwrap();
+            assert!(prompt.contains(&words.to_owned()), "{label}: {prompt:?}");
+        }
+    }
+}
+
+/// A plan whose module `provider` the person allowed to change messages.
+fn taking_plan(provider: &str) -> Arc<PlanManifest> {
     let subscription = json!({
         "hook": "pre_user",
         "ops": ["replace"],
@@ -188,7 +374,7 @@ fn taking_plan() -> Arc<PlanManifest> {
         "budget_ms": 30000,
     });
     let item = json!({
-        "provider": "noter",
+        "provider": provider,
         "preset": "frozen",
         "params": {},
         "subscriptions": [subscription],
@@ -197,10 +383,10 @@ fn taking_plan() -> Arc<PlanManifest> {
     manifest(
         json!({
             "step_transform_items": [item],
-            "user_grants": [{"module": "noter", "hook": "pre_user"}],
+            "user_grants": [{"module": provider, "hook": "pre_user"}],
         }),
         vec![FrozenDeclaration {
-            provider: "noter".into(),
+            provider: provider.into(),
             answer: OpaqueJson::from_json_text(declaration).unwrap(),
         }],
     )
@@ -216,8 +402,9 @@ async fn words_that_a_module_took_out_are_not_stored_when_the_send_is_decided_ag
         (Delivery::Queue, Some(&["idle_start"][..])),
     ] {
         let list = Arc::new(List(Mutex::new((true, "a"))));
+        let ops = json!([{"op": "replace", "block": 0, "value": "[hidden]"}]);
         let noter = Arc::new(SlowNoter {
-            takes_out: true,
+            answers: Some(json!({"answer": "ops", "ops": ops})),
             ..SlowNoter::default()
         });
         let planes = Planes {
@@ -226,7 +413,7 @@ async fn words_that_a_module_took_out_are_not_stored_when_the_send_is_decided_ag
             ..Planes::default()
         };
         let pair = Pair::new(super::super::hello(), true, planes).await;
-        let plan = taking_plan();
+        let plan = taking_plan("noter");
         let first = pair.send("r1", untooled("first"), Some(&plan), Delivery::Queue);
         assert!(matches!(first.await, SendOutcome::Active { .. }));
 

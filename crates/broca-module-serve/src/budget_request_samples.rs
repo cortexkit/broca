@@ -87,6 +87,7 @@ mod spending {
         /// It declares that it takes a step's question without an estimate.
         takes_unpriced: AtomicBool,
         deny: Mutex<Option<&'static str>>,
+        card: Mutex<Option<&'static str>>,
         /// The store whose reads are counted, and what it had read when a step's check began.
         store: Mutex<Option<&'static MemoryBackend>>,
         read_before: Mutex<Option<usize>>,
@@ -94,6 +95,8 @@ mod spending {
         /// a step that needs none.
         check_reads: Mutex<Vec<usize>>,
         removed: bool,
+        removed_once: AtomicBool,
+        missed_once: Mutex<Option<&'static str>>,
         unlimited: bool,
         unavailable: bool,
     }
@@ -106,10 +109,13 @@ mod spending {
                 asked: Mutex::default(),
                 takes_unpriced: AtomicBool::default(),
                 deny: Mutex::default(),
+                card: Mutex::default(),
                 store: Mutex::default(),
                 read_before: Mutex::default(),
                 check_reads: Mutex::default(),
                 removed: false,
+                removed_once: AtomicBool::default(),
+                missed_once: Mutex::default(),
                 unlimited: false,
                 unavailable: false,
             };
@@ -156,11 +162,23 @@ mod spending {
                 );
             }
             asked.push((id.to_owned(), estimate));
-            if self.unavailable {
+            if self.unavailable
+                || self
+                    .missed_once
+                    .lock()
+                    .unwrap()
+                    .take_if(|lost| *lost == id)
+                    .is_some()
+            {
                 BudgetReply::Unavailable
             } else if *self.deny.lock().unwrap() == Some(id) {
-                BudgetReply::answer(Verdict::Refuse {
-                    limit: SpendLimit::new(Scope::Overall, Period::Day, 2, 1, NOW + 60_000),
+                let limit = SpendLimit::new(Scope::Overall, Period::Day, 2, 1, NOW + 60_000);
+                BudgetReply::answer(match *self.card.lock().unwrap() {
+                    Some(card) => Verdict::Pending {
+                        limit,
+                        card_id: card.into(),
+                    },
+                    None => Verdict::Refuse { limit },
                 })
             } else if self.unlimited {
                 BudgetReply::answer(Verdict::allow())
@@ -178,7 +196,7 @@ mod spending {
         }
 
         async fn removed(&self) -> bool {
-            self.removed
+            self.removed || self.removed_once.swap(false, SeqCst)
         }
 
         fn rates(&self, provider: &str, model: &str) -> Option<CostSchedule> {
@@ -186,6 +204,13 @@ mod spending {
                 .snapshot()
                 .ok()?
                 .warm_cost_schedule(provider, model)
+        }
+
+        fn step_rates(&self, provider: &str, model: &str, context: u64) -> Option<CostSchedule> {
+            self.catalog
+                .snapshot()
+                .ok()?
+                .spend_standard_rates(provider, model, context)
         }
 
         fn accelerated_rates(
@@ -252,6 +277,7 @@ mod spending {
         tool_steps: u64,
         /// Told of each send, for its count of stored bytes.
         owner: Option<Arc<Owner>>,
+        cut_before_first: Mutex<Option<oneshot::Sender<()>>>,
         cut_before_step_two: Mutex<Option<oneshot::Sender<()>>>,
         quota_wall: bool,
         prompt_sizes: Option<Mutex<Vec<usize>>>,
@@ -308,6 +334,13 @@ mod spending {
         async fn step(&self, step: StepId, _: &CallOptions) -> mpsc::Receiver<NormalizedEvent> {
             if let Some(owner) = &self.owner {
                 owner.check_ends();
+            }
+            if step == StepId(1) {
+                let cut = self.cut_before_first.lock().unwrap().take();
+                if let Some(cut) = cut {
+                    cut.send(()).unwrap();
+                    return std::future::pending().await;
+                }
             }
             if step == StepId(2) {
                 let cut = self.cut_before_step_two.lock().unwrap().take();
@@ -896,6 +929,66 @@ mod spending {
     }
 
     #[tokio::test]
+    async fn spend_limit_missing_reasoning_price_does_not_authorize_a_repeat() {
+        for cold in [false, true] {
+            let owner = Arc::new(Owner::new());
+            let mut prices = catalog_facts();
+            prices["rate.reasoning"] = json!({"state":"billed_as", "key":"rate.output"});
+            owner.install(prices.clone());
+            *owner.deny.lock().unwrap() = Some(EXTENSION);
+            let model = Model {
+                // This run has called the provider before the pause, so it
+                // needs a verifiable render configuration to resume.
+                render: json!({}),
+                first_usage: Some(Usage {
+                    input_tokens: Some(10),
+                    output_tokens: Some(10),
+                    reasoning_tokens: Some(4),
+                    ..Usage::default()
+                }),
+                ..Model::default()
+            };
+            let mut run = Run::new(owner.clone()).await;
+            let accounts = run.accounts();
+            let admission = run.admission(VENDOR, None, "apikey", &model);
+            let paused = run.start(&model, &accounts, admission).await;
+            assert_eq!(paused.paused, Some(PauseReason::SpendLimit));
+            let before = owner.asked();
+            assert_eq!(before.last(), Some(&question(EXTENSION, Some(30_000))));
+            let accounts = if cold {
+                run.reload().await;
+                run.accounts()
+            } else {
+                accounts
+            };
+            *owner.deny.lock().unwrap() = None;
+            owner.install(facts_without(&["rate.reasoning"]));
+            let waiting = run.resume(&model, &accounts).await;
+            assert_eq!(waiting.paused, Some(PauseReason::SpendLimit));
+            assert_eq!(owner.asked(), before);
+            assert_eq!(*model.sent.lock().unwrap(), [StepId(1)]);
+            prices["rate.reasoning"] = rate(7);
+            owner.install(prices);
+            let finished = run.resume(&model, &accounts).await;
+            assert!(finished.paused.is_none());
+            assert!(
+                matches!(
+                    finished.reason,
+                    RunFinishReason::Completed | RunFinishReason::MaxSteps
+                ),
+                "{finished:?}, last record: {:?}",
+                run.records().await.last()
+            );
+            // The four reasoning tokens are included in the ten output tokens.
+            assert_eq!(
+                owner.asked().last(),
+                Some(&question(EXTENSION, Some(50_000)))
+            );
+            assert_eq!(*model.sent.lock().unwrap(), [StepId(1), StepId(2)]);
+        }
+    }
+
+    #[tokio::test]
     async fn spend_limit_next_quote_preserves_previous_usage_above_current_cap() {
         let owner = Arc::new(Owner::new());
         let model = Model {
@@ -993,6 +1086,10 @@ mod spending {
             let mut facts = catalog_facts();
             for (key, value) in [
                 ("rate.cache_write.mode.fast", rate(3)),
+                // This case exercises the sparse input and cache bands. Both
+                // bands explicitly price the four reasoning tokens.
+                ("rate.reasoning.mode.fast", rate(6)),
+                ("rate.reasoning.above_context.10.mode.fast", rate(9)),
                 ("rate.cache_read.above_context.5", rate(8)),
                 ("rate.input.above_context.10", rate(11)),
                 ("rate.output.above_context.10", rate(9)),
@@ -1250,8 +1347,8 @@ mod spending {
     async fn spend_limit_a_repeated_question_keeps_its_form() {
         for cold in [false, true] {
             // Asked without an estimate, and then the catalog learns the price.
-            // Asked with one, and then the catalog loses the price.
-            // Asked with one because the owner took no other form, and then it does.
+            // Asked with one because the owner took no other form, and then the
+            // catalog learns the price and the owner starts taking both forms.
             for (takes, before, after, first, again) in [
                 (
                     true,
@@ -1261,20 +1358,11 @@ mod spending {
                     question(FIRST_UNPRICED, None),
                 ),
                 (
-                    true,
-                    catalog_facts(),
-                    unpriced_facts(),
-                    question(FIRST_EXTENSION, Some(50_000)),
-                    // In memory the first question is kept whole; after a restart its estimate
-                    // is made anew.
-                    question(FIRST_EXTENSION, Some(if cold { 0 } else { 50_000 })),
-                ),
-                (
                     false,
                     unpriced_facts(),
-                    unpriced_facts(),
+                    catalog_facts(),
                     question(FIRST_EXTENSION, Some(0)),
-                    question(FIRST_EXTENSION, Some(0)),
+                    question(FIRST_EXTENSION, Some(50_000)),
                 ),
             ] {
                 let label = format!("cold {cold}, {first:?}");
@@ -1305,6 +1393,16 @@ mod spending {
                     expected.push(question(RUN, Some(0)));
                 }
                 *owner.deny.lock().unwrap() = None;
+                if takes {
+                    // An older Spending Tracker may not understand the original
+                    // unpriced question. Never change its id to get an answer.
+                    owner.takes_unpriced.store(false, SeqCst);
+                    let waiting = run.resume(&model, &accounts).await;
+                    assert_eq!(waiting.paused, Some(PauseReason::SpendLimit), "{label}");
+                    assert_eq!(owner.asked(), expected, "{label}");
+                    assert!(model.sent.lock().unwrap().is_empty());
+                    owner.takes_unpriced.store(true, SeqCst);
+                }
                 let finished = run.resume(&model, &accounts).await;
                 assert!(finished.paused.is_none(), "{label}");
                 assert_eq!(*model.sent.lock().unwrap(), [StepId(1)], "{label}");
@@ -1314,6 +1412,461 @@ mod spending {
         }
     }
 
+    #[tokio::test]
+    async fn spend_limit_a_step_with_cache_hits_waits_for_the_cache_price() {
+        let owner = Arc::new(Owner::new());
+        *owner.deny.lock().unwrap() = Some(EXTENSION);
+        let model = Model {
+            render: json!({}),
+            first_usage: Some(Usage {
+                cached_input_tokens: Some(10),
+                output_tokens: Some(0),
+                ..Usage::default()
+            }),
+            ..Model::default()
+        };
+        let mut run = Run::new(owner.clone()).await;
+        let accounts = run.accounts();
+        let admission = run.admission(VENDOR, None, "apikey", &model);
+        let paused = run.start(&model, &accounts, admission).await;
+        assert_eq!(paused.paused, Some(PauseReason::SpendLimit));
+        let original = owner.asked();
+        assert_eq!(original.last(), Some(&question(EXTENSION, Some(30_000))));
+        *owner.deny.lock().unwrap() = None;
+        owner.install(facts_without(&["rate.cache_read"]));
+        run.reload().await;
+        let accounts = run.accounts();
+        let waiting = run.resume(&model, &accounts).await;
+        assert_eq!(waiting.paused, Some(PauseReason::SpendLimit));
+        assert_eq!(owner.asked(), original);
+        assert_eq!(*model.sent.lock().unwrap(), [StepId(1)]);
+        owner.install(catalog_facts());
+        let finished = run.resume(&model, &accounts).await;
+        assert!(finished.paused.is_none());
+        assert_eq!(owner.asked().last(), original.last());
+        assert_eq!(*model.sent.lock().unwrap(), [StepId(1), StepId(2)]);
+    }
+
+    #[tokio::test]
+    async fn spend_limit_a_priced_step_waits_for_the_price_and_then_for_approval() {
+        for cold in [false, true] {
+            for free in [false, true] {
+                let owner = Arc::new(Owner::new());
+                owner.takes_unpriced.store(true, SeqCst);
+                *owner.deny.lock().unwrap() = Some(FIRST_EXTENSION);
+                let model = Model {
+                    render: json!({}),
+                    ..Model::default()
+                };
+                let mut run = Run::new(owner.clone()).await;
+                let mut accounts = run.accounts();
+                let admission = run.admission(VENDOR, None, "apikey", &model);
+                let paused = run.start(&model, &accounts, admission).await;
+                assert_eq!(paused.paused, Some(PauseReason::SpendLimit));
+                let before = owner.asked();
+                assert_eq!(
+                    before,
+                    [
+                        question(RUN, Some(0)),
+                        question(FIRST_EXTENSION, Some(50_000))
+                    ]
+                );
+                if cold {
+                    run.reload().await;
+                    accounts = run.accounts();
+                }
+                let evidence = run.records().await;
+                // Even an owner that would now allow the step must not get a zero
+                // or partial estimate in place of its original question.
+                *owner.deny.lock().unwrap() = None;
+                for missing in [
+                    unpriced_facts(),
+                    facts_without(&["rate.input"]),
+                    facts_without(&["rate.output"]),
+                ] {
+                    owner.install(missing);
+                    let waiting = run.resume(&model, &accounts).await;
+                    assert_eq!(waiting.paused, Some(PauseReason::SpendLimit), "cold {cold}");
+                    assert!(model.sent.lock().unwrap().is_empty());
+                    assert_eq!(owner.asked(), before);
+                    assert_eq!(run.records().await, evidence);
+                }
+                let mut rates = catalog_facts();
+                if free {
+                    for side in ["rate.input", "rate.output"] {
+                        rates[side] = json!({"state":"stated_zero"});
+                    }
+                }
+                owner.install(rates);
+                *owner.deny.lock().unwrap() = Some(FIRST_EXTENSION);
+                let refused = run.resume(&model, &accounts).await;
+                assert_eq!(refused.paused, Some(PauseReason::SpendLimit));
+                assert!(model.sent.lock().unwrap().is_empty());
+                let step = question(FIRST_EXTENSION, Some(if free { 0 } else { 50_000 }));
+                assert_eq!(owner.asked().last(), Some(&step));
+                *owner.deny.lock().unwrap() = None;
+                let allowed = run.resume(&model, &accounts).await;
+                assert!(allowed.paused.is_none());
+                assert_eq!(*model.sent.lock().unwrap(), [StepId(1)]);
+                let mut expected = before;
+                if cold {
+                    expected.push(question(RUN, Some(0)));
+                }
+                expected.extend([step.clone(), step]);
+                assert_eq!(owner.asked(), expected);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn spend_limit_transition_owner_returns_between_wake_and_dispatch() {
+        let owner = Arc::new(Owner::new());
+        *owner.deny.lock().unwrap() = Some(FIRST_EXTENSION);
+        let model = Model {
+            render: json!({}),
+            ..Model::default()
+        };
+        let mut run = Run::new(owner.clone()).await;
+        let accounts = run.accounts();
+        let admission = run.admission(VENDOR, None, "apikey", &model);
+        let first = run.start(&model, &accounts, admission).await;
+        assert_eq!(first.paused, Some(PauseReason::SpendLimit));
+        let asked = owner.asked();
+        assert_eq!(asked.last(), Some(&question(FIRST_EXTENSION, Some(50_000))));
+        owner.install(unpriced_facts());
+        *owner.deny.lock().unwrap() = None;
+        owner.removed_once.store(true, SeqCst);
+        let waiting = run.resume(&model, &accounts).await;
+        assert!(!owner.removed_once.load(SeqCst));
+        assert_eq!(waiting.paused, Some(PauseReason::SpendLimit));
+        assert!(model.sent.lock().unwrap().is_empty());
+        assert_eq!(owner.asked(), asked);
+        owner.install(catalog_facts());
+        let finished = run.resume(&model, &accounts).await;
+        assert!(finished.paused.is_none());
+        assert_eq!(owner.asked().len(), asked.len() + 1);
+        assert_eq!(owner.asked().last(), asked.last());
+        assert_eq!(*model.sent.lock().unwrap(), [StepId(1)]);
+    }
+
+    #[tokio::test]
+    async fn spend_limit_cold_missed_reply_cannot_erase_the_priced_question() {
+        for lost in [RUN, FIRST_EXTENSION] {
+            let owner = Arc::new(Owner::new());
+            owner.takes_unpriced.store(true, SeqCst);
+            *owner.deny.lock().unwrap() = Some(FIRST_EXTENSION);
+            let model = Model {
+                render: json!({}),
+                ..Model::default()
+            };
+            let mut run = Run::new(owner.clone()).await;
+            let admission = run.admission(VENDOR, None, "apikey", &model);
+            let first = run.start(&model, &run.accounts(), admission).await;
+            assert_eq!(first.paused, Some(PauseReason::SpendLimit));
+            let priced = question(FIRST_EXTENSION, Some(50_000));
+            assert_eq!(owner.asked().last(), Some(&priced));
+            run.reload().await;
+            let accounts = run.accounts();
+            *owner.deny.lock().unwrap() = None;
+            *owner.missed_once.lock().unwrap() = Some(lost);
+            let paused = run.resume(&model, &accounts).await;
+            assert_eq!(paused.paused, Some(PauseReason::SpendLimit));
+            assert!(owner.missed_once.lock().unwrap().is_none());
+            let before = owner.asked();
+            owner.install(unpriced_facts());
+            owner.removed_once.store(true, SeqCst);
+            let waiting = run.resume(&model, &accounts).await;
+            assert!(!owner.removed_once.load(SeqCst));
+            assert_eq!(
+                owner.asked(),
+                before,
+                "model calls: {:?}",
+                model.sent.lock().unwrap()
+            );
+            assert_eq!(waiting.paused, Some(PauseReason::SpendLimit));
+            assert!(model.sent.lock().unwrap().is_empty());
+            owner.install(catalog_facts());
+            assert!(run.resume(&model, &accounts).await.paused.is_none());
+            assert_eq!(owner.asked().last(), Some(&priced));
+            assert_eq!(*model.sent.lock().unwrap(), [StepId(1)]);
+        }
+    }
+
+    #[tokio::test]
+    async fn spend_limit_missed_extension_replaces_the_unpriced_lookup_quote() {
+        let owner = Arc::new(Owner::new());
+        owner.takes_unpriced.store(true, SeqCst);
+        owner.install(unpriced_facts());
+        *owner.deny.lock().unwrap() = Some(RUN);
+        let model = Model {
+            render: json!({}),
+            ..Model::default()
+        };
+        let mut run = Run::new(owner.clone()).await;
+        let accounts = run.accounts();
+        let admission = run.admission(VENDOR, None, "apikey", &model);
+        let paused = run.start(&model, &accounts, admission).await;
+        assert_eq!(paused.paused, Some(PauseReason::SpendLimit));
+        assert_eq!(owner.asked(), [question(RUN, Some(0))]);
+        owner.install(catalog_facts());
+        *owner.deny.lock().unwrap() = None;
+        *owner.missed_once.lock().unwrap() = Some(FIRST_EXTENSION);
+        assert_eq!(
+            run.resume(&model, &accounts).await.paused,
+            Some(PauseReason::SpendLimit)
+        );
+        let asked = owner.asked();
+        assert_eq!(asked.last(), Some(&question(FIRST_EXTENSION, Some(50_000))));
+        owner.install(unpriced_facts());
+        assert_eq!(
+            run.resume(&model, &accounts).await.paused,
+            Some(PauseReason::SpendLimit)
+        );
+        assert_eq!(owner.asked(), asked);
+        assert!(model.sent.lock().unwrap().is_empty());
+        owner.install(catalog_facts());
+        assert!(run.resume(&model, &accounts).await.paused.is_none());
+        assert_eq!(owner.asked().last(), asked.last());
+        assert_eq!(*model.sent.lock().unwrap(), [StepId(1)]);
+    }
+
+    #[tokio::test]
+    async fn spend_limit_cold_new_lookup_card_matches_the_saved_question() {
+        for first in [RUN, FIRST_EXTENSION] {
+            let owner = Arc::new(Owner::new());
+            *owner.deny.lock().unwrap() = Some(first);
+            *owner.card.lock().unwrap() = Some("old-card");
+            let model = Model {
+                render: json!({}),
+                ..Model::default()
+            };
+            let mut run = Run::new(owner.clone()).await;
+            let accounts = run.accounts();
+            let admission = run.admission(VENDOR, None, "apikey", &model);
+            let initial = run.start(&model, &accounts, admission).await;
+            assert_eq!(initial.paused, Some(PauseReason::SpendLimit));
+            let (_, original) = run.session.newest_pause(RUN).await.unwrap().unwrap();
+            assert_eq!(original.spend_limit.as_ref().unwrap().request_id, first);
+            let (cut, reached) = oneshot::channel();
+            *model.cut_before_first.lock().unwrap() = Some(cut);
+            *owner.deny.lock().unwrap() = None;
+            tokio::select! {
+                result = Box::pin(run.resume(&model, &accounts)) => panic!("ended before cut: {result:?}"),
+                reached = reached => reached.unwrap(),
+            }
+            assert_eq!(
+                owner.asked().last(),
+                Some(&question(FIRST_EXTENSION, Some(50_000)))
+            );
+            run.reload().await;
+            let accounts = run.accounts();
+            run.seal_restart(&model, &accounts).await;
+            *owner.deny.lock().unwrap() = Some(RUN);
+            *owner.card.lock().unwrap() = Some("new-lookup-card");
+            let paused = run.resume(&model, &accounts).await;
+            assert_eq!(paused.paused, Some(PauseReason::SpendLimit));
+            let attempts = owner.asked();
+            assert_eq!(attempts.last(), Some(&question(RUN, Some(0))));
+            run.reload().await;
+            let (_, latest) = run.session.newest_pause(RUN).await.unwrap().unwrap();
+            let saved = latest.spend_limit.as_ref().unwrap();
+            assert_eq!(saved.detail.card_id.as_deref(), Some("new-lookup-card"));
+            assert_eq!(saved.request_id, RUN);
+            assert_eq!(latest.ts_ms, original.ts_ms);
+            assert_eq!(accounts.0.latest().as_ref(), Some(&saved.detail));
+            owner.install(unpriced_facts());
+            *owner.deny.lock().unwrap() = None;
+            let accounts = run.accounts();
+            assert_eq!(
+                run.resume(&model, &accounts).await.paused,
+                Some(PauseReason::SpendLimit)
+            );
+            assert_eq!(owner.asked(), attempts);
+            assert!(model.sent.lock().unwrap().is_empty());
+            owner.install(catalog_facts());
+            assert!(run.resume(&model, &accounts).await.paused.is_none());
+            assert_eq!(
+                owner.asked().last(),
+                Some(&question(FIRST_EXTENSION, Some(50_000)))
+            );
+            assert_eq!(*model.sent.lock().unwrap(), [StepId(1)]);
+        }
+    }
+
+    /// Only the placement was refused. The wake obtained both the hold and
+    /// permission for the first step, but the process died before dispatch.
+    #[tokio::test]
+    async fn spend_limit_transition_cut_after_the_lookup_and_the_first_step_were_allowed() {
+        for sealed in [false, true] {
+            let owner = Arc::new(Owner::new());
+            owner.takes_unpriced.store(true, SeqCst);
+            *owner.deny.lock().unwrap() = Some(RUN);
+            let model = Model {
+                render: json!({}),
+                ..Model::default()
+            };
+            let mut run = Run::new(owner.clone()).await;
+            let accounts = run.accounts();
+            let admission = run.admission(VENDOR, None, "apikey", &model);
+            let first = run.start(&model, &accounts, admission).await;
+            assert_eq!(first.paused, Some(PauseReason::SpendLimit));
+            assert_eq!(owner.asked(), [question(RUN, Some(0))]);
+            if sealed {
+                run.session.seal(None, NOW).await.unwrap();
+            }
+            let (cut, reached) = oneshot::channel();
+            *model.cut_before_first.lock().unwrap() = Some(cut);
+            *owner.deny.lock().unwrap() = None;
+            tokio::select! {
+                result = Box::pin(run.resume(&model, &accounts)) => panic!("run ended before the cut: {result:?}"),
+                reached = reached => reached.unwrap(),
+            }
+            let asked = owner.asked();
+            assert_eq!(
+                asked,
+                [
+                    question(RUN, Some(0)),
+                    question(RUN, Some(0)),
+                    question(FIRST_EXTENSION, Some(50_000))
+                ]
+            );
+            owner.install(unpriced_facts());
+            run.reload().await;
+            let accounts = run.accounts();
+            run.seal_restart(&model, &accounts).await;
+            for retry in 1..=2 {
+                let paused = run.resume(&model, &accounts).await;
+                assert_eq!(owner.asked(), asked, "after retry {retry}, sealed {sealed}");
+                assert_eq!(paused.paused, Some(PauseReason::SpendLimit));
+                assert!(model.sent.lock().unwrap().is_empty());
+            }
+            owner.install(catalog_facts());
+            let finished = run.resume(&model, &accounts).await;
+            assert!(finished.paused.is_none());
+            assert_eq!(owner.asked()[asked.len()..], asked[1..]);
+            assert_eq!(*model.sent.lock().unwrap(), [StepId(1)]);
+        }
+    }
+
+    async fn lookup_then_step(cold: bool, seal: bool) {
+        let owner = Arc::new(Owner::new());
+        owner.takes_unpriced.store(true, SeqCst);
+        *owner.deny.lock().unwrap() = Some(RUN);
+        let model = Model {
+            render: json!({}),
+            ..Model::default()
+        };
+        let mut run = Run::new(owner.clone()).await;
+        let mut accounts = run.accounts();
+        let admission = run.admission(VENDOR, None, "apikey", &model);
+        let first = run.start(&model, &accounts, admission).await;
+        assert_eq!(first.paused, Some(PauseReason::SpendLimit));
+        assert_eq!(owner.asked(), [question(RUN, Some(0))]);
+        let (_, earlier) = run.session.newest_pause(RUN).await.unwrap().unwrap();
+        assert_eq!(earlier.spend_limit.as_ref().unwrap().request_id, RUN);
+
+        *owner.deny.lock().unwrap() = Some(FIRST_EXTENSION);
+        let mut seams = seams(&model, &run.tools, &accounts, &run.identity);
+        seams.now_ms = &|| NOW + 500;
+        let paused = Box::pin(broca_session_loop::resume(
+            &mut run.session,
+            &run.parts,
+            &seams,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(paused.paused, Some(PauseReason::SpendLimit));
+        let asked = owner.asked();
+        assert_eq!(
+            asked,
+            [
+                question(RUN, Some(0)),
+                question(RUN, Some(0)),
+                question(FIRST_EXTENSION, Some(50_000))
+            ]
+        );
+        if seal {
+            run.session.seal(None, NOW + 600).await.unwrap();
+        }
+        if cold {
+            run.reload().await;
+            accounts = run.accounts();
+        }
+        *owner.deny.lock().unwrap() = None;
+        for missing in [facts_without(&["rate.output"]), unpriced_facts()] {
+            owner.install(missing);
+            let waiting = run.resume(&model, &accounts).await;
+            assert_eq!(
+                owner.asked(),
+                asked,
+                "a priced step was repeated without its price, sent {:?}",
+                model.sent.lock().unwrap()
+            );
+            assert_eq!(waiting.paused, Some(PauseReason::SpendLimit));
+            assert!(model.sent.lock().unwrap().is_empty());
+        }
+        let (_, latest) = run.session.newest_pause(RUN).await.unwrap().unwrap();
+        assert_eq!(latest.ts_ms, earlier.ts_ms);
+        assert_eq!(
+            latest.spend_limit.as_ref().unwrap().request_id,
+            FIRST_EXTENSION
+        );
+        owner.install(catalog_facts());
+        let done = run.resume(&model, &accounts).await;
+        assert!(done.paused.is_none());
+        assert_eq!(*model.sent.lock().unwrap(), [StepId(1)]);
+        assert_eq!(owner.asked().last(), asked.last());
+    }
+
+    #[tokio::test]
+    async fn spend_limit_transition_from_lookup_to_step_keeps_the_price() {
+        lookup_then_step(false, false).await;
+    }
+
+    #[tokio::test]
+    async fn spend_limit_transition_survives_reopen() {
+        lookup_then_step(true, false).await;
+    }
+
+    #[tokio::test]
+    async fn spend_limit_transition_survives_a_seal_and_reopen() {
+        lookup_then_step(true, true).await;
+    }
+
+    #[tokio::test]
+    async fn spend_limit_transition_back_to_a_lookup_keeps_the_unpriced_step() {
+        let owner = Arc::new(Owner::new());
+        owner.takes_unpriced.store(true, SeqCst);
+        owner.install(unpriced_facts());
+        *owner.deny.lock().unwrap() = Some(FIRST_UNPRICED);
+        let model = Model {
+            render: json!({}),
+            ..Model::default()
+        };
+        let mut run = Run::new(owner.clone()).await;
+        let admission = run.admission(VENDOR, None, "apikey", &model);
+        let first = run.start(&model, &run.accounts(), admission).await;
+        assert_eq!(first.paused, Some(PauseReason::SpendLimit));
+        assert_eq!(owner.asked().last(), Some(&question(FIRST_UNPRICED, None)));
+        run.reload().await;
+        let accounts = run.accounts();
+        *owner.deny.lock().unwrap() = Some(RUN);
+        let pending = run.resume(&model, &accounts).await;
+        assert_eq!(pending.paused, Some(PauseReason::SpendLimit));
+        assert_eq!(owner.asked().last(), Some(&question(RUN, Some(0))));
+        *owner.deny.lock().unwrap() = None;
+        owner.takes_unpriced.store(false, SeqCst);
+        let waiting = run.resume(&model, &accounts).await;
+        assert_eq!(owner.asked().last(), Some(&question(RUN, Some(0))));
+        assert_eq!(waiting.paused, Some(PauseReason::SpendLimit));
+        assert!(model.sent.lock().unwrap().is_empty());
+        owner.takes_unpriced.store(true, SeqCst);
+        let finished = run.resume(&model, &accounts).await;
+        assert!(finished.paused.is_none());
+        assert_eq!(*model.sent.lock().unwrap(), [StepId(1)]);
+        assert_eq!(owner.asked().last(), Some(&question(FIRST_UNPRICED, None)));
+    }
+
     /// The process can die after the owner allowed a step that had paused the run, before the
     /// step is sent. The restart adds a pause of its own, and the step is still asked about in
     /// the form that the spending pause recorded, also when a seal has moved that pause out of the
@@ -1321,56 +1874,105 @@ mod spending {
     #[tokio::test]
     async fn spend_limit_a_question_keeps_its_form_when_the_allowed_step_is_cut() {
         for sealed in [false, true] {
-            let owner = Arc::new(Owner::new());
-            owner.takes_unpriced.store(true, SeqCst);
+            for priced in [false, true] {
+                cut_after_approval(sealed, priced, false).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn spend_limit_transition_to_a_new_card_on_restart() {
+        cut_after_approval(true, true, true).await;
+    }
+
+    async fn cut_after_approval(sealed: bool, priced: bool, new_card: bool) {
+        let owner = Arc::new(Owner::new());
+        owner.takes_unpriced.store(true, SeqCst);
+        if !priced {
             owner.install(unpriced_facts());
-            *owner.deny.lock().unwrap() = Some(SECOND_UNPRICED);
-            let model = Model {
-                render: json!({}),
-                first_usage: Some(Usage {
-                    input_tokens: Some(10),
-                    output_tokens: Some(10),
-                    ..Usage::default()
-                }),
-                ..Model::default()
-            };
-            let mut run = Run::new(owner.clone()).await;
-            let accounts = run.accounts();
-            let admission = run.admission(VENDOR, None, "apikey", &model);
-            let paused = run.start(&model, &accounts, admission).await;
-            assert_eq!(paused.paused, Some(PauseReason::SpendLimit));
-            if sealed {
-                run.session.seal(None, NOW).await.unwrap();
-            }
+        }
+        let id = if priced { EXTENSION } else { SECOND_UNPRICED };
+        *owner.deny.lock().unwrap() = Some(id);
+        let model = Model {
+            render: json!({}),
+            first_usage: Some(Usage {
+                input_tokens: Some(10),
+                output_tokens: Some(10),
+                ..Usage::default()
+            }),
+            ..Model::default()
+        };
+        let mut run = Run::new(owner.clone()).await;
+        let accounts = run.accounts();
+        let admission = run.admission(VENDOR, None, "apikey", &model);
+        let paused = run.start(&model, &accounts, admission).await;
+        assert_eq!(paused.paused, Some(PauseReason::SpendLimit));
+        if sealed {
+            run.session.seal(None, NOW).await.unwrap();
+        }
 
-            // Armed only now: a step that wrongly didn't pause would otherwise wait here for ever.
-            let (cut, reached) = oneshot::channel();
-            *model.cut_before_step_two.lock().unwrap() = Some(cut);
-            *owner.deny.lock().unwrap() = None;
-            {
-                let mut resumed = Box::pin(run.resume(&model, &accounts));
-                tokio::select! {
-                    result = &mut resumed => panic!("the run ended before the cut: {result:?}"),
-                    reached = reached => reached.unwrap(),
-                }
+        // Armed only now: a step that wrongly didn't pause would otherwise wait here for ever.
+        let (cut, reached) = oneshot::channel();
+        *model.cut_before_step_two.lock().unwrap() = Some(cut);
+        *owner.deny.lock().unwrap() = None;
+        {
+            let mut resumed = Box::pin(run.resume(&model, &accounts));
+            tokio::select! {
+                result = &mut resumed => panic!("the run ended before the cut: {result:?}"),
+                reached = reached => reached.unwrap(),
             }
-            assert_eq!(*model.sent.lock().unwrap(), [StepId(1)]);
-            let before = owner.asked();
-            assert_eq!(before.last(), Some(&question(SECOND_UNPRICED, None)));
+        }
+        assert_eq!(*model.sent.lock().unwrap(), [StepId(1)]);
+        let before = owner.asked();
+        let step = question(id, priced.then_some(30_000));
+        assert_eq!(before.last(), Some(&step));
 
+        owner.install(if priced {
+            unpriced_facts()
+        } else {
+            catalog_facts()
+        });
+        run.reload().await;
+        let accounts = run.accounts();
+        run.seal_restart(&model, &accounts).await;
+        if new_card {
             owner.install(catalog_facts());
-            run.reload().await;
-            let accounts = run.accounts();
-            run.seal_restart(&model, &accounts).await;
-            let finished = run.resume(&model, &accounts).await;
-            assert!(finished.paused.is_none());
-            assert_eq!(*model.sent.lock().unwrap(), [StepId(1), StepId(2)]);
+            *owner.deny.lock().unwrap() = Some(id);
+            *owner.card.lock().unwrap() = Some("new-card");
+            let paused = run.resume(&model, &accounts).await;
+            assert_eq!(paused.paused, Some(PauseReason::SpendLimit));
+            assert_eq!(*model.sent.lock().unwrap(), [StepId(1)]);
             assert_eq!(
                 owner.asked()[before.len()..],
-                [question(RUN, Some(0)), question(SECOND_UNPRICED, None)],
-                "sealed {sealed}"
+                [question(RUN, Some(0)), step]
             );
+            run.reload().await;
+            let (_, latest) = run.session.newest_pause(RUN).await.unwrap().unwrap();
+            let detail = &latest.spend_limit.as_ref().unwrap().detail;
+            assert_eq!(detail.card_id.as_deref(), Some("new-card"));
+            assert_eq!(accounts.0.latest().as_ref(), Some(detail));
+            return;
         }
+        if priced {
+            let paused = run.resume(&model, &accounts).await;
+            assert_eq!(paused.paused, Some(PauseReason::SpendLimit));
+            assert_eq!(owner.asked(), before);
+            assert_eq!(*model.sent.lock().unwrap(), [StepId(1)]);
+            let (_, saved) = run.session.newest_pause(RUN).await.unwrap().unwrap();
+            assert_eq!(
+                accounts.0.latest().as_ref(),
+                Some(&saved.spend_limit.as_ref().unwrap().detail)
+            );
+            owner.install(catalog_facts());
+        }
+        let finished = run.resume(&model, &accounts).await;
+        assert!(finished.paused.is_none());
+        assert_eq!(*model.sent.lock().unwrap(), [StepId(1), StepId(2)]);
+        assert_eq!(
+            owner.asked()[before.len()..],
+            [question(RUN, Some(0)), step],
+            "sealed {sealed}"
+        );
     }
 
     /// Looking for a step's earlier question reads storage at most once in a process, and only
@@ -1870,8 +2472,13 @@ async fn budget_socket_scripted(
                             target,
                             scope,
                             consumer_identity,
+                            consumer_capabilities,
                             ..
                         } => {
+                            assert_eq!(
+                                consumer_capabilities,
+                                Some(vec!["open-spend-limit/v1".into()])
+                            );
                             assert_eq!(
                                 target,
                                 RouteTarget::ManagementSurface {

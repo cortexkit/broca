@@ -16,6 +16,8 @@ class CheckFileSizes(unittest.TestCase):
         self.root = Path(tempfile.mkdtemp(prefix="check-file-sizes."))
         (self.root / "scripts").mkdir()
         shutil.copy(SCRIPT, self.root / "scripts" / "check-file-sizes.sh")
+        (self.root / "scripts/lib").mkdir()
+        shutil.copy(SCRIPT.parent / "lib/exit-guard.sh", self.root / "scripts/lib")
         subprocess.run(["git", "init", "-q", str(self.root)], check=True)
         self.allow("")
 
@@ -85,6 +87,15 @@ class CheckFileSizes(unittest.TestCase):
         result = self.check()
         self.assertEqual(result.returncode, 1)
         self.assertIn("crates/a/src/new.rs is not in the committed allowlist", result.stderr)
+
+    def test_an_empty_committed_list_allows_no_new_exceptions(self):
+        self.allow("# All files fit.\n")
+        self.commit()
+        self.source("crates/a/src/big.rs", 5001)
+        self.allow("5001 crates/a/src/big.rs new exception\n")
+        result = self.check()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("is not in the committed allowlist", result.stderr)
 
     def test_an_untracked_file_counts(self):
         path = self.root / "crates/a/src/new.rs"

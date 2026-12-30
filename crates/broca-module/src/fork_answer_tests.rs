@@ -16,6 +16,12 @@ fn fork_sessions_are_named_after_their_head() {
         head_of(&fork, "fork-0123456789abcdef0123456789abcdef"),
         head
     );
+    assert_eq!(
+        fork_of(&fork),
+        Some((head.clone(), "fork-0123456789abcdef0123456789abcdef"))
+    );
+    assert_eq!(fork_of(&head), None);
+    assert_eq!(fork_of(&fork_session(&head, "a-name-of-its-own")), None);
 }
 
 #[test]
@@ -42,9 +48,38 @@ fn account_refusals_carry_the_contract_detail() {
     let held = ForkError::AccountHeld {
         routing_code: None,
         mismatch: Some("credential".into()),
+        retry_after_s: None,
     };
     assert_eq!(held.code(), "fork_account_held");
     assert_eq!(held.detail(), Some(json!({"mismatch": "credential"})));
+    assert_eq!(
+        held.message(),
+        "the head's account is held; retry later",
+        "no time was named"
+    );
+    for (seconds, wait) in [
+        (30, "30 seconds"),
+        (900, "15 minutes"),
+        (18_000, "5 hours"),
+        (518_400, "6 days"),
+    ] {
+        let held = ForkError::AccountHeld {
+            routing_code: Some("account_hold".into()),
+            mismatch: None,
+            retry_after_s: Some(seconds),
+        };
+        assert_eq!(
+            held.detail(),
+            Some(
+                json!({"routing_code": "account_hold", "retry_after_s": seconds,
+                "retry_after_secs": seconds as f64})
+            )
+        );
+        assert_eq!(
+            held.message(),
+            format!("the head's account is held; retry in {wait}")
+        );
+    }
     let blocked = ForkError::AccountBlocked {
         routing_code: "no_account".into(),
     };
@@ -92,6 +127,30 @@ fn an_ask_lowers_its_effort_from_the_base_runs_frozen_config() {
     assert_eq!(lowered_effort(&frozen, "low").as_deref(), Some("low"));
     assert_eq!(lowered_effort(&frozen, "high"), None);
     assert_eq!(lowered_effort(&Value::Null, "low"), None);
+}
+
+#[test]
+fn a_numbered_base_recorded_before_answer_cleaning_replays_raw_text() {
+    let recorded: Value = serde_json::from_str(include_str!(
+        "fork_answer_tests/numbered_base_before_cleanup.json"
+    ))
+    .unwrap();
+    let base: Base = serde_json::from_value(recorded.clone()).unwrap();
+    assert!(base.config.render_tags);
+    assert!(!base.answer_cleaned);
+    assert_eq!(serde_json::to_value(&base).unwrap(), recorded);
+
+    let raw = "§57481§ Yes, §3§ it does.";
+    let stored = crate::fork_state::StoredAnswer {
+        answer: raw.into(),
+        finish: "end_turn".into(),
+        usage: usage_value(&RunUsage::default()),
+        effort_applied: None,
+        at_ms: 0,
+    };
+    let key = BindIdentity::new("/p", "runner", "head");
+    let reply = stored_reply(&key, &stored, base.answer_cleaned).unwrap();
+    assert_eq!(serde_json::to_value(reply).unwrap()["answer"], raw);
 }
 
 #[test]

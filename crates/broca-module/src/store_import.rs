@@ -43,10 +43,14 @@ pub fn default_import_folder(state_root: &Path) -> PathBuf {
     state_root.join(IMPORT_SOURCES_DIR)
 }
 
-/// Existing Oh My Pi agent folders, canonicalized and deduplicated at startup. Import and
-/// discovery share this snapshot, independently of the configured `import.roots`.
+/// Allowed Oh My Pi base paths, independent of the configured `import.roots`. These paths may
+/// not exist yet when the runner starts.
 #[derive(Debug, Clone, Default)]
 pub struct OmpAgentFolders(Arc<[PathBuf]>);
+
+/// Canonical Oh My Pi agent folders and direct profiles observed for one operation.
+#[derive(Debug)]
+pub struct OmpAgentSnapshot(Vec<PathBuf>);
 
 impl OmpAgentFolders {
     pub fn from_home(home: Option<&Path>, xdg_data_home: Option<&Path>) -> Self {
@@ -58,27 +62,45 @@ impl OmpAgentFolders {
         if let Some(xdg_data_home) = xdg_data_home.filter(|path| path.is_absolute()) {
             candidates.push(xdg_data_home.join("omp"));
         }
-        let mut folders = BTreeSet::new();
-        for candidate in candidates {
-            let Ok(agent) = candidate.canonicalize() else {
-                continue;
-            };
-            if !agent.is_dir() {
+        Self(candidates.into())
+    }
+
+    pub fn snapshot(&self) -> OmpAgentSnapshot {
+        let agents: BTreeSet<_> = self
+            .0
+            .iter()
+            .filter_map(|candidate| candidate.canonicalize().ok())
+            .filter(|agent| agent.is_dir())
+            .collect();
+        let mut folders = agents.clone();
+        for agent in &agents {
+            let profiles = agent.join("profiles");
+            // Base paths may be aliases, but a profiles tree cannot authorize a different tree.
+            if !std::fs::symlink_metadata(&profiles).is_ok_and(|metadata| metadata.is_dir()) {
                 continue;
             }
-            folders.insert(agent.clone());
-            if let Ok(profiles) = std::fs::read_dir(agent.join("profiles")) {
+            let Ok(profiles) = profiles.canonicalize() else {
+                continue;
+            };
+            if profiles.parent() != Some(agent.as_path()) {
+                continue;
+            }
+            if let Ok(entries) = std::fs::read_dir(&profiles) {
                 folders.extend(
-                    profiles
+                    entries
                         .filter_map(Result::ok)
                         .filter_map(|profile| profile.path().canonicalize().ok())
-                        .filter(|profile| profile.is_dir()),
+                        .filter(|profile| {
+                            profile.parent() == Some(profiles.as_path()) && profile.is_dir()
+                        }),
                 );
             }
         }
-        Self(folders.into_iter().collect())
+        OmpAgentSnapshot(folders.into_iter().collect())
     }
+}
 
+impl OmpAgentSnapshot {
     pub fn paths(&self) -> &[PathBuf] {
         &self.0
     }
@@ -703,7 +725,8 @@ fn read_omp_source(
     folders: &OmpAgentFolders,
     check: &mut ck_session_import::head::MediaCheck<'_>,
 ) -> Result<(ImportSources, HeadHistory), ImportRefusal> {
-    let (path, agent) = folders.admit_session(Path::new(&params.source.path))?;
+    let snapshot = folders.snapshot();
+    let (path, agent) = snapshot.admit_session(Path::new(&params.source.path))?;
     // The stamp is not used for deletion: Oh My Pi imports are read-only.
     let source = ReadFile::now(&path).map_err(|_| {
         ImportRefusal::at_field(
@@ -1192,6 +1215,7 @@ pub(crate) fn seed_with_source_map(
             rich_ui: None,
             imported_display: None,
             changed_by: Vec::new(),
+            reply_cleaning: None,
             turn_end_word: reply.word.map(Into::into),
             reply_method: reply.method.map(Into::into),
             // An imported message's rides keep only their delivery mode and carrying call.

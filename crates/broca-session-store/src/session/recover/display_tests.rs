@@ -6,6 +6,7 @@ cipher_tests!(
     recovery_stamps_two_closing_replies_and_keeps_a_surviving_terminal,
     recovery_stamps_unbatched_surviving_replies_and_replyless_outcomes,
     recovery_does_not_assign_a_surviving_repeat_reply_to_the_dispatched_copy,
+    recovery_answers_each_copy_of_a_repeated_call,
     watermarks_never_go_back_and_leave_the_real_activity,
 );
 
@@ -529,5 +530,73 @@ fn watermarks_never_go_back_and_leave_the_real_activity(cipher: Cipher) {
             assert_eq!(session.operations.activity_watermark_ms, Some(400));
             assert_eq!(session.open_log_activity_ms(), Some(400));
         });
+    }
+}
+
+/// A model used one id for two calls. The first copy's result is confirmed, and the damage takes
+/// the refusal of the second, with or without its ledger outcome. Both copies have a result after
+/// the repair, so the turn is closed, the notice follows it, and the chat goes on.
+fn recovery_answers_each_copy_of_a_repeated_call(cipher: Cipher) {
+    for (outcome_lost, said) in [
+        (false, "finished, but storage damage removed its output"),
+        (true, "outcome_unknown"),
+    ] {
+        let backend = MemoryBackend::default();
+        let (from, to) = block_on(async {
+            let mut session =
+                Session::create(&backend, addr(), triple(), &deployment(cipher), false)
+                    .await
+                    .unwrap();
+            session
+                .append(
+                    &[
+                        start("r"),
+                        input("r", "ask"),
+                        step("r", 1),
+                        assistant("r", 1, vec![call("twice"), call("twice")]),
+                    ],
+                    true,
+                )
+                .await
+                .unwrap();
+            session
+                .append(&plan("r", 1, "b", &["twice", "twice"]), true)
+                .await
+                .unwrap();
+            session.append(&answered("r", "twice"), true).await.unwrap();
+            let from = session.open_log().1;
+            let mut refused = answered("r", "twice");
+            refused[0] = reply(
+                "r",
+                "twice",
+                Some("b"),
+                ToolOutput::error("a repeated id"),
+                Some(80),
+            );
+            outcome_mut(&mut refused[1]).call_key = Some("second-key".into());
+            session.append(&refused, false).await.unwrap();
+            let to = session.open_log().1;
+            session.append(&[step("r", 2)], false).await.unwrap();
+            (from, to)
+        });
+        damage(&backend, from + 60, cipher);
+        if outcome_lost {
+            damage(&backend, to - 20, cipher);
+        }
+        repair(&backend, 1_000, cipher).unwrap();
+        let mut session = load(&backend, cipher).unwrap();
+        assert!(session.conversation.open_tool_turn().is_none());
+        let window = texts(&session.conversation.held_messages().unwrap());
+        assert_eq!(window.len(), 4, "{window:?}");
+        assert_eq!(&window[..2], ["ask", "done"]);
+        assert!(window[2].contains(said), "{window:?}");
+        assert!(window[3].starts_with("Storage damage removed records"));
+        let records = block_on(session.records_from(0)).unwrap();
+        let sent = records
+            .iter()
+            .filter(|(_, record)| matches!(record, Record::ToolIntent(_)))
+            .count();
+        assert_eq!(sent, 1, "no copy is sent again");
+        block_on(session.append(&[start("later"), input("later", "go on")], true)).unwrap();
     }
 }

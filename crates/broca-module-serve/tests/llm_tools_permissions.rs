@@ -65,6 +65,7 @@ fn seed(store: &GrantsStore, key: &str, run: &str, decision: Decision, at: i64) 
                 card_id: format!("card-{key}"),
                 decision,
                 run_live: true,
+                answered_at_ms: None,
             },
             at,
         )
@@ -109,6 +110,8 @@ struct Io {
     requests: Mutex<Vec<Value>>,
     ended: Mutex<Vec<String>>,
     unknown: Mutex<Vec<String>>,
+    /// How many questions about runs are open now, how many there were at most, and in all.
+    asking: Mutex<(usize, usize, usize)>,
     answer: Mutex<Option<ConsentRecord>>,
 }
 
@@ -119,22 +122,35 @@ impl ConsentIo for Io {
         requests.push(body.clone());
         Ok(format!("new-card-{}", requests.len()))
     }
-    async fn answers(&self, _: &SessionScope, _: u64) -> Result<AnswersPage, ConsentError> {
+    async fn answers(&self, _: Option<&SessionScope>, _: u64) -> Result<AnswersPage, ConsentError> {
         Ok(AnswersPage {
             records: vec![],
             cursor: 0,
             continuation: None,
         })
     }
-    async fn wait(&self, _: &SessionScope, _: &str) -> Result<ConsentRecord, ConsentError> {
+    async fn wait(&self, _: Option<&SessionScope>, _: &str) -> Result<ConsentRecord, ConsentError> {
         self.answer
             .lock()
             .unwrap()
             .take()
             .ok_or_else(|| ConsentError::Transport("no answer".into()))
     }
-    async fn withdraw(&self, _: &SessionScope, _: &str) {}
+    async fn withdraw(&self, _: Option<&SessionScope>, _: &str) -> Result<bool, ConsentError> {
+        Ok(true)
+    }
     async fn run_live(&self, scope: &SessionScope) -> RunLiveness {
+        {
+            let mut asking = self.asking.lock().unwrap();
+            asking.0 += 1;
+            asking.1 = asking.1.max(asking.0);
+            asking.2 += 1;
+        }
+        // Every question that may be open together with this one is asked meanwhile.
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        self.asking.lock().unwrap().0 -= 1;
         if scope.scope_epoch != 1 || self.ended.lock().unwrap().contains(&scope.scope_ref) {
             RunLiveness::Ended
         } else if self.unknown.lock().unwrap().contains(&scope.scope_ref) {
@@ -223,6 +239,35 @@ async fn list_filters_agent_expiry_and_run_liveness_and_projects_labels() {
             "ends_with_holder":true
         }]})
     );
+}
+
+/// Permissions for runs that have ended are removed by the first list, so the next one asks about
+/// none of them. A run whose state is unknown keeps its permission, and the consent cards of other
+/// runs stay valid. Each run is asked about once, a few at a time.
+#[tokio::test]
+async fn a_list_forgets_the_permissions_of_ended_runs() {
+    let store = Arc::new(GrantsStore::open_in_memory().unwrap());
+    let io = Arc::new(Io::default());
+    let at = now();
+    let unknown = seed(&store, "unknown", "unknown", Decision::AllowRun, at);
+    io.unknown.lock().unwrap().push("unknown".into());
+    for n in 0..20 {
+        let run = format!("ended-{}", n / 2);
+        seed(&store, &format!("old-{n}"), &run, Decision::AllowRun, at);
+        io.ended.lock().unwrap().push(run);
+    }
+    let permissions = Permissions::new(store.clone(), Some(io.clone()));
+    let listed = call(&permissions, "permissions.list", json!({})).await;
+    assert_eq!(listed["grants"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["grants"][0]["id"], unknown.id);
+    assert_eq!(store.grants().unwrap(), [unknown]);
+    assert_eq!(store.generation("agent", "typesafe").unwrap(), 0);
+    let (_, at_once, asked) = *io.asking.lock().unwrap();
+    assert_eq!(asked, 11, "ten ended runs and the unknown one");
+    assert!((2..=4).contains(&at_once), "{at_once}");
+
+    call(&permissions, "permissions.list", json!({})).await;
+    assert_eq!(io.asking.lock().unwrap().2, 12);
 }
 
 struct Rig {

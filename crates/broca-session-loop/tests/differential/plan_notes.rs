@@ -387,7 +387,7 @@ async fn paused_writer_run_applies_a_view_without_redelivering_a_cut_note_mid_ru
     use cortexkit_role_compaction::view::{Edit, EditOp, View};
 
     let frozen = broca_provider::families::openai_responses_frozen_config("gpt-6-luna");
-    ROUTE.scope((ModelHandle::new("openai", "gpt-6-luna"), frozen), LAYOUT.scope(Some(cortexkit_compaction_view::PLAN_VERSION), COMPACTION.scope(Some(Arc::new(CompactionScript { context_limit: 100_000, rides: vec![] })), Box::pin(async {
+    ROUTE.scope((ModelHandle::new("openai", "gpt-6-luna"), frozen), LAYOUT.scope(Some(broca_core::compaction_v2::conditions::RECORDED_PLAN_VERSION), COMPACTION.scope(Some(Arc::new(CompactionScript { context_limit: 100_000, rides: vec![] })), Box::pin(async {
         let scenario = compacted_scenario(vec![answer("a1", vec![call("c1", "read", json!({}))], FinishReason::ToolCalls), text_step("a2", "done")]);
         let base = new_source(&scenario, None, scenario.steps.clone()).await;
         let writer = new_source(&scenario, Some(writer_start(&base, "responses_additional_tools", 1)), scenario.steps.clone()).await;
@@ -511,7 +511,7 @@ async fn readiness_failure_sends_nothing_and_delivers_no_more_plan_notes() {
         .scope(
             (ModelHandle::new("openai", "gpt-6-luna"), frozen),
             LAYOUT.scope(
-                Some(cortexkit_compaction_view::PLAN_VERSION),
+                Some(broca_core::compaction_v2::conditions::RECORDED_PLAN_VERSION),
                 COMPACTION.scope(
                     Some(Arc::new(CompactionScript {
                         context_limit: 100_000,
@@ -601,6 +601,9 @@ mod preserved_reasoning_fact;
 
 #[path = "plan_notes/view_binding.rs"]
 mod view_binding;
+
+#[path = "plan_notes/reply_cleaning.rs"]
+mod reply_cleaning;
 
 #[path = "plan_notes/binding_transition.rs"]
 mod binding_transition;

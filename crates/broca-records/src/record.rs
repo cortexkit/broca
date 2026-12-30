@@ -32,6 +32,8 @@ pub use compaction::{
     CompactionRange, CompactionStabilityRank, CompactionStrip, CompactionViewChoice,
     CompactionWait, CompactionWaitExit, RejectedCompaction, MAX_REPLACEMENT_BYTES,
 };
+mod route_limits;
+pub use route_limits::RouteLimits;
 mod fallback;
 pub use fallback::{
     RefusalFallbackPhase, RefusalFallbackSchedule, StepFallback, StepRoute, StepRouteReason,
@@ -650,20 +652,46 @@ pub enum SendEndReason {
     /// The model list was withdrawn, replaced or could not be checked when its run was due. The
     /// run's error says which. Stored only in a `Retraction`, whose one record holds that error too.
     CatalogWithdrawn,
+    /// Routing refused the account before this send's turn started. The same retraction
+    /// holds the run's error, including the time to retry when known.
+    RoutingRefused,
+    /// The queued run could not start. The record ending the send holds the error
+    /// that tells the sender whether a retry can help.
+    StartRefused,
+    /// The sender asked not to wait for spending approval and no model step started.
+    SpendLimitReached,
     /// The credential vault was restarting and didn't come back within the five minutes that the
     /// send waits for it, so its run never started. Stored only in a `Retraction`, as above.
     CredentialVaultUnavailable,
+    /// The session's stored log was damaged while the send waited, so nothing says whether it was
+    /// delivered. The repair ends it, and it must never be sent again. The session store writes
+    /// this one in a shape of its own, which only [`SendEndReason::from_stored`] reads.
+    #[serde(skip)]
+    DeliveryUnknown,
 }
 
 impl SendEndReason {
-    /// The outcome name a caller sees for the send: `superseded`, `expired` or `not_delivered`.
+    /// The reason that a session's record stores as `stored`.
+    pub fn from_stored(stored: &Value) -> Result<Self, serde_json::Error> {
+        // `Session::recover` in broca-session-store writes `{"code", "cause"}`.
+        if stored.get("code").and_then(Value::as_str) == Some("delivery_unknown") {
+            return Ok(Self::DeliveryUnknown);
+        }
+        Self::deserialize(stored)
+    }
+
+    /// The outcome name a caller sees for the send: `superseded`, `expired`, `not_delivered`, or
+    /// `finished` when it isn't known whether the send was delivered.
     pub fn as_str(&self) -> &'static str {
         match self {
             SendEndReason::Superseded { .. } => "superseded",
             SendEndReason::Expired => "expired",
-            SendEndReason::CatalogWithdrawn | SendEndReason::CredentialVaultUnavailable => {
-                "not_delivered"
-            }
+            SendEndReason::CatalogWithdrawn
+            | SendEndReason::RoutingRefused
+            | SendEndReason::StartRefused
+            | SendEndReason::SpendLimitReached
+            | SendEndReason::CredentialVaultUnavailable => "not_delivered",
+            SendEndReason::DeliveryUnknown => "finished",
         }
     }
 }

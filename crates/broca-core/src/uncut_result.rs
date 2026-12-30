@@ -28,6 +28,8 @@ use serde_json::{Map, Value};
 
 use crate::hooks::{HookRuntime, Subject};
 use crate::saved_output::OutputSaver;
+use crate::tool_media::ArrivedFiles;
+use crate::tool_plane::BatchCtx;
 
 /// A tool's answer that its hooks haven't seen and that may be over the model's limits.
 #[derive(Clone)]
@@ -47,6 +49,17 @@ struct Answer {
     gone: Option<ResultCut>,
     /// The runner wrote the result, because the provider gave no answer it could use.
     by_runner: bool,
+    /// The answer with the files that came with it, until a chat takes them. `whole` and `cut` then
+    /// only say in words that they aren't shown.
+    with_files: Option<Arc<WithFiles>>,
+}
+
+/// Every version of an answer with its files in their places, and the files.
+#[derive(Clone)]
+struct WithFiles {
+    whole: Mapped,
+    cut: Option<Mapped>,
+    files: ArrivedFiles,
 }
 
 /// A provider's answer in the runner's form.
@@ -153,6 +166,7 @@ impl From<ToolResult> for UncutResult {
             data: None,
             gone: result.cut,
             by_runner: false,
+            with_files: None,
             whole: result.into(),
         };
         if let Some(cut) = answer.gone {
@@ -173,6 +187,7 @@ impl UncutResult {
             data: None,
             gone: None,
             by_runner,
+            with_files: None,
         }))
     }
 
@@ -201,6 +216,47 @@ impl UncutResult {
         if let Some(Value::Object(data)) = data {
             Arc::make_mut(&mut self.0).data = Some(data);
         }
+        self
+    }
+
+    /// The same answer with the `files` that came with it, for an answer that arrives without the
+    /// chat that keeps them, as a late result does. `whole` and `cut` are its versions with the files
+    /// in their places. Until [`Self::capture_files`] the answer stays the one that only says in words
+    /// that they aren't shown.
+    pub fn with_files(mut self, whole: Mapped, cut: Option<Mapped>, files: ArrivedFiles) -> Self {
+        debug_assert_eq!(self.0.cut.is_some(), cut.is_some());
+        Arc::make_mut(&mut self.0).with_files = Some(Arc::new(WithFiles { whole, cut, files }));
+        self
+    }
+
+    /// Whether the answer brought files that no chat has taken yet.
+    pub fn has_files(&self) -> bool {
+        self.0.with_files.is_some()
+    }
+
+    /// The answer with its files handed to the chat of `ctx`, which stores them in the write that
+    /// stores the result, and named in every version of the answer. An answer without such files comes
+    /// back as it was. Another copy of the answer keeps them, for a chat that has to take them again.
+    pub async fn capture_files(mut self, ctx: &BatchCtx) -> Self {
+        if self.0.with_files.is_none() {
+            return self;
+        }
+        let Some(arrived) = Arc::make_mut(&mut self.0).with_files.take() else {
+            return self;
+        };
+        if ctx.media_capture.is_none() {
+            return self;
+        }
+        let WithFiles {
+            mut whole,
+            mut cut,
+            files,
+        } = Arc::try_unwrap(arrived).unwrap_or_else(|shared| WithFiles::clone(&shared));
+        let captured = files.capture(ctx, &whole.result.tool_call_id).await;
+        captured.name_in(std::iter::once(&mut whole).chain(&mut cut));
+        let answer = Arc::make_mut(&mut self.0);
+        answer.whole = whole;
+        answer.cut = cut.map(|cut| cut.result);
         self
     }
 

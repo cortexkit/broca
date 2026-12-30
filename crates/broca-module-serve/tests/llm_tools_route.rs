@@ -2743,7 +2743,7 @@ async fn memory_flow_scope_is_admitted_without_inventing_an_agent_run() {
         .answer(&direct_body(args(), Some("flow")), Some(&principal), &scope)
         .await
         .unwrap();
-    let id = format!("{:x}", Sha256::digest(br#"{"call_key":"flow","owner":"reserved:owner","principal":"reserved:basal","scope_epoch":1,"scope_ref":"run"}"#));
+    let id = format!("{:x}", Sha256::digest(br#"{"call_key":"flow","owner":"reserved:owner","principal":"reserved:basal","scope_ref":"run"}"#));
     assert_eq!(
         store.lookup("llm.classify", &id).unwrap().unwrap().scope,
         Some(broca_store::system_one::BatchScope::Flow {
@@ -2755,6 +2755,7 @@ async fn memory_flow_scope_is_admitted_without_inventing_an_agent_run() {
 
 #[tokio::test]
 async fn memory_basal_flow_with_run_ids_keeps_flow_precedence() {
+    use sha2::{Digest, Sha256};
     let store = Arc::new(broca_store::SystemOneStore::open_in_memory().unwrap());
     let export = Arc::new(broca_store::SqliteStore::open_in_memory().unwrap());
     let provider = Arc::new(CountedProvider::default());
@@ -2779,9 +2780,11 @@ async fn memory_basal_flow_with_run_ids_keeps_flow_precedence() {
         .await
         .unwrap();
     assert_eq!(provider.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // A flow's key leaves the scope's epoch out, unlike the program run's.
+    let batch_id = format!("{:x}", Sha256::digest(br#"{"call_key":"program","owner":"reserved:prefrontal-core","principal":"reserved:basal","scope_ref":"program-scope"}"#));
     assert_eq!(
         store
-            .lookup("llm.classify", &program_batch_id())
+            .lookup("llm.classify", &batch_id)
             .unwrap()
             .unwrap()
             .scope,
@@ -2794,4 +2797,122 @@ async fn memory_basal_flow_with_run_ids_keeps_flow_precedence() {
     let fact = serde_json::to_value(&facts[0].segment).unwrap();
     assert_eq!(fact["flow_id"], "tool-flow");
     assert!(fact.get("run_id").is_none());
+}
+
+/// The stamp of an automation's call, after its scope was published at `epoch`.
+fn flow_stamp(epoch: u64) -> broca_protocol::SendScope {
+    let mut scope = stamped(epoch, "basal");
+    if let broca_protocol::SendScope::Stamped(bind) = &mut scope {
+        bind.scope.flow_id = Some("flow".into());
+        bind.scope.agent_id = None;
+        bind.scope.run_id = None;
+    }
+    scope
+}
+
+/// Automations got a new connection while a call was out, so its scope has a new epoch, and sends
+/// the call again. The repeat answers the stored result and the provider isn't asked twice.
+#[tokio::test]
+async fn an_automations_repeat_under_a_new_epoch_answers_the_stored_result() {
+    let provider = Arc::new(CountedProvider::default());
+    let tools = direct_tools(
+        Arc::new(std::sync::atomic::AtomicI64::new(1000)),
+        provider.clone(),
+        Arc::new(broca_store::SystemOneStore::open_in_memory().unwrap()),
+        Arc::new(broca_store::SqliteStore::open_in_memory().unwrap()),
+    );
+    let basal = broca_protocol::BindPrincipal::Reserved {
+        module_id: "basal".into(),
+    };
+    let body = direct_body(args(), Some("flow-run:1"));
+    let first = tools
+        .answer(&body, Some(&basal), &flow_stamp(1))
+        .await
+        .unwrap();
+    let again = tools
+        .answer(&body, Some(&basal), &flow_stamp(2))
+        .await
+        .unwrap();
+    assert_eq!(first.get(), again.get());
+    assert_eq!(provider.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// Before the epoch left an automation's key, an answer was stored under a key that had it. After
+/// the update, a repeat of that call still finds it, while its record isn't seven days old.
+#[tokio::test]
+async fn an_automations_answer_from_before_the_update_is_found_for_seven_days() {
+    use sha2::{Digest, Sha256};
+    let store = Arc::new(broca_store::SystemOneStore::open_in_memory().unwrap());
+    let provider = Arc::new(CountedProvider::default());
+    let clock = Arc::new(std::sync::atomic::AtomicI64::new(1000));
+    let tools = |store: &Arc<broca_store::SystemOneStore>| {
+        direct_tools(
+            clock.clone(),
+            provider.clone(),
+            store.clone(),
+            Arc::new(broca_store::SqliteStore::open_in_memory().unwrap()),
+        )
+    };
+    let basal = broca_protocol::BindPrincipal::Reserved {
+        module_id: "basal".into(),
+    };
+    let body = direct_body(args(), Some("flow"));
+    let first = tools(&store)
+        .answer(&body, Some(&basal), &flow_stamp(1))
+        .await
+        .unwrap();
+    // Store the same record as the version before did, in a store of its own.
+    let id = |epoch: &str| {
+        let key = format!(
+            r#"{{"call_key":"flow","owner":"reserved:basal","principal":"reserved:basal",{epoch}"scope_ref":"run"}}"#
+        );
+        format!("{:x}", Sha256::digest(key))
+    };
+    let recorded = store.lookup("llm.classify", &id("")).unwrap().unwrap();
+    let earlier = Arc::new(broca_store::SystemOneStore::open_in_memory().unwrap());
+    let batch_id = id(r#""scope_epoch":1,"#);
+    earlier
+        .claim(&broca_store::system_one::BatchClaim {
+            role: "llm.classify",
+            batch_id: &batch_id,
+            model: &recorded.model,
+            identity: &recorded.identity,
+            body_digest: &recorded.args_digest,
+            frozen_row: &recorded.frozen_row,
+            trust_id: recorded.trust_id.as_deref(),
+            scope: recorded.scope.as_ref().unwrap(),
+            ceiling_nanos: recorded.ceiling_nanos,
+            owner: "earlier-version",
+            now_ms: 1000,
+        })
+        .unwrap();
+    assert!(earlier
+        .record(
+            "llm.classify",
+            &batch_id,
+            "earlier-version",
+            &recorded.outcomes[0],
+            recorded.spent_nanos,
+            1000,
+        )
+        .unwrap());
+
+    let updated = tools(&earlier);
+    let again = updated
+        .answer(&body, Some(&basal), &flow_stamp(1))
+        .await
+        .unwrap();
+    assert_eq!(first.get(), again.get());
+    assert_eq!(provider.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    clock.store(1000 + 604_800_000, std::sync::atomic::Ordering::SeqCst);
+    updated
+        .answer(&body, Some(&basal), &flow_stamp(1))
+        .await
+        .unwrap();
+    assert_eq!(
+        provider.0.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "an answer past its seven days is not used"
+    );
 }

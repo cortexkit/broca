@@ -148,7 +148,11 @@ struct SignedOutRig {
     status_b: Arc<std::sync::atomic::AtomicU16>,
     reset_after_s: Arc<std::sync::atomic::AtomicU64>,
     scripted_b: Arc<std::sync::Mutex<VecDeque<String>>>,
+    /// Runs once, when the provider got a request and before it answers.
+    on_request: OnRequest,
 }
+
+type OnRequest = Arc<std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>>;
 
 impl SignedOutRig {
     async fn new(
@@ -198,6 +202,8 @@ impl SignedOutRig {
         let reset = reset_after_s.clone();
         let scripted_b: Arc<std::sync::Mutex<VecDeque<String>>> = Arc::default();
         let body_script = scripted_b.clone();
+        let on_request: OnRequest = Arc::default();
+        let requested = on_request.clone();
         let server = tokio::spawn(async move {
             loop {
                 let (mut socket, _) = listener.accept().await.unwrap();
@@ -238,6 +244,9 @@ impl SignedOutRig {
                     })
                     .expect("each send names its account");
                 captured.lock().unwrap().push(account.clone());
+                if let Some(hook) = requested.lock().unwrap().take() {
+                    hook();
+                }
                 captured_bodies
                     .lock()
                     .unwrap()
@@ -337,6 +346,7 @@ impl SignedOutRig {
             status_b,
             reset_after_s,
             scripted_b,
+            on_request,
         }
     }
 
@@ -429,31 +439,43 @@ async fn send_signed_out_named(
     explicit_auth: bool,
     run_id: &str,
 ) -> broca_module::actor::SendOutcome {
+    send_steps(commands, explicit_auth, run_id, 1).await
+}
+
+/// Sends a message whose run takes at most `steps` model calls.
+async fn send_steps(
+    commands: &Commands,
+    explicit_auth: bool,
+    run_id: &str,
+    steps: u32,
+) -> broca_module::actor::SendOutcome {
     let (reply, answer) = tokio::sync::oneshot::channel();
     let mut request = json!({
         "model":{"provider_module_id":"openai","model_id":"gpt-5"},
         "input":[{"role":"user","content":[{"type":"text","text":"hello"}]}],
-        "tools":[], "stop_when":[{"type":"step_count","n":1}]
+        "tools":[], "stop_when":[{"type":"step_count","n":steps}]
     });
     if explicit_auth {
         request["auth"] = json!({"method":"chatgpt"});
     }
     commands
         .send(LineageCmd::Send {
-            list_wait: Default::default(),
-            session_class: None,
-            retention: None,
-            stop_sequences_named: false,
-            conversation_key: Some("broca-session:signed-out".into()),
-            title: None,
-            run_id: Some(broca_protocol::RunId(run_id.into())),
-            request: Box::new(serde_json::from_value(request).unwrap()),
-            kind: broca_module::executor::RunKind::FreshOrResume,
-            key: SendKey::RunId,
-            skip_materialization: false,
-            delivery: broca_protocol::Delivery::Queue,
-            plan: None,
-            order: None,
+            send: broca_module::session_cmd::ActorSend {
+                list_wait: Default::default(),
+                session_class: None,
+                retention: None,
+                stop_sequences_named: false,
+                conversation_key: Some("broca-session:signed-out".into()),
+                title: None,
+                run_id: Some(broca_protocol::RunId(run_id.into())),
+                request: Box::new(serde_json::from_value(request).unwrap()),
+                kind: broca_module::executor::RunKind::FreshOrResume,
+                key: SendKey::RunId,
+                skip_materialization: false,
+                delivery: broca_protocol::Delivery::Queue,
+                plan: None,
+                order: None,
+            },
             reply,
         })
         .unwrap();

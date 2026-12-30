@@ -391,8 +391,10 @@ async fn spend_limit_listing_older_than_its_lifetime_takes_the_check() {
         "a current listing exempts the key"
     );
 
-    // The basis ages on the runtime's clock. Move only that clock past the lifetime, between
-    // turns, while nothing waits on it.
+    // The key's plan coverage and the account list age on the runtime's clock. Move that clock past
+    // the lifetime, between turns, while nothing waits on it. The refresh that the old rows then
+    // ask for gets no answer.
+    rig.vault.record.lock().unwrap().listing = Some(ListingReply::Silent);
     tokio::time::pause();
     tokio::time::advance(
         broca_module_serve::account_routing::LISTING_MAX_AGE + Duration::from_secs(1),
@@ -403,6 +405,36 @@ async fn spend_limit_listing_older_than_its_lifetime_takes_the_check() {
     selection_completed(&mut rig.serve, &stale).await;
     assert_eq!(sent(&rig), 2);
     assert_checked(&budget.verdicts(), &stale, sent_estimate(&rig, 1));
+    budget.finish().await;
+    rig.close(&root).await;
+}
+
+/// The computer slept since the vault said that a plan covers the key. The first turn after the
+/// wake takes the spending check, because the answer is older than the time it may be used for.
+#[cfg(feature = "test-clock")]
+#[tokio::test]
+async fn spend_limit_listing_from_before_a_sleep_takes_the_check() {
+    if !run_catalog_drift_child(
+        "vault_spending::spend_limit_listing_from_before_a_sleep_takes_the_check",
+    ) {
+        return;
+    }
+    let _catalog = install_queued_ultrafast_catalog();
+    let root = fresh_vault_root("vault-slept");
+    let budget = budget_request_samples::AdmissionBudget::start(&root, 1).await;
+    let mut rig = AliasTierRig::start(&root, keys(true), Some(&budget)).await;
+    let before = send(&mut rig.serve, "before", true).await;
+    selection_completed(&mut rig.serve, &before).await;
+    assert!(budget.verdicts().is_empty(), "a plan covers the key");
+
+    rig.vault.record.lock().unwrap().listing = Some(ListingReply::Silent);
+    broca_core::clock::pretend_sleep(
+        broca_module_serve::account_routing::LISTING_MAX_AGE + Duration::from_secs(1),
+    );
+    let after = send(&mut rig.serve, "after", false).await;
+    selection_completed(&mut rig.serve, &after).await;
+    assert_eq!(sent(&rig), 2);
+    assert_checked(&budget.verdicts(), &after, sent_estimate(&rig, 1));
     budget.finish().await;
     rig.close(&root).await;
 }
@@ -521,6 +553,7 @@ const COLD_START_MS: u64 = 1_900_000_000_000;
 /// One broca runtime over `root` with its own executor, vault, Tracker connection and store.
 /// Only the session log on disk and the provider's host carry over to the next runtime.
 struct ColdKeyRuntime {
+    clock: broca_core::Clock,
     serve: TierServeRig,
     vault: CapturingVaultDaemon,
     budget: budget_request_samples::AdmissionBudget,
@@ -567,6 +600,7 @@ impl ColdKeyRuntime {
         )
         .with_spend_budget(budget.client.clone())
         .with_clock(retention.clock.clone());
+        let clock = retention.clock.clone();
         let serve =
             TierServeRig::start_bound(root, None, executor, None, None, None, Some(retention))
                 .await;
@@ -574,6 +608,7 @@ impl ColdKeyRuntime {
             .registry
             .set_plan_admitter(Arc::new(HeadSelectionAdmitter));
         Self {
+            clock,
             serve,
             vault,
             budget,
@@ -585,6 +620,81 @@ impl ColdKeyRuntime {
         self.vault.assert_healthy();
         self.budget
     }
+}
+
+/// Only the actor's spending timer can retry here. The second runtime gets
+/// neither a new send nor an explicit request to resume the paused turn.
+#[tokio::test]
+async fn spend_limit_timer_waits_for_the_price_after_restart() {
+    if !run_catalog_drift_child(
+        "vault_spending::spend_limit_timer_waits_for_the_price_after_restart",
+    ) {
+        return;
+    }
+    use std::sync::atomic::Ordering::SeqCst;
+    let _catalog = install_queued_ultrafast_catalog();
+    let root = fresh_vault_root("price-returns");
+    let set_time =
+        |now| std::fs::write(root.join("test-clock"), json!({"now_ms":now}).to_string()).unwrap();
+    set_time(COLD_START_MS);
+    let http = resume_http_fixture().await;
+    let mut first = ColdKeyRuntime::open(&root, false, true, &http.url).await;
+    let run = send(&mut first.serve, "paid", true).await;
+    let (_, paused) = first.serve.ended(&run).await;
+    assert_eq!(tier_reply(&paused)["result"]["state"], "paused");
+    let original = first.budget.verdicts();
+    assert!(original[1].est_cost_nanos > 0);
+    assert_checked(&original, &run, original[1].est_cost_nanos);
+    drop(first.close().await);
+
+    broca_catalog::install_global_catalog_cache(tier_catalog(false, |models| {
+        models["openai/test-ultrafast"]
+            .as_object_mut()
+            .unwrap()
+            .retain(|key, _| !key.starts_with("rate."));
+    }));
+    let mut second = ColdKeyRuntime::open(&root, false, false, &http.url).await;
+    let before = second.budget.rosters.load(SeqCst);
+    let session = second.serve.session.clone();
+    let (opened, failed) = second
+        .serve
+        .registry
+        .open_registered_sessions(vec![session], 1)
+        .await;
+    assert_eq!(opened, 1);
+    assert!(failed.is_empty(), "{failed:?}");
+    // A missing price still checks whether the person removed the Tracker.
+    // Observe the actual check before we let the price come back.
+    broca_test_support::wait_until("spending timer checked for an installed Tracker", || {
+        std::future::ready(if second.budget.rosters.load(SeqCst) > before {
+            Ok(())
+        } else {
+            Err("no roster request yet".to_owned())
+        })
+    })
+    .await;
+    let (_, waiting) = second.serve.ended(&run).await;
+    assert_eq!(tier_reply(&waiting)["result"]["state"], "paused");
+    assert!(second.budget.verdicts().is_empty());
+    assert!(http.requests.lock().unwrap().is_empty());
+
+    broca_catalog::install_global_catalog_cache(tier_catalog(false, |_| {}));
+    set_time(COLD_START_MS + 60_000);
+    assert!(second.clock.refresh().unwrap());
+    broca_test_support::wait_until("the rearmed spending timer sent the approved step", || {
+        std::future::ready(match http.requests.lock().unwrap().len() {
+            0 => Err(format!("Tracker questions: {:?}", second.budget.verdicts())),
+            sent => Ok(sent),
+        })
+    })
+    .await;
+    let (_, finished) = second.serve.ended(&run).await;
+    assert_eq!(tier_reply(&finished)["result"]["state"], "completed");
+    assert_eq!(second.budget.verdicts(), original);
+    let budget = second.close().await;
+    budget.finish().await;
+    assert_eq!(http.requests.lock().unwrap().len(), 1);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A metered key's turn pauses because the Tracker refused its step. After a full restart the

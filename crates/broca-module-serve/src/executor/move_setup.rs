@@ -1,8 +1,7 @@
 use super::{
-    family_for_method, AdmissionList, AuthMethod, AuthMode, LiveLoopExecutor, RunError,
-    WireFamilyId, FALLBACK_METHOD,
+    AdmissionList, AuthMethod, AuthMode, LiveLoopExecutor, RunError, WireFamilyId, FALLBACK_METHOD,
 };
-use broca_catalog::live::{self, EpisodeRenderConfig, ResolveOptions};
+use broca_catalog::live::{self, family_for_method, EpisodeRenderConfig, ResolveOptions};
 use broca_catalog::CatalogSnapshot;
 use broca_core::{compaction_provider::notice::HistoryEditCost, compaction_v2::host};
 use broca_module::executor::ModelFactsError;

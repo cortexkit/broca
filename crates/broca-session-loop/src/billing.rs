@@ -29,12 +29,15 @@ use broca_core::billing::attempt::AttemptEvidence;
 use broca_core::billing::{BillingEvent, BillingRecord};
 use broca_protocol::{BindIdentity, RunId, StepId};
 use broca_session_store::backend::SessionBackend;
+use broca_session_store::fold::operations::Operations;
 use broca_session_store::idindex::IdKind;
 use broca_session_store::record::{Assistant, Record, RunStart};
-use broca_session_store::session::Session;
+use broca_session_store::session::{Session, SessionError};
 use serde_json::{Map, Value};
 
-use crate::parts::Parts;
+use crate::parts::{PartReadError, Parts};
+
+mod repaired;
 
 /// The builder's input records for `run_id`, built from `records`: the session's records in seq
 /// order, transcript and ledger records alike, from the run's first start or earlier. `session` is the session's
@@ -49,8 +52,12 @@ pub fn billing_records(
         .iter()
         .position(|(_, record)| matches!(record, Record::RunStart(start) if start.run_id == run_id))
         .ok_or_else(|| format!("the session holds no start of the run {run_id}"))?;
-    let mut input = BillingInput::default();
-    let mut records = records[first..].iter().peekable();
+    let records = repaired::with_step_ends(&records[first..], run_id);
+    let mut input = BillingInput {
+        repaired: repaired::end(&records, run_id).is_some(),
+        ..BillingInput::default()
+    };
+    let mut records = records.iter().peekable();
     std::iter::from_fn(|| {
         let (seq, record) = records.next()?;
         let next = records.peek().map(|(seq, record)| (*seq, record));
@@ -67,6 +74,8 @@ pub struct BillingInput {
     ended: bool,
     assistant: Option<Assistant>,
     accounted_cut: Option<u64>,
+    /// Whether the run's log was repaired, which can have lost any of its records.
+    repaired: bool,
 }
 
 impl BillingInput {
@@ -139,18 +148,22 @@ impl BillingInput {
             Record::StepEnd(end) => {
                 let usage_owned_by_attempt =
                     self.accounted_cut.take() == Some(end.step_id) && end.usage.is_none();
-                let message = self
-                    .assistant
-                    .take()
-                    .filter(|message| {
-                        message.run_id == end.run_id && message.step_id == end.step_id
-                    })
-                    .ok_or_else(|| {
-                        format!(
-                            "the step {} of the run {run_id} ended without its assistant message",
-                            end.step_id
-                        )
-                    })?;
+                let message = self.assistant.take().filter(|message| {
+                    message.run_id == end.run_id && message.step_id == end.step_id
+                });
+                if message.is_none() && !self.repaired {
+                    return Err(format!(
+                        "the step {} of the run {run_id} ended without its assistant message",
+                        end.step_id
+                    ));
+                }
+                // A repair can drop the message and keep the step's end, which has its usage too.
+                let usage = match &message {
+                    Some(message) => message.usage,
+                    None => end.usage,
+                };
+                // Usage without a counter says that it is unknown.
+                let usage = usage.or(self.repaired.then(Default::default));
                 Some(BillingEvent::StepFinished {
                     step_id: StepId(end.step_id),
                     // The writer puts the matching assistant's facts directly after StepEnd,
@@ -165,8 +178,8 @@ impl BillingInput {
                         }
                         _ => None,
                     },
-                    written_at_ms: message.written_at_ms,
-                    usage: message.usage.ok_or_else(|| {
+                    written_at_ms: message.and_then(|message| message.written_at_ms),
+                    usage: usage.ok_or_else(|| {
                         format!(
                             "the step {} of the run {run_id} records no usage",
                             end.step_id
@@ -206,12 +219,16 @@ impl BillingInput {
                 )?,
             }),
             Record::Pause(pause) => Some(BillingEvent::RunPaused { ts_ms: pause.ts_ms }),
-            Record::RunEnd(end) => {
+            // An older repair could end an earlier run again while this one was the latest. That
+            // end says nothing about this run.
+            Record::RunEnd(end) if end.run_id == run_id => {
                 self.ended = true;
                 // A run end that recorded no usage can't be billed: its facts would claim a
-                // total nobody measured.
-                end.usage
-                    .ok_or_else(|| format!("the end of the run {run_id} records no usage"))?;
+                // total nobody measured. The end a repair writes names none on purpose, and the
+                // attempt facts say what is unknown.
+                if end.usage.is_none() && !end.by_repair() {
+                    return Err(format!("the end of the run {run_id} records no usage"));
+                }
                 Some(BillingEvent::RunFinished {
                     reason: end.reason,
                     ts_ms: end.ts_ms,
@@ -265,24 +282,62 @@ fn decode<T: serde::de::DeserializeOwned>(value: Value, what: &str) -> Result<T,
 }
 
 /// The session's records the builder may read for `run_id`: every record of both streams from
-/// the run's first start on, sealed or in the open log. The id index finds the start.
+/// the run's first start on, sealed or in the open log. The id index finds the start. The error
+/// says whether a later read can succeed.
 pub async fn session_records<B: SessionBackend>(
     session: &Session<B>,
     run_id: &str,
-) -> Result<Vec<(u64, Record)>, String> {
+) -> Result<Vec<(u64, Record)>, PartReadError> {
+    let unread = |what: &str, error: SessionError| {
+        let text = |error: String| format!("the run's records could not be {what}: {error}");
+        match PartReadError::session(&error) {
+            PartReadError::Damaged(error) => PartReadError::Damaged(text(error)),
+            PartReadError::Transient(error) => PartReadError::Transient(text(error)),
+        }
+    };
     let named = session
         .find_id(IdKind::RunId, run_id)
         .await
-        .map_err(|error| format!("the run's records could not be found: {error:?}"))?;
+        .map_err(|error| unread("found", error))?;
     let start = named
         .iter()
         .find(|(_, record)| matches!(record, Record::RunStart(_)))
         .map(|(seq, _)| *seq)
-        .ok_or_else(|| format!("the session holds no start of the run {run_id}"))?;
+        .ok_or_else(|| {
+            PartReadError::Damaged(format!("the session holds no start of the run {run_id}"))
+        })?;
     session
         .records_from(start)
         .await
-        .map_err(|error| format!("the run's records could not be read: {error:?}"))
+        .map_err(|error| unread("read", error))
+}
+
+/// The runs whose bill may miss a cache warm that `records`, a session's, hold: the warm was
+/// recorded since the last billing or restore boundary, and its own run's bill was settled before.
+/// `Billed` marks exported warms; `RestoreBoundary` retires older warms without exporting them.
+/// A run that `operations` says has no settled bill yet isn't listed: its bill will hold its warms.
+pub fn late_warmed_runs(
+    records: &[(u64, Record)],
+    operations: &Operations,
+) -> std::collections::BTreeSet<String> {
+    let cutoff = records
+        .iter()
+        .filter(|(_, record)| matches!(record, Record::Billed(_) | Record::RestoreBoundary(_)))
+        .map(|(seq, _)| *seq)
+        .max();
+    let unsettled = |run_id: &String| {
+        let latest = operations.run.as_ref();
+        operations.billing_owed.contains(run_id)
+            || latest.is_some_and(|run| run.finished.is_none() && run.run_id == *run_id)
+    };
+    records
+        .iter()
+        .filter(|(seq, _)| cutoff.is_none_or(|cutoff| *seq > cutoff))
+        .filter_map(|(_, record)| match record {
+            Record::Warmed(warm) if !unsettled(&warm.run_id) => Some(warm.run_id.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Records for `run_id`, read from `session` and rebuilt.
@@ -310,12 +365,16 @@ pub async fn run_billing_inputs<B: SessionBackend>(
     Ok((billing_records(&records, run_id, bind, parts)?, attempts))
 }
 
-/// The attempt records of `run_id` among `records`, as the attempt facts read them.
+/// The attempt records of `run_id` among `records`, as the attempt facts read them. Of a run a
+/// repair ended or took records from, also the requests whose record is lost, with their usage
+/// unknown.
 pub fn attempt_evidence(records: &[(u64, Record)], run_id: &str) -> Vec<AttemptEvidence> {
-    records
+    let mut attempts = records
         .iter()
         .filter_map(|(seq, record)| attempt_at(*seq, record, run_id))
-        .collect()
+        .collect();
+    repaired::add_lost_attempts(records, run_id, &mut attempts);
+    attempts
 }
 
 pub fn attempt_at(seq: u64, record: &Record, run_id: &str) -> Option<AttemptEvidence> {

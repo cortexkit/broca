@@ -9,14 +9,17 @@ use std::sync::Arc;
 use super::store_move::MoveRefusal;
 use super::{LineageKey, LineageRegistry};
 
-/// What runs `session.restore_from_backup` for the registry's sessions.
+/// What runs `session.restore_from_backup` for the registry's sessions. The registry owns it, so it
+/// must not keep the registry: neither would then ever be dropped, nor the stores they hold.
 #[async_trait::async_trait]
 pub trait StoreRestorer: Send + Sync {
-    /// Restores the session `key` from the files its store holds after a backup came back, or,
-    /// with `all`, every session kept in the session store; `key` is then only the route the
-    /// operator called on. Returns one report per session; a refusal stops before any session.
+    /// Restores, for `registry`, the session `key` from the files its store holds after a backup
+    /// came back, or, with `all`, every session kept in the session store; `key` is then only the
+    /// route the operator called on. Returns one report per session; a refusal stops before any
+    /// session.
     async fn restore_from_backup(
         &self,
+        registry: &LineageRegistry,
         key: &LineageKey,
         all: bool,
     ) -> Result<serde_json::Value, MoveRefusal>;
@@ -37,7 +40,7 @@ impl LineageRegistry {
         all: bool,
     ) -> Result<serde_json::Value, MoveRefusal> {
         match self.inner.store_restorer.get() {
-            Some(restorer) => restorer.restore_from_backup(key, all).await,
+            Some(restorer) => restorer.restore_from_backup(self, key, all).await,
             None => Err(MoveRefusal::new(
                 "store_unavailable",
                 "this module keeps no sessions in the new storage",

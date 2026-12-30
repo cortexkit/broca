@@ -37,7 +37,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     // Serve the durable pause just as when the replacement is still starting.
                     && !(run.paused == Some(broca_protocol::PauseReason::Restart)
                         && run.cancel.is_none()
-                        && (self.is_accepting_drain() || !self.restart_resumes_ready())
+                        && (self.module_is_draining() || !self.restart_resumes_ready())
                         && !self.interrupt_waits_on_pause())
             })
         {

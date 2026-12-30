@@ -175,7 +175,7 @@ macro_rules! fork_refusal_test {
             let router = fork_routing(Ok(Err(serde_json::to_vec(&serde_json::json!({"code":$code,"message":"refused"})).unwrap())));
             let (root, _vault, executor, server) = fork_fixture(stringify!($name), router.clone()).await;
             let result = executor.fork_call(fork_job(&root, &server.url)).await;
-            let refusal = if $held { ForkCallRefusal::AccountHeld {routing_code:Some($code.into()), mismatch:None} }
+            let refusal = if $held { ForkCallRefusal::AccountHeld {routing_code:Some($code.into()), mismatch:None, retry_after_s:None} }
                 else { ForkCallRefusal::AccountBlocked {routing_code:$code.into()} };
             assert_eq!(result, ForkCallOutcome::Refused(refusal));
             assert_eq!(router.requests.lock().unwrap().len(), 1, "refusals hold no admission");
@@ -356,6 +356,7 @@ async fn fork_no_route_is_held_only_when_routing_reports_concurrency_full() {
             ForkCallRefusal::AccountHeld {
                 routing_code: Some("no_route".into()),
                 mismatch: None,
+                retry_after_s: None,
             },
         ),
         (
@@ -380,6 +381,48 @@ async fn fork_no_route_is_held_only_when_routing_reports_concurrency_full() {
     }
 }
 
+/// An account can be held for hours. Routing says until when, and the caller of the side question
+/// hears it.
+#[tokio::test]
+async fn a_held_fork_says_how_long_routing_holds_the_account() {
+    let hours_ahead = now_ms() + 2 * 3_600_000;
+    for (code, detail, expected) in [
+        (
+            "account_hold",
+            serde_json::json!({"until_ms": hours_ahead}),
+            7_140..=7_200,
+        ),
+        (
+            "account_hold",
+            serde_json::json!({"retry_after_s": 5_400}),
+            5_400..=5_400,
+        ),
+        (
+            "account_pool_exhausted",
+            serde_json::json!({"retry_after_s": 900}),
+            900..=900,
+        ),
+    ] {
+        let router = fork_routing(Ok(Err(serde_json::to_vec(
+            &serde_json::json!({"code": code, "message": "held", "detail": detail}),
+        )
+        .unwrap())));
+        let (root, _vault, executor, server) = fork_fixture("held-until", router.clone()).await;
+        let outcome = executor.fork_call(fork_job(&root, &server.url)).await;
+        let ForkCallOutcome::Refused(ForkCallRefusal::AccountHeld {
+            routing_code,
+            mismatch: None,
+            retry_after_s: Some(seconds),
+        }) = outcome
+        else {
+            panic!("{code} {detail}: {outcome:?}")
+        };
+        assert_eq!(routing_code.as_deref(), Some(code));
+        assert!(expected.contains(&seconds), "{code} {detail}: {seconds}");
+        assert!(server.requests.lock().unwrap().is_empty());
+    }
+}
+
 #[tokio::test]
 async fn a_fork_admission_without_a_usable_reply_stays_owed() {
     for (case, reply) in [
@@ -398,7 +441,8 @@ async fn a_fork_admission_without_a_usable_reply_stays_owed() {
             executor.fork_call(fork_job(&root, &server.url)).await,
             ForkCallOutcome::Refused(ForkCallRefusal::AccountHeld {
                 routing_code: None,
-                mismatch: None
+                mismatch: None,
+                retry_after_s: None,
             }),
             "{case}"
         );
@@ -422,7 +466,8 @@ macro_rules! fork_mismatch_test {
                 executor.fork_call(fork_job(&root, &server.url)).await,
                 ForkCallOutcome::Refused(ForkCallRefusal::AccountHeld {
                     routing_code: None,
-                    mismatch: Some($mismatch.into())
+                    mismatch: Some($mismatch.into()),
+                    retry_after_s: None,
                 })
             );
             assert_fork_release(&router, 1);
@@ -485,6 +530,7 @@ async fn fork_refuses_a_step_down_from_the_heads_frozen_fast_tier() {
         ForkCallOutcome::Refused(ForkCallRefusal::AccountHeld {
             routing_code: None,
             mismatch: Some("service_tier".into()),
+            retry_after_s: None,
         }),
         "fork admission asked for {asked_tier:?}; model speeds sent: {wire_speeds:?}"
     );

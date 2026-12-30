@@ -115,21 +115,24 @@ impl Chat {
         });
         self.side()
             .registry
-            .route_submission_with_order(
+            .route_submission(
                 &self.side().key,
-                RunId(id.into()),
-                request,
-                RunKind::FreshOrResume,
-                SendKey::SendId(id.into()),
-                false,
-                sending.delivery,
-                plan,
-                None,
-                Some(format!("my password is {word}")),
-                None,
-                None,
-                false,
-                order,
+                crate::session_cmd::ActorSend {
+                    list_wait: Default::default(),
+                    session_class: None,
+                    retention: None,
+                    stop_sequences_named: false,
+                    conversation_key: None,
+                    title: Some(format!("my password is {word}")),
+                    run_id: Some(RunId(id.into())),
+                    request: Box::new(request),
+                    kind: RunKind::FreshOrResume,
+                    key: SendKey::SendId(id.into()),
+                    skip_materialization: false,
+                    delivery: sending.delivery,
+                    plan: plan.map(Box::new),
+                    order: order.map(Box::new),
+                },
             )
             .await
             .unwrap()
@@ -452,26 +455,29 @@ impl Chat {
         request.principal = Some(owner());
         let used = json!({"id": template().id, "slots": {"number": number},
             "digest": cortexkit_role_llm_runner::delivery_order::template_digest(&template())});
-        let sent = self.side().registry.route_submission_with_order(
+        let sent = self.side().registry.route_submission(
             &self.side().key,
-            RunId("t1".into()),
-            request,
-            RunKind::FreshOrResume,
-            SendKey::SendId("t1".into()),
-            false,
-            SendDelivery::Queue,
-            None,
-            None,
-            None,
-            None,
-            None,
-            false,
-            Some(DeliveryOrder {
-                modes: modes.to_vec(),
-                dedupe_key: None,
-                expires_at_ms: None,
-                template: Some(serde_json::from_value(used).unwrap()),
-            }),
+            crate::session_cmd::ActorSend {
+                list_wait: Default::default(),
+                session_class: None,
+                retention: None,
+                stop_sequences_named: false,
+                conversation_key: None,
+                title: None,
+                run_id: Some(RunId("t1".into())),
+                request: Box::new(request),
+                kind: RunKind::FreshOrResume,
+                key: SendKey::SendId("t1".into()),
+                skip_materialization: false,
+                delivery: SendDelivery::Queue,
+                plan: None,
+                order: Some(Box::new(DeliveryOrder {
+                    modes: modes.to_vec(),
+                    dedupe_key: None,
+                    expires_at_ms: None,
+                    template: Some(serde_json::from_value(used).unwrap()),
+                })),
+            },
         );
         sent.await.unwrap()
     }
@@ -770,6 +776,7 @@ async fn the_module_that_compacts_the_chat_is_asked_later_and_never_named() {
             kept: None,
             hooks: None,
             refused: None,
+            asked: false,
         };
         let done = pre_user::transform_input(
             broca_core::hooks::HookRuntime {

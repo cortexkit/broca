@@ -32,6 +32,8 @@ where
 
 const CLOSE_REOPEN_MAX_RETRIES: usize = 3;
 const CLOSE_REOPEN_BACKOFF: std::time::Duration = std::time::Duration::from_millis(50);
+/// How long a retention pass waits for the forks it settles, which go on beside it afterwards.
+const FORK_SETTLE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 static SESSION_READS: AtomicU64 = AtomicU64::new(0);
 static ACTOR_OPENS: AtomicU64 = AtomicU64::new(0);
@@ -106,6 +108,7 @@ pub enum OpenError {
     },
     RetentionInvalid(crate::retention::InvalidRetention),
     SessionClassInvalid(String),
+    SessionAddress(broca_store::session_address::SessionAddressError),
     /// The session's lease is held by another live writer (another process/host).
     LeaseHeld(String),
     /// The lease store / log / replay failed while opening.
@@ -153,6 +156,7 @@ impl std::fmt::Display for OpenError {
             OpenError::Expired { expired_at_ms } => write!(f, "lineage expired at {expired_at_ms}"),
             OpenError::RetentionInvalid(_) => write!(f, "invalid retention"),
             OpenError::SessionClassInvalid(message) => f.write_str(message),
+            OpenError::SessionAddress(error) => write!(f, "{error}"),
             OpenError::LeaseHeld(s) => write!(f, "session '{s}' held by a live writer"),
             OpenError::Open(s) | OpenError::Classified { reason: s, .. } => {
                 write!(f, "open failed: {s}")
@@ -266,12 +270,17 @@ impl Drop for OpenGuard {
 
 /// Takes what the request opening `key` as generation `gen` creates the session with. The
 /// creation another open left is not `gen`'s, and stays.
-fn take_creation(inner: &Inner, key: &LineageKey, gen: u64) -> Option<StoreCreation> {
+fn take_creation(inner: &Inner, key: &LineageKey, gen: u64) -> Option<CreatingSession> {
     let mut eligible = inner.store_eligible.lock().unwrap();
     if eligible.get(key).is_none_or(|(owner, _)| *owner != gen) {
         return None;
     }
     eligible.remove(key).map(|(_, creation)| creation)
+}
+
+pub(crate) struct CreatingSession {
+    pub(crate) how: StoreCreation,
+    pub(crate) reservation: Option<broca_store::session_address::ScopeReservation>,
 }
 
 /// One registry slot for a session.
@@ -389,20 +398,33 @@ pub trait LineageOpener: Send + Sync {
     /// Refuses a session that is moving to or from this computer, or has moved away; `write`
     /// says whether the caller would change it.
     fn check_move(&self, key: &LineageKey, write: bool) -> Result<(), OpenError> {
-        match self.store_holding(key)? {
-            Some(store) => store.check_move(key, write),
-            None => match self.store_slot().runtime().filter(|_| write) {
-                Some(store) => store.check_arrives(key),
-                None => Ok(()),
+        let store = match self.store_holding(key)? {
+            Some(store) => {
+                store.check_move(key, write)?;
+                store
+            }
+            None => match self.store_slot().runtime() {
+                Some(store) => {
+                    store.check_absent(key, write)?;
+                    store
+                }
+                None => return Ok(()),
             },
+        };
+        if write {
+            store.check_waits(key)?;
         }
+        Ok(())
     }
     /// [`check_move`](Self::check_move) for a request that only asks what became of a message
     /// or a run, which a session that was left still answers.
     fn check_move_for_fate(&self, key: &LineageKey) -> Result<(), OpenError> {
         match self.store_holding(key)? {
             Some(store) => store.check_move_for(key, crate::store_open::MoveAccess::Fate),
-            None => Ok(()),
+            None => match self.store_slot().runtime() {
+                Some(store) => store.check_absent(key, false),
+                None => Ok(()),
+            },
         }
     }
     /// Whether the session store keeps `key`. A head that can't be checked is an error, never
@@ -492,6 +514,7 @@ mod idle_warm;
 pub(crate) use idle_warm::{HARNESS_FROZEN, RELEASED_OR_MOVING, WARM_WITHHELD};
 pub mod leaving;
 pub(crate) mod media_head;
+mod moved_away;
 mod moving_in;
 mod parked;
 mod reopen;
@@ -686,131 +709,6 @@ pub struct RegistryHandle {
 }
 
 impl LineageRegistry {
-    /// Route the send with its admission-only caller affinity and its informational title.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn route_submission_with_affinity(
-        &self,
-        key: &LineageKey,
-        run_id: broca_protocol::RunId,
-        request: broca_protocol::request::SubmissionRequest,
-        kind: crate::executor::RunKind,
-        send_key: crate::actor::SendKey,
-        skip_materialization: bool,
-        delivery: broca_protocol::Delivery,
-        plan: Option<crate::actor::SendPlan>,
-        conversation_key: Option<String>,
-        title: Option<String>,
-        stop_sequences_named: bool,
-    ) -> Result<crate::actor::SendOutcome, OpenError> {
-        self.route_submission_with_retention(
-            key,
-            run_id,
-            request,
-            kind,
-            send_key,
-            skip_materialization,
-            delivery,
-            plan,
-            conversation_key,
-            title,
-            None,
-            stop_sequences_named,
-        )
-        .await
-    }
-
-    /// Route a send with its delivery mode and the fetch plan it carried, which the serve layer
-    /// already parsed and, for a session with no episode, admitted into a manifest.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn route_submission_with_plan(
-        &self,
-        key: &LineageKey,
-        run_id: broca_protocol::RunId,
-        request: broca_protocol::request::SubmissionRequest,
-        kind: crate::executor::RunKind,
-        send_key: crate::actor::SendKey,
-        skip_materialization: bool,
-        delivery: broca_protocol::Delivery,
-        plan: Option<crate::actor::SendPlan>,
-    ) -> Result<crate::actor::SendOutcome, OpenError> {
-        self.route_submission_with_affinity(
-            key,
-            run_id,
-            request,
-            kind,
-            send_key,
-            skip_materialization,
-            delivery,
-            plan,
-            None,
-            None,
-            false,
-        )
-        .await
-    }
-
-    /// Route a send with its delivery mode: queue it behind an active run (the default), steer
-    /// it into the running turn, or interrupt that turn with it.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn route_submission_with_delivery(
-        &self,
-        key: &LineageKey,
-        run_id: broca_protocol::RunId,
-        request: broca_protocol::request::SubmissionRequest,
-        kind: crate::executor::RunKind,
-        send_key: crate::actor::SendKey,
-        skip_materialization: bool,
-        delivery: broca_protocol::Delivery,
-    ) -> Result<crate::actor::SendOutcome, OpenError> {
-        self.route_submission_with_plan(
-            key,
-            run_id,
-            request,
-            kind,
-            send_key,
-            skip_materialization,
-            delivery,
-            None,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub async fn route_submission_with_class(
-        &self,
-        key: &LineageKey,
-        run_id: RunId,
-        request: broca_protocol::request::SubmissionRequest,
-        kind: crate::executor::RunKind,
-        send_key: crate::actor::SendKey,
-        skip_materialization: bool,
-        delivery: broca_protocol::Delivery,
-        plan: Option<crate::actor::SendPlan>,
-        conversation_key: Option<String>,
-        title: Option<String>,
-        retention: Option<u64>,
-        session_class: Option<String>,
-        stop_sequences_named: bool,
-    ) -> Result<crate::actor::SendOutcome, OpenError> {
-        self.route_submission_with_order(
-            key,
-            run_id,
-            request,
-            kind,
-            send_key,
-            skip_materialization,
-            delivery,
-            plan,
-            conversation_key,
-            title,
-            retention,
-            session_class,
-            stop_sequences_named,
-            None,
-        )
-        .await
-    }
-
     /// Prevent opening absent actors and pause existing actors, in session-ref order, so two
     /// moves sharing sessions lock them in the same order. The returned guard remains held through the durable cut completion.
     /// This is the inspection mode: no actor closes and the guard takes no tenure.
@@ -821,66 +719,6 @@ impl LineageRegistry {
     ) -> Result<MoveSessionGuard, OpenError> {
         self.lock_move_sessions_with_mode(sessions, reject_open, CutLockMode::Inspect)
             .await
-    }
-
-    /// Send a submission with its optional retention. Reject invalid bounds before creating
-    /// a session's log; then check the lineage's current policy under its lease to exclude
-    /// racing sends.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn route_submission_with_retention(
-        &self,
-        key: &LineageKey,
-        run_id: RunId,
-        request: broca_protocol::request::SubmissionRequest,
-        kind: crate::executor::RunKind,
-        send_key: crate::actor::SendKey,
-        skip_materialization: bool,
-        delivery: broca_protocol::Delivery,
-        plan: Option<crate::actor::SendPlan>,
-        conversation_key: Option<String>,
-        title: Option<String>,
-        retention: Option<u64>,
-        stop_sequences_named: bool,
-    ) -> Result<crate::actor::SendOutcome, OpenError> {
-        self.route_submission_with_class(
-            key,
-            run_id,
-            request,
-            kind,
-            send_key,
-            skip_materialization,
-            delivery,
-            plan,
-            conversation_key,
-            title,
-            retention,
-            None,
-            stop_sequences_named,
-        )
-        .await
-    }
-
-    /// Route a send with its non-durable materialization policy. Command retries preserve the
-    /// policy; recovery from the log alone safely defaults to materialization.
-    pub async fn route_submission_with_materialization(
-        &self,
-        key: &LineageKey,
-        run_id: broca_protocol::RunId,
-        request: broca_protocol::request::SubmissionRequest,
-        kind: crate::executor::RunKind,
-        send_key: crate::actor::SendKey,
-        skip_materialization: bool,
-    ) -> Result<crate::actor::SendOutcome, OpenError> {
-        self.route_submission_with_delivery(
-            key,
-            run_id,
-            request,
-            kind,
-            send_key,
-            skip_materialization,
-            broca_protocol::Delivery::Queue,
-        )
-        .await
     }
 
     /// Route a `run.cancel` to the lineage (same reopen-retry discipline as `send`).
@@ -1212,6 +1050,19 @@ impl LineageRegistry {
             .unwrap_or_else(|| Arc::new(tokio::sync::Mutex::new(())));
         gates.insert(reference, Arc::downgrade(&gate));
         gate
+    }
+
+    /// How many hold the gate of the session `key` or wait for it.
+    #[cfg(feature = "test-clock")]
+    #[doc(hidden)]
+    pub fn cut_gate_users_for_test(&self, key: &LineageKey) -> usize {
+        let reference = broca_core::session_refs::legacy_session_ref(
+            &key.harness,
+            &key.project_root.to_string_lossy(),
+            &key.session,
+        );
+        let gates = self.inner.cut_gates.lock().unwrap();
+        gates.get(&reference).map_or(0, |gate| gate.strong_count())
     }
 
     pub(crate) async fn lock_session_change(
@@ -1592,12 +1443,23 @@ impl LineageRegistry {
                 ),
                 error => internal(error.to_string()),
             })?;
-            if method == "session.apply_view" {
-                return crate::store_entries::apply_view(self, &store, key, caller, params).await;
-            }
-            let reply =
+            let reply = if method == "session.apply_view" {
+                crate::store_entries::apply_view(self, &store, key, caller, params).await
+            } else {
                 crate::store_entries::compaction_runner(self, &store, key, caller, method, params)
-                    .await;
+                    .await
+            };
+            // The copy that a move or an archive leaves here can't be read, and asking again
+            // doesn't help. Where the session went isn't said: a caller that may not ask gets
+            // this answer too.
+            if matches!(&reply, Err(error) if error.code == "internal_error") && store.has_left(key)
+            {
+                return Err(Refusal::new(
+                    cortexkit_role_llm_runner::errors::SESSION_HELD_ELSEWHERE,
+                    "this session moved to another computer or is archived".to_owned(),
+                    None,
+                ));
+            }
             if (entries || move_list)
                 && matches!(&reply, Err(error) if error.code == "internal_error")
                 && self.policy_deleted_without_head(key)
@@ -1686,23 +1548,18 @@ impl LineageRegistry {
         submission_id: &str,
     ) -> Result<Option<broca_protocol::BindPrincipal>, OpenError> {
         if let Some(store) = self.store_holding(key)? {
-            use crate::store_reads::{StoreReadReply, StoreReadRequest};
-            return match store
+            use crate::store_reads::query;
+            let sender = store
                 .read(
                     self,
                     key,
-                    StoreReadRequest::AuthorizationSubmissionSender(submission_id.into()),
+                    query::AuthorizationSubmissionSender(submission_id.into()),
                 )
                 .await
-                .map_err(crate::store_reads::open_error)?
-            {
+                .map_err(crate::store_reads::open_error)?;
+            return match sender {
                 None => Ok(None),
-                Some(StoreReadReply::AuthorizationSubmissionSender(sender)) => {
-                    sender.map_err(crate::store_reads::open_error)
-                }
-                Some(_) => Err(crate::store_reads::open_error(
-                    crate::store_reads::mismatched(),
-                )),
+                Some(sender) => sender.map_err(crate::store_reads::open_error),
             };
         }
         Ok(None)
@@ -1940,16 +1797,16 @@ async fn read_store_ownership_checks(
     key: &LineageKey,
 ) -> Result<crate::store_authorization::OwnershipChecks, crate::serve::ServeError> {
     use crate::serve::ServeError;
-    use crate::store_reads::{StoreReadReply, StoreReadRequest};
     let checks = match store
-        .read(registry, key, StoreReadRequest::AuthorizationChecks)
+        .read(
+            registry,
+            key,
+            crate::store_reads::query::AuthorizationChecks,
+        )
         .await?
     {
         None => Default::default(),
-        Some(StoreReadReply::AuthorizationChecks(checks)) => {
-            *checks.map_err(|reason| ServeError::Open(reason, None))?
-        }
-        Some(_) => return Err(crate::store_reads::mismatched()),
+        Some(checks) => *checks.map_err(|reason| ServeError::Open(reason, None))?,
     };
     registry.note_owner(key, &checks.owner);
     Ok(checks)
@@ -1961,21 +1818,14 @@ async fn store_session_ownership(
     store: &crate::store_open::StoreRuntime,
     key: &LineageKey,
 ) -> Result<broca_core::SessionOwnershipV1, OpenError> {
-    use crate::store_reads::{StoreReadReply, StoreReadRequest};
+    use crate::store_reads::query;
     let ownership = match store
-        .read(registry, key, StoreReadRequest::AuthorizationOwnership)
+        .read(registry, key, query::AuthorizationOwnership)
         .await
         .map_err(crate::store_reads::open_error)?
     {
         None => broca_core::SessionOwnershipV1::default(),
-        Some(StoreReadReply::AuthorizationOwnership(ownership)) => {
-            ownership.map_err(OpenError::Open)?
-        }
-        Some(_) => {
-            return Err(crate::store_reads::open_error(
-                crate::store_reads::mismatched(),
-            ))
-        }
+        Some(ownership) => ownership.map_err(OpenError::Open)?,
     };
     registry.note_owner(key, &ownership);
     Ok(ownership)
@@ -2053,6 +1903,19 @@ impl LineageRegistry {
         status: bool,
         creation: Option<StoreCreation>,
     ) -> Result<ActorHandle, OpenError> {
+        self.actor_for_mode_with_scope(key, retention, session_class, status, creation, None)
+            .await
+    }
+
+    async fn actor_for_mode_with_scope(
+        &self,
+        key: &LineageKey,
+        retention: Option<u64>,
+        session_class: Option<String>,
+        status: bool,
+        creation: Option<StoreCreation>,
+        scope: Option<&broca_protocol::SendScope>,
+    ) -> Result<ActorHandle, OpenError> {
         // A refused creating send may still be removing its head. Wait before probing the
         // store, not after a Windows delete-pending error has been returned as an open error.
         self.wait_for_session_close(key).await;
@@ -2092,9 +1955,19 @@ impl LineageRegistry {
                                 ready: tx.clone(),
                             },
                         );
-                        if let Some(creation) = creation {
+                        if let Some(how) = creation {
+                            let reservation = match scope {
+                                Some(broca_protocol::SendScope::Stamped(stamp)) => {
+                                    Some(broca_store::session_address::ScopeReservation {
+                                        owner: stamp.scope.owner.clone(),
+                                        scope_ref: stamp.scope.scope_ref.clone(),
+                                    })
+                                }
+                                _ => None,
+                            };
                             let mut eligible = self.inner.store_eligible.lock().unwrap();
-                            eligible.insert(key.clone(), (gen, creation));
+                            eligible
+                                .insert(key.clone(), (gen, CreatingSession { how, reservation }));
                         }
                         Action::Open(tx, gen)
                     }
@@ -2222,94 +2095,39 @@ impl LineageRegistry {
         }
     }
 
-    /// [`Self::route_submission_with_class`] for a send that may use the `delivery_order` group:
-    /// `order` is its ordered list, dedupe key and expiry, or `None` for an ordinary send.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn route_submission_with_order(
+    /// Route a send to the lineage's actor. A send that has waited for its model list keeps its
+    /// place among the session's waiting sends until it is answered. Closing actors and `Reopen`
+    /// answers re-route the send to the next actor.
+    pub async fn route_submission(
         &self,
         key: &LineageKey,
-        run_id: impl Into<Option<RunId>>,
-        request: broca_protocol::request::SubmissionRequest,
-        kind: crate::executor::RunKind,
-        send_key: crate::actor::SendKey,
-        skip_materialization: bool,
-        delivery: broca_protocol::Delivery,
-        plan: Option<crate::actor::SendPlan>,
-        conversation_key: Option<String>,
-        title: Option<String>,
-        retention: Option<u64>,
-        session_class: Option<String>,
-        stop_sequences_named: bool,
-        order: Option<broca_protocol::DeliveryOrder>,
-    ) -> Result<crate::actor::SendOutcome, OpenError> {
-        // Boxed, because this future would otherwise hold the send twice on every caller's stack.
-        Box::pin(self.route_waiting_submission(
-            Default::default(),
-            key,
-            run_id,
-            request,
-            kind,
-            send_key,
-            skip_materialization,
-            delivery,
-            plan,
-            conversation_key,
-            title,
-            retention,
-            session_class,
-            stop_sequences_named,
-            order,
-        ))
-        .await
-    }
-
-    /// [`Self::route_submission_with_order`] for a send that may already have waited for its model
-    /// list. It keeps its place among the session's waiting sends until it is answered.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn route_waiting_submission(
-        &self,
-        list_wait: crate::SendListWait,
-        key: &LineageKey,
-        run_id: impl Into<Option<RunId>>,
-        request: broca_protocol::request::SubmissionRequest,
-        kind: crate::executor::RunKind,
-        send_key: crate::actor::SendKey,
-        skip_materialization: bool,
-        delivery: broca_protocol::Delivery,
-        plan: Option<crate::actor::SendPlan>,
-        conversation_key: Option<String>,
-        title: Option<String>,
-        retention: Option<u64>,
-        session_class: Option<String>,
-        stop_sequences_named: bool,
-        order: Option<broca_protocol::DeliveryOrder>,
+        send: crate::session_cmd::ActorSend,
     ) -> Result<crate::actor::SendOutcome, OpenError> {
         use crate::actor::{LineageCmd, SendOutcome};
-        let run_id = run_id.into();
-        if let Some(class) = &session_class {
+        if let Some(class) = &send.session_class {
             broca_protocol::request::validate_session_class(class)
                 .map_err(|message| OpenError::SessionClassInvalid(message.into()))?;
         }
-        crate::retention::validate_retention(retention, None, false)
+        crate::retention::validate_retention(send.retention, None, false)
             .map_err(OpenError::RetentionInvalid)?;
-        let proposed = plan.as_ref().and_then(|plan| plan.manifest.as_deref());
+        let proposed = send.plan.as_ref().and_then(|plan| plan.manifest.as_deref());
         // Opening a new actor writes its log header. Refuse an invalid hand-back request
         // or an unscoped plan with hand-back grants before that write.
-        if (request.urgent_yield || proposed.is_some()) && self.store_holding(key)?.is_none() {
-            let scope_owner = crate::notice_yield::scope_owner(None, &request.scope);
+        if (send.request.urgent_yield || proposed.is_some()) && self.store_holding(key)?.is_none() {
+            let scope_owner = crate::notice_yield::scope_owner(None, &send.request.scope);
             if let Err(outcome) = crate::notice_yield::check(
                 proposed,
                 scope_owner.as_deref(),
-                request.urgent_yield,
-                request.principal.as_ref(),
-                delivery,
-                order.as_ref(),
+                send.request.urgent_yield,
+                send.request.principal.as_ref(),
+                send.delivery,
+                send.order.as_deref(),
                 &[],
             ) {
                 return Ok(outcome);
             }
         }
-        if let Some(manifest) = plan.as_ref().and_then(|plan| plan.manifest.as_ref()) {
+        if let Some(manifest) = send.plan.as_ref().and_then(|plan| plan.manifest.as_ref()) {
             let policy: serde_json::Value = serde_json::from_str(manifest.plan.as_json_text())
                 .expect("an opaque plan is valid JSON");
             if let Some(policy) = policy.as_object().filter(|policy| {
@@ -2335,14 +2153,14 @@ impl LineageRegistry {
         }
         // How the session starts if this send creates it: in the root its storage policy picks,
         // else as its label and retention always placed it.
-        let creation = if let Some(policy) = &request.retention_policy {
+        let creation = if let Some(policy) = &send.request.retention_policy {
             StoreCreation::Placed(crate::retention::policy::class_for(policy))
-        } else if session_class.as_deref() == Some(HEAD_SESSION_CLASS) {
+        } else if send.session_class.as_deref() == Some(HEAD_SESSION_CLASS) {
             StoreCreation::Head
         } else {
             StoreCreation::Send
         };
-        if !request.message_marks.is_empty() {
+        if !send.request.message_marks.is_empty() {
             // Refuse invalid marks before opening a writer, including its new-WAL header.
             // Ownership replay is large; carrying it inline multiplies the send future's stack
             // footprint at every await site, overflowing unoptimized lifecycle tests.
@@ -2351,11 +2169,11 @@ impl LineageRegistry {
                 Err(error) => return Ok(SendOutcome::Error(error)),
             };
             let marks = match broca_core::scope_admission::admit_message_marks(
-                &request.message_marks,
+                &send.request.message_marks,
                 &ownership,
-                request.principal.as_ref(),
-                &request.scope,
-                order.as_ref().map(|order| order.modes.as_slice()),
+                send.request.principal.as_ref(),
+                &send.request.scope,
+                send.order.as_deref().map(|order| order.modes.as_slice()),
             ) {
                 Ok(marks) => marks,
                 Err(field) => {
@@ -2373,31 +2191,25 @@ impl LineageRegistry {
         }
         let list_check = self.send_list_check();
         if list_check.is_some() {
-            list_wait.follow(self.send_line(key));
+            send.list_wait.follow(self.send_line(key));
         }
         loop {
             let handle = self
-                .actor_for_mode(key, retention, session_class.clone(), false, Some(creation))
+                .actor_for_mode_with_scope(
+                    key,
+                    send.retention,
+                    send.session_class.clone(),
+                    false,
+                    Some(creation),
+                    Some(&send.request.scope),
+                )
                 .await;
             // Only the sender is needed here; don't carry the handle's other snapshots in the
             // send future while it waits on the actor.
             let tx = handle?.tx;
             let (reply, rx) = tokio::sync::oneshot::channel();
             let cmd = LineageCmd::Send {
-                list_wait: list_wait.clone(),
-                session_class: session_class.clone(),
-                retention,
-                stop_sequences_named,
-                conversation_key: conversation_key.clone(),
-                title: title.clone(),
-                run_id: run_id.clone(),
-                request: Box::new(request.clone()),
-                kind,
-                key: send_key.clone(),
-                skip_materialization,
-                delivery,
-                plan: plan.clone().map(Box::new),
-                order: order.clone().map(Box::new),
+                send: send.clone(),
                 reply,
             };
             let sent = tokio::time::Instant::now();
@@ -2410,7 +2222,7 @@ impl LineageRegistry {
                     let check = list_check
                         .as_deref()
                         .expect("only this check makes it wait");
-                    if let Err(at) = list_wait.wait(self, check).await {
+                    if let Err(at) = send.list_wait.wait(self, check).await {
                         return Ok(SendOutcome::ModuleStopping(at));
                     }
                 }
@@ -2856,6 +2668,12 @@ impl LineageRegistry {
         {
             return Ok(outcome);
         }
+        if let Some(outcome) = self
+            .release_moved(key, principal.as_ref(), scope, expect.as_ref())
+            .await?
+        {
+            return Ok(outcome);
+        }
         loop {
             // actor_for checks move fences before trying to open the session.
             let handle = match self.actor_for(key).await {
@@ -3052,6 +2870,12 @@ impl LineageRegistry {
     /// Whether the module drains for a restart or stops, so that background reads begin nothing.
     pub(crate) fn begins_no_reads(&self) -> bool {
         self.inner.accepting_drain.is_cancelled() || self.inner.stopping.is_cancelled()
+    }
+
+    /// Whether this process is about to end, so that a run paused for the restart goes on only in
+    /// the next one.
+    pub fn leaves_paused_runs_to_the_next_process(&self) -> bool {
+        self.begins_no_reads()
     }
 
     /// A child token for boot work to stop when the module begins draining.
@@ -3544,8 +3368,27 @@ impl RegistryHandle {
     /// Takes the mark that the request opening `key` as generation `gen` may create it, which
     /// says how the session it creates is placed. `None` when the request opening it may not
     /// create it.
-    pub(crate) fn take_store_eligible(&self, key: &LineageKey, gen: u64) -> Option<StoreCreation> {
+    pub(crate) fn take_store_eligible(
+        &self,
+        key: &LineageKey,
+        gen: u64,
+    ) -> Option<CreatingSession> {
         take_creation(&self.inner, key, gen)
+    }
+
+    pub(crate) fn reserve_address_for_creation(
+        &self,
+        key: &LineageKey,
+        reservation: Option<&broca_store::session_address::ScopeReservation>,
+    ) -> Result<(), OpenError> {
+        let Some(inventory) = self.inner.session_address_inventory.get() else {
+            return Ok(());
+        };
+        let mut result = Ok(());
+        crate::store_open::blocking::section(&mut || {
+            result = inventory.reserve_for_creation(key, reservation);
+        });
+        result.map_err(OpenError::SessionAddress)
     }
 
     /// Marks the open of `key` as generation `gen` as one a creating `creation` the store actor
@@ -3553,11 +3396,16 @@ impl RegistryHandle {
     /// the session directly.
     #[cfg(test)]
     pub(crate) fn mark_store_eligible(&self, key: &LineageKey, gen: u64, creation: StoreCreation) {
-        self.inner
-            .store_eligible
-            .lock()
-            .unwrap()
-            .insert(key.clone(), (gen, creation));
+        self.inner.store_eligible.lock().unwrap().insert(
+            key.clone(),
+            (
+                gen,
+                CreatingSession {
+                    how: creation,
+                    reservation: None,
+                },
+            ),
+        );
     }
 
     /// See [`LineageRegistry::scope_reservation`].
@@ -3884,9 +3732,57 @@ impl LineageRegistry {
             // eviction here, after the lease is gone, could stop the warming timer and close the
             // transport of a session a send created at the same address since.
             deleted = found.len();
+            if full && !startup {
+                let registry = self.clone();
+                let service = service.clone();
+                tokio::spawn(async move {
+                    let result = service
+                        .forget_expired(&runtime, now_ms, &registry.inner.stopping, || {
+                            registry.pace_forgetting()
+                        })
+                        .await;
+                    if let Err(error) = result {
+                        tracing::warn!(target: "retention", %error, "expired session forgetting did not finish");
+                    }
+                });
+            }
+        }
+        if full {
+            self.settle_forks(service.take_unsettled_forks()).await;
         }
         tracing::info!(target: "retention", deleted, full, "retention sweep complete");
         Ok(deleted)
+    }
+
+    fn pace_forgetting(&self) -> bool {
+        self.inner.batches_in_flight.load(Ordering::Relaxed) != 0
+            || self.inner.slots.lock().unwrap().values().any(|slot| {
+                    matches!(slot, Entry::Open { handle, .. } if handle.run_in_flight.load(Ordering::Relaxed) != 0)
+            })
+    }
+
+    /// Settles each of `forks`, which a restart or a failed write left with a question's spend or
+    /// a routing admission still owed. They are settled one after the other in a task of their
+    /// own: routing may take its time to answer, and neither the pass nor a stop waits for it
+    /// longer than [`FORK_SETTLE_WAIT`]. A fork that stays unsettled is found again by a later
+    /// full pass.
+    async fn settle_forks(&self, forks: std::collections::HashSet<LineageKey>) {
+        if forks.is_empty() {
+            return;
+        }
+        let Ok(manager) = self.fork_manager() else {
+            return;
+        };
+        let stopping = self.inner.stopping.clone();
+        let settling = tokio::spawn(async move {
+            for fork in forks {
+                if stopping.is_cancelled() {
+                    return;
+                }
+                manager.settle(&fork).await;
+            }
+        });
+        let _ = tokio::time::timeout(FORK_SETTLE_WAIT, settling).await;
     }
 
     /// Runs a pass every five minutes, the first and every [`crate::retention::FULL_PASS_EVERY`]th
@@ -3932,9 +3828,8 @@ impl LineageRegistry {
         startup: &mut bool,
     ) {
         let now_ms = service.clock.now_ms();
-        // Only a test's clock can be moved, and it jumps on purpose.
-        let moved = clock_changed || *service.clock.subscribe().borrow() != 0;
-        if !moved && !service.clock_believed(now_ms) {
+        // Only a test changes the clock's offset.
+        if !clock_changed && !service.clock_believed(now_ms) {
             return;
         }
         let full;
@@ -4108,7 +4003,7 @@ struct Inner {
     /// generation of that open and how the session it creates is placed. The opener takes it for
     /// that generation only, and starts such a session in the new storage when it exists nowhere
     /// yet.
-    store_eligible: Mutex<HashMap<LineageKey, (u64, StoreCreation)>>,
+    store_eligible: Mutex<HashMap<LineageKey, (u64, CreatingSession)>>,
     opener: Arc<dyn LineageOpener>,
     run_index: Option<Arc<dyn broca_core::RunEventBodies>>,
     run_event_absences: run_event_fetch::AbsenceLog,

@@ -9,6 +9,11 @@ use broca_module::serve::admission_refusal::no_catalog_error;
 use broca_protocol::error::{ErrorClass, ProviderError};
 use cortexkit_role_llm_runner::errors::{causes, provider_codes};
 
+/// How long a run's request waits for an answer while neither the trust record nor Model Catalog
+/// gives one. That says nothing against the list, and ending the turn would lose its work, so this
+/// is longer than any pause of a busy computer or a restart of Model Catalog's process.
+pub(super) const RUN_PATIENCE: Duration = Duration::from_secs(15);
+
 /// The trust id a run's settings were frozen under, shared with the check on the run's HTTP
 /// client. The client is part of the provider that admission builds, and only the built provider
 /// says which list its settings came from, so the id is filled in right after. `None` inside
@@ -32,10 +37,24 @@ impl FrozenListId {
 
 impl CatalogTrustReader {
     /// The check for the requests of one run, whose settings were frozen under `list`.
+    pub fn run_check(self: &Arc<Self>, list: FrozenListId) -> Arc<dyn BeforeAttempt> {
+        let patience = RUN_PATIENCE;
+        #[cfg(any(test, feature = "test-clock"))]
+        let patience = self.run_patience.lock().unwrap().unwrap_or(patience);
+        Arc::new(RequestCheck {
+            reader: self.clone(),
+            list,
+            patience,
+            wait_for_save: true,
+        })
+    }
+
+    /// The check for a request whose caller waits for the answer, prepared under `list`.
     pub fn request_check(self: &Arc<Self>, list: FrozenListId) -> Arc<dyn BeforeAttempt> {
         Arc::new(RequestCheck {
             reader: self.clone(),
             list,
+            patience: SAVE_BUDGET,
             wait_for_save: true,
         })
     }
@@ -45,6 +64,7 @@ impl CatalogTrustReader {
         Arc::new(RequestCheck {
             reader: self.clone(),
             list,
+            patience: CHECK_WINDOW,
             wait_for_save: false,
         })
     }
@@ -97,6 +117,8 @@ impl CatalogTrustReader {
 struct RequestCheck {
     reader: Arc<CatalogTrustReader>,
     list: FrozenListId,
+    /// How long all looks of one check may take together.
+    patience: Duration,
     wait_for_save: bool,
 }
 
@@ -109,15 +131,10 @@ impl BeforeAttempt for RequestCheck {
                 causes::TRUST_RECORD_UNREADABLE,
             )));
         };
-        let budget = if self.wait_for_save {
-            SAVE_BUDGET
-        } else {
-            CHECK_WINDOW
-        };
         frozen_refusal(
             &self.reader,
             id.as_deref(),
-            self.reader.now() + budget,
+            self.reader.now() + self.patience,
             self.wait_for_save,
         )
         .await
@@ -125,18 +142,29 @@ impl BeforeAttempt for RequestCheck {
     }
 }
 
+/// Why a request with settings from the list `id` may not be sent. A check that nobody answered is
+/// asked again until `until`, unless this is a warm (`wait_for_save` unset), which is simply left
+/// out. No look waits longer than [`SAVE_BUDGET`] for a withdrawal to reach the disk.
 async fn frozen_refusal(
     reader: &Arc<CatalogTrustReader>,
     id: Option<&str>,
-    deadline: Instant,
+    until: Instant,
     wait_for_save: bool,
 ) -> Option<ProviderError> {
     let data = CatalogData::Frozen(id);
-    match reader
-        .judge(deadline, wait_for_save, |decision| decision.data_use(data))
-        .await
-        .1
-    {
+    let mut changes = reader.changes();
+    let data_use = loop {
+        changes.borrow_and_update();
+        let deadline = until.min(reader.now() + SAVE_BUDGET);
+        let judged = reader.judge(deadline, wait_for_save, |decision| decision.data_use(data));
+        let data_use = judged.await.1;
+        let unanswered = data_use == DataUse::Blocked(Some(causes::TRUST_RECORD_UNREADABLE));
+        if !unanswered || !wait_for_save || reader.is_closing() || reader.now() >= until {
+            break data_use;
+        }
+        reader.next_look(&mut changes, until).await;
+    };
+    match data_use {
         DataUse::Current => None,
         DataUse::Blocked(cause) => Some(next_request_withdrawn(cause)),
         // Frozen settings are never refreshed, so `Refresh` doesn't occur for them.

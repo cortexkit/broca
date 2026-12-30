@@ -42,6 +42,7 @@ mod model_resolution_refusals;
 mod move_models;
 mod recorded_tier_reader;
 mod route_limits_rollback;
+mod scope_end;
 mod warm_budget_tests;
 
 /// A pre-selection recording has no credential of its own. Leave just one choice for Anthropic.
@@ -98,6 +99,7 @@ mod signed_out {
     include!("../signed_out_window_tests.rs");
     include!("../missing_sign_in_tests.rs");
     include!("../sign_in_at_start_tests.rs");
+    include!("../taken_sign_in_tests.rs");
     #[cfg(feature = "test-clock")]
     include!("../sign_in_list_tests.rs");
     include!("../signed_out_audit_tests.rs");
@@ -321,22 +323,6 @@ fn a_mock_launch_does_not_load_any_method_defaults() {
     assert!(
         loaded,
         "a real launch must load the config rather than skipping it"
-    );
-}
-
-#[test]
-fn family_for_method_drives_wire_changing_families() {
-    // Header-only methods keep the catalog family (None); wire-changing methods name
-    // their family — the single authority that drives resolve_provider AND the guard.
-    assert_eq!(family_for_method(AuthMethod::ApiKey), None);
-    assert_eq!(family_for_method(AuthMethod::Oauth), None);
-    assert_eq!(
-        family_for_method(AuthMethod::Antigravity),
-        Some(WireFamilyId::GoogleCodeAssist)
-    );
-    assert_eq!(
-        family_for_method(AuthMethod::Chatgpt),
-        Some(WireFamilyId::OpenAiResponsesChatgpt)
     );
 }
 
@@ -1185,6 +1171,47 @@ fn late_older_vault_reply_cannot_regress_lkg() {
     .is_err());
 }
 
+/// Somebody who signs in anew under an old name gets a record whose versions begin at 1 again. The
+/// token of the earlier sign-in doesn't stand in for it, and none does once the name is gone.
+#[test]
+fn a_new_sign_in_under_an_old_id_ends_the_earlier_ones_token() {
+    let id = "oauth:anthropic";
+    let listing = Arc::new(broca_module_serve::account_routing::ListingCache::default());
+    let list = |incarnation: Option<&str>| {
+        let rows = incarnation.map(|incarnation| {
+            serde_json::json!({
+                "id": id, "categories": [], "type": "oauth", "serves": [], "state": "active",
+                "record_version": 1, "operations": ["read"], "incarnation": incarnation,
+            })
+        });
+        let listed = serde_json::json!({
+            "credentials": rows.into_iter().collect::<Vec<_>>(),
+            "grants": 1, "grant_tuples": [], "view": "view",
+        });
+        listing.store(serde_json::from_value(listed).unwrap());
+    };
+    let held = |cache: &VaultLkgCache| cache.get(id).map(|token| token.record_version);
+    let token = |version| {
+        let mut token = cached_token(None);
+        token.record_version = version;
+        token
+    };
+    let cache = VaultLkgCache::following(Arc::clone(&listing));
+
+    list(Some("first"));
+    cache.insert(id.into(), token(40));
+    cache.insert(id.into(), token(39));
+    assert_eq!(held(&cache), Some(40), "a late reply of the same sign-in");
+
+    list(Some("second"));
+    assert_eq!(held(&cache), None, "the earlier sign-in's token");
+    cache.insert(id.into(), token(1));
+    assert_eq!(held(&cache), Some(1));
+
+    list(None);
+    assert_eq!(held(&cache), None, "the name is gone");
+}
+
 /// A token that is still valid stands in for a sign-in that a sleeping computer keeps, as when the
 /// vault itself can't be reached.
 #[test]
@@ -1735,6 +1762,47 @@ async fn routed_recovery_account_pause_and_credential_refusal_do_not_queue_backo
             );
             if pause.is_some() {
                 assert!(reports.iter().all(|body| body["kind"] != "run_finished"));
+            }
+        }
+    }
+}
+
+/// A key that the provider or a company's gateway refuses is reported to routing, whether the run
+/// ended or waits for a sign-in, so routing stops choosing it. A subscription's sign-in isn't: the
+/// person signs in again, and it works.
+#[tokio::test]
+async fn a_refused_key_is_reported_also_from_a_paused_run() {
+    for (method, reported) in [
+        ("apikey", true),
+        ("gateway", true),
+        ("oauth", false),
+        ("chatgpt", false),
+    ] {
+        for (reason, pause) in [
+            (RunFinishReason::Error, None),
+            (
+                RunFinishReason::Interrupted,
+                Some(PauseReason::AuthRequired),
+            ),
+        ] {
+            let mut error = err_with_status(Some(401));
+            error.provider_code = Some("invalid_api_key".into());
+            let mut expected = vec!["attempt", "attempt"];
+            if reported {
+                expected.push("credential_refused");
+            }
+            if pause.is_none() {
+                expected.push("run_finished");
+            }
+            let reports =
+                terminal_backoff_reports(method, "routed", run_outcome(reason, pause), error).await;
+            let kinds: Vec<_> = reports
+                .iter()
+                .map(|body| body["kind"].as_str().unwrap())
+                .collect();
+            assert_eq!(kinds, expected, "{method}: {pause:?}");
+            if reported {
+                assert_eq!(reports[2]["credential_id"], "vault-key", "{method}");
             }
         }
     }

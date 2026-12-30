@@ -408,6 +408,7 @@ pub(super) fn facts(ordinal: u64, mid: String, tag_base: u64, native: bool) -> R
         turn_end_word: None,
         imported_display: None,
         changed_by: Vec::new(),
+        reply_cleaning: None,
         runner_tag_base: None,
         legacy_view_seq: None,
         ordinal,
@@ -521,7 +522,7 @@ pub(super) fn setup() -> Record {
     })
 }
 
-fn step(run: &str, step_id: u64) -> Record {
+pub(super) fn step(run: &str, step_id: u64) -> Record {
     Record::StepStart(StepStart {
         run_id: run.into(),
         step_id,

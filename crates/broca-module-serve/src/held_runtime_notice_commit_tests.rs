@@ -400,11 +400,92 @@ async fn harness_freeze_late_result_after_the_idle_answer_and_a_kill_starts_noth
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// An opener for sessions that are there but can't be opened at the moment.
+struct CannotOpenNow(Arc<StoreSlot>);
+
+#[async_trait::async_trait]
+impl broca_module::registry::LineageOpener for CannotOpenNow {
+    fn store_slot(&self) -> &Arc<StoreSlot> {
+        &self.0
+    }
+
+    async fn open(
+        &self,
+        _: &BindIdentity,
+        _: u64,
+        _: broca_module::registry::RegistryHandle,
+    ) -> Result<broca_module::registry::ActorHandle, broca_module::registry::OpenError> {
+        Err(broca_module::registry::OpenError::Open(
+            "the storage is busy".into(),
+        ))
+    }
+}
+
+/// A handed-back call's result arrives while its chat can't be opened, and the error doesn't say
+/// whether that is temporary. The delivery is reported as failed, so the result stays in the feed,
+/// and it is taken once the chat opens again.
+#[tokio::test]
+async fn a_late_notice_is_kept_while_its_session_cannot_be_opened() {
+    use broca_module::held_slots::LateNotice;
+
+    let root =
+        broca_test_support::scratch_root().join(format!("late-unopened-{}", std::process::id()));
+    let store_root = broca_records::session_storage::StorageClass::Ordinary.store_root(&root);
+    let bind = BindIdentity::new(root.join("project"), "runner", "yielded");
+    let triple = SessionTriple {
+        project_root: bind.project_root.display().to_string(),
+        harness: bind.harness.clone(),
+        session: bind.session.clone(),
+    };
+    let mut session = Session::create(
+        LocalBackend::for_state_root(&store_root, &root),
+        SessionAddr(broca_core::session_addr(&bind)),
+        triple,
+        &DeploymentKey::new(1, &[7; 32]).creating(Cipher::None),
+        false,
+    )
+    .await
+    .unwrap();
+    session.append(&handed_back_records(), true).await.unwrap();
+    session.close().await.unwrap();
+
+    let notice = || LateNotice {
+        carrier: PROVIDER.into(),
+        call_key: KEY.into(),
+        text: "late answer".into(),
+    };
+    let slot = store_slot(&root, Arc::new(NoRuns)).await;
+    let resumer = LateBoundResumer::default();
+    resumer.bind(Arc::new(LineageRegistry::new(Arc::new(CannotOpenNow(
+        slot.clone(),
+    )))));
+    let refused = resumer
+        .deliver_late_notice(&bind, notice())
+        .await
+        .expect_err("a failure that may pass is tried again");
+    assert!(refused.contains("the storage is busy"), "{refused}");
+
+    let registry = registry_over(&root, Arc::new(NoRuns), slot);
+    let resumer = LateBoundResumer::default();
+    resumer.bind(registry.clone());
+    assert_eq!(
+        resumer.deliver_late_notice(&bind, notice()).await,
+        Ok(NoticeOutcome::Delivered)
+    );
+    assert!(registry.stop_and_seal().await);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 async fn registry(root: &std::path::Path, executor: Arc<dyn RunExecutor>) -> Arc<LineageRegistry> {
+    let slot = store_slot(root, executor.clone()).await;
+    registry_over(root, executor, slot)
+}
+
+async fn store_slot(root: &std::path::Path, executor: Arc<dyn RunExecutor>) -> Arc<StoreSlot> {
     let slot = Arc::new(StoreSlot::awaiting_key(root, None).creating(Cipher::None));
     slot.open_without_key(&StoreRuntimeSetup {
         state_root: root.to_path_buf(),
-        executor: executor.clone(),
+        executor,
         idle_ttl: std::time::Duration::from_secs(600),
         import_roots: None,
         omp_agent_folders: Default::default(),
@@ -415,6 +496,14 @@ async fn registry(root: &std::path::Path, executor: Arc<dyn RunExecutor>) -> Arc
     })
     .await
     .unwrap();
+    slot
+}
+
+fn registry_over(
+    root: &std::path::Path,
+    executor: Arc<dyn RunExecutor>,
+    slot: Arc<StoreSlot>,
+) -> Arc<LineageRegistry> {
     Arc::new(LineageRegistry::new(Arc::new(
         broca_module::DefaultOpener::new(
             Arc::new(broca_core::FileLeaseStore::new(root.join("leases"))),
@@ -939,21 +1028,24 @@ mod saved_result {
             })).unwrap();
             assert!(matches!(
                 registry
-                    .route_submission_with_order(
+                    .route_submission(
                         &self.bind,
-                        RunId(RUN.into()),
-                        req,
-                        broca_module::RunKind::FreshOrResume,
-                        SendKey::Minted,
-                        false,
-                        broca_protocol::Delivery::Queue,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        false,
-                        None,
+                        broca_module::session_cmd::ActorSend {
+                            list_wait: Default::default(),
+                            session_class: None,
+                            retention: None,
+                            stop_sequences_named: false,
+                            conversation_key: None,
+                            title: None,
+                            run_id: Some(RunId(RUN.into())),
+                            request: Box::new(req),
+                            kind: broca_module::RunKind::FreshOrResume,
+                            key: SendKey::Minted,
+                            skip_materialization: false,
+                            delivery: broca_protocol::Delivery::Queue,
+                            plan: None,
+                            order: None,
+                        },
                     )
                     .await
                     .unwrap(),
@@ -1189,7 +1281,7 @@ mod saved_result {
                     if event == "winning-event" {
                         SENTINEL
                     } else {
-                        "another reason"
+                        "denied"
                     }
                     .into(),
                 );
@@ -1249,7 +1341,8 @@ mod saved_result {
         assert_eq!(saved.result, ordinary_terminal.0);
         assert!(
             matches!(&saved.result.output, broca_protocol::ToolOutput::Error { code: Some(code), message, .. }
-            if code == "not_started" && message.contains(SENTINEL))
+            // The other entry's reason would be told: it's a word this build knows.
+            if code == "not_started" && message == "This call never ran.")
         );
         assert!(session
             .operations()

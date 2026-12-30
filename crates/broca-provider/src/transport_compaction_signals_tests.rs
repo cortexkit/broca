@@ -23,7 +23,14 @@ fn compaction_signals_notice_header_for_each_family_and_live_route_change() {
         if id == OpenAiResponsesChatgpt {
             frozen.chatgpt_wire = Some(serde_json::from_str(include_str!("../tests/fixtures/chatgpt_codex_0_163_identity.json")).unwrap());
         }
-        let provider = LiveProvider::new(SignalFamily { inner: crate::registry::wire_family(id).unwrap(), order: Arc::default() }, frozen, AuthHandle::None);
+        let provider = LiveProvider::new(
+            SignalFamily {
+                inner: crate::registry::wire_family(id),
+                order: Arc::default(),
+            },
+            frozen,
+            AuthHandle::None,
+        );
         let notice = AdvanceNotice::new("a".repeat(32),1,"lineage",0,"b".repeat(64),12,"model")
             .with_history_edit_cost(provider.history_edit_cost().unwrap());
         notice.check().unwrap();

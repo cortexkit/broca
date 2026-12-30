@@ -101,10 +101,7 @@ fn assert_route(provider: &str, model: &str, base_url: &str) {
     assert_eq!(body["input"][1]["encrypted_content"], "opaque");
     assert!(body.get("previous_response_id").is_none());
     assert_eq!(body["max_output_tokens"], 1024);
-    let request =
-        wire_family(frozen.family_id)
-            .unwrap()
-            .endpoint(&frozen, &AuthHandle::None, bytes.clone());
+    let request = wire_family(frozen.family_id).endpoint(&frozen, &AuthHandle::None, bytes.clone());
     assert_eq!(request.url, format!("{base_url}/responses"));
     golden(&format!("{provider}-reasoning-responses.json"), &bytes);
 }
@@ -193,7 +190,7 @@ fn meta_replays_normalized_encrypted_reasoning_across_tool_and_user_turns() {
     // https://dev.meta.ai/docs/protocols/responses#reasoning-items
     let stream = include_bytes!("fixtures/meta_reasoning.sse");
     let events = broca_provider::conformance::normalize_recorded(
-        wire_family(frozen.family_id).unwrap().as_ref(),
+        wire_family(frozen.family_id).as_ref(),
         &frozen,
         StepId(1),
         stream,
@@ -346,9 +343,7 @@ fn old_chat_run_resumes_byte_identically() {
         let recorded: FrozenRenderConfig =
             serde_json::from_value(serde_json::to_value(&frozen).unwrap()).unwrap();
         let opts = prompt(provider, model);
-        let bytes = wire_family(frozen.family_id)
-            .unwrap()
-            .render(&frozen, &opts);
+        let bytes = wire_family(frozen.family_id).render(&frozen, &opts);
         golden(&format!("{provider}-reasoning-legacy-chat.json"), &bytes);
         let resumed = provider_for_recorded_config(
             provider,
@@ -371,10 +366,7 @@ fn old_chat_run_resumes_byte_identically() {
             resumed.render_config_blob(),
             serde_json::to_value(&frozen).unwrap()
         );
-        let endpoint =
-            wire_family(frozen.family_id)
-                .unwrap()
-                .endpoint(&frozen, &AuthHandle::None, bytes);
+        let endpoint = wire_family(frozen.family_id).endpoint(&frozen, &AuthHandle::None, bytes);
         assert_eq!(endpoint.url, format!("{}/chat/completions", spec.base_url));
     }
 }

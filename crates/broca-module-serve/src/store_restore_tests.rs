@@ -260,11 +260,11 @@ async fn a_restored_chat_keeps_the_messages_it_needs_in_another_session() {
     // The names were complete before the files of the two chats came back.
     part_names::finish(&root).unwrap();
 
-    let restore = super::StoreRestore::new(registry.clone(), &root, slot, leases);
+    let restore = super::StoreRestore::new(&root, slot, leases);
     let mut names = Vec::new();
     for (name, outcome) in [("chat", "kept"), ("left", "kept")] {
         let report = restore
-            .restore_from_backup(&key(name), false)
+            .restore_from_backup(&registry, &key(name), false)
             .await
             .unwrap();
         assert_eq!(report["sessions"][0]["outcome"], outcome, "{report}");

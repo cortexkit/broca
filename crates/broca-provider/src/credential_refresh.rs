@@ -1,7 +1,8 @@
 //! Recovering, inside one step, from a provider rejecting the token a request was sent with.
 //!
 //! A run's credential is chosen once, at admission, and never changes. The TOKEN served for
-//! that credential can still be revoked or rotated mid-run, and a provider then answers 401.
+//! that credential can still be revoked or rotated mid-run, and a provider then answers 401
+//! (Anthropic can answer a revoked sign-in with a 403 that says so).
 //! The credential source (the vault) can usually mint a fresh token for the same credential,
 //! so the transport asks for one through these traits and re-sends the same request bytes once.
 //!
@@ -42,7 +43,8 @@ impl<T> RejectedRefresh<T> {
 pub type RefreshFuture<'a, T> = Pin<Box<dyn Future<Output = RejectedRefresh<T>> + Send + 'a>>;
 
 /// A pre-send read distinguishes a definite sign-in loss from an unavailable source. A
-/// still-unexpired held token can be sent even when the source cannot renew its sign-in.
+/// still-unexpired held token can be sent even when the source cannot renew its sign-in. A
+/// `NeedsReauth` without an expiry says that the held token must not be sent any more.
 pub enum ExpiringRefresh<T> {
     Token(T),
     NeedsReauth { held_expires_at_ms: Option<i64> },
@@ -97,6 +99,16 @@ pub struct RefreshedCredential {
     pub hosts: CredentialHosts,
 }
 
+#[cfg(feature = "live")]
+impl RefreshedCredential {
+    /// Saving the same key again in the vault can change its permitted hosts and always
+    /// changes its version.
+    pub(crate) fn replaces(&self, current: &AuthHandle) -> bool {
+        self.evidence.reason.as_deref() == Some(CredentialRefresh::REASON_REPLACED)
+            || self.auth != *current
+    }
+}
+
 /// A credential source that can force-refresh the token of the ONE credential a run was
 /// admitted with. Implementations must never substitute a different credential: the auth
 /// selection frozen at admission is part of what the run is.
@@ -125,8 +137,8 @@ pub trait SecretRefresher: Send + Sync {
     }
 }
 
-/// What the transport calls after an HTTP 401: a fresh credential shaped for this provider's
-/// auth header, definite sign-in loss, or an unavailable source.
+/// What the transport calls after the provider rejected the token: a fresh credential shaped for
+/// this provider's auth header, definite sign-in loss, or an unavailable source.
 pub trait CredentialRefresher: Send + Sync {
     /// See [`SecretRefresher::refresh_rejected_secret`].
     fn refresh_rejected(&self, status: u16) -> RefreshFuture<'_, RefreshedCredential>;

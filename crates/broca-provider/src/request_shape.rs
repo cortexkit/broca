@@ -19,7 +19,7 @@ pub fn from_recorded(request: &RecordedRequest) -> Result<RequestShape, String> 
         None => &frozen,
     };
     let frozen = frozen.for_step(&request.opts);
-    let wire = crate::registry::wire_family(frozen.family_id).ok_or("unknown wire family")?;
+    let wire = crate::registry::wire_family(frozen.family_id);
     let body = wire.render(&frozen, &request.opts);
     from_recorded_body(frozen.family_id, request, &body)
 }

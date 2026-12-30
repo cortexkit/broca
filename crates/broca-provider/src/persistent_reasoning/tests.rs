@@ -586,7 +586,7 @@ fn models_endpoint_texts_are_read_as_codex_reads_them() {
 #[test]
 fn the_models_cache_keeps_an_answer_per_sign_in_for_five_minutes() {
     let cache = ChatgptModelsCache::default();
-    let now = std::time::Instant::now();
+    let now = SleepAwareInstant::now();
     cache.put("cred-1", now, json!({"models": []}));
     assert!(cache
         .get("cred-1", now + std::time::Duration::from_secs(299))
@@ -617,7 +617,7 @@ fn the_models_cache_keeps_an_answer_per_sign_in_for_five_minutes() {
 #[test]
 fn the_models_cache_is_bounded() {
     let cache = ChatgptModelsCache::default();
-    let start = std::time::Instant::now();
+    let start = SleepAwareInstant::now();
     let at = |seconds: u64| start + std::time::Duration::from_secs(seconds);
     for n in 0..CHATGPT_MODELS_CACHE_ENTRIES as u64 {
         cache.put(&format!("cred-{n}"), at(n), json!(n));
@@ -686,11 +686,13 @@ async fn an_unreadable_endpoint_falls_back_to_the_last_answer_kept() {
         ("503 Service Unavailable", "", "{}"),
     ])
     .await;
-    let stale = std::time::Instant::now()
-        .checked_sub(CHATGPT_MODELS_CACHE_TTL * 2)
-        .unwrap();
     let kept = json!({"models": [{"slug": "kept"}]});
-    cache.put(&chatgpt_models_cache_key("cred", &url), stale, kept.clone());
+    cache.put(
+        &chatgpt_models_cache_key("cred", &url),
+        SleepAwareInstant::now(),
+        kept.clone(),
+    );
+    broca_core::clock::pretend_sleep(CHATGPT_MODELS_CACHE_TTL * 2);
     let answer = read_chatgpt_models(&client, &url, &[], "cred", &cache).await;
     assert_eq!(answer, Ok(kept));
     let failure = read_chatgpt_models(&client, &url, &[], "other", &cache)
@@ -711,6 +713,31 @@ async fn an_unreadable_endpoint_falls_back_to_the_last_answer_kept() {
         .await
         .unwrap_err();
     assert!(failure.message.contains("503"), "{}", failure.message);
+}
+
+/// ChatGPT changed its answer while the computer slept. The first read after the wake asks for it,
+/// and an answer that is more than a day old by then doesn't stand in for one that fails.
+#[cfg(feature = "live")]
+#[tokio::test]
+async fn a_sleep_ages_the_answer_kept() {
+    let client = crate::build_provider_http_client();
+    let cache = ChatgptModelsCache::default();
+    let url = answering(vec![
+        ("200 OK", "", r#"{"models":["evening"]}"#),
+        ("200 OK", "", r#"{"models":["morning"]}"#),
+        ("503 Service Unavailable", "", "{}"),
+    ])
+    .await;
+    for _ in 0..2 {
+        let read = read_chatgpt_models(&client, &url, &[], "cred", &cache).await;
+        assert_eq!(read, Ok(json!({"models": ["evening"]})));
+    }
+    broca_core::clock::pretend_sleep(std::time::Duration::from_secs(8 * 60 * 60));
+    let read = read_chatgpt_models(&client, &url, &[], "cred", &cache).await;
+    assert_eq!(read, Ok(json!({"models": ["morning"]})));
+    broca_core::clock::pretend_sleep(CHATGPT_MODELS_STALE_AFTER);
+    let failure = read_chatgpt_models(&client, &url, &[], "cred", &cache).await;
+    assert!(failure.unwrap_err().message.contains("503"));
 }
 
 #[cfg(feature = "live")]
@@ -740,11 +767,10 @@ async fn a_read_held_back_by_the_check_falls_back_like_an_unreadable_endpoint() 
     let url = format!("http://{}/models", listener.local_addr().unwrap());
     let cache = ChatgptModelsCache::default();
     let key = |credential: &str| chatgpt_models_cache_key(credential, &url);
-    let now = std::time::Instant::now();
-    let stale = now.checked_sub(CHATGPT_MODELS_CACHE_TTL * 2).unwrap();
     let kept = json!({"models": [{"slug": "kept"}]});
-    cache.put(&key("stale"), stale, kept.clone());
-    cache.put(&key("fresh"), now, kept.clone());
+    cache.put(&key("stale"), SleepAwareInstant::now(), kept.clone());
+    broca_core::clock::pretend_sleep(CHATGPT_MODELS_CACHE_TTL * 2);
+    cache.put(&key("fresh"), SleepAwareInstant::now(), kept.clone());
     for credential in ["stale", "stale", "fresh"] {
         let answer = read_chatgpt_models(&client, &url, &[], credential, &cache).await;
         assert_eq!(answer, Ok(kept.clone()), "{credential}");

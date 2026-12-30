@@ -118,7 +118,7 @@ impl super::SystemOne {
         trust_id: Option<String>,
     ) -> Result<(), cortexkit_role_classifier::errors::Refusal> {
         let (store, role, owner, batch_id, model) = (
-            self.store.clone(),
+            self.store().clone(),
             self.role.clone(),
             self.owner.clone(),
             batch_id.to_owned(),

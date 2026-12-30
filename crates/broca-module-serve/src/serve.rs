@@ -296,41 +296,6 @@ struct VaultReading {
     serving_cached: bool,
 }
 
-fn health_status(details: &[String]) -> subc_protocol::session::HealthStatus {
-    if details.is_empty() {
-        subc_protocol::session::HealthStatus::Ok
-    } else {
-        subc_protocol::session::HealthStatus::Degraded
-    }
-}
-
-pub(crate) fn note_catalog_absence(
-    cache: &broca_catalog::CatalogCache,
-    error: &broca_catalog::CatalogUnavailable,
-    faults: &mut Vec<String>,
-) -> Option<String> {
-    let info = cache.poll_warmup_detail(tokio::time::Instant::now().into_std());
-    if info.is_none() {
-        faults.push(error.to_string());
-    }
-    info
-}
-
-pub(crate) fn health_status_and_detail(
-    mut faults: Vec<String>,
-    info: Option<String>,
-) -> (subc_protocol::session::HealthStatus, Option<String>) {
-    let status = health_status(&faults);
-    faults.extend(info);
-    let detail = (!faults.is_empty()).then(|| faults.join("; "));
-    (status, detail)
-}
-
-fn held_withdrawal_health_detail(withdrawals: &serde_json::Value) -> Option<String> {
-    (withdrawals["failed"].as_u64().unwrap_or(0) > 0 || withdrawals.get("error").is_some())
-        .then(|| "provider-held tool.withdraw failures need attention".into())
-}
-
 fn now_epoch_ms() -> i64 {
     broca_core::clock::epoch_millis().map_or(0, |now| now as i64)
 }
@@ -469,12 +434,16 @@ pub use connection::serve_connection_with_llm_tools;
 #[path = "serve_live_upgrade.rs"]
 mod live_upgrade;
 pub use live_upgrade::serve_supervised;
+#[path = "serve_health_reasons.rs"]
+mod health_reasons;
 #[path = "serve_route_request.rs"]
 mod route_request;
 #[path = "serve_adopt.rs"]
 mod serve_adopt;
 #[path = "serve_promote.rs"]
 mod serve_promote;
+#[cfg(test)]
+pub(crate) use health_reasons::{note_catalog_absence, Faults};
 use route_request::execute_route_request_inner;
 
 #[path = "serve_accepting_drain.rs"]
@@ -490,10 +459,14 @@ mod request_log;
 mod request_terminal;
 #[path = "serve_run_ids.rs"]
 mod run_ids;
-use request_access::{authorize_route_request, check_access, is_session_read, promotes};
+use request_access::{
+    authorize_route_request, check_access, is_session_read, only_reads, promotes,
+};
 mod send_plan;
 use run_ids::{mint_run_id, run_id_for_import};
 use send_plan::{admit_send_plan, approve_scope_error, worker_scope_error};
+mod stream_end;
+use stream_end::send_stream_end;
 #[cfg(test)]
 #[path = "serve_project_identity_tests.rs"]
 mod project_identity_tests;
@@ -636,6 +609,7 @@ struct Routes {
     agent_data: Option<Arc<crate::agent_data::AgentDataService>>,
     /// System One, when this build serves it; a classifier bind is refused without it.
     system_one: Option<Arc<crate::system_one::SystemOne>>,
+    database_faults: Vec<String>,
     llm_tools: Option<Arc<crate::llm_tools::LlmTools>>,
     // The bind observations (project id, principal) stay beside the session key rather than
     // inside it: BindIdentity also keys the actor registry, so folding them in would give one
@@ -665,6 +639,7 @@ impl Routes {
             gate: None,
             agent_data: None,
             system_one: None,
+            database_faults: Vec::new(),
             llm_tools: None,
             by_channel: std::collections::HashMap::new(),
             pending_binds: std::collections::HashMap::new(),
@@ -1149,12 +1124,21 @@ where
                 && request_operation(&frame.body) == crate::findings_watch::OP_EVENTS_GET
             {
                 count_management_operation(crate::findings_watch::OP_EVENTS_GET);
-                match crate::findings_watch::answer(&frame.body) {
-                    Ok(reply) => {
-                        send_json_response(writer, ver, channel, epoch, corr, &reply).await?
-                    }
-                    Err(error) => send_error_body(writer, ver, channel, epoch, corr, error).await?,
-                }
+                let writer = writer.clone();
+                let slots = request_slots.clone();
+                request_tasks.spawn(reply_on_panic(
+                    writer.clone(),
+                    (ver, channel, epoch, corr),
+                    terminal,
+                    async move {
+                        let _permit = slots
+                            .acquire_owned()
+                            .await
+                            .map_err(|e| ServeIoError(e.to_string()))?;
+                        let reply = crate::findings_watch::answer(frame.body).await;
+                        send_answer(&writer, (ver, channel, epoch, corr), reply).await
+                    },
+                ));
                 return Ok(true);
             }
             if bind.management && request_operation(&frame.body) == crate::diagnostics::OP {
@@ -1202,14 +1186,7 @@ where
                         })
                         .await
                         .map_err(|e| ServeIoError(e.to_string()))?;
-                        match reply {
-                            Ok(reply) => {
-                                send_json_response(&writer, ver, channel, epoch, corr, &reply).await
-                            }
-                            Err(error) => {
-                                send_error_body(&writer, ver, channel, epoch, corr, error).await
-                            }
-                        }
+                        send_answer(&writer, (ver, channel, epoch, corr), reply).await
                     },
                 ));
                 return Ok(true);
@@ -1856,112 +1833,19 @@ async fn handle_control_request(
             }
             let vault = vault_gauge.read();
             let now_ms = now_epoch_ms();
-            let mut details = Vec::new();
-            let vault_metric = match vault.state {
-                VaultGauge::CONNECTED => "connected",
-                VaultGauge::BROKEN => {
-                    if vault.serving_cached {
-                        details.push("vault unreachable; serving cached credentials".to_string());
-                    } else {
-                        let stale_s = (now_ms - vault.last_error_ms).max(0) / 1000;
-                        details.push(format!(
-                            "credential vault unreachable (last failure {stale_s}s ago); \
-                             runs needing vault auth will fail admission or pause"
-                        ));
-                    }
-                    "broken"
-                }
-                VaultGauge::DISCONNECTED => {
-                    details.push("vault: credentials module not catalog-live".to_string());
-                    "disconnected"
-                }
-                _ => "disconnected",
-            };
-            let mut catalog_info = None;
-            let catalog_health = catalog_cache.map(|cache| {
-                let health = cache.health(now_ms);
-                if let Err(error) = &health {
-                    catalog_info = note_catalog_absence(cache, error, &mut details);
-                }
-                health
-            });
-            // Repeated refusals degrade, where ordinary staleness does not.
-            //
-            // A single missed poll is routine and the served LKG is a complete catalog, so
-            // staleness alone leaves status Ok. But the completeness guard compares against the
-            // identities this cache HOLDS and a refused refresh does not install, so the
-            // comparison basis never advances: once a producer serves content that trips it, the
-            // refusal repeats for as long as that content is served. The catalog then freezes at
-            // the last accepted document while every reading still looks ordinary.
-            //
-            // Three is one hour at the 30-minute poll interval -- past a restart or a transient
-            // producer fault, short of a working day of silent drift.
-            //
-            // DEGRADING HERE IS CORRECT EVEN THOUGH THE CONDITION USUALLY CLEARS ITSELF, and the
-            // distinction is frequency rather than duration. Fusiform reports that their identity
-            // set re-converges on their first changed poll -- including re-writing tombstones a
-            // restore dropped -- so a refusal is normally bounded by that gap, which they measured
-            // at 62 minutes average and 208 at worst. Three refusals is 90 minutes, so the tail of
-            // that distribution degrades during a recovery that is working.
-            //
-            // That is acceptable BECAUSE THE TRIGGER IS RARE. An alarm trains itself away by
-            // firing during ORDINARY operation; this one fires only after a producer restore or a
-            // genuinely degraded response, both abnormal, and an operator wants to know either
-            // happened. The detail below therefore says what to expect rather than implying a
-            // human must intervene.
-            //
-            // WHAT A CLIMBING COUNT DOES AND DOES NOT TELL YOU. It says the expected self-heal has
-            // not happened, which is what an operator needs. It does NOT say why, and reading it as
-            // evidence about any one cause is the mistake to avoid: a count past 7 (208 minutes,
-            // fusiform's worst observed gap over 30 observations, so not a bound) is equally
-            // consistent with fusiform being down, their upstream being unreachable so no CHANGED
-            // poll occurs at all, models.dev simply being quiet, or their identity set failing to
-            // re-converge. Only the last is a defect in the mechanism this threshold assumes.
-            //
-            // THE DISCRIMINATOR IS ON THE PRODUCER, not here: `ck models status` lists recent polls
-            // with outcomes. Changed polls landing while this count climbs puts the re-convergence
-            // claim in trouble; nothing changed means the claim is untested and the upstream is
-            // quiet. This gauge observes a refusal continuing, which is a different reading from
-            // what occurred upstream of it.
-            //
-            // Either way the response is to look, not to raise the threshold -- raising it hides
-            // the only signal that any of these are happening.
-            if let Some(Ok(catalog)) = &catalog_health {
-                if catalog.consecutive_refusals >= 3 {
-                    details.push(format!(
-                        "catalog refresh refused {}x in a row; serving the last accepted catalog. \
-                         This normally clears on the producer's next changed poll (measured: 62 \
-                         minutes average, 208 worst). Persisting well past that is a real fault{}",
-                        catalog.consecutive_refusals,
-                        catalog
-                            .refusal_reason
-                            .as_deref()
-                            .map(|reason| format!(": {reason}"))
-                            .unwrap_or_default()
-                    ));
-                }
-            }
-            let retention_unreadable = health_registry.retention_unreadable_sessions();
-            let held_runtime = crate::held_runtime::health_gauges();
-            if held_runtime["rebuild_required"] == true {
-                details
-                    .push("late-results-rebuild-required: intake completeness is unknown".into());
-            }
-            if let Some(detail) = held_withdrawal_health_detail(&held_runtime["withdrawals"]) {
-                details.push(detail);
-            }
-            if retention_unreadable > 0 {
-                details.push(format!("{retention_unreadable} retained logs blocked by unreadability without a current projection"));
-            }
-            if bus_connector.is_some_and(NatsConnector::bus_unreachable) {
-                details.push("bus_unreachable".into());
-            }
-            let summary = crate::store_key::key_missing(vault.state == VaultGauge::CONNECTED);
-            let summary = summary.map(|sentence| {
-                details.push(sentence.into());
-                sentence.to_owned()
-            });
-            let (status, detail) = health_status_and_detail(details, catalog_info);
+            let reasons = health_reasons::look(
+                &vault,
+                now_ms,
+                catalog_cache,
+                health_registry,
+                bus_connector,
+                &routes.database_faults,
+            );
+            let vault_metric = reasons.vault;
+            let catalog_health = reasons.catalog;
+            let retention_unreadable = reasons.retention_unreadable;
+            let held_runtime = reasons.held_runtime;
+            let (status, detail, summary) = reasons.faults.report(reasons.catalog_info);
             let (stale_epoch_drops, unmatched_terminal_drops) = broca_subc::FRAME_DROPS.counts();
             // EVERY FIGURE BELOW IS THIS PROCESS DESCRIBING ITSELF: in-memory counters and
             // gauges this same process wrote. That is what makes the probe cheap, and it bounds
@@ -2314,20 +2198,11 @@ async fn finish_bind(
     routes.pending_binds.remove(&completed.channel);
     if let Some(error) = completed.address_refusal {
         crate::session_address_health::record_refusal(&error);
-        let class = match error {
-            broca_store::session_address::SessionAddressError::Ambiguous
-            | broca_store::session_address::SessionAddressError::Invalid(_) => "permanent",
-            broca_store::session_address::SessionAddressError::Unavailable(_) => "transient",
-        };
         let message = format!(
             "cannot resolve session {:?} in harness {:?}: {error}",
             completed.identity.session, completed.identity.harness
         );
-        let mut detail = serde_json::json!({"class":class});
-        if let broca_store::session_address::SessionAddressError::Unavailable(reason) = &error {
-            detail["reason"] = serde_json::json!(reason.reason());
-        }
-        let body = ErrorBody::new(error.code(), message).with_detail(detail);
+        let body = session_address_error_body(&error, message);
         return send_error_body(
             writer,
             completed.header.ver,
@@ -2735,7 +2610,7 @@ where
         // Until here the request only waited for its turn and a permit, so a CANCEL stops it
         // with nothing applied. A read may be stopped at any point. Any other operation may
         // change durable state from here on, so it finishes and answers normally.
-        if !(describe || is_session_read(method)) && !commit_request() {
+        if !(describe || only_reads(method)) && !commit_request() {
             return Ok(());
         }
         // Only the operator's own connection reads a session's tag map or its request bodies, or
@@ -2825,7 +2700,6 @@ where
                     let cancel = slot.replace();
                     tokio::select! {
                         _ = conn_cancel.cancelled() => Ok(()),
-                        _ = cancel.cancelled() => Ok(()),
                         result = start_subscribe_stream(
                             writer,
                             ver,
@@ -2837,7 +2711,8 @@ where
                             limits,
                             block_order,
                             handler,
-                            cancel.clone(),
+                            cancel,
+                            slot.route.clone(),
                             caller_module(&bind).map(str::to_owned),
                             read_access(&bind, OP_SUBSCRIBE, &params),
                         ) => result,
@@ -2920,6 +2795,8 @@ where
 }
 
 /// Attach a session subscriber and send its deliveries until the route or the stream ends.
+/// `cancel` stops this stream alone, as a newer subscription on its route does, and
+/// `route_closed` says that the route or its connection is gone.
 #[allow(clippy::too_many_arguments)]
 async fn start_subscribe_stream<H>(
     writer: EgressSender<Frame>,
@@ -2933,6 +2810,7 @@ async fn start_subscribe_stream<H>(
     block_order: bool,
     handler: Arc<H>,
     cancel: CancellationToken,
+    route_closed: CancellationToken,
     caller_module_id: Option<String>,
     read_access: broca_module::reader_admission::ReadAccess,
 ) -> Result<(), ServeIoError>
@@ -2943,13 +2821,19 @@ where
     // egress backpressures the FORWARD task here (not the coordinator's fanout, which has
     // its own per-subscriber backpressure + detach-on-lag).
     let (sink, mut deliveries) = mpsc::channel::<Delivery>(EGRESS_BUFFER);
-    let subscribe_result = handler
-        .subscribe_ordered(&session, from, block_order, sink)
-        .await;
-    if let Err(e) = subscribe_result {
+    let attached = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => None,
+        result = handler.subscribe_ordered(&session, from, block_order, sink) => Some(result),
+    };
+    if let Some(Err(e)) = attached {
         return send_serve_error(&writer, ver, channel, epoch, corr, &e).await;
     }
     if cancel.is_cancelled() {
+        record_request_outcome("cancelled");
+        drop(deliveries);
+        let first = cortexkit_role_llm_runner::live::FIRST_SEQ;
+        send_stream_end(&writer, (ver, channel, epoch, corr), first, &route_closed).await;
         return Ok(());
     }
     // From here the forward task owns this request's terminal (its StreamEnd, its stream Error,
@@ -2968,9 +2852,9 @@ where
     // LINEAGE-scoped — it spans turns and does NOT end when one run finishes, so the task
     // parks on `deliveries.recv()` between runs. It ends on: a `Detached` delivery (the
     // control stream gapped — the client resubscribes); the sink closing (the coordinator
-    // tore the subscriber down); a failed egress send (client gone); or `cancel` (this
-    // route's GOODBYE, the connection teardown, or the daemon's CANCEL, which `terminal`
-    // records). `cancel` is what prevents a parked task
+    // tore the subscriber down); a failed egress send (client gone); or `cancel` (a
+    // newer subscription on this route, the route's GOODBYE, the connection teardown, or the
+    // daemon's CANCEL, which `terminal` records). `cancel` is what prevents a parked task
     // from holding the egress open forever and hanging the connection on teardown.
     use tracing::instrument::WithSubscriber;
     tokio::spawn(
@@ -3040,19 +2924,6 @@ where
                             (ver, channel, epoch, corr),
                             next_seq,
                             body,
-                        )
-                        .await;
-                        return;
-                    }
-                    if let Delivery::AccessEnded(refusal) = &delivery {
-                        // Read access ended with a change the session accepted: the stream ends
-                        // with the refusal a new subscribe would get now.
-                        let error = ServeError::ScopeRefused((**refusal).clone());
-                        let _ = send_subscribe_scope_error(
-                            &writer,
-                            (ver, channel, epoch, corr),
-                            next_seq,
-                            &error,
                         )
                         .await;
                         return;
@@ -3184,37 +3055,21 @@ where
                         .checked_add(1)
                         .expect("subscription sequence exhausted");
                 }
-                // Terminal: emit StreamEnd (LAST flag) to release the held credit + close the
-                // stream. Best-effort — on egress close this just no-ops. A CANCEL that
-                // claimed the terminal first is answered below instead.
-                if !claim_terminal() {
-                    return;
-                }
-                if let Ok(end) = Frame::build_with_version(
-                    ver,
-                    FrameType::StreamEnd,
-                    Flags::new(false, Priority::Interactive, true),
-                    channel,
-                    epoch,
-                    corr,
-                    serde_json::to_vec(&SubscribeEndMetadata {
-                        seq: next_seq,
-                        event: cortexkit_role_llm_runner::live::LiveEvent::DisplayReset,
-                    })
-                    .expect("subscription end metadata serializes"),
-                ) {
-                    tokio::select! {
-                        _ = cancel.cancelled() => {}
-                        _ = writer.send(end) => {}
-                    }
-                }
+                // The subscription is over, however long the writer takes for the end.
+                drop(deliveries);
+                // A CANCEL that claimed the terminal first is answered below instead.
+                send_stream_end(&writer, (ver, channel, epoch, corr), next_seq, &route_closed).await;
             },
         )
         .await;
             // A CANCEL claimed this stream's terminal: answer it now, after the last stream
             // frame this task sent, so nothing for the corr follows the answer.
             if terminal.take_owed_cancel() {
-                let _ = send_cancelled(&writer, (ver, channel, epoch, corr)).await;
+                tokio::select! {
+                    biased;
+                    _ = send_cancelled(&writer, (ver, channel, epoch, corr)) => {}
+                    _ = route_closed.cancelled() => {}
+                }
             }
         })
         .with_current_subscriber(),
@@ -3418,7 +3273,6 @@ fn encode_delivery(delivery: &Delivery, order: Option<u32>, seq: u64) -> Encoded
         Delivery::CursorExpired
         | Delivery::Expired { .. }
         | Delivery::Error(_)
-        | Delivery::AccessEnded(_)
         | Delivery::AdmissionChanged
         | Delivery::Detached => return EncodedDelivery::Detached,
     };
@@ -3467,12 +3321,6 @@ async fn send_undeliverable_unit(
     );
     let body = ErrorBody::new(SUBSCRIBE_UNIT_UNDELIVERABLE, message).with_detail(detail);
     send_subscribe_error_body(writer, (ver, channel, epoch, corr), seq, body).await
-}
-
-#[derive(serde::Serialize)]
-struct SubscribeEndMetadata {
-    seq: u64,
-    event: cortexkit_role_llm_runner::live::LiveEvent,
 }
 
 async fn send_subscribe_error_body(
@@ -3616,6 +3464,7 @@ fn refused_send_code(error: &ServeError) -> String {
         ServeError::ServiceTierInvalid { .. } => "invalid_params".into(),
         ServeError::SessionHeld(_) => "session_held".into(),
         ServeError::Open(_, _) => "open_failed".into(),
+        ServeError::SessionAddress(error) => error.code().into(),
         ServeError::ReplyTooLarge(_) => broca_wire::REPLY_TOO_LARGE.into(),
         ServeError::SendRetracted { .. } => "send_retracted".into(),
         ServeError::SendEnded { .. } => "send_ended".into(),
@@ -3683,6 +3532,7 @@ fn refused_send_class(error: &ServeError) -> &'static str {
         ServeError::ContextCeiling(_) => shared_class_name(CONTEXT_CEILING_REFUSAL.1),
         ServeError::Upload(error) => shared_class_name(error.error_class()),
         ServeError::Open(_, Some(class)) => shared_class_name(*class),
+        ServeError::SessionAddress(error) => session_address_error_class(error),
         ServeError::AccountSelectionRefused(refusal) => shared_class_name(refusal.class),
         ServeError::RoutingUnavailable(_)
         | ServeError::CredentialsUnavailable
@@ -3911,6 +3761,11 @@ async fn send_serve_error(
         return send_error_bytes(writer, ver, channel, epoch, corr, body).await;
     }
     let code = match err {
+        ServeError::SessionAddress(error) => {
+            crate::session_address_health::record_refusal(error);
+            let body = session_address_error_body(error, err.to_string());
+            return send_error_body(writer, ver, channel, epoch, corr, body).await;
+        }
         ServeError::Upload(_)
         | ServeError::CredentialsUnavailable
         | ServeError::CredentialAmbiguous { .. }
@@ -4078,6 +3933,33 @@ async fn send_serve_error(
     send_error_body(writer, ver, channel, epoch, corr, body).await
 }
 
+fn session_address_error_body(
+    error: &broca_store::session_address::SessionAddressError,
+    message: String,
+) -> ErrorBody {
+    use broca_store::session_address::SessionAddressError;
+    let class = session_address_error_class(error);
+    let detail = match error {
+        SessionAddressError::Ambiguous | SessionAddressError::Invalid(_) => {
+            serde_json::json!({"class":class})
+        }
+        SessionAddressError::Unavailable(reason) => {
+            serde_json::json!({"class":class,"reason":reason.reason()})
+        }
+    };
+    ErrorBody::new(error.code(), message).with_detail(detail)
+}
+
+fn session_address_error_class(
+    error: &broca_store::session_address::SessionAddressError,
+) -> &'static str {
+    use broca_store::session_address::SessionAddressError;
+    match error {
+        SessionAddressError::Ambiguous | SessionAddressError::Invalid(_) => "permanent",
+        SessionAddressError::Unavailable(_) => "transient",
+    }
+}
+
 /// The bind refusal for an unsupported role version or multiple supported roles on one route.
 /// Each route has only one operation namespace, including one `role.describe`.
 pub const ROLE_VERSIONS_UNSUPPORTED: &str = "role_versions_unsupported";
@@ -4235,6 +4117,18 @@ async fn send_session_change_error(
     match error {
         SessionChangeError::OwnerMismatch(mismatch) => {
             let serve = ServeError::ScopeRefused(broca_core::ScopeRefusal::OwnerMismatch(mismatch));
+            send_serve_error(writer, ver, channel, epoch, corr, &serve).await
+        }
+        SessionChangeError::SessionMoving { cut_id } => {
+            let serve = ServeError::SessionMoving { cut_id };
+            send_serve_error(writer, ver, channel, epoch, corr, &serve).await
+        }
+        SessionChangeError::SessionMoved { holder } => {
+            let serve = ServeError::SessionMoved { holder };
+            send_serve_error(writer, ver, channel, epoch, corr, &serve).await
+        }
+        SessionChangeError::SessionArchived { archive } => {
+            let serve = ServeError::SessionArchived { archive };
             send_serve_error(writer, ver, channel, epoch, corr, &serve).await
         }
         SessionChangeError::SealedPartInUse => {
@@ -4486,6 +4380,17 @@ async fn send_error(
         ErrorBody::new(code, message),
     )
     .await
+}
+
+async fn send_answer<T: serde::Serialize>(
+    writer: &EgressSender<Frame>,
+    (ver, channel, epoch, corr): (u8, u16, u32, u64),
+    answer: Result<T, ErrorBody>,
+) -> Result<(), ServeIoError> {
+    match answer {
+        Ok(reply) => send_json_response(writer, ver, channel, epoch, corr, &reply).await,
+        Err(error) => send_error_body(writer, ver, channel, epoch, corr, error).await,
+    }
 }
 
 async fn send_error_body(

@@ -148,27 +148,29 @@ async fn send_with_pending_preview(
     let (reply, mut send) = oneshot::channel();
     assert!(commands
         .try_send(LineageCmd::Send {
-            list_wait: Default::default(),
-            session_class: None,
-            retention: None,
-            stop_sequences_named: false,
-            conversation_key: None,
-            title: None,
-            run_id: Some(broca_protocol::RunId("next".into())),
-            request: Box::new(next),
-            kind: crate::RunKind::FreshOrResume,
-            key: SendKey::Minted,
-            skip_materialization: false,
-            delivery: broca_protocol::Delivery::Queue,
-            plan: None,
-            order: ordered_idle_start.then(|| {
-                Box::new(broca_protocol::DeliveryOrder {
-                    modes: vec![broca_protocol::DeliveryMode::IdleStart],
-                    dedupe_key: None,
-                    expires_at_ms: None,
-                    template: None,
-                })
-            }),
+            send: crate::session_cmd::ActorSend {
+                list_wait: Default::default(),
+                session_class: None,
+                retention: None,
+                stop_sequences_named: false,
+                conversation_key: None,
+                title: None,
+                run_id: Some(broca_protocol::RunId("next".into())),
+                request: Box::new(next),
+                kind: crate::RunKind::FreshOrResume,
+                key: SendKey::Minted,
+                skip_materialization: false,
+                delivery: broca_protocol::Delivery::Queue,
+                plan: None,
+                order: ordered_idle_start.then(|| {
+                    Box::new(broca_protocol::DeliveryOrder {
+                        modes: vec![broca_protocol::DeliveryMode::IdleStart],
+                        dedupe_key: None,
+                        expires_at_ms: None,
+                        template: None,
+                    })
+                }),
+            },
             reply,
         })
         .is_ok());
@@ -940,24 +942,26 @@ async fn start_with_writer_using_shape(
     req.policy_allowed = Default::default();
     let (reply, answer) = tokio::sync::oneshot::channel();
     let command = LineageCmd::Send {
-        list_wait: Default::default(),
-        session_class: None,
-        retention: None,
-        stop_sequences_named: false,
-        conversation_key: None,
-        title: None,
-        run_id: Some(broca_protocol::RunId("r3".into())),
-        request: Box::new(req),
-        kind: crate::RunKind::FreshOrResume,
-        key: SendKey::Minted,
-        skip_materialization: false,
-        delivery: broca_protocol::Delivery::Queue,
-        plan: Some(Box::new(SendPlan {
-            identity: "plan-1".into(),
-            manifest: None,
-            model_check: None,
-        })),
-        order: None,
+        send: crate::session_cmd::ActorSend {
+            list_wait: Default::default(),
+            session_class: None,
+            retention: None,
+            stop_sequences_named: false,
+            conversation_key: None,
+            title: None,
+            run_id: Some(broca_protocol::RunId("r3".into())),
+            request: Box::new(req),
+            kind: crate::RunKind::FreshOrResume,
+            key: SendKey::Minted,
+            skip_materialization: false,
+            delivery: broca_protocol::Delivery::Queue,
+            plan: Some(Box::new(SendPlan {
+                identity: "plan-1".into(),
+                manifest: None,
+                model_check: None,
+            })),
+            order: None,
+        },
         reply,
     };
     assert!(!actor.handle(command).await);
@@ -1145,24 +1149,26 @@ async fn preview_after_seal(read_fails: bool) {
     req.policy_allowed = Default::default();
     let (reply, answer) = oneshot::channel();
     let command = LineageCmd::Send {
-        list_wait: Default::default(),
-        session_class: None,
-        retention: None,
-        stop_sequences_named: false,
-        conversation_key: None,
-        title: None,
-        run_id: Some(broca_protocol::RunId("r4".into())),
-        request: Box::new(req),
-        kind: crate::RunKind::FreshOrResume,
-        key: SendKey::Minted,
-        skip_materialization: false,
-        delivery: broca_protocol::Delivery::Queue,
-        plan: Some(Box::new(SendPlan {
-            identity: "plan-1".into(),
-            manifest: None,
-            model_check: None,
-        })),
-        order: None,
+        send: crate::session_cmd::ActorSend {
+            list_wait: Default::default(),
+            session_class: None,
+            retention: None,
+            stop_sequences_named: false,
+            conversation_key: None,
+            title: None,
+            run_id: Some(broca_protocol::RunId("r4".into())),
+            request: Box::new(req),
+            kind: crate::RunKind::FreshOrResume,
+            key: SendKey::Minted,
+            skip_materialization: false,
+            delivery: broca_protocol::Delivery::Queue,
+            plan: Some(Box::new(SendPlan {
+                identity: "plan-1".into(),
+                manifest: None,
+                model_check: None,
+            })),
+            order: None,
+        },
         reply,
     };
     // The command decides which note to send before it serves any writes from the run task.

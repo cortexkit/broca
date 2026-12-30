@@ -35,7 +35,8 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use super::credential::CredentialSource;
-use super::{ClassifierProvider, ProviderReply};
+use super::send_once::{Sender, TIMED_OUT};
+use super::{ClassifierProvider, ProviderReply, ReportedErrorUsage};
 
 /// The Cloudflare API base; a `providers.cloudflare-workers-ai.base_url` in broca's config
 /// replaces it, as it does for a chat provider.
@@ -157,13 +158,26 @@ pub(crate) fn reply_from(status: u16, retry_after_ms: Option<u64>, body: &[u8]) 
             status,
             code: first_error_code(body),
             retry_after_ms: None,
+            reported: None,
         };
     }
     ProviderReply::WorkersAiError {
         status,
         code: first_error_code(body),
         retry_after_ms,
+        reported: None,
     }
+}
+
+/// The `result` of a reply body, also of one whose envelope can't be used.
+fn metered_result(body: &[u8]) -> Option<&[u8]> {
+    #[derive(Deserialize)]
+    struct Metered<'a> {
+        #[serde(borrow)]
+        result: Option<&'a RawValue>,
+    }
+    let envelope: Metered<'_> = serde_json::from_slice(body).ok()?;
+    envelope.result.map(|result| result.get().as_bytes())
 }
 
 #[async_trait]
@@ -199,6 +213,23 @@ impl ClassifierProvider for WorkersAi {
                     body,
                     auth_selection: response.auth_selection,
                     account_ref: response.account_ref,
+                },
+                ProviderReply::WorkersAiError {
+                    status: 200,
+                    code,
+                    retry_after_ms,
+                    ..
+                } => ProviderReply::WorkersAiError {
+                    status: 200,
+                    code,
+                    retry_after_ms,
+                    reported: metered_result(response.body).and_then(|result| {
+                        ReportedErrorUsage::read(
+                            result,
+                            response.auth_selection,
+                            response.account_ref,
+                        )
+                    }),
                 },
                 reply => reply,
             }
@@ -266,51 +297,26 @@ impl WorkersAi {
         if let Some(Err(refused)) = hosts.map(|hosts| hosts.check_url(endpoint.as_str())) {
             return Err(Box::new(ProviderReply::Credential(refused.message)));
         }
-        let mut request = self
-            .http
-            .without_response_decoding()
+        let sender = Sender {
+            http: &self.http,
+            limit: self.attempt_timeout,
+            retry_after: super::typesafe::retry_after_ms,
+            timed_out: TIMED_OUT,
+        };
+        let mut request = sender
             .post(endpoint)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(body);
         if let Some(token) = token {
             request = request.bearer_auth(token);
         }
-        // The credential read above may have waited, so nothing is awaited between a yes here and
-        // the send.
-        if let Err(error) = self.http.ask_send_check().await {
-            return Err(Box::new(ProviderReply::Withheld(error.message)));
-        }
-        let attempt = async {
-            let response = request.send().await?;
-            let status = response.status().as_u16();
-            let retry_after = super::typesafe::retry_after_ms(response.headers());
-            let body = response.bytes().await?;
-            Ok::<_, reqwest::Error>((status, retry_after, body))
-        };
-        match tokio::time::timeout(self.attempt_timeout, attempt).await {
-            Err(_) => Err(Box::new(ProviderReply::Transport(format!(
-                "no reply within {} ms",
-                self.attempt_timeout.as_millis()
-            )))),
-            // reqwest's error text names the URL, which holds the account id: only the kind of
-            // failure is kept, or what this computer's proxy did.
-            // A connect error comes from the connector, before any request byte is written.
-            // A connect that timed out stays a transport failure, like every timeout.
-            Ok(Err(error)) if error.is_connect() && !error.is_timeout() => Err(Box::new(
-                ProviderReply::Unconnected(broca_provider::proxy::why_unconnected(&error)),
-            )),
-            Ok(Err(error)) => Err(Box::new(ProviderReply::Transport(if error.is_timeout() {
-                "the request timed out".to_owned()
-            } else {
-                "the request failed in transport".to_owned()
-            }))),
-            Ok(Ok((status, retry_after_ms, body))) => Ok(read(HttpResponse {
-                status,
-                retry_after_ms,
-                body: &body,
-                auth_selection,
-                account_ref,
-            })),
-        }
+        let answer = sender.send_once(request.build()).await?;
+        Ok(read(HttpResponse {
+            status: answer.status,
+            retry_after_ms: answer.retry_after_ms,
+            body: &answer.body,
+            auth_selection,
+            account_ref,
+        }))
     }
 }

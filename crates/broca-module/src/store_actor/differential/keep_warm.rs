@@ -302,21 +302,24 @@ impl Side {
             Some(serde_json::from_value(serde_json::json!({"keep_warm": "auto"})).unwrap());
         let outcome = self
             .registry
-            .route_submission_with_order(
+            .route_submission(
                 &self.key,
-                RunId("r1".into()),
-                first,
-                RunKind::FreshOrResume,
-                SendKey::Minted,
-                false,
-                broca_protocol::Delivery::Queue,
-                None,
-                None,
-                None,
-                None,
-                None,
-                false,
-                None,
+                crate::session_cmd::ActorSend {
+                    list_wait: Default::default(),
+                    session_class: None,
+                    retention: None,
+                    stop_sequences_named: false,
+                    conversation_key: None,
+                    title: None,
+                    run_id: Some(RunId("r1".into())),
+                    request: Box::new(first),
+                    kind: RunKind::FreshOrResume,
+                    key: SendKey::Minted,
+                    skip_materialization: false,
+                    delivery: broca_protocol::Delivery::Queue,
+                    plan: None,
+                    order: None,
+                },
             )
             .await
             .unwrap();
@@ -408,100 +411,94 @@ async fn keep_warm_step_events_match(cipher: Cipher) {
     use super::step_events::{normalized, sample, Capture};
     use crate::step_events::StepEvents;
     use cortexkit_role_llm_runner::step_events::decode_step_finished;
-    let mut bodies = Vec::new();
-    for new_storage in [true] {
-        let (calls, mut inbox) = mpsc::unbounded_channel();
-        let events = Arc::new(
-            StepEvents::start("fixture", "broca", Arc::new(Capture { calls, fail: false }))
-                .unwrap(),
-        );
-        let side = side_events(cipher, Some(events)).await;
-        side.keep_warm_once().await;
-        assert!(side.registry.stop_and_seal().await);
-        let (subject, body) = broca_test_support::wait_for("real step event", inbox.recv(), || {
-            format!("new={new_storage}")
+    let (calls, mut inbox) = mpsc::unbounded_channel();
+    let events = Arc::new(
+        StepEvents::start("fixture", "broca", Arc::new(Capture { calls, fail: false })).unwrap(),
+    );
+    let side = side_events(cipher, Some(events)).await;
+    side.keep_warm_once().await;
+    assert!(side.registry.stop_and_seal().await);
+    let (subject, body) = broca_test_support::wait_for("real step event", inbox.recv(), || {
+        "waiting for the real step".to_owned()
+    })
+    .await
+    .unwrap();
+    let real_step = decode_step_finished(&subject, &body).unwrap();
+    let (subject, body) =
+        broca_test_support::wait_for("durable keep-warm event", inbox.recv(), || {
+            "waiting for the keep-warm step".to_owned()
         })
         .await
         .unwrap();
-        let real_step = decode_step_finished(&subject, &body).unwrap();
-        let (subject, body) =
-            broca_test_support::wait_for("durable keep-warm event", inbox.recv(), || {
-                format!("new={new_storage}")
-            })
+    assert_eq!(subject, "ck.fixture.live.broca.step.finished.v1");
+    let event = decode_step_finished(&subject, &body).unwrap();
+    assert_same_warm_request(&real_step, &event);
+    assert_eq!(event.runner, "broca");
+    assert_eq!(event.message_id, None);
+    assert!(serde_json::from_slice::<serde_json::Value>(&body)
+        .unwrap()
+        .get("message_id")
+        .is_none());
+    assert_eq!(event.harness, side.key.harness);
+    assert_eq!(event.session, side.key.session);
+    assert_eq!(event.session_ref, broca_core::agent_session_ref(&side.key));
+    assert_eq!(event.input_tokens, Some(3));
+    assert_eq!(event.cached_input_tokens, Some(1_000));
+    assert_eq!(
+        serde_json::to_value(&event.cache).unwrap(),
+        serde_json::json!({"ttl_ms":3_600_000,"warming":{"on":true}})
+    );
+    assert_eq!(
+        event.request_body_bytes,
+        Some(side.sent.lock().unwrap()[0].len() as u64)
+    );
+    {
+        let runtime = &side.runtime;
+        let view = runtime.current_view(&side.key).await.unwrap().unwrap();
+        let warms: Vec<_> = view
+            .open_log_records()
             .await
-            .unwrap();
-        assert_eq!(subject, "ck.fixture.live.broca.step.finished.v1");
-        let event = decode_step_finished(&subject, &body).unwrap();
-        assert_same_warm_request(&real_step, &event);
-        assert_eq!(event.runner, "broca");
-        assert_eq!(event.message_id, None);
-        assert!(serde_json::from_slice::<serde_json::Value>(&body)
             .unwrap()
-            .get("message_id")
-            .is_none());
-        assert_eq!(event.harness, side.key.harness);
-        assert_eq!(event.session, side.key.session);
-        assert_eq!(event.session_ref, broca_core::agent_session_ref(&side.key));
-        assert_eq!(event.input_tokens, Some(3));
-        assert_eq!(event.cached_input_tokens, Some(1_000));
+            .into_iter()
+            .filter_map(|(seq, record)| match record {
+                Record::Warmed(warmed) => Some((seq, warmed)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(warms.len(), 1);
+        let (seq, warmed) = &warms[0];
+        assert_eq!(event.seq, *seq);
+        assert_eq!(event.attempt_id, warmed.attempt_id);
+        assert_eq!(event.started_at_ms, warmed.sent_at_ms);
         assert_eq!(
-            serde_json::to_value(&event.cache).unwrap(),
-            serde_json::json!({"ttl_ms":3_600_000,"warming":{"on":true}})
+            Some(event.finished_at_ms),
+            warmed.billing.as_ref().unwrap().parse()["finished_at_ms"].as_u64()
         );
-        assert_eq!(
-            event.request_body_bytes,
-            Some(side.sent.lock().unwrap()[0].len() as u64)
-        );
-        {
-            let runtime = &side.runtime;
-            let view = runtime.current_view(&side.key).await.unwrap().unwrap();
-            let warms: Vec<_> = view
-                .open_log_records()
-                .await
-                .unwrap()
-                .into_iter()
-                .filter_map(|(seq, record)| match record {
-                    Record::Warmed(warmed) => Some((seq, warmed)),
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(warms.len(), 1);
-            let (seq, warmed) = &warms[0];
-            assert_eq!(event.seq, *seq);
-            assert_eq!(event.attempt_id, warmed.attempt_id);
-            assert_eq!(event.started_at_ms, warmed.sent_at_ms);
-            assert_eq!(
-                Some(event.finished_at_ms),
-                warmed.billing.as_ref().unwrap().parse()["finished_at_ms"].as_u64()
-            );
-            let incarnation: String = view
-                .head()
-                .incarnation
-                .0
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect();
-            assert_eq!(event.log_incarnation, incarnation);
-        }
-        tokio::task::yield_now().await;
-        assert!(inbox.try_recv().is_err(), "a warm published twice");
-        let storage = if new_storage { "store" } else { "today" };
-        let mode = if cipher == Cipher::None {
-            "plain"
-        } else {
-            "encrypted"
-        };
-        sample(&format!("keep-warm-{storage}-{mode}.json"), &body);
-        if new_storage && cipher == Cipher::None {
-            if let Some(dir) = std::env::var_os("BROCA_STEP_MESSAGE_ID_SAMPLES_DIR") {
-                let dir = std::path::PathBuf::from(dir);
-                std::fs::create_dir_all(&dir).unwrap();
-                std::fs::write(dir.join("warm-up.json"), &body).unwrap();
-            }
-        }
-        bodies.push(body);
+        let incarnation: String = view
+            .head()
+            .incarnation
+            .0
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(event.log_incarnation, incarnation);
     }
-    broca_test_support::pin!("alike", normalized(&bodies[0]));
+    tokio::task::yield_now().await;
+    assert!(inbox.try_recv().is_err(), "a warm published twice");
+    let mode = if cipher == Cipher::None {
+        "plain"
+    } else {
+        "encrypted"
+    };
+    sample(&format!("keep-warm-store-{mode}.json"), &body);
+    if cipher == Cipher::None {
+        if let Some(dir) = std::env::var_os("BROCA_STEP_MESSAGE_ID_SAMPLES_DIR") {
+            let dir = std::path::PathBuf::from(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("warm-up.json"), &body).unwrap();
+        }
+    }
+    broca_test_support::pin!("alike", normalized(&body));
 }
 
 /// A graceful stop while a keep-warm request is in flight during the run's tool wait records no

@@ -2,26 +2,30 @@
 
 use std::path::Path;
 
-use broca_module_serve::start_databases::{is_set_aside, REPLACED};
+use broca_module_serve::held_runtime::LATE_RESULTS_DB;
+use broca_module_serve::start_databases::{is_set_aside, DECISION_DB, LATE_RESULTS_DB_LOSS};
 use cortexkit_doctor::module::CheckError;
 use cortexkit_doctor::{Evidence, EvidenceValue, Finding, PathCategory, Severity};
 
 use super::finding;
 
-/// The finding of each of [`REPLACED`], in its order.
-const LOST: [(&str, &str); 3] = [
+const LOST: [(&str, &str, &str); 4] = [
     (
+        "run-index.db",
         "store.replaced_run_index",
-        "Model Runner's index was damaged and made again. Your chats are all there; spending not counted yet is lost. The old file, run-index.db.damaged-*, is kept in its data folder.",
+        "Model Runner replaced run-index.db and kept the damaged file. Spending limits may not count usage that Spending Tracker had not read.",
     ),
     (
+        DECISION_DB,
         "store.replaced_system_one",
-        "Model Runner's record of recent decision requests was damaged and is gone, so one sent again is paid again. The old file, system-one.db.damaged-*, is kept in its data folder.",
+        "An earlier version of Model Runner replaced system-one.db and kept the damaged file. A repeat of a decision request from before the replacement may cost money again.",
     ),
     (
+        "grants.db",
         "store.replaced_grants",
-        "Model Runner's saved permissions for model tools were damaged and are gone: it asks again, and a waiting call may cost twice. The old file, grants.db.damaged-*, is kept in its data folder.",
+        "Model Runner replaced grants.db and kept the damaged file. Model Runner lost saved permissions for model tools and will ask again.",
     ),
+    (LATE_RESULTS_DB, "store.replaced_late_results", LATE_RESULTS_DB_LOSS),
 ];
 
 pub(super) fn checks(root: &Path, root_exists: bool) -> Result<Vec<Finding>, CheckError> {
@@ -35,7 +39,7 @@ pub(super) fn checks(root: &Path, root_exists: bool) -> Result<Vec<Finding>, Che
     // The names end in a time, so the newest comes last.
     names.sort();
     let mut findings = Vec::new();
-    for (database, (id, summary)) in REPLACED.iter().zip(LOST) {
+    for (database, id, summary) in LOST {
         let kept: Vec<_> = names
             .iter()
             .filter(|name| is_set_aside(name, database))
@@ -73,17 +77,25 @@ mod tests {
         let fixture = Fixture::new("store-replaced");
         let state = fixture.state();
         std::fs::create_dir_all(&state).unwrap();
-        for (database, (id, _)) in REPLACED.iter().zip(LOST) {
+        for (database, id, _) in LOST {
             assert!(!has(&fixture.check(Mode::Quick), id));
-            let path = state.join(database);
-            std::fs::write(&path, vec![0x5a; 4096]).unwrap();
-            std::fs::write(state.join(format!("{database}-journal")), b"old").unwrap();
-            let databases = StartDatabases::begin(std::time::Duration::ZERO);
-            databases
-                .open(&path, |path| {
-                    rusqlite::Connection::open(path)?.execute_batch("CREATE TABLE new (id INTEGER)")
-                })
-                .unwrap();
+            if database == DECISION_DB {
+                // Doctor also finds a damaged decision database that an earlier start moved.
+                let old = format!("{database}.damaged-20000101T000000Z");
+                std::fs::write(state.join(&old), vec![0x5a; 4096]).unwrap();
+                std::fs::write(state.join(format!("{old}-journal")), b"old").unwrap();
+            } else {
+                let path = state.join(database);
+                std::fs::write(&path, vec![0x5a; 4096]).unwrap();
+                std::fs::write(state.join(format!("{database}-journal")), b"old").unwrap();
+                let databases = StartDatabases::begin(std::time::Duration::ZERO);
+                databases
+                    .open(&path, |path| {
+                        rusqlite::Connection::open(path)?
+                            .execute_batch("CREATE TABLE new (id INTEGER)")
+                    })
+                    .unwrap();
+            }
             let findings = fixture.check(Mode::Quick);
             let finding = findings
                 .iter()
@@ -100,7 +112,7 @@ mod tests {
             };
             std::fs::remove_file(kept).unwrap();
         }
-        for (_, (id, _)) in REPLACED.iter().zip(LOST) {
+        for (_, id, _) in LOST {
             assert!(!has(&fixture.check(Mode::Quick), id), "{id}");
         }
     }

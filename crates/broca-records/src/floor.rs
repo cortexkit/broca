@@ -146,6 +146,20 @@ pub const SEND_PROMOTED_FEATURE: &str = "record-fields/v20";
 /// was told that it no longer would.
 pub const SEND_WAITING_FEATURE: &str = "record-fields/v21";
 
+/// A session may hold a restore boundary (`RestoreBoundary`, ledger kind 117), which retires
+/// pre-restore billing obligations and cache-send evidence without asserting payment. An older
+/// build can't decode the record. The store raises the name in the state root and the session
+/// head before a boundary is appended; no product writer emits one yet.
+pub const RESTORE_BOUNDARY_FEATURE: &str = "record-fields/v22";
+
+/// A session may have opened its first plan over imported messages. Older builds refuse an
+/// opening after any run, including the seed that holds those messages.
+pub const ADOPT_IMPORT_FEATURE: &str = "record-fields/v23";
+
+/// A reply may freeze a different cleaning rule from the original one. An older reader would
+/// show and resend different text, so the stored rule cannot be skipped.
+pub const REPLY_CLEANING_FEATURE: &str = "record-fields/v38";
+
 /// State roots that may hold an archive: a session made from another runner's messages. It can
 /// start at a later message than the first, answer a call on the row that made it, and carry
 /// display facts and part numbers of its own. An older reader would count its messages from 1
@@ -190,10 +204,13 @@ pub const KNOWN_FEATURES: &[&str] = &[
     HOOKED_HELD_RESULT_FEATURE,
     SEND_PROMOTED_FEATURE,
     SEND_WAITING_FEATURE,
+    REPLY_CLEANING_FEATURE,
     SEALED_IMPORT_FEATURE,
     SEALED_IMPORT_FEATURE_V2,
     SESSION_STORAGE_FEATURE,
     TOOL_ROUTES_FEATURE,
+    RESTORE_BOUNDARY_FEATURE,
+    ADOPT_IMPORT_FEATURE,
 ];
 
 /// State-root-only floor for usage facts that omit the charge basis group.
@@ -247,6 +264,9 @@ pub const FORMAT_FEATURES: &[&str] = &[
     HOOKED_HELD_RESULT_FEATURE,
     SEND_PROMOTED_FEATURE,
     SEND_WAITING_FEATURE,
+    RESTORE_BOUNDARY_FEATURE,
+    ADOPT_IMPORT_FEATURE,
+    REPLY_CLEANING_FEATURE,
 ];
 
 /// The `sessions` format number this build reads, which `release-manifest.json` declares.
@@ -279,6 +299,15 @@ pub fn record_fields_features() -> Vec<&'static str> {
     names.into_iter().map(|(_, name)| name).collect()
 }
 
+/// The names that this build declares to other computers as readable in a session: every
+/// record-fields floor, and both versions of an import of another runner's messages. A head can
+/// also name [`TOOL_ROUTES_FEATURE`], which isn't declared.
+pub fn session_formats_read() -> Vec<&'static str> {
+    let mut names = record_fields_features();
+    names.extend([SEALED_IMPORT_FEATURE, SEALED_IMPORT_FEATURE_V2]);
+    names
+}
+
 /// The record-fields floor names this build raises before it opens existing sessions, creates a
 /// session, or installs a received one, oldest first. A name joins [`KNOWN_FEATURES`] one
 /// release before it joins this list: the build that first reads a format doesn't write it yet,
@@ -292,9 +321,10 @@ pub const WRITTEN_RECORD_FIELDS_FEATURES: &[&str] = &[
     PERSISTENT_REASONING_FEATURE,
 ];
 
-/// The newest record-fields floor name this build writes (the last of
-/// [`WRITTEN_RECORD_FIELDS_FEATURES`]): the one it raises the floor to before it writes a
-/// session, so the format its new sessions are in.
+/// The newest record-fields floor name that this build raises whatever a session holds: the last
+/// of [`WRITTEN_RECORD_FIELDS_FEATURES`]. It doesn't say what a session needs from its reader. A
+/// session names newer formats in its head, one by one, as soon as it holds a record that needs
+/// one, so another build can read this name and still not that session.
 pub fn newest_record_fields_feature() -> &'static str {
     WRITTEN_RECORD_FIELDS_FEATURES
         .last()

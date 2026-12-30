@@ -132,7 +132,9 @@ impl Timer {
     /// The session's deadline as retention's pass would read it from its records
     /// (`retention::store::session_deadline`), when this timer already knows it at the session's
     /// current state without reading anything: `None` when it doesn't, as for older retention
-    /// seconds not read since the last write, or a frozen policy that no longer decodes.
+    /// seconds not read since the last write, or a frozen policy that no longer decodes. Also
+    /// `None` when nothing happened since the session's log was repaired: only the records from
+    /// before the repair say whether the session was due then and still is.
     pub(super) fn known<B: SessionBackend>(&self, session: &Session<B>) -> Option<Option<u64>> {
         let operations = &session.operations;
         if harness_freeze_blocks_deletion(operations).is_some() {
@@ -159,6 +161,9 @@ impl Timer {
             Some(_) => None,
             None => legacy()?,
         };
+        if session.repair_is_newest_activity() {
+            return None;
+        }
         let busy = has_work(operations);
         Some(crate::retention::policy::deadline(
             starter.as_ref(),
@@ -180,7 +185,52 @@ pub(super) async fn wait(deadline: Option<u64>, clock: &broca_core::clock::Clock
     }
 }
 
+/// How long a session that is due only by a clock that can't be believed waits before it asks
+/// about the clock again: as long as retention's passes do.
+const DOUBTED_CLOCK_PAUSE: std::time::Duration =
+    std::time::Duration::from_millis(crate::retention::SWEEP_INTERVAL_MS);
+
+/// When an open session looks at its deadline again.
+#[derive(Clone, Copy)]
+pub(super) enum NextLook {
+    /// At its deadline, if it has one.
+    At(Option<u64>),
+    /// Its deadline has come by a clock that can't be believed.
+    Doubted,
+}
+
+impl NextLook {
+    pub(super) async fn wait(self, clock: &broca_core::clock::Clock) {
+        match self {
+            Self::At(deadline) => wait(deadline, clock).await,
+            Self::Doubted => tokio::time::sleep(DOUBTED_CLOCK_PAUSE).await,
+        }
+    }
+}
+
 impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
+    /// The deadline that ends the session now, or when to look again. A session that is due only
+    /// by a clock that can't be believed stays open: retention wouldn't delete it, so it would
+    /// close and be opened again at every use.
+    pub(super) fn expires(
+        &self,
+        deadline: Option<u64>,
+        clock: &broca_core::clock::Clock,
+    ) -> Result<u64, NextLook> {
+        let now_ms = clock.now_ms();
+        let Some(due) = deadline.filter(|due| *due <= now_ms) else {
+            return Err(NextLook::At(deadline));
+        };
+        // A release is its owner's word and not the clock's.
+        let released = self.session.operations().released_at_ms.is_some();
+        let registry = self.registry.as_ref();
+        let retention = registry.and_then(|registry| registry.retention_service());
+        if released || retention.is_none_or(|retention| retention.clock_believed(now_ms)) {
+            return Ok(due);
+        }
+        Err(NextLook::Doubted)
+    }
+
     pub(crate) fn with_retention_clock(mut self, clock: broca_core::clock::Clock) -> Self {
         let now = clock.clone();
         self.now_ms = Arc::new(move || now.now_ms());

@@ -322,6 +322,11 @@ pub(super) fn hook_runtime<'a, P, T>(
     })
 }
 
+/// The result of each copy of a repeated call id that isn't sent because of the repetition.
+pub(super) fn repeated_id_result(id: &ToolCallId) -> ToolResult {
+    error_result(id, "duplicate tool_call_id from provider")
+}
+
 /// The checks that come before the approval policy. `None` means the call reaches the policy. A
 /// call a resume already knows is sent as it was, without asking the policy again.
 pub(super) fn gate_call(
@@ -337,7 +342,7 @@ pub(super) fn gate_call(
     // first copy's dispatch.
     if !first {
         return Some(CallPlan::Synthetic {
-            result: error_result(&call.tool_call_id, "duplicate tool_call_id from provider"),
+            result: repeated_id_result(&call.tool_call_id),
             reason: None,
         });
     }

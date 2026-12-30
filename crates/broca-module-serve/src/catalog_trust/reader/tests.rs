@@ -209,6 +209,54 @@ async fn shared_check_expires_from_first_read_and_a_failure_cannot_extend_it() {
     assert_eq!(calls.load(Ordering::Relaxed), 2);
 }
 
+/// The model list was withdrawn while the computer slept. A permission from before counts no more
+/// from the first moment after the wake, although not even a millisecond of the runtime's time has
+/// passed, and neither does an answer to a question from before.
+#[cfg(feature = "test-clock")]
+#[tokio::test]
+async fn a_sleep_ends_a_permission_and_a_read_that_is_going_on() {
+    let clock = Clock::new();
+    let verified = || TrustObservation::Record(record(CatalogTrustState::Verified, ID_A));
+    let (r, next) = scripted(DiskStore::new(root("trust-slept")), &clock, verified());
+    let before = r.check().await;
+    assert!(r.is_current(&before));
+    *next.lock().unwrap() = TrustObservation::Record(record(CatalogTrustState::Withdrawn, ID_A));
+
+    broca_core::clock::pretend_sleep(Duration::from_secs(8 * 60 * 60));
+    assert!(!r.is_current(&before));
+    assert!(r.decision_now().is_none());
+    assert_eq!(r.check().await.decision, TrustDecision::Withdrawn);
+    stop(r).await;
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let r = reader(DiskStore::new(root("trust-slept-reading")), &clock, {
+        let (entered, release, calls) = (entered.clone(), release.clone(), calls.clone());
+        move |_| {
+            let (entered, release) = (entered.clone(), release.clone());
+            let call = calls.fetch_add(1, Ordering::Relaxed);
+            async move {
+                if call != 0 {
+                    let state = CatalogTrustState::Withdrawn;
+                    return TrustObservation::Record(record(state, ID_A));
+                }
+                entered.notify_one();
+                release.notified().await;
+                TrustObservation::Record(record(CatalogTrustState::Verified, ID_A))
+            }
+        }
+    });
+    let mut waiting = Box::pin(r.check());
+    assert!(poll!(waiting.as_mut()).is_pending());
+    wait_for("the read before the sleep", entered.notified(), String::new).await;
+    broca_core::clock::pretend_sleep(Duration::from_secs(8 * 60 * 60));
+    release.notify_one();
+    assert_eq!(waiting.await.decision, TrustDecision::Withdrawn);
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    stop(r).await;
+}
+
 #[tokio::test]
 async fn expired_first_result_cannot_permit_or_save() {
     let clock = Clock::new();

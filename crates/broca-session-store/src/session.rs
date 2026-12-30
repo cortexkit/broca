@@ -57,6 +57,9 @@ pub enum SessionError {
     /// The records carry imported display metadata, which only the prepared import of an archive
     /// may write.
     UnsupportedImportedDisplay,
+    /// A `RestoreBoundary` arrived while the latest run was unfinished or sends were queued,
+    /// checked before any floor was raised. Nothing was appended and the writer is usable.
+    RestoreBoundaryRefused(&'static str),
     /// The open log is damaged, or acknowledged bytes are missing from it. Nothing was changed.
     Damaged(LogEnd),
     /// The records don't fold. The writer is poisoned.
@@ -482,7 +485,9 @@ pub struct Session<B: SessionBackend> {
     /// `keep_sealed_derived`).
     sealed_entries: read::SealedEntries,
     /// Told of every batch this writer appends (see [`Session::observe_appends`]).
-    observer: Option<PositionedAppendObserver>,
+    observer: Option<FoldedAppendObserver>,
+    /// Made for the first observer that asks for it, so a session that is only read holds none.
+    append_waits: std::sync::OnceLock<AppendWaits>,
     /// The open log's records kept in memory (see `kept`).
     kept: kept::KeptRecords,
     request_history: request_history::RequestHistoryIndex,
@@ -542,6 +547,29 @@ enum AppendSource {
 /// returns, so it sees the records in seq order and only once they're written.
 pub type AppendObserver = Box<dyn FnMut(Appended<'_>) + Send + Sync>;
 
+/// What an append observer has handed to another task and the append is to wait for.
+pub type AppendWait = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+/// The waits a session's observers left (see [`Session::append_waits`]).
+#[derive(Clone, Default)]
+pub struct AppendWaits(std::sync::Arc<std::sync::Mutex<Vec<AppendWait>>>);
+
+impl AppendWaits {
+    pub fn push(&self, wait: AppendWait) {
+        self.lock().push(wait);
+    }
+
+    fn take(&self) -> Vec<AppendWait> {
+        std::mem::take(&mut *self.lock())
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<AppendWait>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 /// Writer-owned byte boundaries sampled when an append observer is called. `written_through`
 /// bounds every record told by that callback; only `synced_through` is crash-durable.
 #[derive(Clone, Copy)]
@@ -585,6 +613,10 @@ fn replay_next_seq(head: &Head, checkpoint_next_seq: u64, last_seq: Option<u64>)
 }
 
 pub type PositionedAppendObserver = Box<dyn FnMut(Appended<'_>, AppendPosition) + Send + Sync>;
+
+/// An observer that sees the session's state after the entire batch has been applied.
+pub type FoldedAppendObserver =
+    Box<dyn FnMut(Appended<'_>, AppendPosition, &Operations) + Send + Sync>;
 
 impl<B: SessionBackend> Session<B> {
     /// Creates a session at `addr`, in the cipher mode `deployment` creates sessions in (see
@@ -810,6 +842,7 @@ impl<B: SessionBackend> Session<B> {
             enrollment: Default::default(),
             sealed_entries: Default::default(),
             observer: None,
+            append_waits: Default::default(),
             kept: kept::KeptRecords::from_next(next_seq, true),
             request_history: Default::default(),
             media: Default::default(),
@@ -1002,6 +1035,26 @@ impl<B: SessionBackend> Session<B> {
                 log,
             });
         }
+        // On the heap: this future is over 20 KB, and every future that reads a session would
+        // grow by it, up to callers that are polled on a thread with a small stack.
+        Box::pin(Self::read_under(
+            backend,
+            addr,
+            (head, key, version),
+            at,
+            per_run,
+        ))
+        .await
+    }
+
+    /// [`Session::read`] once the session's head is read and may be served.
+    async fn read_under(
+        backend: B,
+        addr: SessionAddr,
+        (head, key, version): (Head, DataKey, Version),
+        at: Option<&Position>,
+        per_run: bool,
+    ) -> Result<Loaded<B>, SessionError> {
         let open = head
             .open_log
             .clone()
@@ -1062,6 +1115,7 @@ impl<B: SessionBackend> Session<B> {
             enrollment: Default::default(),
             sealed_entries: Default::default(),
             observer: None,
+            append_waits: Default::default(),
             kept,
             request_history,
             media: media.finish(),
@@ -1202,6 +1256,8 @@ impl<B: SessionBackend> Session<B> {
         {
             return Err(SessionError::ChangeOpen);
         }
+        // Refuse a misplaced restore boundary before any floor or head feature is raised.
+        let restores = self.check_restore_boundaries(records)?;
         if source == AppendSource::Caller {
             store_features::reject_imported_displays(records)?;
             self.check_archive_append(records)?;
@@ -1215,6 +1271,10 @@ impl<B: SessionBackend> Session<B> {
         {
             self.require_record_feature(broca_records::floor::SESSION_ADOPTED_FEATURE)
                 .await?;
+            if records.iter().any(|record| matches!(record, Record::SessionAdopted(receipt)
+                if receipt.opening.as_ref().is_some_and(|opening| opening.import_generation.is_some()))) {
+                self.require_record_feature(broca_records::floor::ADOPT_IMPORT_FEATURE).await?;
+            }
         }
         self.fence_tool_removal_records(records).await?;
         if records.iter().any(store_features::record_has_routes) {
@@ -1283,6 +1343,17 @@ impl<B: SessionBackend> Session<B> {
         // A build that can't read it would let the send wait another five minutes.
         if records.iter().any(store_features::record_has_send_wait) {
             self.require_record_feature(broca_records::floor::SEND_WAITING_FEATURE)
+                .await?;
+        }
+        // A build that can't read a restore boundary refuses the session once its head names it.
+        if restores {
+            self.require_record_feature(broca_records::floor::RESTORE_BOUNDARY_FEATURE)
+                .await?;
+        }
+        if records.iter().any(
+            |record| matches!(record, Record::EntryFacts(facts) if facts.reply_cleaning.is_some()),
+        ) {
+            self.require_record_feature(broca_records::floor::REPLY_CLEANING_FEATURE)
                 .await?;
         }
         let timing = crate::metrics::Phase::Append
@@ -1369,6 +1440,7 @@ impl<B: SessionBackend> Session<B> {
             records,
             durable: barrier,
         });
+        self.await_observers().await;
         Ok((first, media))
     }
 
@@ -1377,7 +1449,7 @@ impl<B: SessionBackend> Session<B> {
     /// into the new log, and a revert's replacing the history. One observer at a time; a new one
     /// replaces the last.
     pub fn observe_appends(&mut self, mut observer: AppendObserver) {
-        self.observer = Some(Box::new(move |appended, _| observer(appended)));
+        self.observer = Some(Box::new(move |appended, _, _| observer(appended)));
     }
 
     /// Observe appends alongside the existing observer, without changing its records or order.
@@ -1388,14 +1460,43 @@ impl<B: SessionBackend> Session<B> {
     /// Observe appends with the writer's actual written and synced byte boundaries. The
     /// snapshot is taken on the writer task, before any observer can hand off a live hint.
     pub fn add_positioned_append_observer(&mut self, mut observer: PositionedAppendObserver) {
+        self.add_folded_append_observer(Box::new(move |appended, position, _| {
+            observer(appended, position)
+        }));
+    }
+
+    /// Observe appends with the session's state after each, for what a record alone doesn't say.
+    pub fn add_folded_append_observer(&mut self, mut observer: FoldedAppendObserver) {
         let prior = self.observer.take();
         self.observer = Some(match prior {
-            Some(mut prior) => Box::new(move |appended, position| {
-                prior(appended, position);
-                observer(appended, position);
+            Some(mut prior) => Box::new(move |appended, position, operations| {
+                prior(appended, position, operations);
+                observer(appended, position, operations);
             }),
             None => observer,
         });
+    }
+
+    /// Where an observer leaves what an append is to wait for before it returns. The observers run
+    /// on a thread that other sessions share, so one that has to write something hands the write
+    /// to another task and leaves the wait here.
+    pub fn append_waits(&self) -> AppendWaits {
+        self.append_waits.get_or_init(AppendWaits::default).clone()
+    }
+
+    /// Waits for what the observers of the last append left in [`Session::append_waits`].
+    async fn await_observers(&mut self) {
+        let waits = self.append_waits.get().map(AppendWaits::take);
+        let Some(waits) = waits.filter(|waits| !waits.is_empty()) else {
+            return;
+        };
+        // A caller that gives up here never gets what the append returns, as one that gives up
+        // while the log is written, so this writer refuses to go on after both.
+        self.poisoned = true;
+        for wait in waits {
+            wait.await;
+        }
+        self.poisoned = false;
     }
 
     fn observed(&mut self, appended: Appended<'_>) {
@@ -1409,6 +1510,7 @@ impl<B: SessionBackend> Session<B> {
                     synced_through: self.encoder.synced_through(),
                     attempt_position,
                 },
+                &self.operations,
             );
         }
     }
@@ -1589,6 +1691,13 @@ impl<B: SessionBackend> Session<B> {
         self.window.newest_activity_ms
     }
 
+    /// Whether nothing happened in the session since a repair of its damaged log wrote its notice,
+    /// as far as the open log tells: [`Session::open_log_activity_ms`] is then the repair's time.
+    pub fn repair_is_newest_activity(&self) -> bool {
+        self.window.repaired_at_ms.is_some()
+            && self.window.newest_activity_ms <= self.window.repaired_at_ms
+    }
+
     /// The id for a new message whose `EntryFacts` record will be the `offset`th record (from 0)
     /// of the next batch: `g<generation>.<seq of that record>`. A seq can repeat after a crash,
     /// since a record that never became durable gives its number back, but never under the same
@@ -1651,21 +1760,6 @@ impl<B: SessionBackend> Session<B> {
     /// only keep the provider cache warm resend the same bytes and do not replace these facts.
     pub fn last_request_history(&self) -> Option<RequestHistory> {
         self.request_history.previous
-    }
-
-    /// Where the current applied and accepted view records live. Check these hints against the
-    /// view versions held in `self.operations` before using the records.
-    pub fn request_view_records(&self) -> (Option<RequestView>, Option<RequestView>) {
-        (
-            self.request_history.applied(),
-            self.request_history.latest(),
-        )
-    }
-
-    /// Whether the conversation has stayed unchanged since the last view was accepted.
-    /// An unfinished tool turn cannot prove the conversation stayed unchanged.
-    pub fn request_view_still_matches_transcript(&self) -> bool {
-        self.request_history.accepted_on(&self.conversation)
     }
 
     /// What this session holds in memory, by holder (see [`SessionHeld`]). The backend handle

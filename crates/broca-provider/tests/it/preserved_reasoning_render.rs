@@ -1,16 +1,18 @@
 //! A run that froze the catalog's `preserved_reasoning` fact renders by it: a Responses or
 //! ChatGPT run that froze `true` leaves out the encrypted reasoning items its history's floor
-//! covers, a run that froze `false` keeps all of its reasoning, and a config without the fact
+//! covers, and a Bedrock one the signed blocks; a run that froze `false` keeps all of its reasoning, and a config without the fact
 //! renders exactly as before the member existed.
 
 use std::sync::Arc;
 
 use broca_protocol::content::EncryptedReasoningFormat;
+use broca_protocol::request::ModelHandle;
 use broca_protocol::{CallOptions, ContentBlock, Message, Role};
 use broca_provider::families::{
-    anthropic_frozen_config, gemini_frozen_config, openai_chat_frozen_config,
-    openai_responses_chatgpt_frozen_config, openai_responses_frozen_config, AnthropicMessages,
-    Gemini, OpenAiChat, OpenAiResponses, OpenAiResponsesChatgpt,
+    anthropic_frozen_config, bedrock_frozen_config, gemini_frozen_config,
+    openai_chat_frozen_config, openai_responses_chatgpt_frozen_config,
+    openai_responses_frozen_config, AnthropicMessages, BedrockConverse, Gemini, OpenAiChat,
+    OpenAiResponses, OpenAiResponsesChatgpt,
 };
 use broca_provider::spec::WireFamilyId;
 use broca_provider::wire::{FrozenRenderConfig, WireFamily};
@@ -153,6 +155,38 @@ fn an_unbound_anthropic_run_keeps_signed_thinking_under_a_floor() {
     );
 }
 
+/// Claude on Bedrock binds its thinking like Claude at Anthropic does, for the models the catalog
+/// says so of. Any other Bedrock run sends all of its thinking back, whatever the floor.
+#[test]
+fn a_bound_bedrock_run_leaves_out_signed_thinking_before_the_floor() {
+    let model = ModelHandle::new("amazon-bedrock", "anthropic.claude-opus-5-5");
+    let frozen = bedrock_frozen_config(&model.model_id);
+    assert!(frozen.bedrock_reasoning);
+    let turns = |floor| {
+        let mut opts = two_turns(signed, floor);
+        for message in &mut opts.prompt {
+            message.origin = Some(model.clone());
+        }
+        opts.target_model = Some(model.clone());
+        opts
+    };
+    let render = |fact, floor| {
+        body(
+            &BedrockConverse,
+            &with_fact(frozen.clone(), fact),
+            &turns(floor),
+        )
+    };
+    let cut = render(Some(true), Some(2));
+    assert!(!cut.contains("signature-before"), "{cut}");
+    assert!(cut.contains("signature-after"), "{cut}");
+    let whole = render(Some(true), None);
+    assert!(whole.contains("signature-before") && whole.contains("signature-after"));
+    for fact in [None, Some(false)] {
+        assert_eq!(render(fact, Some(2)), whole, "{fact:?}");
+    }
+}
+
 /// Gemini and OpenAI Chat don't drop reasoning whatever the fact says: a floor and the fact
 /// leave their requests as they render with neither.
 #[test]
@@ -214,4 +248,8 @@ fn the_decision_table() {
         assert!(!with_fact(frozen.clone(), Some(false)).drops_reasoning_before_change());
         assert!(!with_fact(frozen, None).drops_reasoning_before_change());
     }
+    let bedrock = bedrock_frozen_config("anthropic.claude-opus-5-5");
+    assert!(with_fact(bedrock.clone(), Some(true)).drops_reasoning_before_change());
+    assert!(!with_fact(bedrock.clone(), Some(false)).drops_reasoning_before_change());
+    assert!(!with_fact(bedrock, None).drops_reasoning_before_change());
 }

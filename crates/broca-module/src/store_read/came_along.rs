@@ -34,10 +34,12 @@ struct Row {
     facts: Arc<EntryFacts>,
 }
 
-/// The rows among `entries`, a page that `source` served, that came along.
+/// The rows among `entries`, a page that `source` served, that came along. With `page_from` the
+/// page is one step of a longer one that starts there.
 pub(super) async fn rows<B: SessionBackend>(
     source: &PageSource<'_, B>,
     entries: &[StoredEntry],
+    page_from: Option<u64>,
 ) -> Result<CameAlong, SessionError> {
     let mut came = CameAlong::default();
     // The rows of a part that another module closed are read whole by their own reader.
@@ -48,8 +50,7 @@ pub(super) async fn rows<B: SessionBackend>(
     for (index, entry) in entries.iter().enumerate() {
         let facts = entry.state.facts.as_ref();
         if let Some(facts) = facts.filter(|facts| facts.imported_display.is_some()) {
-            let names_call = facts.delivery_tool_call_id.is_some() || !facts.notices.is_empty();
-            if names_call && !calls_seen {
+            if names_call(entry) && !calls_seen {
                 came.before = calls_before(source, &entries[0]).await?;
                 calls_seen = true;
             }
@@ -63,7 +64,56 @@ pub(super) async fn rows<B: SessionBackend>(
         }
         calls_seen |= entry.state.turn.is_some();
     }
+    let first = entries.first().map_or(0, |first| first.ordinal);
+    if let Some(from) = page_from.filter(|from| *from < first) {
+        if names_unknown_call(&came.before, entries) {
+            came.before = calls_of_page(source, from, entries).await?;
+        }
+    }
     Ok(came)
+}
+
+/// Whether `entry` came along and says that something went out with a call's result.
+fn names_call(entry: &StoredEntry) -> bool {
+    entry.state.facts.as_ref().is_some_and(|facts| {
+        facts.imported_display.is_some()
+            && (facts.delivery_tool_call_id.is_some() || !facts.notices.is_empty())
+    })
+}
+
+/// Whether one of `entries` names a call that neither `before` nor an entry up to it made.
+fn names_unknown_call(before: &[Arc<TurnFacts>], entries: &[StoredEntry]) -> bool {
+    let mut calls: Vec<_> = before.iter().flat_map(|turn| &turn.calls).collect();
+    entries.iter().any(|entry| {
+        calls.extend(entry.state.turn.iter().flat_map(|turn| &turn.calls));
+        let Some(facts) = entry.state.facts.as_ref().filter(|_| names_call(entry)) else {
+            return false;
+        };
+        let carrier = facts.delivery_tool_call_id.as_deref();
+        let known = |id: &str| calls.iter().any(|call| call.tool_call_id.0 == id);
+        let told = |key: &str| calls.iter().any(|call| call.call_key == key);
+        carrier.is_some_and(|id| !known(id)) || facts.notices.iter().any(|n| !told(&n.call_key))
+    })
+}
+
+/// The calls that a page from message `from` through `entries` knows of before it comes to
+/// `entries`. A send can have gone out with a result much earlier than the message that says so.
+async fn calls_of_page<B: SessionBackend>(
+    source: &PageSource<'_, B>,
+    from: u64,
+    entries: &[StoredEntry],
+) -> Result<Vec<Arc<TurnFacts>>, SessionError> {
+    let count = entries[0].ordinal.saturating_sub(from) as usize;
+    let earlier = source.entries(from, count).await?;
+    let mut page = earlier.iter().chain(entries);
+    let mut calls = match page.find(|entry| names_call(entry) || entry.state.turn.is_some()) {
+        Some(entry) if names_call(entry) => {
+            calls_before(source, earlier.first().unwrap_or(&entries[0])).await?
+        }
+        _ => Vec::new(),
+    };
+    calls.extend(earlier.iter().filter_map(|entry| entry.state.turn.clone()));
+    Ok(calls)
 }
 
 /// The calls of the turn that `first`, the first message of a page, goes on with.

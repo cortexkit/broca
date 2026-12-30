@@ -37,8 +37,10 @@ paths rather than begin an empty history (`crates/broca-module-serve/src/state_r
   system-one.db             SQLite: System One decision batches and their facts
   grants.db                 SQLite: consent grants and held tool calls
   late-results.db           SQLite: late-result intake registrations
-  *.db.damaged-<time>       a damaged run-index.db, system-one.db or grants.db (below)
-  check-databases           has the next start check those three, after one that met damage
+  *.copy-number             the newest number of run-index.db or late-results.db, which tells an
+                            older copy that was put back; never copied or put back with it
+  *.db.damaged-<time>       a kept run-index.db, grants.db or late-results.db (below)
+  check-databases           asks the next start to check for damage after a failed start
   media-uploads/            uploads, kept for an hour; `sent/` names those an accepted send took
   agent-data/               state of Fonso moves to other computers (cuts and their fences)
   leases/                   per-session writer leases
@@ -54,8 +56,9 @@ paths rather than begin an empty history (`crates/broca-module-serve/src/state_r
 
 A root that served a build before 0.4.112 may still hold folders named `wal*`, `media`,
 `media-durable`, `media-ephemeral` or `conversion-*`, a `conversion-ledger.db`, a `caps.db` and a
-`wal-feature-floor`. broca reads none of them; `scripts/migrate-feature-floor.py` moves the floor
-and removes the rest.
+`wal-feature-floor`. Current broca does not support roots from those releases and does not read
+those files. For an old root, use a release that still shipped the migration tool before starting
+current broca.
 
 `format-floor.json` holds `{"floors":{"sessions":N}}`. N is the lowest session format number a
 program must read to use this root safely. `ck upgrade --undo` reads it and refuses to put back a
@@ -85,18 +88,58 @@ non-zero at once, without writing to the root. The file holds no data and never 
 as holding state. `broca-session` does not take it
 (`crates/broca-module-serve/src/state_root_lock.rs`).
 
-A start that finds `run-index.db`, `system-one.db` or `grants.db` damaged renames the file to
-`<name>.damaged-<UTC time>`, together with SQLite's files beside it, and goes on with an empty
-one. Only SQLite's "corrupt" and "not a database" count as damage. Broca never deletes the
-renamed file, and `ck doctor` says what was lost for as long as it is there
-(`crates/broca-module-serve/src/start_databases.rs`).
+When Model Runner finds damage in `run-index.db`, `grants.db` or `late-results.db` at startup,
+it sets aside the database and SQLite's files beside it under `<name>.damaged-<UTC time>` and
+starts with a new database. Spending limits may not count usage that Spending Tracker had not
+read. Model Runner asks again for saved model-tool permissions. It rebuilds the late-result
+database from session records, but some results and cancellations for finished runs that started
+more than seven days ago may be lost. Health reports a replacement until the first startup more
+than 24 hours after the time in the file name. `ck doctor` reports the file for as long as it
+exists, including `system-one.db.damaged-*` files that earlier versions kept.
+
+Model Runner leaves a damaged `system-one.db` in place with its side files. Decision requests
+that need this database return permanent `store_damaged` errors. Other requests still work.
+Repair `system-one.db` or move it with any `system-one.db-wal`, `system-one.db-shm` and
+`system-one.db-journal` files, then restart Model Runner.
+
+An interrupted write is not damage. Model Runner lets SQLite undo the write before it decides
+whether the database is damaged. It keeps the files that remain after SQLite recovers them.
 
 Retention publishes an expiry marker at
 `session-store-ephemeral/expired/<addr>/<session_id>` before deleting a session's head, logs
-and objects, under the same session lease. The marker remains after the address is reused:
-reads of deleted runs stay `expired`, while a send can create a fresh session that carries the
-deleted sessions' tag floors. `session-store-ephemeral/retention-deadlines.json` keeps the
-deadline retention found for each session, with the position it read the session at, so the
+and objects, under the same session lease. A send that reuses the address while the marker
+remains starts above the part, notice and history counters saved in the marker. A release
+forgets the address as part of deleting it; timed expiry keeps the address for another 30 days.
+Once forgotten, `session.head` reports no head and `session.read` returns the empty transcript
+of an unwritten session rather than `expired`. A fresh session starts its counters over with
+a new `g<16 hex digits>` message ID prefix from its first message.
+An already-bound route can create that new session at its old address only if the name is
+still reserved there or has no reservation. If a later bind reserved a different address,
+the creating send refuses `session_address_ambiguous` without writing and must bind again.
+
+Forgetting waits until no session files, sealed part, unsettled call or pending event still
+needs the address. A move or archive marker also holds the name, so it can't be reused here while
+the chat is held elsewhere. Forgetting deletes the address's session references, reservation and
+census rows from `run-index.db`, then unlinks the marker, still under the lease. A crash before
+the unlink leaves the evidence needed to retry. Usage facts and event rows have their own
+lifetimes and aren't removed; SQLite reuses freed pages without compacting the database. The
+periodic full sweep starts a separate pass over at most 2,000 marker addresses. It pauses for
+100 ms between addresses while runs or batches are in flight, with no session or index locks
+held during the pause. Stopping cancels the pause and prevents the next address. Index rows
+without markers aren't evidence of a deletion and stay, including any brought back by an older
+copy of the database. A marker with an unreadable sequence or time also stays.
+
+Before removing markers, retention durably raises `session-store-ephemeral/forgotten` once
+for the batch. This file holds a single counter and no names. A fresh keyed send uses the
+higher of that counter and the address's remaining marker sequences, so reusing a send key
+doesn't reuse a billed run ID. A new marker uses one more than that same maximum. Empty send
+keys keep the address's own marker sequence, or use the ID minted for the session's head once
+the counter exists and the address has no marker. Without a counter file, all keys use the
+bind triple and send key, plus the address's marker sequence if there is one.
+An unreadable counter refuses a session open or a forget rather than risking ID reuse.
+
+`session-store-ephemeral/retention-deadlines.json` keeps the deadline retention found for each
+session, with the position it read the session at, so the
 first pass after a restart reads only the sessions written to since. It holds addresses,
 positions and times, never content, and it is a cache: a missing or unreadable file means
 every session is read again. `session-store-ephemeral/retention-clock.json` keeps the time of
@@ -180,7 +223,7 @@ Usage facts for metering.
 
 | Column | Type | Notes |
 |---|---|---|
-| `export_seq` | INTEGER PRIMARY KEY AUTOINCREMENT | Insertion order. Increasing but **not dense**. |
+| `export_seq` | INTEGER PRIMARY KEY AUTOINCREMENT | Insertion order. Increasing but **not dense**: after an older copy of the database was put back, it goes on from the time in Unix milliseconds, behind the facts the copy lacks. |
 | `fact_id` | TEXT NOT NULL UNIQUE | The fact's identity (below). Independent of usage and time. |
 | `run_id` | TEXT NOT NULL | Indexed (`export_facts_run_id`). Empty for a flow's System One fact. |
 | `segment_json` | TEXT NOT NULL | The fact. |

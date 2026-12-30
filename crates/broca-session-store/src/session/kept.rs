@@ -532,6 +532,7 @@ impl<B: SessionBackend> Session<B> {
         self.encoder.synced();
         self.poisoned = false;
         self.observed(super::Appended::Synced);
+        self.await_observers().await;
         Ok(())
     }
 }

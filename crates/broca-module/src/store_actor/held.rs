@@ -2,8 +2,8 @@
 
 use super::*;
 use crate::held_slots::{HeldIntake, HeldIntakeDecision};
+use broca_core::clock::{sleep_until, SleepAwareInstant};
 use broca_session_store::fold::operations::{Resolution, Run};
-use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 pub(super) fn has_saved_held_result(run: &Run) -> bool {
@@ -16,7 +16,9 @@ pub(super) struct SavedHeldWake {
     readiness: Option<tokio::sync::watch::Receiver<u64>>,
     attempted: u64,
     in_flight: Option<usize>,
-    retry_at: Option<Instant>,
+    /// When a saved answer that couldn't be taken is tried again. Counts the time that the computer
+    /// sleeps: whatever stood in the way, such as a locked vault, can be over by then.
+    retry_at: Option<SleepAwareInstant>,
     failed_attempts: u8,
     shutdown: Option<(CancellationToken, CancellationToken)>,
 }
@@ -56,7 +58,9 @@ impl SavedHeldWake {
             .readiness
             .as_mut()
             .map_or(1, |changes| *changes.borrow_and_update());
-        let retry_due = self.retry_at.is_some_and(|at| Instant::now() >= at);
+        let retry_due = self
+            .retry_at
+            .is_some_and(|at| SleepAwareInstant::now() >= at);
         if generation == 0 || (self.attempted == generation && !retry_due) {
             return None;
         }
@@ -114,7 +118,7 @@ impl SavedHeldWake {
         // account-limit admission checks (30 seconds to ten minutes).
         self.failed_attempts = self.failed_attempts.saturating_add(1);
         let seconds = (30 << (self.failed_attempts - 1).min(5)).min(600);
-        self.retry_at = Some(Instant::now() + std::time::Duration::from_secs(seconds));
+        self.retry_at = Some(SleepAwareInstant::now() + std::time::Duration::from_secs(seconds));
     }
 
     fn clear_retry(&mut self) {
@@ -134,7 +138,7 @@ impl SavedHeldWake {
         let shutdown = self.shutdown.as_ref();
         tokio::select! {
             _ = async { self.readiness.as_mut().unwrap().changed().await }, if self.readiness.is_some() => {},
-            _ = async { tokio::time::sleep_until(self.retry_at.unwrap()).await }, if self.retry_at.is_some() => {},
+            _ = async { sleep_until(self.retry_at.unwrap()).await }, if self.retry_at.is_some() => {},
             _ = async { shutdown.unwrap().0.cancelled().await }, if shutdown.is_some() => {},
             _ = async { shutdown.unwrap().1.cancelled().await }, if shutdown.is_some() => {},
             else => std::future::pending().await,
@@ -146,6 +150,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     pub(super) async fn accept_held_result(
         &mut self,
         entry: HeldIntake,
+        mailbox: Option<&mut Commands>,
     ) -> Result<HeldIntakeDecision, String> {
         let HeldIntake {
             slots,
@@ -212,20 +217,31 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             if self.run.is_some() || !self.waiting_on_hold() {
                 return Err("the frozen held batch has not parked".into());
             }
+            if result.has_files() {
+                return Err(crate::held_slots::HELD_UNTIL_THAW.into());
+            }
             // Nothing is written before the hooks have answered: the record may leave with the chat
             // for another harness, and what a hook takes out must not leave with it.
+            let run_id = run.run_id.clone();
+            let (batch_id, module) = (held.batch_id.clone(), held.module.clone());
             let hooks = self.late_hooks(&registration.call_key).await?;
             // A result of the runner's own needs no hook, but is marked all the same: nothing in it
             // tells the thaw that no provider wrote it. An unknown outcome names itself.
             let hooked = hooks.subscribed() && !result.is_outcome_unknown();
             let unanswered = !result.answered_by_provider();
-            let settled = hooks.settle(result).await?;
+            let settled = self
+                .while_serving_run(hooks.settle(result), mailbox, &mut Default::default())
+                .await?;
+            // A stop while the hooks were asked closes the call. The provider still has the entry.
+            if self.run.is_some() || !self.waiting_on_hold() {
+                return Err("the held call was closed while its hooks were asked".into());
+            }
             let record = Record::HarnessHeldResult(Arc::new(
                 broca_session_store::record::HarnessHeldResult {
-                    run_id: run.run_id.clone(),
-                    batch_id: held.batch_id.clone(),
+                    run_id,
+                    batch_id,
                     tool_call_id: tool_call_id.clone(),
-                    module: held.module.clone(),
+                    module,
                     call_key: registration.call_key.clone(),
                     event_id,
                     result: settled.result,
@@ -370,7 +386,25 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         }
     }
 
+    /// Lets the held run go on with what was handed over for it. The error is why it can't now. A
+    /// result it doesn't take stays with its provider, which hands it over again.
     pub(super) async fn resume_held(&mut self) -> Result<(), String> {
+        let resumed = self.continue_held().await;
+        if self.run.is_none() {
+            self.results_not_taken();
+        }
+        resumed
+    }
+
+    /// Tells whoever handed a late result over that no run takes it now. The provider's feed waits
+    /// for this chat before it goes on to the next one.
+    pub(super) fn results_not_taken(&self) {
+        if let Some(lifecycle) = self.executor.provider_held_lifecycle() {
+            lifecycle.results_not_taken(&self.key);
+        }
+    }
+
+    async fn continue_held(&mut self) -> Result<(), String> {
         self.settle_ended_calls();
         if self.freeze_keeps_run() && (self.run.is_none() || self.paused().is_some()) {
             // The held batch cannot sync the deposit until thaw. Leave the provider's entry
@@ -397,8 +431,28 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             return Ok(());
         };
         let start = self.recovery_start(run)?;
-        self.start_run(start, None, None, StoreRunMode::Resume)
-            .await;
-        Ok(())
+        self.resume_run(start).await.map_err(String::from)
+    }
+}
+
+#[cfg(all(test, feature = "test-clock"))]
+mod wake_tests {
+    use super::*;
+
+    /// A saved answer that couldn't be taken waits up to ten minutes. A night that passed
+    /// meanwhile ends the wait at the wake.
+    #[tokio::test(start_paused = true)]
+    async fn a_saved_answer_is_tried_again_at_the_wake() {
+        let minutes = |minutes: u64| std::time::Duration::from_secs(minutes * 60);
+        let watcher = tokio::spawn(broca_core::clock::watch_for_wakes());
+        let mut wake = SavedHeldWake::new(None);
+        wake.retry_at = Some(SleepAwareInstant::now() + minutes(10));
+        let started = tokio::time::Instant::now();
+        let early = tokio::time::timeout(minutes(1), wake.wait(None)).await;
+        assert!(early.is_err());
+        broca_core::clock::pretend_sleep(minutes(8 * 60));
+        wake.wait(None).await;
+        assert!(started.elapsed() < minutes(2), "{:?}", started.elapsed());
+        watcher.abort();
     }
 }

@@ -1,3 +1,4 @@
+use super::queued_unreadable_tests::Interrupted;
 use super::tests::{
     auth_failure, bind, deployment, idle, request, text_step, triple, Commands, ADDR,
 };
@@ -255,20 +256,22 @@ impl Fixture {
         let (reply, answer) = oneshot::channel();
         self.actor
             .handle(LineageCmd::Send {
-                list_wait: Default::default(),
-                session_class: None,
-                retention: None,
-                stop_sequences_named: false,
-                conversation_key: None,
-                title: None,
-                run_id: Some(RunId("r1".into())),
-                request: Box::new(request("first")),
-                kind: RunKind::FreshOrResume,
-                key: SendKey::RunId,
-                skip_materialization: false,
-                delivery: broca_protocol::Delivery::Queue,
-                plan: None,
-                order: None,
+                send: crate::session_cmd::ActorSend {
+                    list_wait: Default::default(),
+                    session_class: None,
+                    retention: None,
+                    stop_sequences_named: false,
+                    conversation_key: None,
+                    title: None,
+                    run_id: Some(RunId("r1".into())),
+                    request: Box::new(request("first")),
+                    kind: RunKind::FreshOrResume,
+                    key: SendKey::RunId,
+                    skip_materialization: false,
+                    delivery: broca_protocol::Delivery::Queue,
+                    plan: None,
+                    order: None,
+                },
                 reply,
             })
             .await;
@@ -325,6 +328,83 @@ async fn timed_holds_use_the_later_of_the_router_time_and_thirty_second_floor() 
             Some(broca_protocol::RunFinishReason::Completed)
         );
     }
+}
+
+impl Fixture {
+    fn assert_moved(&self, label: &str) {
+        assert_eq!(self.executor.asks.load(Ordering::SeqCst), 2, "{label}");
+        let run = self.actor.session.operations().run.as_ref().unwrap();
+        assert_eq!(
+            run.finished,
+            Some(broca_protocol::RunFinishReason::Completed),
+            "{label}"
+        );
+    }
+}
+
+/// Routing said when to ask it again about a turn that waits for a sign-in, and the turn can't be read
+/// at that time. It is asked at the next try.
+#[tokio::test]
+async fn a_timed_hold_whose_turn_cannot_be_read_for_a_moment_is_tried_again() {
+    let replies = vec![RoutingReply::Hold(Some(2_000)), RoutingReply::Move];
+    let mut fixture = Fixture::new("unreadable-hold", replies).await;
+    fixture.check().await;
+    let (parts, failing) = Interrupted::over(fixture.parts.clone());
+    fixture.actor.parts = parts;
+    let due = fixture.next();
+    fixture.time(due);
+    failing.store(true, Ordering::SeqCst);
+    let timer = fixture.actor.account_limit_timer.clone().unwrap();
+    let error = fixture.actor.wake_account_limit(timer).await.unwrap_err();
+    assert!(error.contains("too many open files"), "{error}");
+    assert!(fixture.actor.run.is_none());
+    let again = fixture.next();
+    assert!(again > due, "not at once");
+
+    failing.store(false, Ordering::SeqCst);
+    fixture.time(again);
+    fixture.wake().await;
+    fixture.assert_moved("timed hold");
+}
+
+/// A chat opens with a turn that waits for a sign-in, and the turn can't be read at that moment.
+/// Routing is asked for another account once it can.
+#[tokio::test]
+async fn the_question_at_the_open_waits_until_the_turn_can_be_read() {
+    let replies = vec![RoutingReply::Refuse, RoutingReply::Move];
+    let mut fixture = Fixture::new("unreadable-open", replies).await;
+    fixture.check().await;
+    let Fixture {
+        actor,
+        executor,
+        root,
+        backend,
+        parts,
+    } = fixture;
+    drop(actor);
+    let session = Session::load(backend, SessionAddr(ADDR.into()), &triple(), &deployment())
+        .await
+        .unwrap();
+    let (parts, failing) = Interrupted::over(parts);
+    failing.store(true, Ordering::SeqCst);
+    let actor = StoreActor::new(bind(), session, executor.clone(), Box::new(parts.clone()))
+        .with_retention_clock(executor.clock.clone());
+    let mut fixture = Fixture {
+        actor,
+        executor,
+        root,
+        backend,
+        parts,
+    };
+    fixture.actor.recover().await;
+    fixture.actor.probe_sign_in().await;
+    assert!(fixture.actor.run.is_none());
+    assert!(fixture.actor.sign_in_open_owed);
+
+    failing.store(false, Ordering::SeqCst);
+    fixture.actor.probe_sign_in().await;
+    fixture.actor.run_current_to_end().await;
+    fixture.assert_moved("open");
 }
 
 #[tokio::test]

@@ -222,7 +222,13 @@ async fn runner_rows<B: SessionBackend>(
         let Some(rules) = runs[run_id] else { continue };
         let mut message = broca_protocol::Message::clone(&stored.message);
         let mut high = base;
-        broca_protocol::tags::number_message(&mut message, rules, &mut high).map_err(|_| {
+        broca_protocol::tags::number_message_with_rule(
+            &mut message,
+            rules,
+            facts.reply_cleaning.unwrap_or_default(),
+            &mut high,
+        )
+        .map_err(|_| {
             damaged(format!(
                 "message {}'s part numbers overflow",
                 stored.ordinal

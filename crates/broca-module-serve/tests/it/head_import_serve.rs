@@ -285,6 +285,8 @@ struct Rig {
     writer: tokio::io::WriteHalf<tokio::io::DuplexStream>,
     _serve: tokio::task::JoinHandle<Result<ServeEnd, broca_module_serve::serve::ServeIoError>>,
     registry: Arc<LineageRegistry>,
+    /// The database that the registry resolves session addresses in, which only the registry owns.
+    addresses: std::sync::Weak<broca_store::SqliteStore>,
     corr: u64,
     runner: HeadRunner,
     admitter: Arc<HeadPlan>,
@@ -342,7 +344,6 @@ impl Rig {
         let registry = LineageRegistry::new(Arc::new(opener));
         registry.set_store_restorer(Arc::new(
             broca_module_serve::store_restore::StoreRestore::new(
-                registry.clone(),
                 &dir,
                 Arc::new(broca_module::store_open::StoreSlot::loaded(runtime.clone())),
                 Arc::new(FileLeaseStore::new(dir.join("leases"))),
@@ -356,6 +357,7 @@ impl Rig {
             &broca_store::session_refs::StoredSessions::new(&dir),
         )
         .unwrap();
+        let addresses = Arc::downgrade(&store);
         registry.set_session_address_inventory(store);
         let admitter = Arc::new(HeadPlan::default());
         registry.set_plan_admitter(admitter.clone());
@@ -400,6 +402,7 @@ impl Rig {
             writer,
             _serve: serve,
             registry,
+            addresses,
             corr: 1,
             runner,
             admitter,
@@ -1938,6 +1941,43 @@ fn files_ending(dir: &std::path::Path, suffix: &str) -> Vec<PathBuf> {
         }
     }
     found
+}
+
+/// A module that stopped and whose owners are gone keeps no database open, although its registry
+/// has a restorer installed: another module can open the same state root in this process.
+#[tokio::test]
+async fn a_dropped_registry_with_a_restorer_closes_its_database() {
+    let mut rig = Rig::start("registry-dropped").await;
+    rig.bind(2, Principal::Direct, None).await;
+    let restored = rig
+        .result(
+            2,
+            "session.restore_from_backup",
+            serde_json::json!({"all": true}),
+        )
+        .await;
+    assert_eq!(restored["sessions"], serde_json::json!([]), "{restored}");
+    let (dir, addresses) = (rig.dir.clone(), rig.addresses.clone());
+    assert!(addresses.upgrade().is_some());
+    rig.remove_on_drop = false;
+    tokio::io::AsyncWriteExt::shutdown(&mut rig.writer)
+        .await
+        .unwrap();
+    (&mut rig._serve).await.unwrap().unwrap();
+    assert!(rig.registry.stop_and_seal().await);
+    drop(rig);
+    // A task of the connection can hold the registry for a moment longer.
+    broca_test_support::wait_until("the registry to be dropped", || {
+        let held = addresses.strong_count();
+        async move {
+            match held {
+                0 => Ok(()),
+                held => Err(format!("{held} owners of its database")),
+            }
+        }
+    })
+    .await;
+    broca_test_support::remove_rig_dir(dir);
 }
 
 /// `session.restore_from_backup` through real dispatch. Only the operator's own connection may

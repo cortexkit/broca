@@ -837,21 +837,24 @@ async fn a_session_opened_only_for_a_refused_send_goes_away_with_it() {
     // Straight to the session's actor, without the look before the session is created.
     let answer = broca
         .registry
-        .route_submission_with_order(
+        .route_submission(
             &session(),
-            RunId("first".into()),
-            serde_json::from_value(request).unwrap(),
-            broca_module::executor::RunKind::FreshOrResume,
-            SendKey::SendId("first".into()),
-            false,
-            Delivery::Queue,
-            None,
-            None,
-            None,
-            None,
-            None,
-            false,
-            None,
+            broca_module::session_cmd::ActorSend {
+                list_wait: Default::default(),
+                session_class: None,
+                retention: None,
+                stop_sequences_named: false,
+                conversation_key: None,
+                title: None,
+                run_id: Some(RunId("first".into())),
+                request: Box::new(serde_json::from_value(request).unwrap()),
+                kind: broca_module::executor::RunKind::FreshOrResume,
+                key: SendKey::SendId("first".into()),
+                skip_materialization: false,
+                delivery: Delivery::Queue,
+                plan: None,
+                order: None,
+            },
         )
         .await;
     assert!(

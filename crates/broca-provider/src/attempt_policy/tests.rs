@@ -328,6 +328,43 @@ fn generic_waiting_budget_uses_measured_attempt_refresh_and_sleep_with_strict_li
 }
 
 #[test]
+fn a_silence_longer_than_the_budget_leaves_one_more_try() {
+    let error = error(None, None, None);
+    for outcome in [AttemptOutcome::HeaderTimeout, AttemptOutcome::IdleTimeout] {
+        let mut state = AttemptState::default();
+        let mut silent = facts(&error);
+        silent.outcome = outcome;
+        silent.attempt_elapsed = seconds(300);
+        silent.got_response_bytes = false;
+        assert_eq!(
+            decide_for_test(&mut state, &silent, &inputs()),
+            resend(seconds(2), "transient_failure", true)
+        );
+        note_waited(&mut state, seconds(2));
+        // A failure of another kind still has the whole budget.
+        assert_eq!(state.retry_wait_spent, seconds(2));
+        let mut refused = facts(&error);
+        refused.attempt_elapsed = seconds(30);
+        refused.got_response_bytes = false;
+        assert_eq!(
+            decide_for_test(&mut state, &refused, &inputs()),
+            resend(seconds(4), "transient_failure", false)
+        );
+        assert_eq!(
+            decide_for_test(&mut state, &silent, &inputs()),
+            end(EndReason::WaitingBudget, 2)
+        );
+
+        // Without a network the second silence wasn't the provider's either.
+        assert_eq!(
+            resend_after_outage(&mut state, &silent),
+            resend(Duration::ZERO, "transient_failure", false)
+        );
+        assert_eq!(state.retry_wait_spent, seconds(32));
+    }
+}
+
+#[test]
 fn generic_attempt_limit_precedes_decode_increment_deadline_and_budget() {
     let error = error(Some(429), None, Some(120.0));
     let mut facts = facts(&error);

@@ -25,6 +25,9 @@ use crate::actor::{LineageCmd, SendKey, SendOutcome, SendPlan};
 use crate::executor::RunKind;
 
 mod list_recheck;
+mod send_scopes;
+mod slow_hooks;
+mod stop_while_prepared;
 
 cipher_tests!(
     a_view_handed_over_at_a_ride_is_applied_alike,
@@ -547,20 +550,22 @@ impl Pair {
         let (reply, answer) = oneshot::channel();
         self.commands
             .send(LineageCmd::Send {
-                list_wait: Default::default(),
-                session_class: None,
-                retention: None,
-                stop_sequences_named: false,
-                conversation_key: None,
-                title: None,
-                run_id: Some(RunId(run_id.into())),
-                request: Box::new(request),
-                kind: RunKind::FreshOrResume,
-                key: SendKey::Minted,
-                skip_materialization: false,
-                delivery,
-                plan: plan.map(Box::new),
-                order: None,
+                send: crate::session_cmd::ActorSend {
+                    list_wait: Default::default(),
+                    session_class: None,
+                    retention: None,
+                    stop_sequences_named: false,
+                    conversation_key: None,
+                    title: None,
+                    run_id: Some(RunId(run_id.into())),
+                    request: Box::new(request),
+                    kind: RunKind::FreshOrResume,
+                    key: SendKey::Minted,
+                    skip_materialization: false,
+                    delivery,
+                    plan: plan.map(Box::new),
+                    order: None,
+                },
                 reply,
             })
             .unwrap();
@@ -723,9 +728,8 @@ async fn a_plan_naming_a_compaction_provider_starts_on_the_contract_alike() {
     );
 }
 
-/// A planned send whose plan subscribes a provider to `pre_user` has its input transformed on
-/// both storages: both runs' starts record the same hooks, the model is sent the same noted
-/// input, and both conversations hold it.
+/// A planned send subscribed to `pre_user` has its input transformed. The run start records
+/// the hook, and the transformed input reaches both the model and the stored conversation.
 #[tokio::test]
 async fn a_planned_sends_input_is_transformed_alike() {
     let new = Arc::new(Noter::default());
@@ -854,8 +858,8 @@ async fn a_send_leaving_its_tools_to_a_confining_plan_records_it_alike() {
 }
 
 /// A fresh run whose input a refusing transform can't reach (`on_unavailable: refuse`, the
-/// provider unavailable) is still answered active on both storages: its start is written, and
-/// it ends with the same error before any model call.
+/// provider unavailable) is still answered active: its start is written, and it ends with the
+/// refusal before any model call.
 #[tokio::test]
 async fn a_refused_input_ends_its_run_before_the_model_alike() {
     let new = Arc::new(Noter::default());
@@ -884,8 +888,7 @@ async fn a_refused_input_ends_its_run_before_the_model_alike() {
 }
 
 /// Once the provider a refusing plan subscribes can't be reached, a steer into the running run
-/// and a send queued behind it are both refused `pre_user_unavailable` on both storages, and
-/// neither is written.
+/// and a send queued behind it are both refused `pre_user_unavailable`, and neither is written.
 #[tokio::test]
 async fn a_refused_steer_or_queued_send_writes_nothing_alike() {
     let new = Arc::new(Noter::default());
@@ -960,9 +963,8 @@ async fn compacting_pair_in(
 
 /// A run on the compaction contract that reaches its step limit with a tool call unanswered
 /// ends with that call answered as never run. Today's actor has its runs tell the compaction
-/// provider of the session's changes once their end is durable, so on both storages the
-/// provider hears of that answer before the session's next run starts, and then the same
-/// calls follow.
+/// provider of the session's changes once their end is durable, so the provider hears of that
+/// answer before the session's next run starts.
 #[tokio::test]
 async fn a_change_at_a_runs_end_is_told_before_the_next_run_alike() {
     let (pair, new) = compacting_pair(
@@ -1021,7 +1023,7 @@ async fn a_tool_batchs_results_are_told_once_durable_alike() {
     ended.pin().await;
 }
 
-/// Count metadata travels through the real read routes and notice lanes on both storages.
+/// Count metadata travels through the real read routes and notices.
 async fn token_count_pages_and_notices_are_alike(cipher: broca_session_store::keys::Cipher) {
     let (pair, new) = compacting_pair_in(
         vec![store::read_step("a1"), store::text_step("a2", "answer")],

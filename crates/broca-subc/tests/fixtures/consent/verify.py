@@ -139,6 +139,14 @@ class ConsentFixtures(unittest.TestCase):
         cards[1]["options"].pop(2)
         self.assertEqual(cards[0], cards[1], "only the project-wide option may differ")
 
+    def test_everyday_cards_differ_only_in_their_mark(self):
+        for name in ("private-content-card", "private-content-card-project"):
+            old, everyday = (json.loads((ROOT / "broca" / (name + end)).read_bytes())
+                             for end in (".json", "-everyday.json"))
+            self.assertNotIn("everyday", old)
+            self.assertIs(everyday.pop("everyday"), True)
+            self.assertEqual(everyday, old, name)
+
     def test_upstream_pins(self):
         rows = table("Source pins")
         expected = {name + "/SHA256SUMS": values for name, values in CORPORA.items()}

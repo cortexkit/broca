@@ -34,6 +34,9 @@ fn format_numbers_never_change() {
             "record-fields/v19",
             "record-fields/v20",
             "record-fields/v21",
+            "record-fields/v22",
+            "record-fields/v23",
+            "record-fields/v38",
         ],
         "A name's place in FORMAT_FEATURES is its format number, and floors on people's \
          computers already hold these numbers. Never insert, move or remove a name. Add a new one \

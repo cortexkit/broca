@@ -510,8 +510,12 @@ impl Driver {
                 "source has pending work",
             ));
         }
-        // The move checks travel with an export; `busy` and `diverged` send none.
-        if busy.is_none() && !matches!(op, Op::Busy | Op::Diverged) {
+        // The move checks travel with the export that `prepare` writes into the move's stream, and
+        // working them out reads the whole chat several times. `export` and `release` go by that
+        // stream. They need no checks of their own: `store_check` refuses them unless the frozen
+        // version, which was read whole above, still has exactly the stream's files, and the same
+        // files gave these checks when they were prepared.
+        if busy.is_none() && op == Op::Prepare {
             export.checks = super::snapshot::store_snapshot(&export, runtime.deployment())
                 .await
                 .map_err(unavailable)?;

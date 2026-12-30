@@ -48,6 +48,8 @@ impl State {
                 InventoryUnavailable::StoreError(_) => 2,
                 InventoryUnavailable::WaitExpired => 3,
                 InventoryUnavailable::MigrationFailed(_) => 4,
+                // Nothing is wrong with the inventory: the chat is on its way.
+                InventoryUnavailable::SessionMoving => return false,
             },
             SessionAddressError::Ambiguous => 5,
             SessionAddressError::Invalid(_) => 6,
@@ -101,6 +103,9 @@ impl State {
 }
 
 static STATE: LazyLock<State> = LazyLock::new(|| State::new(broca_module::diagnostics::now_ms()));
+/// How many stored chats the last check of the session index couldn't read.
+static UNREADABLE_CHATS: AtomicU64 = AtomicU64::new(0);
+
 pub(crate) fn initialize() {
     LazyLock::force(&STATE);
 }
@@ -133,12 +138,17 @@ fn record_into(state: &State, error: &SessionAddressError, at_ms: i64, now: Inst
 
 pub(crate) fn health() -> Value {
     let mut health = STATE.health();
+    health["unreadable_chats"] = json!(UNREADABLE_CHATS.load(Ordering::Relaxed));
     health["repairs"] = json!({
         "started": STATE.repair_counts[0].load(Ordering::Relaxed),
         "completed": STATE.repair_counts[1].load(Ordering::Relaxed),
         "failed": STATE.repair_counts[2].load(Ordering::Relaxed),
     });
     health
+}
+
+pub(crate) fn record_unreadable_chats(count: u64) {
+    UNREADABLE_CHATS.store(count, Ordering::Relaxed);
 }
 
 pub(crate) fn record_repair(outcome: &str) {

@@ -79,8 +79,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// - A steer would join a run (running, or paused) whose tool routes belong to the epoch that
     ///   ended, and a retry of that run's own send would drive it under that epoch. Both are
     ///   refused `scope_owner_mismatch` naming the frozen scope, `frozen`.
-    /// - Any other send would wait in the queue, whose record keeps no scope, so its run would
-    ///   take the old epoch. It is refused `scope_freeze_busy`, which the caller retries once the
+    /// - Any other send would wait in the queue while the session still goes by the old epoch. It
+    ///   is refused `scope_freeze_busy`, which the caller retries once the
     ///   session is idle. So is an interrupt, though one otherwise always goes through.
     ///
     /// `other_queued_run_starts` excludes the reopening send's own submission on a retry.
@@ -122,6 +122,42 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             reason: ScopeFreezeBusyReason::QueueNonempty,
             run_id: None,
         })
+    }
+
+    /// `scope`, under which a send was admitted, when the session doesn't record it yet: the send
+    /// adopted it or reopened it at a later epoch, and the run that the send starts records it.
+    /// Every queue keeps it in the send's receipt until then.
+    pub(super) fn scope_to_record(
+        &self,
+        scope: Option<SessionScope>,
+    ) -> Result<Option<SessionScope>, String> {
+        let recorded = self.ownership()?.scope;
+        Ok(scope.filter(|scope| recorded.as_ref() != Some(scope)))
+    }
+
+    /// The refusal of the send `run_id` that adopts `scope` for the session while another run,
+    /// `paused`, is paused: `None` when it adopts nothing. A send can wait behind a pause or end
+    /// it, but until its own run starts the session goes by its old owner, and another send could
+    /// be admitted under that or under a third scope. It is told to come again once the session is
+    /// idle, before anything is stopped, asked or written. One that already waits in the queue
+    /// keeps its place.
+    pub(super) fn adoption_waits_for_pause(
+        &self,
+        run_id: &RunId,
+        paused: &RunId,
+        scope: Option<&SessionScope>,
+    ) -> Option<SendOutcome> {
+        if paused == run_id || self.is_queued(&format!("sub-{}", run_id.0)) {
+            return None;
+        }
+        match self.scope_to_record(scope.cloned()) {
+            Ok(None) => None,
+            Ok(Some(_)) => Some(SendOutcome::ScopeFreezeBusy {
+                reason: ScopeFreezeBusyReason::RunActive,
+                run_id: Some(paused.clone()),
+            }),
+            Err(error) => Some(SendOutcome::Transient(error)),
+        }
     }
 
     /// Whether the session holds the end of the run `run_id`, its latest.

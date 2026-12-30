@@ -404,3 +404,255 @@ fn a_reserved_owner_round_trips_whatever_its_kind() {
     assert!(matches!(unknown.owner, BindPrincipal::Unknown(_)));
     assert_eq!(store.scope_reservation(&resolved).unwrap(), Some(unknown));
 }
+
+/// A state root with an index whose census is complete.
+fn state_root(tag: &str) -> (std::path::PathBuf, SqliteStore) {
+    let root =
+        broca_test_support::scratch_root().join(format!("address-{tag}-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let store = SqliteStore::open(root.join("run-index.db")).unwrap();
+    complete(&store);
+    (root, store)
+}
+
+fn record(store: &SqliteStore, session: &BindIdentity) {
+    store
+        .record_session(&broca_core::session_addr(session), session)
+        .unwrap();
+}
+
+/// Puts a head where the session store keeps the one of `session`.
+fn store_chat(root: &Path, session: &BindIdentity) {
+    let head = broca_records::session_storage::session_storage_head(
+        root,
+        broca_records::session_storage::StorageClass::Durable,
+        &broca_core::session_addr(session),
+    );
+    std::fs::create_dir_all(head.parent().unwrap()).unwrap();
+    std::fs::write(head, b"head").unwrap();
+}
+
+/// Every root that the index names, in order.
+fn roots(store: &SqliteStore) -> Vec<String> {
+    let conn = store.conn.lock().unwrap();
+    let mut query = conn
+        .prepare("SELECT project_root FROM agent_data_session_ref ORDER BY project_root")
+        .unwrap();
+    let roots = query
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    roots
+}
+
+/// A chat that is stored at one of its two addresses is found there again, by a bind and by a move,
+/// and the empty address is gone with everything kept about it.
+#[test]
+fn a_chat_with_a_second_empty_address_is_found_where_it_is_stored() {
+    for by_ref in [false, true] {
+        let (root, store) = state_root(&format!("second-empty-{by_ref}"));
+        let empty = store
+            .resolve_session_address(
+                &bind("/route"),
+                Some(Path::new("/this/computer")),
+                Some(&reservation("prefrontal-core")),
+            )
+            .unwrap();
+        let chat = bind("/other/computer");
+        record(&store, &chat);
+        store_chat(&root, &chat);
+        assert_eq!(roots(&store), ["/other/computer", "/this/computer"]);
+
+        let reference = broca_core::agent_session_ref(&chat);
+        if by_ref {
+            let found = store
+                .session_refs([reference.as_str()].into_iter())
+                .unwrap();
+            assert_eq!(found.sessions[&reference].1, chat);
+        } else {
+            let workdir = Some(Path::new("/this/computer"));
+            let found = store.resolve_session_address(&bind("/route"), workdir, None);
+            assert_eq!(found, Ok(chat));
+        }
+        assert_eq!(roots(&store), ["/other/computer"]);
+        assert_eq!(store.scope_reservation(&empty).unwrap(), None);
+        let counted: (i64, i64) = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT (SELECT count(*) FROM agent_data_session_ref_v2),
+                    (SELECT sessions FROM agent_data_session_ref_v2_rule WHERE id=1)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(counted, (1, 1));
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+/// Nothing says which of two stored chats is the right one, nor whether an address that a chat
+/// moved away from is still its own.
+#[test]
+fn a_second_address_that_means_something_keeps_the_pair_ambiguous() {
+    for stored in [true, false] {
+        let (root, store) = state_root(&format!("second-used-{stored}"));
+        let (one, two) = (bind("/old/one"), bind("/old/two"));
+        for session in [&one, &two] {
+            record(&store, session);
+        }
+        store_chat(&root, &one);
+        if stored {
+            store_chat(&root, &two);
+        } else {
+            let fences = root.join("session-store-moves/fences");
+            std::fs::create_dir_all(&fences).unwrap();
+            let fence = fences.join(broca_core::session_addr(&two));
+            std::fs::write(fence.with_extension("moved"), b"{}").unwrap();
+        }
+        assert_eq!(
+            store.resolve_session_address(&bind("/route"), None, None),
+            Err(SessionAddressError::Ambiguous)
+        );
+        let reference = broca_core::agent_session_ref(&one);
+        assert!(store
+            .session_refs([reference.as_str()].into_iter())
+            .is_err());
+        assert_eq!(roots(&store), ["/old/one", "/old/two"]);
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+/// Saves a cut at `step` that names the session of [`bind`].
+fn save_cut(root: &Path, cut_id: &str, step: &str) {
+    broca_records::move_fence::atomic_json(
+        root,
+        &root.join(format!("agent-data/cuts/{cut_id}.json")),
+        &serde_json::json!({"step": step, "intent": null, "refs": [{
+            "ref_kind": "broca-session",
+            "ref": broca_core::agent_session_ref(&bind("/any")),
+        }]}),
+    )
+    .unwrap();
+}
+
+/// While a move brings a chat here, a bind reserves no address of its own for it, and waits also
+/// when it had reserved one before. Once the move is called off, it gets this computer's folder.
+#[test]
+fn a_bind_reserves_nothing_for_a_chat_that_a_move_is_bringing() {
+    let waits = Err(SessionAddressError::Unavailable(
+        InventoryUnavailable::SessionMoving,
+    ));
+    let workdir = Some(Path::new("/this/computer"));
+    for reserved_before in [false, true] {
+        let (root, store) = state_root(&format!("arriving-{reserved_before}"));
+        if reserved_before {
+            store
+                .resolve_session_address(&bind("/route"), workdir, None)
+                .unwrap();
+            record(&store, &bind("/other/computer"));
+        }
+        let before = roots(&store);
+        save_cut(&root, "cut", "imported");
+        assert_eq!(
+            store.resolve_session_address(&bind("/route"), workdir, None),
+            waits
+        );
+        assert_eq!(roots(&store), before);
+        save_cut(&root, "cut", "aborted");
+        take_back(&root, &bind("/other/computer"), "cut").unwrap();
+        assert_eq!(
+            store.resolve_session_address(&bind("/route"), workdir, None),
+            Ok(bind("/this/computer"))
+        );
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+/// When an import is called off, its chat's address stays if a chat is stored there or moved away
+/// from there, a scope reserved it, or another import brings the same chat.
+#[test]
+fn an_address_in_use_is_not_taken_back() {
+    let chat = bind("/other/computer");
+    for used in ["stored", "moved", "reserved", "another import", "nothing"] {
+        let (root, store) = state_root(&format!("taken-back-{}", used.replace(' ', "-")));
+        match used {
+            "stored" => store_chat(&root, &chat),
+            "moved" => {
+                let fences = root.join("session-store-moves/fences");
+                std::fs::create_dir_all(&fences).unwrap();
+                let fence = fences.join(broca_core::session_addr(&chat));
+                std::fs::write(fence.with_extension("moved"), b"{}").unwrap();
+            }
+            "reserved" => {
+                store
+                    .resolve_session_address(
+                        &bind("/route"),
+                        Some(chat.project_root.as_path()),
+                        Some(&reservation("prefrontal-core")),
+                    )
+                    .unwrap();
+            }
+            "another import" => save_cut(&root, "other", "imported"),
+            _ => {}
+        }
+        record(&store, &chat);
+        save_cut(&root, "cut", "imported");
+        take_back(&root, &chat, "cut").unwrap();
+        assert_eq!(roots(&store).is_empty(), used == "nothing", "{used}");
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+#[test]
+fn creation_checks_the_bound_address_without_writing_an_existing_reservation() {
+    use crate::SessionAddressResolver;
+    use crate::SessionInventory;
+    let store = crate::SqliteStore::open_in_memory().unwrap();
+    let index = SessionInventory::shared(&store.conn);
+    store
+        .conn
+        .lock()
+        .unwrap()
+        .execute("INSERT INTO agent_data_census_done VALUES(1)", [])
+        .unwrap();
+    let old = BindIdentity::new("/old", "runner", "chat");
+    let new = BindIdentity::new("/new", "runner", "chat");
+    let bound = store
+        .resolve_session_address(&old, Some(&old.project_root), None)
+        .unwrap();
+    assert_eq!(bound, old);
+    let changes = || store.conn.lock().unwrap().total_changes();
+    let before = changes();
+    store.reserve_for_creation(&old, None).unwrap();
+    assert_eq!(changes(), before);
+
+    let old_address = broca_core::session_addr(&old);
+    assert!(index.forget_address(&old_address, &old, None).unwrap());
+    let stamp = super::ScopeReservation {
+        owner: broca_protocol::BindPrincipal::Reserved {
+            module_id: "prefrontal-core".into(),
+        },
+        scope_ref: "scope".into(),
+    };
+    store.reserve_for_creation(&old, Some(&stamp)).unwrap();
+    assert_eq!(store.scope_reservation(&old).unwrap(), Some(stamp));
+
+    assert!(index.forget_address(&old_address, &old, None).unwrap());
+    assert_eq!(
+        store
+            .resolve_session_address(&new, Some(&new.project_root), None)
+            .unwrap(),
+        new
+    );
+    assert_eq!(
+        store.reserve_for_creation(&old, None),
+        Err(super::SessionAddressError::Ambiguous)
+    );
+    assert!(index.identity_at(&old_address).unwrap().is_none());
+}

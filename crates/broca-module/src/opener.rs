@@ -338,7 +338,7 @@ impl<L: LeaseStore + 'static> DefaultOpener<L> {
         } else {
             None
         };
-        let store = match (held, creating) {
+        let store = match (held, &creating) {
             (Some(store), _) => store,
             (None, Some(_)) => match slot.creating_runtime() {
                 Some(runtime) => runtime,
@@ -349,7 +349,7 @@ impl<L: LeaseStore + 'static> DefaultOpener<L> {
         // A session a policy may delete needs the service that deletes it.
         let deletes = retention.is_some()
             || matches!(
-                creating,
+                creating.as_ref().map(|creating| creating.how),
                 Some(StoreCreation::Placed(class))
                     if class != broca_records::session_storage::StorageClass::Ordinary
             );
@@ -358,8 +358,8 @@ impl<L: LeaseStore + 'static> DefaultOpener<L> {
                 "retention service is not configured".into(),
             ));
         }
-        let class = creating.map(|creation| {
-            let durable = match creation {
+        let class = creating.as_ref().map(|creating| {
+            let durable = match creating.how {
                 StoreCreation::Placed(class) => return class,
                 StoreCreation::Send | StoreCreation::Head => {
                     broca_records::session_storage::selected_for_backup(
@@ -371,6 +371,9 @@ impl<L: LeaseStore + 'static> DefaultOpener<L> {
             };
             broca_records::session_storage::placement(retention.is_some(), durable)
         });
+        if let Some(creating) = creating {
+            registry.reserve_address_for_creation(key, creating.reservation.as_ref())?;
+        }
         store
             .open_actor(
                 key,

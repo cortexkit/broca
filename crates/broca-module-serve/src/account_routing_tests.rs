@@ -1598,6 +1598,101 @@ async fn a_routing_pick_broca_did_not_offer_is_refused_and_logged_as_an_error() 
     );
 }
 
+/// A router that repeats its first grant to every ask under the same admission id, as routing
+/// does whatever the ask's candidates are, and grants the first candidate otherwise.
+#[derive(Default)]
+struct RepeatingRouting {
+    requests: Mutex<Vec<Value>>,
+    granted: Mutex<std::collections::HashMap<String, Value>>,
+}
+
+#[async_trait::async_trait]
+impl RoutingTransport for RepeatingRouting {
+    async fn request(&self, body: Vec<u8>) -> RoutingReply {
+        let request: Value = serde_json::from_slice(&body).unwrap();
+        self.requests.lock().unwrap().push(request.clone());
+        let mut result = json!({});
+        if request["method"] == ACCOUNT_FOR_OP {
+            let params = &request["params"];
+            let id = params["admission_id"].as_str().unwrap().to_owned();
+            let offered = params["candidates"]["accounts"][0].clone();
+            let mut granted = self.granted.lock().unwrap();
+            let mut account = granted.entry(id).or_insert(offered).clone();
+            account["provider"] = json!("anthropic");
+            account["method"] = json!("oauth");
+            result = json!({"account": account, "reason": {"decision_id": "acd-7"}});
+        }
+        Ok(Ok(serde_json::to_vec(&json!({ "result": result })).unwrap()))
+    }
+}
+
+/// Routing granted a send an account and its answer was lost, and the account has left broca's
+/// list since. The repeated grant can't be used, so the send is refused. Its admission is given
+/// back once, and the next try asks under a new id and gets an account that is offered. A run
+/// that started keeps its admission: nothing is given back for it.
+#[tokio::test]
+async fn an_unusable_grant_is_given_back_and_the_next_try_asks_afresh() {
+    let routing = Arc::new(RepeatingRouting::default());
+    let client = RoutingClient::new(
+        Arc::clone(&routing) as Arc<dyn RoutingTransport>,
+        AccountSelectionConfig::default(),
+    );
+    let observed = |routing: &RepeatingRouting| -> Vec<Value> {
+        let requests = routing.requests.lock().unwrap();
+        let reports = requests
+            .iter()
+            .filter(|request| request["method"] == ACCOUNT_OBSERVE_OP);
+        reports.map(|request| request["params"].clone()).collect()
+    };
+    // The answer to this ask is the one that was lost.
+    choose(&client, "oauth:anthropic", false, Some(two_accounts()))
+        .await
+        .unwrap();
+    let left = || listing(vec![anthropic("oauth:anthropic:acct-b", "acct-b")]);
+    let invalid = ChoiceRefusal::Unavailable(RoutingUnavailable::invalid_pick());
+
+    // A run that isn't known to be unstarted.
+    let refused = choose(&client, "oauth:anthropic", false, Some(left())).await;
+    assert_eq!(refused.unwrap_err(), invalid);
+
+    let unstarted = client.for_unstarted_run();
+    let refused = choose(&unstarted, "oauth:anthropic", false, Some(left())).await;
+    assert_eq!(refused.unwrap_err(), invalid);
+    // Another client for the same run, as each try of a send makes one.
+    let chosen = choose(
+        &client.for_unstarted_run(),
+        "oauth:anthropic",
+        false,
+        Some(left()),
+    )
+    .await
+    .unwrap();
+    let AccountChoice::Routed {
+        credential_id,
+        decision,
+        ..
+    } = &chosen
+    else {
+        panic!("{chosen:?}");
+    };
+    assert_eq!(credential_id, "oauth:anthropic:acct-b");
+    let id = decision.admission_id.as_deref().unwrap();
+    assert!(id != "run-1" && is_of_run(id, "run-1"), "{id}");
+
+    broca_test_support::wait_until("the unusable grant is given back", || async {
+        match observed(&routing).is_empty() {
+            true => Err("no report yet".to_owned()),
+            false => Ok(()),
+        }
+    })
+    .await;
+    let reports = observed(&routing);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0]["kind"], "run_finished");
+    assert_eq!(reports[0]["admission_id"], "run-1");
+    assert_eq!(reports[0]["run_id"], "run-1");
+}
+
 /// An offered credential under another account than the one routing names is not a pick broca
 /// offered either.
 #[tokio::test]

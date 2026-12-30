@@ -25,24 +25,78 @@ pub(super) async fn pause_before_batch<W: Writer, P, T>(
     .await
 }
 
-/// Every call the open tool turn's assistant message asked for.
-/// The stop condition the step that asked for the open tool turn's calls met, while that step's
-/// batch hasn't started. The live loop closes such calls as not run right after the answer
-/// (`hard_stop`), so a resume after a crash in between closes them the same way rather than
-/// sending them and asking the model for a step the run had no room for.
-pub(super) fn stop_before_batch<W: Writer>(
+/// The stop condition that the run's last step met, when that step asked for calls: the run ends
+/// there, and none of the calls is sent. The live loop ends it right after the answer
+/// ([`hard_stop`]), so a run that a crash stopped in between ends the same way rather than asking
+/// the model for a step it had no room for.
+///
+/// The step's batch can have started by then: when the provider cut the arguments of some calls
+/// short, it is written with the answer, with a result for each of those calls. When that was so for
+/// every call, their results also closed the turn, so the answer is no longer the conversation's
+/// open one.
+pub(super) fn recorded_stop<W: Writer>(
     writer: &W,
     stop_when: &[StopCondition],
 ) -> Option<StopCondition> {
-    if run_state(writer).open_batch.is_some() {
+    let run = run_state(writer);
+    let conversation = writer.conversation();
+    if run
+        .open_batch
+        .as_ref()
+        .is_some_and(|batch| batch.calls.iter().any(|call| call.intent))
+    {
         return None;
     }
-    let open = writer.conversation().open_tool_turn()?;
+    let content = match conversation.open_tool_turn() {
+        Some(open) => Some(open.content.clone()),
+        None if run.stop_met => conversation
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role() == Role::Assistant)
+            .and_then(|message| message.held())
+            .map(|message| message.content.clone()),
+        None => return None,
+    };
     let answer = AssistantMessage {
         message_id: broca_protocol::MessageId(String::new()),
-        content: open.content.clone(),
+        content: content.unwrap_or_default(),
     };
-    stop_satisfied(stop_when, run_state(writer).completed_steps, &answer).cloned()
+    stop_satisfied(stop_when, run.completed_steps, &answer)
+        // Without the answer the condition can't be told, but the step's end says that one was met.
+        .or_else(|| stop_when.first().filter(|_| run.stop_met))
+        .cloned()
+}
+
+/// Ends a resumed run whose last step met a stop condition ([`recorded_stop`]), with a result for
+/// each of its calls that has none. `None` when it met none.
+pub(super) async fn stop_resumed<W: Writer, P, T>(
+    writer: &mut W,
+    seams: &Seams<'_, P, T>,
+    run_id: &str,
+    stop_when: &[StopCondition],
+) -> Result<Option<Finished>, LoopError> {
+    let Some(stop) = recorded_stop(writer, stop_when) else {
+        return Ok(None);
+    };
+    let step_id = run_state(writer).completed_steps;
+    let started = run_state(writer).open_batch.is_some();
+    let calls = unsent_calls(writer).unwrap_or_default();
+    let ended = if started || !calls.is_empty() {
+        hard_stop(writer, seams, run_id, step_id, &calls, started, &stop).await?
+    } else {
+        // An earlier version closed the batch in a write of its own before it went on.
+        finish(writer, seams, run_id, stopped_as(&stop)).await?
+    };
+    Ok(Some(ended))
+}
+
+/// How a run that met `stop` ends.
+fn stopped_as(stop: &StopCondition) -> RunFinishReason {
+    match stop {
+        StopCondition::StepCount { .. } => RunFinishReason::MaxSteps,
+        _ => RunFinishReason::Completed,
+    }
 }
 
 /// Ends the run at a step that met `stop` before its batch: each of `calls` closes as not run
@@ -58,18 +112,17 @@ pub(super) async fn hard_stop<W: Writer, P, T>(
     started: bool,
     stop: &StopCondition,
 ) -> Result<Finished, LoopError> {
-    let (outcome, message, reason) = match stop {
+    let (outcome, message) = match stop {
         StopCondition::StepCount { .. } => (
             CallOutcome::MaxSteps,
             "tool not run: max steps reached before dispatch",
-            RunFinishReason::MaxSteps,
         ),
         _ => (
             CallOutcome::Interrupted,
             "tool not run: interrupted before dispatch",
-            RunFinishReason::Completed,
         ),
     };
+    let reason = stopped_as(stop);
     let batch_id = format!("{run_id}-b{step_id}");
     let mut records = Vec::new();
     if !started {
@@ -172,7 +225,7 @@ pub(super) async fn stopped_batch_in<W: Writer, P, T>(
                 &mut records,
                 run_id,
                 &batch_id,
-                error_result(&call.tool_call_id, "duplicate tool_call_id from provider"),
+                call_plan::repeated_id_result(&call.tool_call_id),
                 CallOutcome::Completed,
                 None,
                 Some(now),
@@ -219,15 +272,18 @@ pub(super) async fn stopped_batch_in<W: Writer, P, T>(
     Ok(finished(writer, reason))
 }
 
-/// Appends the run's end, durable before the run reports it.
+/// Appends the run's end, durable before the run reports it. A tool turn the run left open closes
+/// first, in the same write: a run paused between the model's answer and its tool batch still has
+/// one when a cancel ends it.
 pub(super) async fn finish<W: Writer, P, T>(
     writer: &mut W,
     seams: &Seams<'_, P, T>,
     run_id: &str,
     reason: RunFinishReason,
 ) -> Result<Finished, LoopError> {
-    let record = run_end(writer, run_id, reason, (seams.now_ms)());
-    append_end(writer, run_id, vec![record]).await?;
+    let now = (seams.now_ms)();
+    let record = run_end(writer, run_id, reason, now);
+    close_out::end_closing_turn(writer, run_id, reason, now, record, seams.held).await?;
     Ok(finished(writer, reason))
 }
 

@@ -2,8 +2,33 @@
 //! display names resolved by the caller, never identifiers or request-supplied paths.
 
 use serde_json::{json, Value};
+use subc_control::CatalogEntry;
 
-use crate::SourceKind;
+use crate::{
+    catalog_entry_is_present, catalog_entry_provides, consent::CONSENT_MODULE, SourceKind,
+};
+
+/// The capability of an Approvals that has the person's setting for everyday cards.
+const CARD_CHECK_SETTING: &str = "card-check-setting/v1";
+
+/// The private-content card `body` as it is sent to the Approvals that `catalog` lists.
+///
+/// The person decides once, with "Verify it's you for approvals", whether allowing something
+/// needs that check or only a tap. Approvals applies this only to a card marked `everyday`, so
+/// this card is. An Approvals without the setting refuses a marked card, so it gets an unmarked one.
+/// The stored card stays unmarked: it can be sent again later, to another version of Approvals.
+pub(crate) fn as_everyday(body: &Value, catalog: &[CatalogEntry]) -> Value {
+    let mut body = body.clone();
+    let has_setting = catalog.iter().any(|entry| {
+        entry.module_id == CONSENT_MODULE
+            && catalog_entry_is_present(entry)
+            && catalog_entry_provides(entry, CARD_CHECK_SETTING)
+    });
+    if has_setting {
+        body["everyday"] = json!(true);
+    }
+    body
+}
 
 /// Build the generic consent body without an expiry. The call's ten-minute wait is separate
 /// from the person's opportunity to answer the card later.

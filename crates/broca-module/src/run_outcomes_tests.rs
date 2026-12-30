@@ -1,5 +1,10 @@
-use broca_protocol::{PauseReason, RunFinishReason};
-use broca_session_store::record::{AuthRefrozen, Pause, Record, RunEnd, RunStart, StepStart};
+use broca_protocol::spend_budget::{Period, Scope, SpendLimit};
+use broca_protocol::{PauseReason, RunFinishReason, SpendLimitReached};
+use broca_session_store::codec::Digest;
+use broca_session_store::record::{
+    AuthRefrozen, BatchStart, CallOutcome, Pause, Record, RunEnd, RunStart, SpendLimitPause,
+    SpendLimitQuestion, StepStart, ToolHeld, ToolIntent, ToolOutcome,
+};
 use serde_json::json;
 
 use super::*;
@@ -88,11 +93,20 @@ fn end(run: &str, reason: RunFinishReason, error: Option<serde_json::Value>) -> 
 }
 
 fn durable(recorder: &mut Recorder, records: &[Record]) {
-    recorder.appended(Appended::Records {
-        first: 1,
-        records,
-        durable: true,
-    });
+    told(
+        recorder,
+        Appended::Records {
+            first: 1,
+            records,
+            durable: true,
+        },
+    );
+}
+
+/// Tells `recorder` of an append without the session's state, on which only a held call's pause
+/// depends.
+fn told(recorder: &mut Recorder, appended: Appended<'_>) {
+    recorder.appended(appended, None);
 }
 
 fn outcomes(ring: &Ring<RunOutcome>) -> Vec<RunOutcome> {
@@ -173,7 +187,8 @@ fn a_sign_in_pause_is_cleared_by_its_resume_and_a_restart_pause_is_not_reported(
                 "r1",
                 acct,
                 OutcomeKind::Paused {
-                    reason: PauseReason::AuthRequired
+                    reason: PauseReason::AuthRequired,
+                    asked_at_ms: None,
                 }
             ),
             outcome(42, "r1", acct, OutcomeKind::Resumed),
@@ -206,7 +221,8 @@ fn an_account_limit_pause_cleared_by_its_end_and_an_interruption_with_its_reason
             (
                 "r1".to_owned(),
                 OutcomeKind::Paused {
-                    reason: PauseReason::AccountLimit
+                    reason: PauseReason::AccountLimit,
+                    asked_at_ms: None,
                 }
             ),
             ("r1".to_owned(), OutcomeKind::Resumed),
@@ -225,26 +241,25 @@ fn an_account_limit_pause_cleared_by_its_end_and_an_interruption_with_its_reason
 #[test]
 fn outcomes_wait_for_durability_and_seeded_runs_report_nothing() {
     let (mut recorder, ring) = recorder();
-    recorder.appended(Appended::Records {
-        first: 1,
-        records: &[start("r1", false), end("r1", RunFinishReason::Error, None)],
+    let unsynced = |first, records| Appended::Records {
+        first,
+        records,
         durable: false,
-    });
+    };
+    let r1 = [start("r1", false), end("r1", RunFinishReason::Error, None)];
+    told(&mut recorder, unsynced(1, &r1));
     assert!(outcomes(ring).is_empty(), "nothing is durable yet");
-    recorder.appended(Appended::Replaced);
-    recorder.appended(Appended::Synced);
+    told(&mut recorder, Appended::Replaced);
+    told(&mut recorder, Appended::Synced);
     assert!(outcomes(ring).is_empty(), "the revert took the end back");
     durable(
         &mut recorder,
         &[start("r2", true), end("r2", RunFinishReason::Error, None)],
     );
     assert!(outcomes(ring).is_empty(), "a seeded run has no outcomes");
-    recorder.appended(Appended::Records {
-        first: 5,
-        records: &[start("r3", false), end("r3", RunFinishReason::Error, None)],
-        durable: false,
-    });
-    recorder.appended(Appended::Synced);
+    let r3 = [start("r3", false), end("r3", RunFinishReason::Error, None)];
+    told(&mut recorder, unsynced(5, &r3));
+    told(&mut recorder, Appended::Synced);
     assert_eq!(
         outcomes(ring),
         [outcome(
@@ -302,7 +317,8 @@ async fn a_pause_from_before_the_open_is_reported_and_cleared_by_its_resume() {
             "r1",
             acct,
             OutcomeKind::Paused {
-                reason: PauseReason::AuthRequired
+                reason: PauseReason::AuthRequired,
+                asked_at_ms: None,
             }
         ))
     );
@@ -316,7 +332,7 @@ async fn a_pause_from_before_the_open_is_reported_and_cleared_by_its_resume() {
 
 /// A session whose latest run ended, or paused for a restart, has no pause to report at open.
 #[tokio::test]
-async fn only_a_sign_in_or_account_limit_pause_is_reported_at_open() {
+async fn an_ended_run_and_a_restart_pause_are_not_reported_at_open() {
     let mut session = session().await;
     session
         .append(
@@ -336,5 +352,146 @@ async fn only_a_sign_in_or_account_limit_pause_is_reported_at_open() {
         )
         .await
         .unwrap();
+    assert_eq!(paused_at_open(&session).await.unwrap(), None);
+}
+
+/// A pause that only a person ends is reported like one for sign-in, when it is written and when a
+/// session opens in it: at a spending limit somebody raises the limit or answers its card.
+#[tokio::test]
+async fn a_spending_limit_pause_is_reported() {
+    let mut session = session().await;
+    let ring = observe_for_test(&mut session);
+    let records = [start("r1", false), pause("r1", PauseReason::SpendLimit, 5)];
+    session.append(&records, true).await.unwrap();
+    let paused = outcome(
+        5,
+        "r1",
+        "oauth:anthropic:acct1",
+        OutcomeKind::Paused {
+            reason: PauseReason::SpendLimit,
+            asked_at_ms: None,
+        },
+    );
+    assert_eq!(outcomes(ring), std::slice::from_ref(&paused));
+    assert_eq!(paused_at_open(&session).await.unwrap(), Some(paused));
+
+    // This one asks the person on a card.
+    let limit = SpendLimit::new(Scope::Overall, Period::Day, 20, 21, 9);
+    let limit = SpendLimitPause {
+        detail: SpendLimitReached::new(limit).with_card_id("card"),
+        request_id: "request".into(),
+        question: SpendLimitQuestion::BudgetOwner,
+    };
+    let mut asks = pause("r1", PauseReason::SpendLimit, 7);
+    let Record::Pause(record) = &mut asks else {
+        unreachable!("it is a pause");
+    };
+    record.spend_limit = Some(Box::new(limit));
+    session.append(&[asks], true).await.unwrap();
+    let asked = OutcomeKind::Paused {
+        reason: PauseReason::SpendLimit,
+        asked_at_ms: Some(7),
+    };
+    assert_eq!(outcomes(ring)[1].kind, asked);
+    assert_eq!(paused_at_open(&session).await.unwrap().unwrap().kind, asked);
+}
+
+fn call_id(id: &str) -> broca_protocol::ToolCallId {
+    broca_protocol::ToolCallId(id.into())
+}
+
+/// A call of batch `b` that its provider holds for `reason`.
+fn held(id: &str, reason: &str) -> [Record; 2] {
+    [
+        Record::ToolIntent(ToolIntent {
+            run_id: "r1".into(),
+            batch_id: "b".into(),
+            tool_call_id: call_id(id),
+            tool_name: Some("tool".into()),
+            module_id: Some("tools".into()),
+            args_digest: Digest([0; 32]),
+            args: None,
+            call_key: Some(format!("key:{id}")),
+            approval_digest: None,
+            dispatched_at_ms: Some(2),
+            schema_pin: None,
+            hooks: None,
+            key_derived: None,
+            tool_route: None,
+            wake_at_ms: None,
+        }),
+        Record::ToolHeld(ToolHeld {
+            batch_id: "b".into(),
+            tool_call_id: call_id(id),
+            call_key: format!("key:{id}"),
+            module: "tools".into(),
+            reason: reason.into(),
+            detail_digest: None,
+            held_at_ms: 3,
+            sequential: false,
+        }),
+    ]
+}
+
+/// A held call is reported while it waits for a person, and not while it only runs on.
+#[tokio::test]
+async fn a_held_call_is_reported_while_a_person_must_act() {
+    let mut session = session().await;
+    let ring = observe_for_test(&mut session);
+    let mut records = vec![
+        start("r1", false),
+        Record::BatchStart(BatchStart {
+            run_id: "r1".into(),
+            batch_id: "b".into(),
+            step_id: 1,
+            planned: vec![call_id("build"), call_id("ask")],
+            mid: None,
+            shown_tags: Vec::new(),
+        }),
+    ];
+    records.extend(held("build", "running"));
+    records.push(pause("r1", PauseReason::ToolHeld, 5));
+    session.append(&records, true).await.unwrap();
+    assert_eq!(outcomes(ring), [], "nobody has to act");
+    assert_eq!(paused_at_open(&session).await.unwrap(), None);
+
+    let mut records = held("ask", "consent").to_vec();
+    records.push(pause("r1", PauseReason::ToolHeld, 6));
+    session.append(&records, true).await.unwrap();
+    let acct = "oauth:anthropic:acct1";
+    let reason = PauseReason::ToolHeld;
+    // The call waits since the provider took it, not only since the run paused.
+    let asked_at_ms = Some(3);
+    let kind = OutcomeKind::Paused {
+        reason,
+        asked_at_ms,
+    };
+    let paused = outcome(6, "r1", acct, kind);
+    assert_eq!(outcomes(ring), std::slice::from_ref(&paused));
+    let at_open = paused_at_open(&session).await.unwrap();
+    assert_eq!(at_open.as_ref(), Some(&paused));
+
+    // The person has answered, and the run waits for the other call alone.
+    let answered = Record::ToolOutcome(ToolOutcome {
+        yielded_by: None,
+        display_fact: None,
+        activity_watermark_ms: None,
+        unsent_intent_key: None,
+        run_id: "r1".into(),
+        batch_id: "b".into(),
+        tool_call_id: call_id("ask"),
+        outcome: CallOutcome::Completed,
+        result_digest: Digest([0; 32]),
+        is_error: false,
+        reason: None,
+        finished_at_ms: Some(7),
+        detail: None,
+        hooks: None,
+        call_key: None,
+    });
+    let records = [answered, pause("r1", PauseReason::ToolHeld, 8)];
+    session.append(&records, true).await.unwrap();
+    let resumed = outcome(8, "r1", acct, OutcomeKind::Resumed);
+    assert_eq!(outcomes(ring), [paused, resumed]);
     assert_eq!(paused_at_open(&session).await.unwrap(), None);
 }

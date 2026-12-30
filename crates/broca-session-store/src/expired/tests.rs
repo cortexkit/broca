@@ -15,6 +15,7 @@ fn marker() -> Marker {
         runs: vec!["deleted-run".into()],
         history_version: None,
         policy_deleted: None,
+        released_at_ms: None,
     }
 }
 
@@ -121,6 +122,102 @@ fn expiry_markers_bound_run_membership_without_losing_ids() {
         read(&root, &addr, &triple, &DeploymentKey::unloaded(1)),
         Err(Error::TooLarge)
     ));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn forgetting_enumerates_only_a_window_of_addresses_in_name_order() {
+    let root = root();
+    let expired = root.join("expired");
+    std::fs::create_dir(&expired).unwrap();
+    for i in (0..503).rev() {
+        std::fs::create_dir(expired.join(format!("{i:016x}"))).unwrap();
+    }
+    std::fs::write(expired.join(".DS_Store"), b"not an address").unwrap();
+    let first = forget_candidates(&root, "", 500, || false).unwrap();
+    assert_eq!(
+        first,
+        (0..500).map(|i| format!("{i:016x}")).collect::<Vec<_>>()
+    );
+    let next = forget_candidates(&root, first.last().unwrap(), 500, || false).unwrap();
+    assert_eq!(
+        next,
+        (500..503).map(|i| format!("{i:016x}")).collect::<Vec<_>>()
+    );
+    assert!(
+        forget_candidates(&root, next.last().unwrap(), 500, || false)
+            .unwrap()
+            .is_empty()
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_release_upgrades_its_own_marker_without_ending_a_later_chats_grace_period() {
+    let root = root();
+    let addr = SessionAddr("ab".repeat(8));
+    let keys = DeploymentKey::new(1, &[9; 32]);
+    let first = crate::keys::random_id();
+    let before = marker();
+    write(&root, &addr, &first, before.clone(), Cipher::None, &keys).unwrap();
+    let mut released = before.clone();
+    released.expired_at_ms += 1;
+    released.released_at_ms = Some(2_000);
+    write(&root, &addr, &first, released, Cipher::None, &keys).unwrap();
+    let stored = read(&root, &addr, &before.triple, &keys).unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].seq, 1);
+    assert_eq!(stored[0].expired_at_ms, before.expired_at_ms);
+    assert_eq!(stored[0].released_at_ms, Some(2_000));
+    assert!(ForgetMarkers::read(&root, &addr, &keys).unwrap().due(None));
+
+    let mut later = before;
+    later.expired_at_ms = 3_000;
+    let later_id = crate::keys::random_id();
+    write(&root, &addr, &later_id, later, Cipher::None, &keys).unwrap();
+    let candidates = ForgetMarkers::read(&root, &addr, &keys).unwrap();
+    assert!(!candidates.due(Some(2_999)));
+    assert!(candidates.due(Some(3_000)));
+    let folder = root.join("expired").join(&addr.0);
+    let latest = folder.join(hex(&later_id.0));
+    assert_eq!(candidates.last_for_test(), Some(latest.as_path()));
+    let unreadable = folder.join(hex(&first.0));
+    std::fs::write(&unreadable, b"unreadable").unwrap();
+    assert!(matches!(
+        ForgetMarkers::read(&root, &addr, &keys),
+        Err(Error::Damaged(_))
+    ));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn forgetting_keeps_the_newest_marker_if_an_earlier_unlink_fails() {
+    let root = root();
+    let address = SessionAddr("ab".repeat(8));
+    let keys = DeploymentKey::new(1, &[9; 32]);
+    let [older, newest] = [crate::keys::random_id(), crate::keys::random_id()];
+    for id in [&older, &newest] {
+        write(&root, &address, id, marker(), Cipher::None, &keys).unwrap();
+    }
+    let folder = root.join("expired").join(&address.0);
+    let older = folder.join(hex(&older.0));
+    let newest = folder.join(hex(&newest.0));
+    let candidates = ForgetMarkers::read(&root, &address, &keys).unwrap();
+    let floor = raise_forgotten(&root, candidates.sequence()).unwrap();
+    let witness = std::fs::read(&newest).unwrap();
+    // Let enumeration see a valid marker, then make its unlink fail everywhere, including as root.
+    let previous = std::fs::read(&older).unwrap();
+    std::fs::remove_file(&older).unwrap();
+    std::fs::create_dir(&older).unwrap();
+    assert!(candidates.remove(floor).is_err());
+    assert_eq!(std::fs::read(&newest).unwrap(), witness);
+    std::fs::remove_dir(&older).unwrap();
+    std::fs::write(&older, previous).unwrap();
+    ForgetMarkers::read(&root, &address, &keys)
+        .unwrap()
+        .remove(floor)
+        .unwrap();
+    assert!(!folder.exists());
     std::fs::remove_dir_all(root).unwrap();
 }
 

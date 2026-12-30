@@ -51,6 +51,7 @@ pub(super) async fn record_attempt<W: Writer, P: Provider, T>(
         },
     );
     seams.provider.annotate_cache_evidence(&mut attempt);
+    note_accepted_by_key(seams.provider, &attempt, selection);
     let durable = attempt.outcome != broca_protocol::AttemptOutcome::Complete;
     // The seq the record took, which a writer shared with the session actor knows only once it
     // is appended.
@@ -81,6 +82,25 @@ pub(super) async fn record_attempt<W: Writer, P: Provider, T>(
         .limit
         .is_some()
         .then(|| Box::new(FailedAccountLimitAttempt { seq, attempt })))
+}
+
+/// The provider remembers when an account last accepted a request, by the account that the
+/// attempt names. An API key names none, so its accepted request is noted under the credential.
+fn note_accepted_by_key<P: Provider>(
+    provider: &P,
+    attempt: &ModelAttempt,
+    selection: Option<&broca_records::record::AuthSelection>,
+) {
+    let accepted = attempt.served_account_ref.is_none()
+        && attempt
+            .http_status
+            .is_some_and(|status| (200..300).contains(&status));
+    if let Some((sent, selection)) = attempt.sent_at_ms.filter(|_| accepted).zip(selection) {
+        provider.seed_accepted_send(
+            &selection.credential_id,
+            broca_core::provider::AcceptedSendEvidence::At(sent),
+        );
+    }
 }
 
 fn remember_history(writer: &impl Writer, parts: &dyn Parts, run_id: &str, seq: u64, digest: &str) {
@@ -253,19 +273,20 @@ pub(super) fn cut_attempt_record(
     Ok(record)
 }
 
-/// The ordinal the next try of the run's step `step_id` takes: one past the latest try its
-/// records hold, so a step sent again (after a move, a context overflow or a restart cut) never
-/// repeats an ordinal.
+/// The ordinal the next try of the run's step `step_id` takes: one past the highest its records
+/// hold, so a step sent again (on another account or model, in another form, or after a restart)
+/// never repeats an ordinal. The latest record isn't always the highest: earlier versions started
+/// over at the same ordinal when they sent a step again in another form or to a fallback model.
 pub(super) fn next_attempt(records: &[(u64, Record)], run_id: &str, step_id: u64) -> u32 {
     records
         .iter()
-        .rev()
-        .find_map(|(_, record)| match record {
+        .filter_map(|(_, record)| match record {
             Record::Attempt(attempt) if attempt.run_id == run_id && attempt.step_id == step_id => {
                 Some(attempt.attempt.saturating_add(1))
             }
             _ => None,
         })
+        .max()
         .unwrap_or(0)
 }
 
@@ -337,6 +358,9 @@ fn hex_digest(text: &str) -> Option<Digest> {
     }
     Some(Digest(out))
 }
+
+#[cfg(test)]
+mod numbering_tests;
 
 #[cfg(test)]
 mod tests {

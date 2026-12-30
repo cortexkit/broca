@@ -70,6 +70,7 @@ async fn prepare(
         media_shape: None,
         media_reentry: false,
         media_replay: false,
+        stops: None,
     };
     let journal = MemoryJournal::default();
     let prepared = request::prepare_reading_back(

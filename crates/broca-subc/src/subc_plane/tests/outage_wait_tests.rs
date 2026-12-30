@@ -384,3 +384,58 @@ async fn a_structured_refusal_detail_is_one_bounded_line() {
         "nothing was sent"
     );
 }
+
+/// The daemon refuses a route and says that it won't start the module again.
+fn not_expected_back() -> RouteOpenScript {
+    let mut refusal = subc_protocol::ErrorBody::new("target_unavailable", "module 'aft' stopped");
+    refusal.detail = Some(serde_json::json!({"expected_back": false}));
+    RouteOpenScript::rejected_body(&refusal)
+}
+
+/// A provider that nothing is bringing back is reported at once, not after the 90 seconds that a
+/// restart may take: to the batch that meets it first, to the next one, and to one that already
+/// waits when the daemon gives the provider up. A provider somebody starts again is found.
+#[tokio::test(start_paused = true)]
+async fn a_provider_that_will_not_come_back_is_not_waited_for() {
+    let conn = outage_connection(
+        vec![
+            not_expected_back(),
+            RouteOpenScript::rejected(UNAVAILABLE),
+            not_expected_back(),
+            RouteOpenScript::default(),
+        ],
+        vec![],
+        Duration::from_millis(50),
+    );
+    let plane = SubcToolPlane::with_connection(conn.clone(), "aft");
+    let start = async |id: &str| {
+        let manifest = ToolManifest::from_tools(vec![request_tool("read", Some("aft"))]);
+        let (ctx, calls) = (batch_ctx(id), [call("read")]);
+        let started = Instant::now();
+        let batch = plane.batch_started(&ctx, &calls, &manifest).await;
+        (batch, started.elapsed())
+    };
+    let gone = |(batch, waited): (Result<(), ToolPlaneError>, Duration), longest: Duration| {
+        assert!(
+            matches!(&batch, Err(ToolPlaneError::ModuleUnavailable { module, code, .. })
+                if module == "aft" && code == "target_unavailable"),
+            "{batch:?}"
+        );
+        assert!(waited <= longest, "{waited:?}");
+    };
+    gone(start("first").await, Duration::ZERO);
+    gone(start("at once after it").await, Duration::ZERO);
+    assert_eq!(
+        conn.route_open_calls.load(Ordering::SeqCst),
+        1,
+        "the module's gate answers the second one"
+    );
+
+    sleep(Duration::from_secs(1)).await;
+    gone(start("waits for a restart").await, Duration::from_secs(1));
+    assert_eq!(conn.route_open_calls.load(Ordering::SeqCst), 3);
+
+    sleep(Duration::from_secs(1)).await;
+    let (batch, _) = start("started again").await;
+    batch.unwrap();
+}

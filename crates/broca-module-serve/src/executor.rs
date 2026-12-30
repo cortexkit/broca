@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use broca_catalog::live::{AuthMode, CachePolicy};
+use broca_catalog::live::{family_for_method, AuthMode, CachePolicy, WireFamilyId};
 use broca_core::{AllowAll, OutputEvent, RunError, RunSummary};
 use broca_module::executor::{CreatingPlanSelection, RunExecutor, RunKind};
 use broca_module_serve::catalog_trust::{
@@ -21,7 +21,6 @@ use broca_provider::{build_provider_http_client, ProviderHttpClient};
 use broca_subc::{SubcToolPlane, VaultError, VaultGet, VaultToken};
 use tokio::sync::mpsc;
 
-use broca_catalog::live::WireFamilyId;
 use broca_module_serve::account_routing::{AccountChoice, RoutingClient, SPEND_LIMIT_REACHED};
 use broca_module_serve::{cache_routing::on_moonshot_paid_api, AuthMethod, CacheTtlTable};
 
@@ -39,6 +38,7 @@ use admission_list::AdmissionList;
 use cache_markers::warn_single_call_cache_markers;
 mod continuation_refusal;
 mod list_check;
+mod listed_sign_in;
 mod move_setup;
 mod persistent_admission;
 mod plan_selection;
@@ -100,20 +100,6 @@ fn caller_auth_for_episode(
     Ok((Some(method), auth.account.as_deref()))
 }
 
-/// The wire family a method IMPLIES, when the method selects a distinct wire grammar.
-/// This is the SINGLE authority mapping method → family override, consulted by BOTH the
-/// family DRIVER (the catalog resolver's `family_override`, which builds the run with this
-/// family) AND the run-start consistency check below — so the family the run renders with
-/// and the family the guard asserts can never come from two sources, hence can never
-/// drift to a mismatched (family, credential) pair.
-///
-/// A same-family method (`ApiKey`/`Oauth`) returns `None` → the catalog's family is used
-/// unchanged. The catalog still receives the method separately because Anthropic API key
-/// changes frozen quirks and auth headers without changing the family. A wire-changing method
-/// returns its family: `Antigravity` renders the Code-Assist envelope (`GoogleCodeAssist`),
-/// `Chatgpt` renders the codex `/responses` (`OpenAiResponsesChatgpt`).
-pub use broca_module_serve::family_for_method;
-
 fn preserve_billing_vault_snapshot(
     selection: &mut Option<broca_core::AuthSelection>,
     frozen: Option<&broca_core::AuthSelection>,
@@ -168,7 +154,6 @@ pub struct InRunRefresh {
     pub refresher: SharedSecretRefresher,
     /// The refresher moves it; the run-end report names the version the run's last attempt
     /// sent instead. Exposed so tests can see it move.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub served_version: Arc<AtomicU64>,
     /// When the token the run is using NOW expires (`None` for a token that never does,
     /// such as an API key). Moves together with `served_version`, so the pre-send check
@@ -694,25 +679,79 @@ fn lkg_decision(
 /// logged or persisted, and are cloned only into a run's existing secret auth path.
 #[derive(Default)]
 pub struct VaultLkgCache {
-    entries: Mutex<HashMap<String, VaultToken>>,
+    entries: Mutex<HashMap<String, CachedToken>>,
+    listing: Option<Arc<broca_module_serve::account_routing::ListingCache>>,
+}
+
+struct CachedToken {
+    token: VaultToken,
+    /// The vault's name for this very sign-in, as the listing had it when the token came. A later
+    /// sign-in under the same id has another one, and its record versions begin at 1 again.
+    incarnation: Option<String>,
+}
+
+/// What the latest listing says about one credential id.
+enum ListedAs {
+    /// Nothing was listed yet.
+    Unknown,
+    /// The id isn't in the listing: it was removed, or this program may not read it any more.
+    Gone,
+    /// The sign-in's incarnation and, for a static key, the version the vault now lists.
+    Row(Option<String>, Option<u64>),
 }
 
 impl VaultLkgCache {
+    /// A cache that knows from `listing` when an id stands for another sign-in than before.
+    pub fn following(listing: Arc<broca_module_serve::account_routing::ListingCache>) -> Self {
+        Self {
+            listing: Some(listing),
+            ..Self::default()
+        }
+    }
+
+    fn listed_as(&self, credential_id: &str) -> ListedAs {
+        let Some((listing, _)) = self.listing.as_ref().and_then(|listing| listing.get()) else {
+            return ListedAs::Unknown;
+        };
+        listing
+            .credentials
+            .iter()
+            .find(|row| row.id == credential_id && row.operations.iter().any(|op| op == "read"))
+            .map_or(ListedAs::Gone, |row| {
+                ListedAs::Row(row.incarnation.clone(), listed_sign_in::key_version(row))
+            })
+    }
+
     fn insert(&self, credential_id: String, token: VaultToken) {
+        let incarnation = match self.listed_as(&credential_id) {
+            ListedAs::Row(incarnation, _) => incarnation,
+            ListedAs::Unknown | ListedAs::Gone => None,
+        };
         let mut entries = self.entries.lock().unwrap();
         // Reads and refreshes from different runs can finish out of order. Compare
         // while holding the insertion lock so a late reply cannot roll back the cache.
-        if entries
-            .get(&credential_id)
-            .is_some_and(|current| current.record_version > token.record_version)
-        {
+        if entries.get(&credential_id).is_some_and(|current| {
+            current.token.record_version > token.record_version
+                && !names_another(&current.incarnation, &incarnation)
+        }) {
             return;
         }
-        entries.insert(credential_id, token);
+        entries.insert(credential_id, CachedToken { token, incarnation });
     }
 
     fn get(&self, credential_id: &str) -> Option<VaultToken> {
-        self.entries.lock().unwrap().get(credential_id).cloned()
+        let listed = self.listed_as(credential_id);
+        let entries = self.entries.lock().unwrap();
+        let cached = entries.get(credential_id)?;
+        let stands = match listed {
+            ListedAs::Unknown => true,
+            ListedAs::Gone => false,
+            ListedAs::Row(incarnation, version) => {
+                !names_another(&cached.incarnation, &incarnation)
+                    && version.is_none_or(|v| v == cached.token.record_version)
+            }
+        };
+        stands.then(|| cached.token.clone())
     }
 
     fn evict(&self, credential_id: &str) {
@@ -725,11 +764,16 @@ impl VaultLkgCache {
         let mut entries = self.entries.lock().unwrap();
         if entries
             .get(credential_id)
-            .is_some_and(|token| token.record_version == record_version)
+            .is_some_and(|cached| cached.token.record_version == record_version)
         {
             entries.remove(credential_id);
         }
     }
+}
+
+/// Whether two incarnations are known and differ.
+fn names_another(held: &Option<String>, listed: &Option<String>) -> bool {
+    matches!((held, listed), (Some(held), Some(listed)) if held != listed)
 }
 
 fn evict_if_vault_authoritative(
@@ -944,8 +988,8 @@ async fn terminal_wire_auth_status(
     terminal_error.await.as_ref().and_then(wire_auth_status)
 }
 
-/// Share the durable terminal's error between routing and vault reporting. API-key auth
-/// pauses block the rejected key without ending the paused run or releasing its admission.
+/// Share the durable terminal's error between routing and vault reporting. The auth pause of a
+/// key blocks the rejected key without ending the paused run or releasing its admission.
 /// `terminal_error` reads the error from the session's storage and is awaited only when the
 /// outcome can carry a terminal transient or refusal worth reporting.
 async fn report_routed_terminal_error(
@@ -962,9 +1006,10 @@ async fn report_routed_terminal_error(
         })
     })?;
     let summary = outcome.as_ref().ok()?;
-    let apikey = selection.auth_method.as_deref() == Some("apikey");
+    let method = AuthMethod::from_token(selection.auth_method.as_deref().unwrap_or_default());
+    let key = method.is_some_and(|method| !method.is_subscription());
     let finished_error = summary.paused.is_none() && summary.reason == RunFinishReason::Error;
-    if !(finished_error || (apikey && summary.paused == Some(PauseReason::AuthRequired))) {
+    if !(finished_error || (key && summary.paused == Some(PauseReason::AuthRequired))) {
         return None;
     }
     let error = terminal_error.await;
@@ -1081,6 +1126,7 @@ struct EpisodeAdmission {
     resolved: broca_catalog::live::ProviderResolution,
     context_limit: Option<u64>,
     routed_limits: bool,
+    route_limits: Option<broca_records::record::RouteLimits>,
     lowered_output_on_resume: bool,
     lowered_window_on_resume: Option<u64>,
     /// The catalog provider whose rows the run borrowed, when its model's provider is one
@@ -1201,6 +1247,15 @@ fn store_seams<'a, P: broca_core::provider::Provider>(
     }
 }
 
+/// A run that the loop refused is answered as any other run refused at admission.
+fn store_run_error(error: broca_session_loop::LoopError) -> broca_module::executor::StoreRunError {
+    use broca_module::executor::StoreRunError;
+    match error {
+        broca_session_loop::LoopError::Refused(error) => StoreRunError::Admission(error),
+        other => StoreRunError::Loop(other),
+    }
+}
+
 /// What a store run's admission reads from the session: its latest run and that run's
 /// config, rebuilt from the run's start record and setup parts, the persona's history and
 /// the seq of its last record. The caller builds an [`EpisodeHistory`] from it.
@@ -1238,7 +1293,9 @@ async fn store_history(
             // Read as the run ended, refreezes included. A run that moved to another account
             // resumes there, and a next run that asks which account was used last (whose cache is
             // warm, whose limits hold) means the one it moved to, not the full one it started on.
-            let config = broca_session_loop::run::run_config_of_run(run, parts)?;
+            let config = broca_session_loop::run::read_for_run(parts, |parts| {
+                broca_session_loop::run::run_config_of_run(run, parts)
+            })?;
             // The session's record of a schema refusal outlives the process memo of refusals.
             broca_provider::structured_output::remember_session_refusal(
                 &config.frozen_render_config,
@@ -3045,10 +3102,7 @@ impl LiveLoopExecutor {
                     .and_then(|p| p.config.auth_selection.as_ref())
                     .and_then(|s| s.account_ref.as_deref())
             },
-            secret_refresher: resolution
-                .in_run_refresh
-                .as_ref()
-                .map(|refresh| refresh.refresher.clone()),
+            secret_refresher: self.run_refresher(&resolution),
             credential_hosts: resolution.credential_hosts.clone(),
             structured_output: job.req.structured_output.as_ref().filter(|_| fresh_episode),
             reasoning_mode: persistent_admission::requested(job.req, fresh_episode),
@@ -3169,7 +3223,7 @@ impl LiveLoopExecutor {
                 codeassist_identity: codeassist_identity.as_ref(),
                 chatgpt_wire: chatgpt_wire.as_ref(),
                 admitted_output_cap: limits.output,
-                admitted_context_limit: limits.context.flatten(),
+                admitted_context_limit: limits.context,
                 // A gateway key goes to its gateway's own address, which the run freezes so a
                 // resume keeps it.
                 base_url: if fresh_episode {
@@ -3302,7 +3356,7 @@ impl LiveLoopExecutor {
             }
             None => None,
         };
-        let context_limit = limits.context.unwrap_or_else(|| {
+        let context_limit = limits.context.or_else(|| {
             context_limit_for_episode(
                 fresh_episode,
                 job.req.context_limit,
@@ -3319,8 +3373,11 @@ impl LiveLoopExecutor {
         // the bounds routing approves later apply to its compaction and moves as to any other
         // routed run.
         let routed_limits = limits.output.is_some()
-            || limits.context.flatten().is_some()
+            || limits.context.is_some()
             || (fresh_episode && routing_admission.is_some());
+        let route_limits = (fresh_episode && routed_limits)
+            .then(|| limits.hidden_by_caller(job.req, context_limit, &resolved))
+            .flatten();
         Ok(EpisodeAdmission {
             spend_at_admission,
             routing_admission,
@@ -3332,6 +3389,7 @@ impl LiveLoopExecutor {
             resolved,
             context_limit,
             routed_limits,
+            route_limits,
             lowered_output_on_resume,
             lowered_window_on_resume,
             served_provider,
@@ -3449,7 +3507,7 @@ impl LiveLoopExecutor {
         F: std::future::Future<Output = Option<ProviderError>>,
     {
         // The loop made its pause or finish durable and nothing has been appended since:
-        // the durable head names that terminal, including a rejected API key's auth pause.
+        // the durable head names that terminal, including a rejected key's auth pause.
         let routed_error = if let Some(reporter) = account_reporter {
             report_routed_terminal_error(
                 reporter,
@@ -3559,7 +3617,8 @@ impl LiveLoopExecutor {
                     )
             });
         let refused = self.sign_in_retry_refusal(&control, writer, parts).await;
-        let settles = cancelled_resume || frozen_end_flush || refused.is_some();
+        let only_ends = settled_run::only_ends(writer);
+        let settles = cancelled_resume || frozen_end_flush || refused.is_some() || only_ends;
         if matches!(mode, StoreRunMode::Seal(_)) || settles {
             return self
                 .settle_run(req, &control, writer, parts, mode, refused, out)
@@ -3576,7 +3635,7 @@ impl LiveLoopExecutor {
         let stored = timing
             .measure("store_history", store_history(writer, parts))
             .await
-            .map_err(StoreRunError::Loop)?;
+            .map_err(store_run_error)?;
         // Whether a moved run's resume may ask routing for its account: only when routing
         // serves continuation (see `resume_asks_routing`). Routing's description is read only
         // for such a resume, so no other run waits on it.
@@ -3688,6 +3747,7 @@ impl LiveLoopExecutor {
             resolved,
             context_limit,
             routed_limits,
+            route_limits,
             lowered_output_on_resume,
             lowered_window_on_resume,
             served_provider,
@@ -3786,6 +3846,7 @@ impl LiveLoopExecutor {
             }
         }
         control.routed_limits = routed_limits;
+        control.route_limits = route_limits;
         // Which list the settings came from, never a permission to use it: a list can be
         // withdrawn or replaced between here and the run's first request.
         control.trust_id = resolved.trust_id.clone();
@@ -3903,10 +3964,7 @@ impl LiveLoopExecutor {
             &req.session,
         )
         .await;
-        finished.map_err(|error| match error {
-            broca_session_loop::run::LoopError::Refused(error) => StoreRunError::Admission(error),
-            other => StoreRunError::Loop(other),
-        })
+        finished.map_err(store_run_error)
     }
 
     /// Whether routing serves continuation: it is known to declare both `account_continue`

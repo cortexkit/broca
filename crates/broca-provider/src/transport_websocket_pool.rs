@@ -10,7 +10,7 @@ const MAX_RECEIPT_BYTES: usize = 64 * 1024 * 1024;
 
 struct Entries {
     sessions: HashMap<BindIdentity, Entry>,
-    retired: HashMap<BindIdentity, (MissingReceipt, Instant)>,
+    retired: HashMap<BindIdentity, (MissingReceipt, SleepAwareInstant)>,
     next_lease: u64,
     max_receipt_bytes: usize,
 }
@@ -27,7 +27,7 @@ impl Default for Entries {
 }
 
 impl Entries {
-    fn remember(&mut self, bind: BindIdentity, cause: MissingReceipt, at: Instant) {
+    fn remember(&mut self, bind: BindIdentity, cause: MissingReceipt, at: SleepAwareInstant) {
         self.retired.insert(bind, (cause, at));
         if self.retired.len() > MAX_RETAINED {
             let oldest = self
@@ -51,7 +51,7 @@ struct Entry {
 struct Retained {
     socket: Arc<Socket>,
     receipt_bytes: usize,
-    since: Instant,
+    since: SleepAwareInstant,
     expiry: tokio::task::JoinHandle<()>,
 }
 
@@ -215,7 +215,11 @@ impl Connections {
         for key in keys {
             if let Some(entry) = entries.sessions.remove(&key) {
                 close_entry(entry);
-                entries.remember(key, MissingReceipt::ConnectionLimit, Instant::now());
+                entries.remember(
+                    key,
+                    MissingReceipt::ConnectionLimit,
+                    SleepAwareInstant::now(),
+                );
             }
         }
         tracing::info!(target: "provider", reason = "connection_limit", retired, "Retiring credential's idle Responses websockets before accounted retry");
@@ -332,7 +336,7 @@ impl Lease {
         let bind = self.bind.clone();
         let id = self.id;
         let expiry = tokio::spawn(async move {
-            tokio::time::sleep_until(deadline).await;
+            broca_core::clock::sleep_until(deadline).await;
             if let Some(owner) = owner.upgrade() {
                 let mut entries = owner.lock().unwrap();
                 if entries
@@ -388,7 +392,7 @@ impl Drop for Lease {
                     .and_then(|session| session.state.lock().unwrap().missing_receipt);
                 close_entry(entry);
                 if let Some(reason) = reason {
-                    entries.remember(self.bind.clone(), reason, Instant::now());
+                    entries.remember(self.bind.clone(), reason, SleepAwareInstant::now());
                 }
             }
         }
@@ -412,7 +416,7 @@ mod tests {
     #[test]
     fn retirement_ledger_is_bounded_and_forgotten_causes_are_only_run_start() {
         let pool = Connections::default();
-        let now = Instant::now();
+        let now = SleepAwareInstant::now();
         for n in 0..65 {
             pool.0.lock().unwrap().remember(
                 BindIdentity::new("/project", "harness", n.to_string()),

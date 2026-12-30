@@ -79,7 +79,7 @@ fn responses_only_audio_admissions_use_the_new_renderer_version() {
                 text: "hello".into(),
             }],
         )]);
-        let wire = wire_family(family).unwrap();
+        let wire = wire_family(family);
         let old_body = wire.render(&old, &request);
         freeze_media_profile(
             &mut old,
@@ -190,7 +190,7 @@ fn a_media_profile_does_not_change_text_only_request_bytes() {
         ),
     ];
     for family_id in FAMILIES {
-        let family = wire_family(family_id).expect("every family is registered");
+        let family = wire_family(family_id);
         let mut without = with_media(family_id);
         without.media = None;
         let with = with_media(family_id);

@@ -4,6 +4,7 @@
 
 use super::*;
 use broca_records::record::Hooks;
+use broca_session_store::fold::operations::Pending;
 use serde::Deserialize;
 
 enum UnreadableSend {
@@ -12,8 +13,11 @@ enum UnreadableSend {
 }
 
 /// A queued send with a delivery order, its own or a promoted send's, as a boundary delivers it.
+#[derive(Clone)]
 pub(super) struct OrderedSend {
     pub(super) order: DeliveryOrder,
+    /// Whether it was read as promoted into this run, so `order` and `tier_matches` are a steer's.
+    promoted: bool,
     /// False leaves the send waiting for another run, but it can still expire here.
     pub(super) tier_matches: bool,
     /// The user messages a `steer` or `turn_system` delivery places: the input after the send's
@@ -55,6 +59,40 @@ impl OrderedSend {
             })
             .collect()
     }
+
+    /// This send as its queue entry `pending` stands now. It may have been promoted since it was
+    /// read: then its own list, expiry and service tier no longer count.
+    fn as_queued(self: &Arc<Self>, pending: &Pending, run_id: &str) -> Arc<Self> {
+        if self.promoted || !pending.joins_run(run_id) {
+            return Arc::clone(self);
+        }
+        Arc::new(Self {
+            order: broca_core::delivery_order::promoted_order(),
+            promoted: true,
+            tier_matches: true,
+            ..Self::clone(self)
+        })
+    }
+}
+
+/// The queue's sends that the run `run_id` looks at in a boundary's batch, in queue order, from
+/// what was read of them before the batch (`ordered`). The actor may have promoted one since, so
+/// the queue the batch is built from decides how each is delivered. One queued after the read
+/// waits for the next boundary.
+pub(super) fn sends_at_boundary<'a>(
+    operations: &'a Operations,
+    ordered: &std::collections::BTreeMap<String, Arc<OrderedSend>>,
+    run_id: &str,
+) -> Vec<(&'a Pending, Arc<OrderedSend>)> {
+    operations
+        .queue
+        .iter()
+        .filter(|pending| pending.meets_boundaries_of(run_id))
+        .filter_map(|pending| {
+            let send = ordered.get(&pending.submission_id)?;
+            Some((pending, send.as_queued(pending, run_id)))
+        })
+        .collect()
 }
 
 /// The module a principal names, or `broca` if there is none.
@@ -71,13 +109,7 @@ fn module_or_broca(principal: Option<&broca_protocol::BindPrincipal>) -> String 
 /// promotion changes it, is read again, and one that leaves the queue is forgotten.
 pub(super) struct OrderedSendsRead {
     tier: Box<str>,
-    entries: std::collections::HashMap<
-        String,
-        (
-            broca_session_store::fold::operations::Pending,
-            Arc<OrderedSend>,
-        ),
-    >,
+    entries: std::collections::HashMap<String, (Pending, Arc<OrderedSend>)>,
 }
 
 impl OrderedSendsRead {
@@ -105,7 +137,7 @@ pub(super) async fn ordered_sends<W: Writer>(
     let run = writer.operations().run.as_ref();
     let run_id = run.map(|run| run.run_id.clone()).unwrap_or_default();
     // In queue order, so the records ending any unreadable ones are written in that order.
-    let waiting: Vec<broca_session_store::fold::operations::Pending> = writer
+    let waiting: Vec<Pending> = writer
         .operations()
         .queue
         .iter()
@@ -294,6 +326,7 @@ fn ordered_send(
         .collect();
     Ok(Ok(OrderedSend {
         order,
+        promoted,
         tier_matches: promoted
             || crate::queue::service_tier_level(queued)
                 .map_err(LoopError::Parts)?
@@ -327,14 +360,8 @@ pub(super) fn tool_batch_deliveries(
     now: u64,
 ) -> Vec<Record> {
     use broca_session_store::record::{RideEnvelope, RideForm};
-    let pending: Vec<&OrderedSend> = operations
-        .queue
-        .iter()
-        .filter(|pending| pending.meets_boundaries_of(run_id))
-        .filter_map(|pending| ordered.get(&pending.submission_id))
-        .map(Arc::as_ref)
-        .collect();
-    if pending.is_empty() {
+    let waiting = sends_at_boundary(operations, ordered, run_id);
+    if waiting.is_empty() {
         return Vec::new();
     }
     // The batch's results in planned order: the results message its replies place, or the one an
@@ -374,14 +401,7 @@ pub(super) fn tool_batch_deliveries(
         ..Boundary::tool_batch(carrier.is_some())
     };
     let mut records = Vec::new();
-    for pending in operations
-        .queue
-        .iter()
-        .filter(|pending| pending.meets_boundaries_of(run_id))
-    {
-        let Some(send) = ordered.get(&pending.submission_id) else {
-            continue;
-        };
+    for (pending, send) in waiting {
         if send.order.expired_at(now) {
             records.push(Record::SendEnded(SendEnded {
                 submission_id: pending.submission_id.clone(),
@@ -462,4 +482,254 @@ pub(super) fn turn_system_input(send: &OrderedSend, submission_id: &str) -> Vec<
         principal: None,
         input: send.input.clone(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use broca_core::provider::StubProvider;
+    use broca_core::stub_plane::StubToolPlane;
+    use broca_protocol::content::{AssistantMessage, ContentBlock, FinishReason};
+    use broca_protocol::{BindIdentity, MessageId, RunId, SubmissionRequest};
+    use broca_session_store::backend::{MemoryBackend, SessionAddr};
+    use broca_session_store::head::SessionTriple;
+    use broca_session_store::keys::DeploymentKey;
+    use broca_session_store::record::{DeliveryOrdered, PromoteOutcome, QueuedSend, SendPromoted};
+    use broca_session_store::session::Session;
+
+    use super::*;
+    use crate::parts::MemoryParts;
+    use crate::shared::{ActorWriter, Request};
+
+    const NOW: u64 = 1_800_000_000_000;
+
+    fn answer(content: ContentBlock, finish_reason: FinishReason) -> Vec<NormalizedEvent> {
+        vec![
+            NormalizedEvent::Control(ProviderControl::AssistantMessage {
+                message: AssistantMessage {
+                    message_id: MessageId("m".into()),
+                    content: vec![content],
+                },
+            }),
+            NormalizedEvent::Control(ProviderControl::Finished {
+                usage: Usage::default(),
+                finish_reason,
+                retries_used: 0,
+            }),
+        ]
+    }
+
+    /// A send that waits with the list `order`, sent with the service tier `tier`.
+    fn waiting(order: Value, tier: Option<&str>) -> Vec<Record> {
+        vec![
+            Record::DeliveryOrdered(DeliveryOrdered {
+                submission_id: "sub-1".into(),
+                order,
+                sent_by: None,
+            }),
+            Record::QueuedSend(QueuedSend {
+                submission_id: "sub-1".into(),
+                send_id: Some("send-1".into()),
+                input: vec![Message::new(
+                    Role::User,
+                    vec![ContentBlock::Text {
+                        text: "look at this".into(),
+                    }],
+                )],
+                setup: Vec::new(),
+                written_at_ms: Some(1),
+                ts_ms: None,
+                request: tier.map(|tier| json!({"service_tier_level": tier}).into()),
+                receipt: None,
+                delivery: None,
+                media: Vec::new(),
+                message_marks: None,
+                named_speaker: None,
+                kept_notice: None,
+            }),
+        ]
+    }
+
+    /// Runs a turn of two steps with one tool call between them. A send with the list `order`
+    /// arrives before the run reads the queue for its boundary number `at`, and is promoted after
+    /// that read and before the boundary's batch is built: 1 is the first step's start, 2 the
+    /// close of the tool batch. The clock passes `NOW + 1_000` as the run reads the queue there.
+    /// Gives the session's records and what the model was asked last.
+    async fn promoted_at(at: usize, order: Value, tier: Option<&str>) -> (Vec<Record>, String) {
+        let triple = SessionTriple {
+            project_root: "/project".into(),
+            harness: "test".into(),
+            session: "s".into(),
+        };
+        let mut session = Session::create(
+            MemoryBackend::default(),
+            SessionAddr("0123456789abcdef".into()),
+            triple,
+            &DeploymentKey::new(1, &[7; 32]),
+            false,
+        )
+        .await
+        .unwrap();
+
+        let call = ContentBlock::ToolCall(ToolCall {
+            thought_signature: None,
+            provider_state: None,
+            tool_call_id: ToolCallId("call".into()),
+            tool_name: "read".into(),
+            input: json!({}).into(),
+        });
+        let done = ContentBlock::Text {
+            text: "done".into(),
+        };
+        let config = broca_provider::families::openai_chat_frozen_config("m");
+        let provider = StubProvider::new(vec![
+            answer(call, FinishReason::ToolCalls),
+            answer(done, FinishReason::Stop),
+        ])
+        .with_render_config(serde_json::to_value(config).unwrap());
+        let tools = StubToolPlane::new().with_canned_text("read", "fn main() {}");
+        let bind = BindIdentity::new("/project", "test", "s");
+        let clock = AtomicU64::new(NOW);
+        let now = || clock.load(Ordering::SeqCst);
+        let seams = Seams {
+            ordered: None,
+            steer_yields: None,
+            provider: &provider,
+            tools: &tools,
+            bind: bind.clone(),
+            out: None,
+            cancel: Default::default(),
+            stop: Default::default(),
+            held: None,
+            approval: &broca_core::capability::AllowAll,
+            hook_plane: None,
+            now_ms: &now,
+            session_address: None,
+            compaction_plane: None,
+            compaction_session: None,
+            compaction_changes: false,
+            keep_warm: None,
+            account_reports: None,
+            max_same_account_wait: Default::default(),
+            auth_selection: None,
+            step_progress: None,
+            accepting_drain: None,
+            model_call_ready: None,
+            shutdown_seal: None,
+            pause_for_auth_at_start: None,
+            account_continue: None,
+        };
+        let request: SubmissionRequest = serde_json::from_value(json!({
+            "model": {"provider_module_id": "stub", "model_id": "m"},
+            "input": [{"role": "user", "content": [{"type": "text", "text": "hello"}]}],
+            "tools": [{"name": "read", "description": "", "input_schema": {"type": "object"}}],
+            "policy_allowed": ["read"],
+            "stop_when": [{"type": "step_count", "n": 50}],
+        }))
+        .unwrap();
+        let mut request = broca_core::RunRequest::from_submission(
+            request,
+            RunId("r1".into()),
+            bind,
+            broca_protocol::SubmissionId(String::new()),
+        );
+        let control = broca_core::RunControl {
+            cancel: Some(Default::default()),
+            ..Default::default()
+        };
+        let operations = Writer::operations(&session);
+        let admission =
+            crate::admit::admission(&mut request, &control, &provider, operations, Some(1))
+                .unwrap();
+
+        let mut parts = MemoryParts::default();
+        let (mut writer, mut link) = ActorWriter::new(&session, None);
+        let actor = async {
+            let mut reads = 0;
+            let sent = waiting(order, tier);
+            let mut promotion = Some(Record::SendPromoted(SendPromoted {
+                request_id: "ask-1".into(),
+                caller: "reserved:chat".into(),
+                send_id: "send-1".into(),
+                submission_id: Some("sub-1".into()),
+                outcome: PromoteOutcome::Promoted,
+                reason: None,
+                run_id: Some("r1".into()),
+                at_ms: NOW,
+            }));
+            while let Some(request) = link.next().await {
+                match &request {
+                    Request::CaughtUp { .. } => {
+                        reads += 1;
+                        if reads == at {
+                            let first = session.append(&sent, true).await.unwrap();
+                            link.note_own(first, &sent);
+                            clock.store(NOW + 2_000, Ordering::SeqCst);
+                        }
+                    }
+                    Request::Hold { .. } if reads == at => {
+                        if let Some(promotion) = promotion.take() {
+                            let records = [promotion];
+                            let first = session.append(&records, true).await.unwrap();
+                            link.note_own(first, &records);
+                        }
+                    }
+                    _ => {}
+                }
+                link.serve(&mut session, request).await;
+            }
+            unreachable!("the run holds its writer");
+        };
+        let finished = tokio::select! {
+            biased;
+            finished = run(&mut writer, &mut parts, admission, &seams) => finished.unwrap(),
+            () = actor => unreachable!(),
+        };
+        assert_eq!(finished.reason, RunFinishReason::Completed);
+        assert!(session.operations.queue.is_empty());
+        let records = session.open_log_records().await.unwrap();
+        let asked = provider.calls().last().unwrap().prompt.clone();
+        (
+            records.into_iter().map(|(_, record)| record).collect(),
+            serde_json::to_string(&asked).unwrap(),
+        )
+    }
+
+    /// A send that is promoted while the run is about to build a boundary's batch, after the run
+    /// read the send as it was queued, joins the turn once as a steer: at this step's start, or at
+    /// the next one when a tool batch closes. It doesn't end as expired, doesn't wait for a run of
+    /// its own service tier, and doesn't ride on a tool result.
+    #[tokio::test]
+    async fn a_send_promoted_after_the_queue_was_read_still_joins_as_a_steer() {
+        for (at, order, tier) in [
+            (1, json!({"modes": ["steer"], "expires_at_ms": NOW}), None),
+            (1, json!({"modes": ["steer"]}), Some("fast")),
+            (
+                2,
+                json!({"modes": ["tool_result"], "expires_at_ms": NOW + 1_000}),
+                None,
+            ),
+            (2, json!({"modes": ["tool_result", "steer"]}), None),
+        ] {
+            let what = format!("{at} {order} {tier:?}");
+            let (records, asked) = promoted_at(at, order, tier).await;
+            let mut steps = 0_usize;
+            let mut joined = Vec::new();
+            for record in &records {
+                match record {
+                    Record::StepStart(_) => steps += 1,
+                    Record::Delivery(delivery) => {
+                        joined.push((steps, delivery.mode.as_str()));
+                    }
+                    Record::SendEnded(_) | Record::ResultAppend(_) => {
+                        panic!("{what}: {record:?}")
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(joined, [(at - 1, "steer")], "{what}");
+            assert_eq!(asked.matches("look at this").count(), 1, "{what}: {asked}");
+        }
+    }
 }

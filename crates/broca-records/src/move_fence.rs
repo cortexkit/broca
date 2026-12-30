@@ -3,7 +3,8 @@
 //! A cut id identifies one move batch. `.moving` names the batch freezing writes; `.moved`
 //! names the destination computer or archive and hides the session from reads as
 //! well. Unfinished release or activate operations recorded in a cut's JSON under
-//! `agent-data/cuts/` also freeze writes, including to a session with no fence file yet. Older
+//! `agent-data/cuts/` also freeze writes, including to a session with no fence file yet, and so
+//! does an import there until it is activated or aborted ([`waiting_imports`]). Older
 //! builds that only enforce these protections inspect the files without completing or undoing
 //! the move, so downgrading cannot resume a partly installed session. `.left` says that a session's
 //! chat runs in another session on this computer for good (see [`left`]). What a move does with such a
@@ -40,6 +41,11 @@ pub struct Moved {
     pub cut_id: String,
     pub holder: String,
     pub lineage_id: String,
+    /// The receiving computer's box id, which a refused caller may be told, unlike `holder`. The
+    /// session's head has it for as long as the copy here exists, so it is written here only
+    /// when that copy is deleted ([`keep_moved`]).
+    #[serde(rename = "holderBox", default, skip_serializing_if = "Option::is_none")]
+    pub holder_box: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -414,6 +420,7 @@ pub fn release(
             cut_id: cut_id.to_owned(),
             holder: holder.to_owned(),
             lineage_id,
+            holder_box: None,
         })
     })
 }
@@ -440,7 +447,11 @@ fn release_to(
     tombstone: impl FnOnce(String) -> Tombstone,
 ) -> io::Result<Result<(), MoveRefusal>> {
     let moved_path = sidecar.with_extension("moved");
-    if let Some(existing) = read_json::<Tombstone>(&moved_path)? {
+    if let Some(mut existing) = read_json::<Tombstone>(&moved_path)? {
+        // Added when the copy here was deleted. The move is the same one.
+        if let Tombstone::Moved(moved) = &mut existing {
+            moved.holder_box = None;
+        }
         let lineage_id = match &existing {
             Tombstone::Moved(moved) => &moved.lineage_id,
             Tombstone::Archived(archived) => &archived.lineage_id,
@@ -470,6 +481,35 @@ fn release_to(
     atomic_json(state_root, &moved_path, &tombstone(owner.lineage_id))?;
     unlink(&sidecar.with_extension("moving"))?;
     Ok(Ok(()))
+}
+
+/// Makes the `.moved` file beside `sidecar` hold the session's name without the session's head,
+/// which is about to be deleted: `head` is what the head says of the finished move. The file is
+/// durable when this returns. A file that names another move is an error, and is left as it is.
+pub fn keep_moved(state_root: &Path, sidecar: &Path, head: &Tombstone) -> io::Result<()> {
+    let path = sidecar.with_extension("moved");
+    let kept = match (read_json::<Tombstone>(&path)?, head) {
+        // The roots of sessions can be restored from a backup, and this file can't.
+        (None, head) => head.clone(),
+        (Some(Tombstone::Moved(kept)), Tombstone::Moved(head))
+            if kept.cut_id == head.cut_id && kept.holder == head.holder =>
+        {
+            if kept.holder_box == head.holder_box {
+                return sync_dir(path.parent().unwrap_or(Path::new(".")));
+            }
+            Tombstone::Moved(Moved {
+                holder_box: head.holder_box.clone(),
+                ..kept
+            })
+        }
+        (Some(Tombstone::Archived(kept)), Tombstone::Archived(head))
+            if kept.cut_id == head.cut_id && kept.archive == head.archive =>
+        {
+            return sync_dir(path.parent().unwrap_or(Path::new(".")));
+        }
+        _ => return Err(invalid("the move fence names another move than the head")),
+    };
+    atomic_json(state_root, &path, &kept)
 }
 
 /// Whether a cut's ref of `kind` names data of a session here: the session itself, or the part of
@@ -536,6 +576,16 @@ pub fn cut_fence(state_root: &Path, reference: &str) -> io::Result<Option<String
         }
     }
     Ok(None)
+}
+
+/// The cuts that bring a session here which one of `references` names, and whose import waits for
+/// its activation. `references` are the session's names as [`cut_fence`] takes them.
+///
+/// Nothing may write such a session: the activation would replace what was written, or refuse to
+/// go on because of it. To the mover it isn't owned by the cut, as [`cut_fence`] would say. An
+/// import that a later cut of the same session has overtaken holds nothing any more.
+pub fn waiting_imports(state_root: &Path, references: &[&str]) -> io::Result<Vec<String>> {
+    fence_index::waiting_imports(state_root, references)
 }
 
 pub fn digest(bytes: &[u8]) -> String {

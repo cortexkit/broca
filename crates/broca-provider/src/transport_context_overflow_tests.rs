@@ -12,6 +12,123 @@ const BEDROCK_BODY: &str =
     r#"{"__type":"ValidationException","message":"Input is too long for requested model."}"#;
 const OPENAI_BODY: &str = r#"{"error":{"message":"This model's maximum context length is 128000 tokens. However, your messages resulted in 128001 tokens.","type":"invalid_request_error","param":"messages","code":"context_length_exceeded"}}"#;
 
+// Public reports of the refusals the Chat-format providers answer a too long conversation with,
+// all HTTP 400. DeepSeek: https://github.com/evalstate/fast-agent/issues/621, with the
+// numbers of a model with a larger context window.
+const DEEPSEEK_BODY: &str = r#"{"error":{"message":"This model's maximum context length is 1048576 tokens. However, you requested 1048959 tokens (664959 in the messages, 384000 in the completion). Please reduce the length of the messages or completion.","type":"invalid_request_error","param":null,"code":"invalid_request_error"}}"#;
+// Kimi: https://github.com/MoonshotAI/kimi-cli/issues/2011
+const KIMI_BODY: &str = r#"{"error":{"message":"Invalid request: Your request exceeded model token limit: 262144 (requested: 269030)","type":"invalid_request_error"}}"#;
+// Kimi's error reference: https://www.kimi.com/code/docs/en/kimi-code/error-reference
+const KIMI_DOCUMENTED_BODY: &str = r#"{"error":{"message":"Your request exceeded model token limit: 262144","type":"invalid_request_error"}}"#;
+// OpenRouter: https://github.com/earendil-works/pi/issues/10497
+const OPENROUTER_BODY: &str = r#"{"error":{"message":"This endpoint's maximum context length is 1048576 tokens. However, you requested about 1049560 tokens (442154 of text input, 2749 of tool input, 604657 in the output). Please reduce the length of either one, or use the context-compression plugin to compress your prompt automatically.","code":400,"metadata":{"provider_name":null}}}"#;
+// Z.ai's error table: https://docs.z.ai/api-reference/api-code
+const GLM_BODY: &str = r#"{"error":{"code":"1261","message":"Prompt too long"}}"#;
+// The Chinese endpoint: https://github.com/earendil-works/pi/issues/10208
+const GLM_CHINA_BODY: &str = r#"{"error":{"code":"1261","message":"Prompt exceeds max length"}}"#;
+// xAI: https://github.com/tsnl/myco/issues/185
+const GROK_BODY: &str = r#"{"code":"invalid-argument","error":"This model's maximum prompt length is 500000 but the request contains 2516769 tokens."}"#;
+
+const CHAT_BODIES: [&str; 7] = [
+    DEEPSEEK_BODY,
+    KIMI_BODY,
+    KIMI_DOCUMENTED_BODY,
+    OPENROUTER_BODY,
+    GLM_BODY,
+    GLM_CHINA_BODY,
+    GROK_BODY,
+];
+
+fn classify_in(family: WireFamilyId, status: u16, body: &str) -> ProviderError {
+    super::super::classify_http_error_in_family(status, body, None, None, Some(family), None)
+}
+
+#[test]
+fn chat_providers_too_long_refusals_are_context_overflow() {
+    for body in CHAT_BODIES {
+        let error = classify_in(WireFamilyId::OpenAiChat, 400, body);
+        assert_eq!(error.class, ErrorClass::ContextOverflow, "{body}");
+        assert_eq!(
+            error.provider_code.as_deref(),
+            Some("context_length_exceeded"),
+            "{body}"
+        );
+        assert_eq!(error.provider_subcode, None, "{body}");
+    }
+    let responses = classify_in(WireFamilyId::OpenAiResponses, 400, GROK_BODY);
+    assert_eq!(responses.class, ErrorClass::ContextOverflow);
+}
+
+#[test]
+fn chat_too_long_refusals_need_their_status_code_and_whole_opening() {
+    for body in CHAT_BODIES {
+        for status in [401, 403, 413, 429, 500] {
+            assert_ne!(
+                classify_in(WireFamilyId::OpenAiChat, status, body).class,
+                ErrorClass::ContextOverflow,
+                "{status}: {body}"
+            );
+        }
+        for family in [
+            WireFamilyId::AnthropicMessages,
+            WireFamilyId::Gemini,
+            WireFamilyId::BedrockConverse,
+        ] {
+            assert_ne!(
+                classify_in(family, 400, body).class,
+                ErrorClass::ContextOverflow,
+                "{family:?}: {body}"
+            );
+        }
+        // Another provider code with the same sentence is that code's refusal.
+        let mut other: Value = serde_json::from_str(body).unwrap();
+        let fields = if other["error"].is_object() {
+            &mut other["error"]
+        } else {
+            &mut other
+        };
+        fields["code"] = "invalid_tool_schema".into();
+        assert_eq!(
+            classify_in(WireFamilyId::OpenAiChat, 400, &other.to_string()).class,
+            ErrorClass::Permanent,
+            "{body}"
+        );
+        // The sentence quoted in another refusal says nothing about this conversation.
+        let quoted = body
+            .replace("This model's", "tool said: This model's")
+            .replace("This endpoint's", "tool said: This endpoint's")
+            .replace("Invalid request: Your", "tool said: Your")
+            .replace("\"Your request", "\"tool said: Your request")
+            .replace("\"Prompt", "\"tool said: Prompt");
+        assert_eq!(
+            classify_in(WireFamilyId::OpenAiChat, 400, &quoted).class,
+            ErrorClass::Permanent,
+            "{quoted}"
+        );
+    }
+}
+
+/// The refusal a live step ends with is the one that makes the run ask for a shorter
+/// conversation, and the refused request isn't sent again unchanged.
+#[tokio::test]
+async fn a_live_deepseek_step_ends_with_a_context_overflow() {
+    let server = ScriptedServer::start(vec![ScriptResponse::Http {
+        status: 400,
+        headers: vec![],
+        body: DEEPSEEK_BODY.as_bytes(),
+    }])
+    .await;
+    let provider = retry_test_provider(&server, 0);
+    let events = collect_step_events(&provider, CancellationToken::new(), None).await;
+    let error = terminal_error(&events);
+    assert_eq!(error.class, ErrorClass::ContextOverflow);
+    assert_eq!(
+        error.provider_code.as_deref(),
+        Some("context_length_exceeded")
+    );
+    assert_eq!(server.request_bodies().len(), 1);
+}
+
 fn assert_http_overflow(family: WireFamilyId, body: &str, expected_code: &str) {
     let error = classify_http_error(400, body, None, None);
     assert_eq!(error.class, ErrorClass::ContextOverflow);
@@ -228,6 +345,18 @@ fn openai_chat_and_responses_stream_context_length_codes_hold() {
                 assert_stream_overflow(family, id, format!("data: {body}\n\n").as_bytes(), code);
             }
         }
+    }
+}
+
+#[test]
+fn chat_providers_too_long_refusals_inside_a_stream_are_context_overflow() {
+    for body in [DEEPSEEK_BODY, KIMI_BODY, OPENROUTER_BODY, GLM_BODY] {
+        assert_stream_overflow(
+            &OpenAiChat,
+            WireFamilyId::OpenAiChat,
+            format!("data: {body}\n\n").as_bytes(),
+            "context_length_exceeded",
+        );
     }
 }
 

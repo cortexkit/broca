@@ -28,15 +28,20 @@ use crate::executor::{
 use crate::registry::LineageRegistry;
 
 mod imported_replies;
+mod reply_cleaning;
 
 thread_local! {
     /// What [`ReadyProvider`] declares to a read on this thread.
     static PROVIDES: std::cell::Cell<&'static [&'static str]> = const { std::cell::Cell::new(&[]) };
     /// The params of every `compaction.setup` that [`ReadyProvider`] got on this thread.
     static SETUPS: std::cell::RefCell<Vec<Value>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// What [`ReadyProvider`] does before it answers the next `compaction.setup` on this thread.
+    static BEFORE_READY: std::cell::RefCell<Option<futures::future::BoxFuture<'static, ()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
-/// A compaction provider that is always ready and never hands over a view.
+/// A compaction provider that is always ready. It hands over a view only when a test gives it
+/// one ([`BEFORE_READY`]).
 struct ReadyProvider;
 
 #[async_trait]
@@ -72,6 +77,10 @@ impl broca_core::CompactionPlane for ReadyProvider {
         let answer = match method {
             "compaction.setup" => {
                 SETUPS.with_borrow_mut(|setups| setups.push(params));
+                let before_ready = BEFORE_READY.take();
+                if let Some(before_ready) = before_ready {
+                    before_ready.await;
+                }
                 json!({"answer": "ready"})
             }
             "compaction.notice" => json!({"answer": "received"}),
@@ -134,7 +143,7 @@ impl<P: broca_core::provider::Provider + 'static> RunExecutor for Loops<P> {
             let tools = StubToolPlane::new().with_canned_text("read", "file contents");
             let now = || 1;
             let seams = Seams {
-                ordered: None,
+                ordered: control.ordered_display.as_deref(),
                 steer_yields: None,
                 provider: &self.store,
                 tools: &tools,
@@ -366,21 +375,24 @@ impl Side {
         class: Option<&str>,
     ) -> SendOutcome {
         self.registry
-            .route_submission_with_order(
+            .route_submission(
                 &self.key,
-                RunId(run_id.into()),
-                self.caller.shape(run_id, &SendKey::Minted, request),
-                RunKind::FreshOrResume,
-                SendKey::Minted,
-                false,
-                broca_protocol::Delivery::Queue,
-                plan,
-                None,
-                None,
-                None,
-                class.map(str::to_owned),
-                false,
-                None,
+                crate::session_cmd::ActorSend {
+                    list_wait: Default::default(),
+                    session_class: class.map(str::to_owned),
+                    retention: None,
+                    stop_sequences_named: false,
+                    conversation_key: None,
+                    title: None,
+                    run_id: Some(RunId(run_id.into())),
+                    request: Box::new(self.caller.shape(run_id, &SendKey::Minted, request)),
+                    kind: RunKind::FreshOrResume,
+                    key: SendKey::Minted,
+                    skip_materialization: false,
+                    delivery: broca_protocol::Delivery::Queue,
+                    plan: plan.map(Box::new),
+                    order: None,
+                },
             )
             .await
             .expect("the session opens")
@@ -411,21 +423,26 @@ impl Side {
         key: SendKey,
     ) -> SendOutcome {
         self.registry
-            .route_submission_with_order(
+            .route_submission(
                 &self.key,
-                RunId(run_id.into()),
-                self.caller.shape(run_id, &key, request),
-                RunKind::FreshOrResume,
-                key,
-                false,
-                broca_protocol::Delivery::Queue,
-                Some(planned("plan-1", None)),
-                None,
-                None,
-                None,
-                None,
-                false,
-                Some(serde_json::from_value(order).expect("an order decodes")),
+                crate::session_cmd::ActorSend {
+                    list_wait: Default::default(),
+                    session_class: None,
+                    retention: None,
+                    stop_sequences_named: false,
+                    conversation_key: None,
+                    title: None,
+                    run_id: Some(RunId(run_id.into())),
+                    request: Box::new(self.caller.shape(run_id, &key, request)),
+                    kind: RunKind::FreshOrResume,
+                    key,
+                    skip_materialization: false,
+                    delivery: broca_protocol::Delivery::Queue,
+                    plan: Some(Box::new(planned("plan-1", None))),
+                    order: Some(Box::new(
+                        serde_json::from_value(order).expect("an order decodes"),
+                    )),
+                },
             )
             .await
             .expect("the session opens")
@@ -1370,7 +1387,13 @@ async fn reads_clean_replies_where_their_facts_say_their_run_cleans_them_at() {
         ["§2§ Done.", "let me look", "§5§ §6§ It says file contents."].map(chat_start::written);
     let cleaned: Vec<String> = raw
         .iter()
-        .map(|text| broca_protocol::tags::exposed_model_text(true, text).into_owned())
+        .map(|text| {
+            broca_protocol::tags::exposed_model_text(
+                Some(broca_protocol::tags::ReplyCleaning::LEGACY),
+                text,
+            )
+            .into_owned()
+        })
         .collect();
     assert_eq!(cleaned[0], "Done.");
     let texts = |messages: &[Value]| -> Vec<String> {
@@ -1532,7 +1555,13 @@ async fn every_exposure_serves_a_cleaned_reply_and_the_store_keeps_the_written_o
     let (store, live) = served_session().await;
     let cleaned: Vec<String> = WRITTEN
         .iter()
-        .map(|text| broca_protocol::tags::exposed_model_text(true, text).into_owned())
+        .map(|text| {
+            broca_protocol::tags::exposed_model_text(
+                Some(broca_protocol::tags::ReplyCleaning::LEGACY),
+                text,
+            )
+            .into_owned()
+        })
         .collect();
     assert_eq!(cleaned[0], "Done.");
     assert_eq!(cleaned[2], "It says file contents.");
@@ -1597,7 +1626,11 @@ async fn every_exposure_serves_a_cleaned_reply_and_the_store_keeps_the_written_o
             for (entry, digest) in replies.iter().zip(digests) {
                 let mut written = broca_protocol::Message::clone(&entry.message);
                 written.ordinal = Some(entry.ordinal - 1);
-                let served = crate::store_exposure::served_message(&written, true).into_owned();
+                let served = crate::store_exposure::served_message(
+                    &written,
+                    Some(broca_protocol::tags::ReplyCleaning::LEGACY),
+                )
+                .into_owned();
                 let identity = |message: &broca_protocol::Message| {
                     json!(broca_protocol::caller_message::message_content_identity(message).digest)
                 };
@@ -2556,21 +2589,24 @@ async fn send_keyed(
     class: Option<&str>,
 ) -> SendOutcome {
     side.registry
-        .route_submission_with_order(
+        .route_submission(
             &side.key,
-            RunId(format!("run-{send_id}")),
-            request,
-            RunKind::FreshOrResume,
-            SendKey::SendId(send_id.into()),
-            false,
-            broca_protocol::Delivery::Queue,
-            plan,
-            None,
-            None,
-            None,
-            class.map(str::to_owned),
-            false,
-            None,
+            crate::session_cmd::ActorSend {
+                list_wait: Default::default(),
+                session_class: class.map(str::to_owned),
+                retention: None,
+                stop_sequences_named: false,
+                conversation_key: None,
+                title: None,
+                run_id: Some(RunId(format!("run-{send_id}"))),
+                request: Box::new(request),
+                kind: RunKind::FreshOrResume,
+                key: SendKey::SendId(send_id.into()),
+                skip_materialization: false,
+                delivery: broca_protocol::Delivery::Queue,
+                plan: plan.map(Box::new),
+                order: None,
+            },
         )
         .await
         .expect("the session opens")
@@ -3342,6 +3378,8 @@ mod tag_read_tests;
 mod chat_starts;
 #[cfg(feature = "test-clock")]
 mod earlier_parts;
+mod first_view;
+mod live_replies;
 #[cfg(feature = "test-clock")]
 pub(super) use earlier_parts::on_a_large_stack;
 

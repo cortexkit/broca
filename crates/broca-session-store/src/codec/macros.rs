@@ -102,6 +102,17 @@ macro_rules! __codec_finish {
     };
 }
 
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __codec_places {
+    (map $ty:ty, $wanted:expr, $at:expr, $found:expr) => {
+        <$ty as $crate::codec::MapPlaces>::places($wanted, $at, $found)
+    };
+    ($card:ident $ty:ty, $wanted:expr, $at:expr, $found:expr) => {
+        <$ty as $crate::codec::Value>::places($wanted, $at, $found)
+    };
+}
+
 // Test each declaration with a must-understand field, even when the type is new to the table.
 #[doc(hidden)]
 #[macro_export]
@@ -199,6 +210,21 @@ macro_rules! message {
                 $($validate(&decoded)?;)?
                 Ok(decoded)
             }
+
+            #[cfg(test)]
+            fn places(
+                wanted: &str,
+                at: &str,
+                found: &mut ::std::vec::Vec<::std::string::String>,
+            ) {
+                if wanted == stringify!($name) {
+                    return found.push(at.to_owned());
+                }
+                $(
+                    let field = concat!(".", stringify!($field));
+                    $crate::__codec_places!($card $ty, wanted, &[at, field].concat(), found);
+                )*
+            }
         }
 
         impl $crate::codec::Message for $name {
@@ -291,6 +317,21 @@ macro_rules! oneof {
                 found.ok_or_else(|| {
                     $crate::codec::DecodeError::new(at, $crate::codec::DecodeErrorKind::OneofEmpty)
                 })
+            }
+
+            #[cfg(test)]
+            fn places(
+                wanted: &str,
+                at: &str,
+                found: &mut ::std::vec::Vec<::std::string::String>,
+            ) {
+                if wanted == stringify!($name) {
+                    return found.push(at.to_owned());
+                }
+                $(
+                    let variant = concat!(".", stringify!($var));
+                    $crate::__codec_places!(req $ty, wanted, &[at, variant].concat(), found);
+                )*
             }
         }
 

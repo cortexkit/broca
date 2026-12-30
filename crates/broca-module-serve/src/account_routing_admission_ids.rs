@@ -21,6 +21,11 @@
 //! goes out once more under a new id. Routing takes the admission id alone for that: the run never
 //! reported its start, and this process doesn't know what the admission granted.
 //!
+//! A first grant that routing repeats can name an account that broca doesn't offer any more, when
+//! its answer was lost and the account left the list before the send asked again. The run is
+//! refused, and under the same id routing would repeat that grant for as long as it remembers it.
+//! So the admission is given back, and the send's next try asks under a new id.
+//!
 //! New ids are remembered in memory only. After a restart a repeated send asks under its run id
 //! again. If a compared member changed since, that is such a conflict. If only an uncompared one
 //! did, routing repeats its first answer, which names an admission that may be finished already:
@@ -127,26 +132,34 @@ impl RoutingClient {
         admission_id: &str,
         outcome: &AccountForOutcome,
     ) -> Option<String> {
+        let conflict = matches!(outcome, AccountForOutcome::Refused(refusal)
+            if refusal.routing_code == "admission_conflict");
+        if !conflict || !matches!(self.asks_for, AsksFor::Unstarted { .. }) {
+            return None;
+        }
+        tracing::info!(
+            target: "accounts",
+            run_id,
+            "routing knows the run's admission id with another request; asking under a new id"
+        );
+        self.leave_unused(run_id, admission_id)
+    }
+
+    /// Gives back `admission_id`, whose grant the run can't use, and returns the new id that the
+    /// run's next ask goes out under. Leaves the admission of a run that has started alone: that
+    /// run goes on under it.
+    pub(super) fn leave_unused(&self, run_id: &str, admission_id: &str) -> Option<String> {
         let AsksFor::Unstarted { reports } = &self.asks_for else {
             return None;
         };
-        let conflict = matches!(outcome, AccountForOutcome::Refused(refusal)
-            if refusal.routing_code == "admission_conflict");
-        conflict.then(|| {
-            tracing::info!(
-                target: "accounts",
-                run_id,
-                "routing knows the run's admission id with another request; asking under a new id"
-            );
-            // The report must still arrive after the session's own route, which carried the ask,
-            // has closed, so it goes on the client's own transport.
-            let reporting = Self {
-                transport: Arc::clone(reports),
-                ..self.clone()
-            };
-            reporting.give_back(run_id, admission_id);
-            self.new_ids.renew(run_id)
-        })
+        // The report must still arrive after the session's own route, which carried the ask,
+        // has closed, so it goes on the client's own transport.
+        let reporting = Self {
+            transport: Arc::clone(reports),
+            ..self.clone()
+        };
+        reporting.give_back(run_id, admission_id);
+        Some(self.new_ids.renew(run_id))
     }
 
     /// Releases `admission_id`, which routing granted for a send that started no run. The report

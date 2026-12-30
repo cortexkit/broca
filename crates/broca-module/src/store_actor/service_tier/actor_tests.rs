@@ -207,22 +207,24 @@ async fn ordered(
     let (reply, answer) = oneshot::channel();
     commands
         .send(LineageCmd::Send {
-            list_wait: Default::default(),
-            session_class: None,
-            retention: None,
-            stop_sequences_named: false,
-            conversation_key: None,
-            title: None,
-            run_id: Some(RunId(send_id.into())),
-            request: Box::new(request),
-            kind: RunKind::FreshOrResume,
-            key: SendKey::SendId(send_id.into()),
-            skip_materialization: false,
-            delivery: Delivery::Queue,
-            plan: None,
-            order: Some(Box::new(
-                serde_json::from_value(json!({"modes": modes})).unwrap(),
-            )),
+            send: crate::session_cmd::ActorSend {
+                list_wait: Default::default(),
+                session_class: None,
+                retention: None,
+                stop_sequences_named: false,
+                conversation_key: None,
+                title: None,
+                run_id: Some(RunId(send_id.into())),
+                request: Box::new(request),
+                kind: RunKind::FreshOrResume,
+                key: SendKey::SendId(send_id.into()),
+                skip_materialization: false,
+                delivery: Delivery::Queue,
+                plan: None,
+                order: Some(Box::new(
+                    serde_json::from_value(json!({"modes": modes})).unwrap(),
+                )),
+            },
             reply,
         })
         .unwrap();
@@ -590,7 +592,7 @@ async fn v15_refusal_precedes_fresh_queue_interrupt_and_refresh_writes() {
         SendKey::Minted,
     )
     .await;
-    assert!(matches!(fresh, SendOutcome::Error(_)), "{fresh:?}");
+    assert!(matches!(fresh, SendOutcome::Transient(_)), "{fresh:?}");
     assert!(
         executor.started.lock().unwrap().is_empty(),
         "the executor cannot publish a start or spending pause"
@@ -621,7 +623,10 @@ async fn v15_refusal_precedes_fresh_queue_interrupt_and_refresh_writes() {
         Delivery::Interrupt,
     )
     .await;
-    assert!(matches!(interrupt, SendOutcome::Error(_)), "{interrupt:?}");
+    assert!(
+        matches!(interrupt, SendOutcome::Transient(_)),
+        "{interrupt:?}"
+    );
     let ordered = ordered(
         &commands,
         "idle",
@@ -629,7 +634,7 @@ async fn v15_refusal_precedes_fresh_queue_interrupt_and_refresh_writes() {
         &["idle_start"],
     )
     .await;
-    assert!(matches!(ordered, SendOutcome::Error(_)), "{ordered:?}");
+    assert!(matches!(ordered, SendOutcome::Transient(_)), "{ordered:?}");
     let refresh_error = refresh(&commands, tier_plan("paid-plan", "m", "flex")).await;
     assert!(
         matches!(refresh_error, SessionRefreshOutcome::Error(_)),
@@ -733,7 +738,7 @@ async fn markerless_queue_uses_the_plan_on_drain_and_new_idle_start_keeps_saved_
 }
 
 #[tokio::test]
-async fn early_drain_refuses_a_legacy_send_when_v15_cannot_be_published() {
+async fn early_drain_starts_no_legacy_send_until_v15_can_be_published() {
     let (backend, mut session, mut parts) = create().await;
     let legacy = queue::queued_send(
         "sub-legacy",
@@ -755,12 +760,22 @@ async fn early_drain_refuses_a_legacy_send_when_v15_cannot_be_published() {
     idle(&commands).await;
     assert!(executor.started.lock().unwrap().is_empty());
     assert_eq!(backend.logical_tier_checks(), 1);
+    assert!(!has_tier_floor(&view(backend).await));
+    // A name that couldn't be written now may be written later, so the message waits for that.
+    assert_eq!(view(backend).await.operations.queue.len(), 1);
+    backend.refuse_logical_tier(false);
+    broca_test_support::wait_until("the waiting send starts", || async {
+        let started = executor.started.lock().unwrap().len();
+        (started == 1)
+            .then_some(())
+            .ok_or_else(|| "no run yet".to_owned())
+    })
+    .await;
+    idle(&commands).await;
     drop(commands);
     let session = actor.await.unwrap();
-    assert!(session.open_log_records().await.unwrap().iter().any(|(_, record)| {
-        matches!(record, Record::Retraction(ended) if ended.submission_id == "sub-legacy" && ended.failure.is_some())
-    }));
-    assert!(!has_tier_floor(&view(backend).await));
+    assert!(session.operations.queue.is_empty());
+    assert!(has_tier_floor(&view(backend).await));
 }
 
 #[tokio::test]

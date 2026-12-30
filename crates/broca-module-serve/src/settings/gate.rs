@@ -858,6 +858,8 @@ impl Gate {
         applied.generation = 0;
         applied.attempt = None;
         if view.effective == applied.effective {
+            // Settings refused in between are gone with this view: broca runs on what it offers.
+            applied.refused_at = None;
             return;
         }
         if let Err(path) = start_settings(&view) {

@@ -37,7 +37,6 @@ fn freeze(id: &str, npm: &str, api: &str) -> (FrozenRenderConfig, String) {
 
 fn url(frozen: &FrozenRenderConfig) -> String {
     wire_family(frozen.family_id)
-        .unwrap()
         .endpoint(frozen, &AuthHandle::None, Vec::new())
         .url
 }

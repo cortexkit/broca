@@ -22,7 +22,7 @@
 
 use std::borrow::Cow;
 
-use broca_protocol::Message;
+use broca_protocol::{tags::ReplyCleaning, Message};
 use broca_session_store::{fold::operations::Operations, record::EntryFacts};
 
 /// How many times this runner has changed how it exposes the replies a session kept in the new
@@ -77,12 +77,12 @@ pub(crate) fn clean_imports(operations: &Operations) -> bool {
 
 /// This policy is for display only. Imported entries have no writing run; native entries
 /// keep using the cleaning fact their own run recorded, even if a later run changes policy.
-pub(crate) fn clean_entry(facts: &EntryFacts, clean_imports: bool) -> bool {
-    facts.cleans_reply(clean_imports)
+pub(crate) fn clean_entry(facts: &EntryFacts, clean_imports: bool) -> Option<ReplyCleaning> {
+    facts.reply_cleaning(clean_imports)
 }
 
 /// `message` as the llm-runner surface serves it: cleaned of tag notation if the display
 /// policy says to clean it, otherwise unchanged.
-pub fn served_message(message: &Message, clean_reply: bool) -> Cow<'_, Message> {
+pub fn served_message(message: &Message, clean_reply: Option<ReplyCleaning>) -> Cow<'_, Message> {
     broca_protocol::tags::exposed_reply(message, clean_reply)
 }

@@ -3,7 +3,7 @@ use super::*;
 async fn with_ride(ride: Ride, run: impl std::future::Future<Output = Outcome>) -> Outcome {
     LAYOUT
         .scope(
-            Some(cortexkit_compaction_view::PLAN_VERSION),
+            Some(broca_core::compaction_v2::conditions::RECORDED_PLAN_VERSION),
             COMPACTION.scope(
                 Some(Arc::new(CompactionScript {
                     context_limit: 100_000,

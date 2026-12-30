@@ -38,10 +38,10 @@ test-loopback-credentials = []
 # native release lanes leave this feature off.
 # The (A) cross-process bench fixture (arm3 producer). OFF by default so the
 # production provider binary carries neither the bench code nor broca-replay.
-bench = ["dep:broca-replay", "dep:subc-protocol", "dep:subc-transport"]
+bench = ["dep:broca-replay", "dep:subc-transport"]
 # The live Anthropic provider (LiveAnthropicProvider): a real HTTP/SSE front for
 # Provider::step. OFF by default so the pure normalize path stays reqwest-free.
-live = ["dep:reqwest", "dep:rustls", "dep:cortexkit-tls", "dep:broca-core", "dep:broca-records", "dep:futures", "dep:async-trait", "dep:httpdate", "dep:chrono", "dep:rand", "dep:tokio-util", "dep:tokio-tungstenite", "dep:tungstenite", "dep:flate2", "tokio/rt"]
+live = ["dep:reqwest", "dep:rustls", "dep:cortexkit-tls", "dep:broca-records", "dep:futures", "dep:async-trait", "dep:httpdate", "dep:rand", "dep:tokio-util", "dep:tokio-tungstenite", "dep:tungstenite", "dep:flate2", "tokio/rt"]
 
 [dependencies]
 broca-owner-only.workspace = true
@@ -60,12 +60,11 @@ broca-protocol = { path = "../broca-protocol" }
 # Shared CK request decode types; feature-free and no transport dependencies.
 broca-ck = { path = "../broca-ck" }
 broca-replay = { path = "../broca-replay", optional = true }
-# broca-core for the Provider trait the live provider implements (feature `live`).
-broca-core = { path = "../broca-core", optional = true }
+# Wire codecs use core types whether or not live transport is enabled.
+broca-core = { path = "../broca-core" }
 broca-records = { path = "../broca-records", optional = true }
 # Only the bench-replay producer speaks the subc wire; the library codec paths are
 # transport-free so MITM consumers can depend on this crate with zero subc stacks.
-subc-protocol = { workspace = true, optional = true }
 subc-transport = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
@@ -87,9 +86,8 @@ bytes = "1"
 # ConverseStream redacted reasoning blobs arrive as independently encoded base64 deltas.
 base64 = "0.22"
 httpdate = { version = "1", optional = true }
-# RFC 3339 parsing for the reset timestamp in Google's quota-exhausted 429 body. Already in
-# the lockfile (broca-module-serve), with the same minimal feature set.
-chrono = { version = "0.4", default-features = false, features = ["std"], optional = true }
+# RFC 3339 parsing for Google quota resets, both in-band and on HTTP errors.
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 rand = { version = "0.9", optional = true }
 tokio-util = { workspace = true, optional = true }
 # SHA-256 for the Claude Code persona's `cc_version` suffix (see `claude_code_persona`). Pure
@@ -108,7 +106,7 @@ flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"], op
 
 [dev-dependencies]
 # Tests that drive a provider through whole runs use the session loop production runs, on a
-# session kept in memory (tests/session_loop_rig.rs).
+# session kept in memory (tests/support/session_loop_rig.rs).
 broca-session-loop = { path = "../broca-session-loop" }
 broca-session-store = { path = "../broca-session-store" }
 tokio-util.workspace = true

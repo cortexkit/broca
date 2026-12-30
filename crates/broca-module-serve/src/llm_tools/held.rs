@@ -6,7 +6,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use broca_protocol::{BindPrincipal, SendScope};
+use broca_protocol::{BindPrincipal, BindScope, SendScope};
 use broca_store::grants::{FinalKind, GrantsStore, HeldCall, HeldState, ScopeIdentity};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue, Value};
@@ -22,6 +22,10 @@ pub const RETRY_FIRST_MS: i64 = 30_000;
 /// How often what is past its retention is deleted.
 const SWEEP_EVERY_MS: i64 = 60_000;
 pub const RETRY_MAX_MS: i64 = 30 * 60 * 1000;
+/// How many bytes of entries one page of late results may carry before it ends, whatever number of
+/// entries the caller asked for. It is 3 MiB of the 4 MiB transport frame; the rest is for the
+/// page's own members, the commas and the frame header.
+const LATE_PAGE_BYTES: usize = cortexkit_role_tool_provider::result::MAX_RESULT_BYTES;
 
 /// When an authorized call may be dispatched again. `due_at_ms` is `i64::MAX` while an attempt
 /// is running, so neither the timer nor a recovery pass starts a second one beside it.
@@ -33,6 +37,18 @@ struct Retry {
 
 type Retries = Mutex<HashMap<String, Retry>>;
 
+/// By held-call key, the admission time of the call and the daemon stamp it was admitted under.
+type Stamps = Mutex<HashMap<String, (i64, BindScope)>>;
+
+/// Drops the stamp of the call `key` admitted at `admitted_at`, and leaves one that a later call
+/// under the same key brought.
+fn forget_stamp(stamps: &Stamps, key: &str, admitted_at: i64) {
+    let mut stamps = stamps.lock().unwrap_or_else(|p| p.into_inner());
+    if stamps.get(key).is_some_and(|(at, _)| *at == admitted_at) {
+        stamps.remove(key);
+    }
+}
+
 pub struct HeldCalls {
     pub store: Arc<GrantsStore>,
     incarnation: String,
@@ -41,6 +57,10 @@ pub struct HeldCalls {
     /// A call with no entry is due now, which is how startup recovery dispatches every
     /// authorized call once. Entries go when their call settles.
     retries: Arc<Retries>,
+    /// The daemon stamp of each completion held in this process, so that every attempt of its
+    /// approved run is charged to the caller's run or flow. A stored row can't carry a stamp; a
+    /// call that outlived a restart runs without one. Entries go when their call settles.
+    stamps: Arc<Stamps>,
     /// Dispatches the authorized calls that are due. The model-tool route installs it; the
     /// deadline timer calls it on every tick, so a failed call is retried with no card, caller
     /// or restart to prompt it.
@@ -80,8 +100,10 @@ impl HeldCalls {
     ) -> Self {
         let images = Arc::new(super::held_images::HeldImages::new(limit));
         let retries = Arc::new(Retries::default());
+        let stamps = Arc::new(Stamps::default());
         let weak = Arc::downgrade(&images);
         let weak_retries = Arc::downgrade(&retries);
+        let weak_stamps = Arc::downgrade(&stamps);
         let on_terminal: Arc<broca_store::grants::HeldCallTerminal> =
             Arc::new(move |key, admitted_at| {
                 if let Some(images) = weak.upgrade() {
@@ -96,6 +118,9 @@ impl HeldCalls {
                         retries.remove(key);
                     }
                 }
+                if let Some(stamps) = weak_stamps.upgrade() {
+                    forget_stamp(&stamps, key, admitted_at);
+                }
             });
         store.on_held_call_terminal(&on_terminal);
         Self {
@@ -103,6 +128,7 @@ impl HeldCalls {
             incarnation,
             images,
             retries,
+            stamps,
             dispatch: Mutex::new(None),
             _on_terminal: on_terminal,
         }
@@ -110,6 +136,38 @@ impl HeldCalls {
 
     pub(super) fn set_dispatch(&self, dispatch: Arc<dyn Fn() + Send + Sync>) {
         *self.dispatch.lock().unwrap_or_else(|p| p.into_inner()) = Some(dispatch);
+    }
+
+    /// Keeps `stamp` for the attempts of the newly held `row`, until the call ends.
+    pub(super) fn keep_stamp(&self, row: &HeldCall, stamp: &BindScope, now_ms: i64) {
+        self.stamps
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(row.batch_id.clone(), (row.admitted_at_ms, stamp.clone()));
+        // The call may have ended on another thread before its stamp was in the map, and its end
+        // is announced only once.
+        let ended = self
+            .store
+            .lookup(&row.batch_id, now_ms)
+            .is_ok_and(|current| {
+                current.is_none_or(|current| {
+                    current.state == HeldState::Final
+                        || current.admitted_at_ms != row.admitted_at_ms
+                })
+            });
+        if ended {
+            forget_stamp(&self.stamps, &row.batch_id, row.admitted_at_ms);
+        }
+    }
+
+    /// The stamp `row` was admitted under, if this process admitted it and it has not ended.
+    pub(super) fn stamp(&self, row: &HeldCall) -> Option<BindScope> {
+        self.stamps
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&row.batch_id)
+            .filter(|(admitted_at, _)| *admitted_at == row.admitted_at_ms)
+            .map(|(_, stamp)| stamp.clone())
     }
 
     /// Whether the authorized `row` is due for an attempt at `now_ms`. A due call is marked
@@ -341,41 +399,41 @@ impl HeldCalls {
             self.check_cursor(cursor, head, &principal)?;
         }
         let limit = request.limit.unwrap_or(100).clamp(1, 1000);
-        let mut rows = self
+        let rows = self
             .store
             .late_results(&principal, since, limit + 1, now_ms)
             .map_err(late_internal)?;
-        let more = rows.len() > limit as usize;
-        rows.truncate(limit as usize);
-        let seq = rows.last().map_or(head, |entry| entry.seq);
-        let entries = rows
-            .iter()
-            .map(|entry| late_entry(&entry.call))
-            .collect::<Result<Vec<_>, _>>()?;
-        let cursor = json!({"provider_incarnation":self.caller_incarnation(&principal),"seq":seq});
-        if rows
-            .iter()
-            .any(|entry| super::extract::is_key(&entry.call.batch_id))
-        {
-            #[derive(Serialize)]
-            struct Page {
-                entries: Vec<Box<RawValue>>,
-                cursor: Value,
-                more: bool,
+        let mut entries = Vec::new();
+        let mut bytes = 0;
+        let mut seq = head;
+        let mut more = false;
+        for row in &rows {
+            let entry = raw_late_entry(&row.call, late_entry(&row.call)?)?;
+            bytes += entry.get().len();
+            // The first entry is taken whatever its size: without it the cursor would not move and
+            // the caller would never get past it. It fits the frame alone: the tool-provider
+            // contract keeps one tool result under the page limit, and the rest of an entry is a
+            // few short names.
+            if entries.len() == limit as usize || (!entries.is_empty() && bytes > LATE_PAGE_BYTES) {
+                more = true;
+                break;
             }
-            let entries = rows
-                .iter()
-                .zip(entries)
-                .map(|(row, entry)| raw_late_entry(&row.call, entry))
-                .collect::<Result<Vec<_>, _>>()?;
-            return serde_json::value::to_raw_value(&Page {
-                entries,
-                cursor,
-                more,
-            })
-            .map_err(late_internal);
+            seq = row.seq;
+            entries.push(entry);
         }
-        late_raw(json!({"entries":entries, "cursor":cursor,"more":more}))
+        // Entries go into the page as they were encoded, so their measured size is the size sent.
+        #[derive(Serialize)]
+        struct Page {
+            cursor: Value,
+            entries: Vec<Box<RawValue>>,
+            more: bool,
+        }
+        serde_json::value::to_raw_value(&Page {
+            cursor: json!({"provider_incarnation":self.caller_incarnation(&principal),"seq":seq}),
+            entries,
+            more,
+        })
+        .map_err(late_internal)
     }
 
     pub fn acknowledge(&self, arguments: &Value, principal: Option<&BindPrincipal>) -> Answer {
@@ -415,6 +473,9 @@ impl HeldCalls {
     }
 }
 
+/// Why a call ended whose caller took it back, or whose card was taken back.
+pub(super) const WITHDRAWN: &str = "withdrawn";
+
 pub fn not_started(consent: &str) -> String {
     let mut body = serde_json::to_value(Spend::Nothing.mark(super::admission::refusal(
         "not_started",
@@ -425,7 +486,7 @@ pub fn not_started(consent: &str) -> String {
     body.to_string()
 }
 
-fn late_entry(row: &HeldCall) -> Result<Value, Vec<u8>> {
+pub(super) fn late_entry(row: &HeldCall) -> Result<Value, Vec<u8>> {
     let result = row
         .final_result
         .as_ref()
@@ -466,7 +527,7 @@ fn late_entry(row: &HeldCall) -> Result<Value, Vec<u8>> {
     Ok(entry)
 }
 
-fn raw_late_entry(row: &HeldCall, entry: Value) -> Answer {
+pub(super) fn raw_late_entry(row: &HeldCall, entry: Value) -> Answer {
     let Some(result) = row.final_result.as_ref().filter(|result| {
         super::extract::is_key(&row.batch_id)
             && result.kind == FinalKind::Result
@@ -503,9 +564,9 @@ fn raw(value: Value) -> Answer {
     serde_json::value::to_raw_value(&value).map_err(internal)
 }
 
-/// A late-results reply. Its encoding failure carries no spend member, like every refusal of
-/// `late_results` and `late_results.ack`.
-fn late_raw(value: Value) -> Answer {
+/// A late-results or withdrawal reply. Its encoding failure carries no spend member, like every
+/// refusal of `late_results`, `late_results.ack` and `tool.withdraw`.
+pub(super) fn late_raw(value: Value) -> Answer {
     serde_json::value::to_raw_value(&value).map_err(late_internal)
 }
 
@@ -514,9 +575,10 @@ fn refusal(code: &str, message: &str, spend: Spend) -> Vec<u8> {
     crate::system_one::refusal_body(&spend.mark(super::admission::refusal(code, message)))
 }
 
-/// A refusal of `late_results` or `late_results.ack`. These operations answer no model call,
-/// so their refusals carry no spend member: their bodies stay the ones readers already decode.
-fn late_refusal(code: &str, message: &str) -> Vec<u8> {
+/// A refusal of `late_results`, `late_results.ack` or `tool.withdraw`. These operations answer no
+/// model call, so their refusals carry no spend member: their bodies stay the ones readers already
+/// decode.
+pub(super) fn late_refusal(code: &str, message: &str) -> Vec<u8> {
     crate::system_one::refusal_body(&super::admission::refusal(code, message))
 }
 
@@ -534,9 +596,9 @@ fn internal(error: impl std::fmt::Display) -> Vec<u8> {
     )))
 }
 
-/// A held-call store failure answering `late_results` or `late_results.ack`, without a spend
-/// member.
-fn late_internal(error: impl std::fmt::Display) -> Vec<u8> {
+/// A held-call store failure answering `late_results`, `late_results.ack` or `tool.withdraw`,
+/// without a spend member.
+pub(super) fn late_internal(error: impl std::fmt::Display) -> Vec<u8> {
     crate::system_one::refusal_body(&crate::system_one::internal_refusal(&format!(
         "held-call store: {error}"
     )))
@@ -553,6 +615,10 @@ fn lost(error: impl std::fmt::Display) -> Vec<u8> {
 fn log_held_deadline_sweep_failed(error: &broca_store::grants::GrantsError) {
     tracing::warn!(%error, "held-call deadline sweep failed; persisted deadlines will be retried");
 }
+
+#[cfg(test)]
+#[path = "held_page_tests.rs"]
+mod page_tests;
 
 #[cfg(test)]
 mod retry_tests {

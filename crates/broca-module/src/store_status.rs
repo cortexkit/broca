@@ -41,7 +41,7 @@ pub(crate) use walks::KeptWalks;
 
 use broca_core::{ReconciledRunState, RunIndexState};
 use broca_protocol::{RunFinishReason, RunId, ToolCallId};
-use broca_session_loop::parts::Parts;
+use broca_session_loop::parts::{read_checked, PartReadError, Parts};
 use broca_session_store::backend::SessionBackend;
 use broca_session_store::codec::Id128;
 use broca_session_store::fold::operations::{CallState, Resolution, Run};
@@ -66,6 +66,20 @@ pub enum StatusError {
 impl From<SessionError> for StatusError {
     fn from(error: SessionError) -> Self {
         StatusError::Session(error)
+    }
+}
+
+/// Whether the same read can succeed later, for a send that is answered from an earlier one's
+/// records.
+impl From<StatusError> for PartReadError {
+    fn from(error: StatusError) -> Self {
+        match error {
+            StatusError::Session(error) => PartReadError::session(&error),
+            StatusError::EndUnrecorded { .. } => PartReadError::Transient(format!("{error:?}")),
+            StatusError::Damaged(_) | StatusError::Unserved { .. } => {
+                PartReadError::Damaged(format!("{error:?}"))
+            }
+        }
     }
 }
 
@@ -139,6 +153,11 @@ fn unserved(code: &'static str, message: impl Into<String>) -> StatusError {
 /// Decodes a value a record keeps as JSON, owned by another component, into its typed form.
 fn decode<T: serde::de::DeserializeOwned>(value: &Value, what: &str) -> Result<T, StatusError> {
     serde_json::from_value(value.clone()).map_err(|error| damaged(format!("{what}: {error}")))
+}
+
+fn end_reason(stored: &Value) -> Result<broca_records::record::SendEndReason, StatusError> {
+    broca_records::record::SendEndReason::from_stored(stored)
+        .map_err(|error| damaged(format!("why a queued send ended: {error}")))
 }
 
 /// What the store says about one run.
@@ -1828,14 +1847,15 @@ async fn final_message<B: SessionBackend>(
                 let ours = placed.contains_key(&entry.ordinal);
                 let served = crate::store_exposure::served_message(
                     &entry.message,
-                    crate::store_exposure::clean_entry(facts, clean_imports)
-                        || (ours && cleans_text),
+                    crate::store_exposure::clean_entry(facts, clean_imports).or_else(|| {
+                        (ours && cleans_text).then(|| facts.reply_cleaning.unwrap_or_default())
+                    }),
                 );
                 return Ok(broca_wire::FinalMessage {
                     ordinal: entry.ordinal,
                     mid: facts.mid.clone(),
                     // `served` is already cleaned where its reply is, so the join adds no cleaning.
-                    text: crate::serve::joined_text(&served, false),
+                    text: crate::serve::joined_text(&served),
                 });
             }
         }
@@ -1891,22 +1911,14 @@ impl StoreRead<'_> {
         &self,
         run_id: &RunId,
     ) -> Result<Option<broca_wire::RunAdmissionResponse>, crate::serve::ServeError> {
-        use crate::store_reads::{StoreReadReply, StoreReadRequest};
-        match self
-            .read(StoreReadRequest::RunAdmission(run_id.clone()))
+        self.store
+            .read(
+                self.registry,
+                self.key,
+                crate::store_reads::query::RunAdmission(run_id.clone()),
+            )
             .await?
-        {
-            Some(StoreReadReply::RunAdmission(answer)) => answer,
-            None => Ok(None),
-            Some(_) => Err(crate::store_reads::mismatched()),
-        }
-    }
-
-    async fn read(
-        &self,
-        request: crate::store_reads::StoreReadRequest,
-    ) -> Result<Option<crate::store_reads::StoreReadReply>, crate::serve::ServeError> {
-        self.store.read(self.registry, self.key, request).await
+            .unwrap_or(Ok(None))
     }
 
     /// `run.status` for the run `run_id`: its own status, `unknown` when no run carries the id.
@@ -1914,15 +1926,14 @@ impl StoreRead<'_> {
         &self,
         run_id: &RunId,
     ) -> Result<broca_wire::RunStatusResponse, crate::serve::ServeError> {
-        use crate::store_reads::{StoreReadReply, StoreReadRequest};
-        match self
-            .read(StoreReadRequest::RunStatus(run_id.clone()))
+        self.store
+            .read(
+                self.registry,
+                self.key,
+                crate::store_reads::query::RunStatus(run_id.clone()),
+            )
             .await?
-        {
-            None => Ok(broca_wire::RunStatusResponse::Unknown),
-            Some(StoreReadReply::RunStatus(reply)) => reply,
-            Some(_) => Err(crate::store_reads::mismatched()),
-        }
+            .unwrap_or(Ok(broca_wire::RunStatusResponse::Unknown))
     }
 
     /// `run.status` for the run id `run_id` as the wire answers it (see
@@ -1931,15 +1942,14 @@ impl StoreRead<'_> {
         &self,
         run_id: &RunId,
     ) -> Result<broca_wire::RunStatusReply, crate::serve::ServeError> {
-        use crate::store_reads::{StoreReadReply, StoreReadRequest};
-        match self
-            .read(StoreReadRequest::RunStatusReply(run_id.clone()))
+        self.store
+            .read(
+                self.registry,
+                self.key,
+                crate::store_reads::query::RunStatusReply(run_id.clone()),
+            )
             .await?
-        {
-            None => Ok(broca_wire::RunStatusResponse::Unknown.into()),
-            Some(StoreReadReply::RunStatusReply(reply)) => reply,
-            Some(_) => Err(crate::store_reads::mismatched()),
-        }
+            .unwrap_or(Ok(broca_wire::RunStatusResponse::Unknown.into()))
     }
 
     /// `run.result` for the run `run_id` (see [`Reader::run_result`]).
@@ -1947,15 +1957,14 @@ impl StoreRead<'_> {
         &self,
         run_id: &RunId,
     ) -> Result<broca_wire::RunResultResponse, crate::serve::ServeError> {
-        use crate::store_reads::{StoreReadReply, StoreReadRequest};
-        match self
-            .read(StoreReadRequest::RunResult(run_id.clone()))
+        self.store
+            .read(
+                self.registry,
+                self.key,
+                crate::store_reads::query::RunResult(run_id.clone()),
+            )
             .await?
-        {
-            None => Err(crate::serve::ServeError::UnknownRun(run_id.0.clone())),
-            Some(StoreReadReply::RunResult(reply)) => reply,
-            Some(_) => Err(crate::store_reads::mismatched()),
-        }
+            .unwrap_or_else(|| Err(crate::serve::ServeError::UnknownRun(run_id.0.clone())))
     }
 
     /// `run.tool_calls` (see `store_tool_calls::run_tool_calls`).
@@ -1964,13 +1973,15 @@ impl StoreRead<'_> {
         request: cortexkit_role_llm_runner::tool_calls::ToolCallsRequest,
     ) -> Result<cortexkit_role_llm_runner::tool_calls::ToolCallsPage, crate::serve::ServeError>
     {
-        use crate::store_reads::{StoreReadReply, StoreReadRequest};
         let run_id = request.run_id.clone();
-        match self.read(StoreReadRequest::RunToolCalls(request)).await? {
-            None => Err(crate::serve::ServeError::UnknownRun(run_id)),
-            Some(StoreReadReply::RunToolCalls(reply)) => reply,
-            Some(_) => Err(crate::store_reads::mismatched()),
-        }
+        self.store
+            .read(
+                self.registry,
+                self.key,
+                crate::store_reads::query::RunToolCalls(request),
+            )
+            .await?
+            .unwrap_or(Err(crate::serve::ServeError::UnknownRun(run_id)))
     }
 
     /// `send.status` and `session.send_status` (see [`Reader::send_status`]).
@@ -1980,17 +1991,18 @@ impl StoreRead<'_> {
         send_id: &str,
         principal: Option<&broca_protocol::BindPrincipal>,
     ) -> Result<broca_wire::SendReplyWire, crate::serve::ServeError> {
-        use crate::store_reads::{StoreReadReply, StoreReadRequest};
-        let request = StoreReadRequest::SendStatus {
-            assigned,
-            send_id: send_id.to_owned(),
-            principal: principal.cloned(),
-        };
-        match self.read(request).await? {
-            None => Err(crate::serve::ServeError::UnknownSend),
-            Some(StoreReadReply::SendStatus(reply)) => reply,
-            Some(_) => Err(crate::store_reads::mismatched()),
-        }
+        self.store
+            .read(
+                self.registry,
+                self.key,
+                crate::store_reads::query::SendStatus {
+                    assigned,
+                    send_id: send_id.to_owned(),
+                    principal: principal.cloned(),
+                },
+            )
+            .await?
+            .unwrap_or(Err(crate::serve::ServeError::UnknownSend))
     }
 
     /// `session.baseline`, answered only to the session's owner: `not_yet` before the session's
@@ -2002,18 +2014,20 @@ impl StoreRead<'_> {
         scope: &broca_protocol::SendScope,
     ) -> Result<broca_wire::BaselineReply, crate::serve::ServeError> {
         use crate::serve::ServeError;
-        use crate::store_reads::{StoreReadReply, StoreReadRequest};
-        let facts = match self.read(StoreReadRequest::Baseline).await? {
+        let facts = match self
+            .store
+            .read(self.registry, self.key, crate::store_reads::query::Baseline)
+            .await?
+        {
             // The session's creation never committed, so nothing has been frozen yet.
             None => None,
-            Some(StoreReadReply::Baseline(facts)) => facts.map_err(|error| {
+            Some(facts) => facts.map_err(|error| {
                 tracing::warn!(session = ?self.key, ?error, "read the session's baseline");
                 ServeError::Open(
                     "broca could not read this session's original settings. Try again. If it keeps failing, broca's log has the cause.".into(),
                     None,
                 )
             })?,
-            Some(_) => return Err(crate::store_reads::mismatched()),
         };
         let Some(facts) = facts else {
             return Ok(broca_wire::BaselineReply::not_yet());
@@ -2217,7 +2231,12 @@ impl Reader<'_> {
                     // The run's error is in the same record and answered above, so only a record
                     // that lost it gets here.
                     broca_records::record::SendEndReason::CatalogWithdrawn
-                    | broca_records::record::SendEndReason::CredentialVaultUnavailable => {
+                    | broca_records::record::SendEndReason::RoutingRefused
+                    | broca_records::record::SendEndReason::StartRefused
+                    | broca_records::record::SendEndReason::SpendLimitReached
+                    | broca_records::record::SendEndReason::CredentialVaultUnavailable
+                    // Nothing says whether a send in a damaged log was delivered.
+                    | broca_records::record::SendEndReason::DeliveryUnknown => {
                         QueuedSendState::Unknown
                     }
                 }),
@@ -2460,16 +2479,11 @@ async fn queued_send_fate_from<B: SessionBackend>(
                 QueuedSendFate::Started
             }
             Record::SendEnded(ended) if ended.submission_id == submission => {
-                QueuedSendFate::Ended(decode(
-                    ended.reason.as_ref().unwrap_or(&Value::Null),
-                    "why a queued send ended",
-                )?)
+                QueuedSendFate::Ended(end_reason(ended.reason.as_ref().unwrap_or(&Value::Null))?)
             }
             Record::Retraction(retraction) if retraction.submission_id == submission => {
                 match &retraction.ended {
-                    Some(ended) => {
-                        QueuedSendFate::Ended(decode(&ended.reason, "why a queued send ended")?)
-                    }
+                    Some(ended) => QueuedSendFate::Ended(end_reason(&ended.reason)?),
                     None => QueuedSendFate::Retracted,
                 }
             }
@@ -2617,26 +2631,30 @@ pub(crate) async fn sender_send_run_id<B: SessionBackend>(
     send_id: &str,
     sender: &broca_protocol::BindPrincipal,
     deletion_generation: u64,
-) -> Result<(RunId, broca_protocol::BindPrincipal), String> {
-    let senders = broca_session_loop::plan::senders(&session.operations, parts)?;
-    let source = StatusSource::session(session).with_deletion_generation(deletion_generation);
+    forgotten: Option<u64>,
+) -> Result<(RunId, broca_protocol::BindPrincipal), PartReadError> {
+    let senders = read_checked(parts, |parts| {
+        broca_session_loop::plan::senders(&session.operations, parts)
+    })?;
+    let source = StatusSource::session(session)
+        .with_deletion_generation(deletion_generation)
+        .with_forgotten_generation(forgotten);
     SendLookup { source: &source }
         .retry_run_id(assigned, send_id, sender, &senders)
-        .await
-        .map_err(|error| format!("{error:?}"))?
+        .await?
+        .map_err(PartReadError::Damaged)
 }
 
 pub(crate) async fn base_send_run_id<B: SessionBackend>(
     session: &Session<B>,
     send_id: &str,
     deletion_generation: u64,
-) -> Result<RunId, String> {
-    SendLookup {
-        source: &StatusSource::session(session).with_deletion_generation(deletion_generation),
-    }
-    .base_run_id(send_id)
-    .await
-    .map_err(|error| format!("{error:?}"))
+    forgotten: Option<u64>,
+) -> Result<RunId, PartReadError> {
+    let source = StatusSource::session(session)
+        .with_deletion_generation(deletion_generation)
+        .with_forgotten_generation(forgotten);
+    Ok(SendLookup { source: &source }.base_run_id(send_id).await?)
 }
 
 /// The key of the call `call` in `step`, whose records begin at its assistant message: the last
@@ -2739,6 +2757,7 @@ impl<B: SessionBackend> SendLookup<'_, '_, B> {
             self.source.head(),
             send_id,
             self.source.deletion_generation,
+            self.source.forgotten_generation,
         )
     }
 

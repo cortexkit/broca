@@ -365,7 +365,7 @@ impl Rig {
             owner: "earlier-launch",
             now_ms: (self.direct.clock)(),
         };
-        let store = &self.direct.store;
+        let store = self.direct.store();
         assert!(matches!(store.claim(&claim).unwrap(), Claimed::Fresh));
         store.release(STORE_ROLE, id, claim.owner).unwrap();
     }

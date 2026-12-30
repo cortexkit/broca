@@ -35,7 +35,7 @@ pub(super) struct Routed {
 }
 
 /// Says whether there is a network as its test decides.
-struct Switched(Arc<std::sync::atomic::AtomicBool>);
+pub(super) struct Switched(pub(super) Arc<std::sync::atomic::AtomicBool>);
 
 #[async_trait::async_trait]
 impl broca_core::network::NetworkCheck for Switched {
@@ -260,20 +260,22 @@ impl Serving {
         let (reply, answer) = oneshot::channel();
         self.commands
             .send(LineageCmd::Send {
-                list_wait: Default::default(),
-                session_class: None,
-                retention: None,
-                stop_sequences_named: false,
-                conversation_key: None,
-                title: None,
-                run_id: Some(RunId(run_id.into())),
-                request: Box::new(request),
-                kind: RunKind::FreshOrResume,
-                key,
-                skip_materialization: false,
-                delivery: broca_protocol::Delivery::Queue,
-                plan: None,
-                order: Some(Box::new(serde_json::from_value(order).unwrap())),
+                send: crate::session_cmd::ActorSend {
+                    list_wait: Default::default(),
+                    session_class: None,
+                    retention: None,
+                    stop_sequences_named: false,
+                    conversation_key: None,
+                    title: None,
+                    run_id: Some(RunId(run_id.into())),
+                    request: Box::new(request),
+                    kind: RunKind::FreshOrResume,
+                    key,
+                    skip_materialization: false,
+                    delivery: broca_protocol::Delivery::Queue,
+                    plan: None,
+                    order: Some(Box::new(serde_json::from_value(order).unwrap())),
+                },
                 reply,
             })
             .unwrap();
@@ -782,22 +784,24 @@ impl Direct<'_> {
         let (reply, answer) = oneshot::channel();
         self.actor
             .handle(LineageCmd::Send {
-                list_wait: Default::default(),
-                session_class: None,
-                retention: None,
-                stop_sequences_named: false,
-                conversation_key: None,
-                title: None,
-                run_id: Some(RunId(run_id.into())),
-                request: Box::new(request),
-                kind: RunKind::FreshOrResume,
-                key: SendKey::Minted,
-                skip_materialization: false,
-                delivery: broca_protocol::Delivery::Queue,
-                plan: None,
-                order: Some(Box::new(
-                    serde_json::from_value(json!({"modes": ["idle_start"]})).unwrap(),
-                )),
+                send: crate::session_cmd::ActorSend {
+                    list_wait: Default::default(),
+                    session_class: None,
+                    retention: None,
+                    stop_sequences_named: false,
+                    conversation_key: None,
+                    title: None,
+                    run_id: Some(RunId(run_id.into())),
+                    request: Box::new(request),
+                    kind: RunKind::FreshOrResume,
+                    key: SendKey::Minted,
+                    skip_materialization: false,
+                    delivery: broca_protocol::Delivery::Queue,
+                    plan: None,
+                    order: Some(Box::new(
+                        serde_json::from_value(json!({"modes": ["idle_start"]})).unwrap(),
+                    )),
+                },
                 reply,
             })
             .await;

@@ -19,26 +19,29 @@ fn send_request(text: &str) -> broca_protocol::request::SubmissionRequest {
 impl Rig {
     async fn send(&self, key: &BindIdentity) -> Result<crate::actor::SendOutcome, OpenError> {
         self.registry
-            .route_submission_with_order(
+            .route_submission(
                 key,
-                RunId("r2".into()),
-                send_request("one more"),
-                crate::executor::RunKind::FreshOrResume,
-                SendKey::Minted,
-                false,
-                broca_protocol::Delivery::Queue,
-                None,
-                None,
-                None,
-                None,
-                None,
-                false,
-                None,
+                crate::session_cmd::ActorSend {
+                    list_wait: Default::default(),
+                    session_class: None,
+                    retention: None,
+                    stop_sequences_named: false,
+                    conversation_key: None,
+                    title: None,
+                    run_id: Some(RunId("r2".into())),
+                    request: Box::new(send_request("one more")),
+                    kind: crate::executor::RunKind::FreshOrResume,
+                    key: SendKey::Minted,
+                    skip_materialization: false,
+                    delivery: broca_protocol::Delivery::Queue,
+                    plan: None,
+                    order: None,
+                },
             )
             .await
     }
 
-    async fn compaction(&self, key: &BindIdentity, method: &str) -> String {
+    pub(super) async fn compaction(&self, key: &BindIdentity, method: &str) -> String {
         self.registry
             .route_compaction_v2(
                 key,
@@ -103,6 +106,7 @@ impl Rig {
                 include_reply_method: false,
                 include_turn_end_word: false,
                 without_imported_facts: false,
+                page_from: None,
             }),
             StoreReadRequest::Entries { from: 1, limit: 4 },
             StoreReadRequest::HistoryHead { mid: None },
@@ -114,7 +118,7 @@ impl Rig {
         ] {
             let refused = self
                 .runtime
-                .read(registry, key, request.clone())
+                .read_raw(registry, key, request.clone())
                 .await
                 .err()
                 .unwrap();

@@ -250,6 +250,7 @@ fn release_publishes_tombstone_before_unlink_and_repeats_clean_its_own_freeze() 
             cut_id: "a".into(),
             holder: "target".into(),
             lineage_id: "lineage".into(),
+            holder_box: None,
         },
     )
     .unwrap();
@@ -269,6 +270,61 @@ fn release_publishes_tombstone_before_unlink_and_repeats_clean_its_own_freeze() 
         Err(MoveRefusal::Moved {
             holder: "target".into()
         })
+    );
+}
+
+/// The fence of a session whose copy here is about to be deleted takes over what only the head
+/// says of the move. It still answers a repeated release, and never becomes another move's.
+#[test]
+fn a_fence_that_holds_a_name_alone_names_the_box_and_no_other_move() {
+    let root = root("keep-moved");
+    let sidecar = root.join("fences/a");
+    let path = sidecar.with_extension("moved");
+    let head = |cut: &str, holder_box: Option<&str>| {
+        Tombstone::Moved(Moved {
+            cut_id: cut.into(),
+            holder: "target".into(),
+            lineage_id: "lineage".into(),
+            holder_box: holder_box.map(Into::into),
+        })
+    };
+    freeze(&root, &sidecar, &owner("a")).unwrap().unwrap();
+    release(&root, &sidecar, "a", "target").unwrap().unwrap();
+    // What a release writes, today as before the box had a place in it.
+    let plain = br#"{"cutId":"a","holder":"target","lineage_id":"lineage"}"#;
+    assert_eq!(fs::read(&path).unwrap(), plain);
+    keep_moved(&root, &sidecar, &head("a", None)).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), plain);
+
+    keep_moved(&root, &sidecar, &head("b", Some("box"))).unwrap_err();
+    let archived = Archived {
+        cut_id: "a".into(),
+        archive: "target".into(),
+        lineage_id: "lineage".into(),
+    };
+    keep_moved(&root, &sidecar, &Tombstone::Archived(archived.clone())).unwrap_err();
+    assert_eq!(fs::read(&path).unwrap(), plain);
+
+    for _ in 0..2 {
+        keep_moved(&root, &sidecar, &head("a", Some("box"))).unwrap();
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            br#"{"cutId":"a","holder":"target","lineage_id":"lineage","holderBox":"box"}"#
+        );
+    }
+    let kept = fs::read(&path).unwrap();
+    release(&root, &sidecar, "a", "target").unwrap().unwrap();
+    release(&root, &sidecar, "a", "another")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(fs::read(&path).unwrap(), kept);
+
+    // Sessions come back from a backup without their fences.
+    fs::remove_file(&path).unwrap();
+    keep_moved(&root, &sidecar, &Tombstone::Archived(archived.clone())).unwrap();
+    assert_eq!(
+        read_json::<Tombstone>(&path).unwrap(),
+        Some(Tombstone::Archived(archived))
     );
 }
 
@@ -701,4 +757,135 @@ fn indexed_fences_track_intent_publication_completion_and_restart() {
     std::fs::write(&cut, b"not json").unwrap();
     assert!(rebuild_fence_index(&root).is_err());
     assert!(check(&sidecar, reference, true).is_err());
+}
+
+/// An import holds its session from its start until its activation begins or it is called off, with
+/// the index and without it. To another cut the session isn't taken meanwhile.
+#[test]
+fn an_import_holds_its_session_until_it_is_activated_or_called_off() {
+    let root = root("waiting-import");
+    fs::create_dir_all(root.join("agent-data/cuts")).unwrap();
+    let session = "0123456789abcdef0123456789abcdef";
+    let part = format!("p1.0123456789abcdef.{}", "a".repeat(64));
+    let cut_id = "c".repeat(32);
+    let cut = root.join(format!("agent-data/cuts/{cut_id}.json"));
+    let state = |step: &str, op: Option<&str>| {
+        serde_json::json!({
+            "step": step,
+            "intent": op.map(|op| serde_json::json!({"op": op})),
+            "refs": [
+                {"ref_kind": "broca-session", "ref": session},
+                {"ref_kind": "broca-sealed-part", "ref": part},
+            ],
+        })
+    };
+    let failed = serde_json::json!({"step": "none", "intent": null, "refs": null});
+    for indexed in [false, true] {
+        if indexed {
+            rebuild_fence_index(&root).unwrap();
+        }
+        for ends in [
+            vec![
+                state("imported", Some("activate")),
+                state("activated", None),
+            ],
+            vec![state("imported", Some("abort")), state("aborted", None)],
+            vec![failed.clone()],
+        ] {
+            for waits in [state("none", Some("import")), state("imported", None)] {
+                atomic_json(&root, &cut, &waits).unwrap();
+                for reference in [session, part.as_str()] {
+                    let held = waiting_imports(&root, &["f".repeat(32).as_str(), reference]);
+                    assert_eq!(held.unwrap(), std::slice::from_ref(&cut_id), "{waits}");
+                    assert_eq!(cut_fence(&root, reference).unwrap(), None, "{waits}");
+                }
+                assert!(waiting_imports(&root, &["f".repeat(32).as_str()])
+                    .unwrap()
+                    .is_empty());
+            }
+            for end in &ends {
+                atomic_json(&root, &cut, end).unwrap();
+            }
+            for reference in [session, part.as_str()] {
+                assert!(waiting_imports(&root, &[reference]).unwrap().is_empty());
+                assert_eq!(cut_fence(&root, reference).unwrap(), None);
+            }
+            if indexed {
+                let left: Vec<_> = fs::read_dir(root.join("agent-data/write-fences"))
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name())
+                    .collect();
+                assert_eq!(left, ["ready"]);
+            }
+        }
+    }
+}
+
+/// A session that a later cut has put in place here is no longer held by an earlier import that
+/// was never ended. A later import holds it again.
+#[test]
+fn an_import_that_a_later_cut_has_overtaken_holds_nothing() {
+    let root = root("overtaken-import");
+    let cuts = root.join("agent-data/cuts");
+    fs::create_dir_all(&cuts).unwrap();
+    let session = "0123456789abcdef0123456789abcdef";
+    let state = |step: &str| {
+        serde_json::json!({"step": step, "intent": null,
+            "refs": [{"ref_kind": "broca-session", "ref": session}]})
+    };
+    let save = |cut_id: &str, step: &str, second: u64| {
+        let path = cuts.join(format!("{cut_id}.json"));
+        atomic_json(&root, &path, &state(step)).unwrap();
+        let saved = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(second);
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(saved)
+            .unwrap();
+    };
+    let held = || waiting_imports(&root, &[session]).unwrap();
+    let (stuck, later, last) = ("a".repeat(32), "b".repeat(32), "c".repeat(32));
+    rebuild_fence_index(&root).unwrap();
+    save(&stuck, "imported", 1_000);
+    save(&later, "imported", 2_000);
+    let mut both = held();
+    both.sort();
+    assert_eq!(both, [stuck.clone(), later.clone()]);
+
+    save(&later, "activated", 3_000);
+    assert!(held().is_empty());
+    // At the next boot, and while the index isn't built.
+    rebuild_fence_index(&root).unwrap();
+    assert!(held().is_empty());
+    fs::remove_dir_all(root.join("agent-data/write-fences")).unwrap();
+    assert!(held().is_empty());
+
+    save(&last, "imported", 4_000);
+    assert_eq!(held(), std::slice::from_ref(&last));
+    rebuild_fence_index(&root).unwrap();
+    assert_eq!(held(), [last]);
+}
+
+/// Whether an import still waits, its cut's record says, not the file that led to it.
+#[test]
+fn a_leftover_index_file_holds_nothing() {
+    let root = root("leftover-import");
+    let cuts = root.join("agent-data/cuts");
+    fs::create_dir_all(&cuts).unwrap();
+    rebuild_fence_index(&root).unwrap();
+    let session = "0123456789abcdef0123456789abcdef";
+    let cut_id = "a".repeat(32);
+    let cut = cuts.join(format!("{cut_id}.json"));
+    let state = |step: &str| {
+        serde_json::json!({"step": step, "intent": null,
+            "refs": [{"ref_kind": "broca-session", "ref": session}]})
+    };
+    atomic_json(&root, &cut, &state("imported")).unwrap();
+    assert_eq!(waiting_imports(&root, &[session]).unwrap(), [cut_id]);
+    // Written past the index, as after a failure to remove its file.
+    fs::write(&cut, serde_json::to_vec(&state("aborted")).unwrap()).unwrap();
+    assert!(waiting_imports(&root, &[session]).unwrap().is_empty());
+    fs::remove_file(&cut).unwrap();
+    assert!(waiting_imports(&root, &[session]).unwrap().is_empty());
 }

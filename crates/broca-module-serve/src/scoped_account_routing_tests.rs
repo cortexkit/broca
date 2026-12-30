@@ -120,8 +120,13 @@ pub(super) async fn routing_socket(
                             target,
                             scope,
                             consumer_identity,
+                            consumer_capabilities,
                             ..
                         } => {
+                            assert_eq!(
+                                consumer_capabilities,
+                                Some(vec!["open-spend-limit/v1".into()])
+                            );
                             assert_eq!(
                                 target,
                                 RouteTarget::ManagementSurface {
@@ -183,11 +188,21 @@ pub(super) async fn routing_socket(
                                 params: req["params"].clone(),
                                 stamp: routes[&channel].clone(),
                             });
-                            (
-                                FrameType::Error,
-                                br#"{"code":"pool_exhausted","message":"fixture pool exhausted"}"#
-                                    .to_vec(),
-                            )
+                            if req["params"]["mode"] == "continue" {
+                                let hold = json!({"result": {
+                                    "kind":"hold", "routing_code":"spend_limit_reached", "until_ms":30,
+                                    "detail":{"limit":{"scope":"overall", "period":"day",
+                                        "limit_nanos":20, "spent_nanos":19, "held_nanos":17,
+                                        "resets_at_ms":30, "later_member":1}}
+                                }});
+                                (FrameType::Response, serde_json::to_vec(&hold).unwrap())
+                            } else {
+                                (
+                                    FrameType::Error,
+                                    br#"{"code":"pool_exhausted","message":"fixture pool exhausted"}"#
+                                        .to_vec(),
+                                )
+                            }
                         }
                         other => panic!("unexpected routing method: {other}"),
                     }
@@ -280,7 +295,14 @@ async fn ask_routing(live: &LiveLoopExecutor, req: &broca_core::RunRequest) {
         waited: 0,
         head_turn: false,
     };
-    let _ = AccountMoves::new(live, req, None, None).offer(&wall).await;
+    let Err(broca_session_loop::account_move::Answer::Hold(answer)) =
+        AccountMoves::new(live, req, None, None).offer(&wall).await
+    else {
+        panic!("expected a spending hold on the pooled channel");
+    };
+    let limit = answer.spend_limit.unwrap().limit;
+    assert_eq!(limit.spent_nanos, 19);
+    assert_eq!(limit.held_nanos, Some(17));
 }
 
 #[tokio::test]

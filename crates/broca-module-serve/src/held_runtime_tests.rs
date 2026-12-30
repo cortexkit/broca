@@ -67,10 +67,7 @@ impl WithdrawTransport for NoWithdraw {
         &self,
         _: &LateResultRegistration,
         _: bool,
-    ) -> (
-        cortexkit_role_tool_provider::withdraw::WithdrawVerdict,
-        serde_json::Value,
-    ) {
+    ) -> broca_module::held_withdrawals::Withdrawal {
         panic!("no call in this fixture was cancelled")
     }
 }

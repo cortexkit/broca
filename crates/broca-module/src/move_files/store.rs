@@ -3,6 +3,7 @@ use broca_records::session_storage::StorageClass;
 use broca_session_store::{
     backend::{LocalBackend, SessionAddr},
     head::Residence,
+    record::SetupParts,
     session::{
         moves::{self, Export},
         Session,
@@ -49,7 +50,7 @@ pub fn failure(error: moves::Error) -> ErrorBody {
 pub fn failure_with_format(error: moves::Error, format: Option<(&[u8], u8)>) -> ErrorBody {
     match error {
         moves::Error::DeploymentKeyMissing(id) => refusal("unavailable",
-            format!("Deployment key {id} is not loaded on this computer. Transfer opaque:broca-deployment:{id} from the source computer if needed, then grant reserved:broca exact read on it on the receiver (grants do not travel)."),
+            format!("Model Runner on this computer doesn't have storage key {id}, which this chat is encrypted with. Run `ck setup share-keys --with <paired-computer>` on each of the two computers, naming the other one. The move goes on by itself once the key is here."),
             serde_json::json!({"reason":"deployment_key_missing", "key_id":id})),
         moves::Error::SetupKeyUnavailable => unavailable(crate::store_open::SETUP_KEY_UNAVAILABLE),
         moves::Error::Invalid(reason) if reason.contains("format") => incompatible_version(
@@ -155,6 +156,32 @@ impl FileCutArtifacts {
             .find(|item| item.name() == export.header.class)
             .map(|class| class.store_root(&self.state_root))
             .ok_or_else(|| unavailable("unknown store class"))
+    }
+    /// Writes the row of `plan`'s session in the session-ref index. If the index can't take it, it
+    /// is marked incomplete until a census repairs it, so a move asking meanwhile is told to retry
+    /// rather than that the ref is unknown.
+    fn record_address(
+        &self,
+        plan: &PlannedSession,
+    ) -> Result<Option<broca_core::ProjectionAdmission>, ErrorBody> {
+        broca_core::record_candidate(
+            Some(self.refs.as_ref()),
+            &self.state_root,
+            &broca_core::session_addr(&plan.session),
+            &plan.session,
+        )
+        .map_err(unavailable)
+    }
+    /// Takes back the row that the import of `cut` wrote for a chat that now doesn't come. An
+    /// abort that failed would keep the chat frozen where it is, so a row that can't be taken
+    /// back stays.
+    pub(super) fn take_back_address(&self, cut: &str, plan: &PlannedSession) {
+        if let Err(error) =
+            broca_store::session_address::take_back(&self.state_root, &plan.session, cut)
+        {
+            tracing::warn!(session_ref = %plan.reference, cut, %error,
+                "could not take back the address of a chat whose move was called off");
+        }
     }
     pub(super) async fn store_check(
         &self,
@@ -508,6 +535,12 @@ impl FileCutArtifacts {
                     .await
                     .map_err(failure)?;
                 self.driver.verify_store(plan, &staged).await?;
+                // The chat keeps the address it was created with. A bind that comes before the
+                // activation has to find it here, or it would reserve another one with this
+                // computer's folder. A part is never bound.
+                if !plan.is_part() {
+                    self.record_address(plan)?;
+                }
             }
             Op::Activate => {
                 use broca_session_loop::parts::Parts as _;
@@ -538,12 +571,11 @@ impl FileCutArtifacts {
                     .await
                     .map_err(|e| unavailable(format!("{e:?}")))?
                 {
-                    let named = match &record {
-                        broca_session_store::record::Record::RunStart(start) => &start.setup,
-                        broca_session_store::record::Record::SetupStub(stub) => &stub.parts,
-                        _ => continue,
+                    // The export has nothing that only a queued send names.
+                    let SetupParts::Kept(named) = record.setup_parts() else {
+                        continue;
                     };
-                    for part in named {
+                    for part in named.iter() {
                         let bytes = setup
                             .get(part)
                             .await
@@ -568,16 +600,10 @@ impl FileCutArtifacts {
                         .map_err(unavailable)?;
                 }
                 // A later move finds the session by its ref in the session-ref index alone, so
-                // its row is written before the session is published. If the index can't take
-                // it, the guard leaves the index marked incomplete until a census repairs it, so
-                // a move asking meanwhile is told to retry rather than that the ref is unknown.
-                let _admission = broca_core::record_candidate(
-                    Some(self.refs.as_ref()),
-                    &self.state_root,
-                    &addr.0,
-                    &plan.session,
-                )
-                .map_err(unavailable)?;
+                // its row is written before the session is published. A chat has one since its
+                // import, unless the index couldn't take it then or an older version imported
+                // the chat.
+                let _admission = self.record_address(plan)?;
                 // A session that can come due outside the ephemeral root is found by retention's
                 // passes only through its mark, which its actor wrote on the computer it came
                 // from and the move doesn't carry: marked here before it is published.
@@ -587,6 +613,25 @@ impl FileCutArtifacts {
                         &addr,
                     )
                     .map_err(unavailable)?;
+                }
+                // A deletion of an earlier copy that a crash cut short is finished first: later it
+                // would take the files that arrive here.
+                for class in StorageClass::ALL {
+                    LocalBackend::for_state_root(
+                        class.store_root(&self.state_root),
+                        &self.state_root,
+                    )
+                    .finish_deletion(&addr)
+                    .map_err(|error| unavailable(format!("{error:?}")))?;
+                }
+                // A deletion since the import took the cached stream along, which a later move of
+                // the session goes on after.
+                let stream = self
+                    .state_root
+                    .join("session-store-moves/streams")
+                    .join(&addr.0);
+                if goes_on && !stream.exists() {
+                    self.driver.cache_store_stream(cut, plan, op).await?;
                 }
                 let activated = export.activate(
                     &self.store_staged(cut, plan),

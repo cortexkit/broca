@@ -73,10 +73,10 @@ impl SubcToolPlane {
         })
     }
 
-    /// Get or open a management route under the session's frozen scope. Tool and management
+    /// Get or open the account routing channel under the session's frozen scope. Tool and management
     /// channels cannot alias, but both are pooled and reclaimed with the same session lifecycle.
     /// With no live session actor (a fork of a closed head), the returned route owns its cleanup.
-    pub async fn scoped_management_route(
+    pub async fn scoped_account_route(
         &self,
         bind: &BindIdentity,
         scope: &SessionScope,
@@ -123,11 +123,7 @@ impl SubcToolPlane {
                         Some(hold),
                         Some(cancel),
                         || Some(conn.module_gate(&GateTarget::management_surface(module))),
-                        || {
-                            conn.route_open_management_scoped_single_attempt(
-                                module, bind, &selector,
-                            )
-                        },
+                        || conn.route_open_spending_once(module, bind, Some(&selector)),
                     )
                     .await
                 },
@@ -177,7 +173,7 @@ impl SubcToolPlane {
         route.ok_or_else(closed)
     }
 
-    pub fn forget_scoped_management_route(
+    pub fn forget_scoped_account_route(
         &self,
         bind: &BindIdentity,
         scope: &SessionScope,

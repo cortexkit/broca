@@ -46,21 +46,24 @@ async fn serve_head(broca: &Broca, model: &mut Model, run: &str, output: u64) {
     .unwrap();
     let outcome = broca
         .registry
-        .route_submission_with_order(
+        .route_submission(
             &session(),
-            RunId(run.into()),
-            req,
-            broca_module::executor::RunKind::FreshOrResume,
-            SendKey::SendId(run.into()),
-            false,
-            broca_protocol::Delivery::Queue,
-            Some(plan),
-            None,
-            None,
-            None,
-            None,
-            false,
-            None,
+            broca_module::session_cmd::ActorSend {
+                list_wait: Default::default(),
+                session_class: None,
+                retention: None,
+                stop_sequences_named: false,
+                conversation_key: None,
+                title: None,
+                run_id: Some(RunId(run.into())),
+                request: Box::new(req),
+                kind: broca_module::executor::RunKind::FreshOrResume,
+                key: SendKey::SendId(run.into()),
+                skip_materialization: false,
+                delivery: broca_protocol::Delivery::Queue,
+                plan: Some(Box::new(plan)),
+                order: None,
+            },
         )
         .await
         .unwrap();

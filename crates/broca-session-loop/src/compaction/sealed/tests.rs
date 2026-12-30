@@ -35,6 +35,7 @@ mod edges;
 mod fallback;
 mod families;
 mod generated;
+mod repaired;
 mod restarts;
 mod rides;
 
@@ -590,7 +591,7 @@ fn person(text: &str) -> Value {
 fn body(config: &Value, opts: &CallOptions) -> String {
     let frozen: FrozenRenderConfig =
         serde_json::from_value(crate::repetition::provider_config(config).into_owned()).unwrap();
-    let family = broca_provider::registry::wire_family(frozen.family_id).unwrap();
+    let family = broca_provider::registry::wire_family(frozen.family_id);
     String::from_utf8(family.render(&frozen, opts)).unwrap()
 }
 

@@ -1201,6 +1201,7 @@ async fn always_grant_uses_the_daemon_project_not_the_workdir() {
                 card_id: "always-card".into(),
                 decision: broca_store::grants::Decision::AllowAlways,
                 run_live: false,
+                answered_at_ms: None,
             },
             1,
         )

@@ -158,7 +158,7 @@ pub fn reserved_rates(
         // The estimate picks the context band of this schedule. Without both prices it would
         // reserve nothing for a request that costs money.
         TierReservation::Standard => catalog
-            .warm_cost_schedule(vendor, model_id)
+            .spend_standard_rates(vendor, model_id, context)
             .filter(|rates| rates.input.is_some() && rates.output.is_some()),
         // The plan covers the level itself. These rates only bound a sign-in whose billing is
         // not known to be covered.

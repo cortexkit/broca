@@ -187,6 +187,22 @@ impl BindPrincipal {
         }
     }
 
+    /// The principal that [`Self::as_owner_string`] spelled as `owner`.
+    pub fn from_owner_string(owner: &str) -> Self {
+        match owner {
+            "direct" => BindPrincipal::Direct,
+            "unverified" => BindPrincipal::Unverified,
+            _ => match owner.strip_prefix("reserved:") {
+                Some(module_id) => BindPrincipal::Reserved {
+                    module_id: module_id.to_owned(),
+                },
+                None => BindPrincipal::Unknown(
+                    serde_json::from_str(owner).unwrap_or_else(|_| owner.into()),
+                ),
+            },
+        }
+    }
+
     /// [`Self::as_owner_string`] with a renamed module spelled by its [`canonical_module`] id:
     /// the spelling to compare or key by, so a principal recorded under a module's old id meets
     /// the same module presenting its new one. Refusals and forwarded owners keep
@@ -386,6 +402,7 @@ mod tests {
                 principal
             );
             assert_eq!(principal.as_owner_string(), owner);
+            assert_eq!(BindPrincipal::from_owner_string(owner), principal);
         }
     }
 
@@ -413,6 +430,10 @@ mod tests {
                 "direct" | "unverified"
             ));
             assert!(!decoded.as_owner_string().starts_with("reserved:"));
+            assert_eq!(
+                BindPrincipal::from_owner_string(&decoded.as_owner_string()),
+                decoded
+            );
         }
     }
 

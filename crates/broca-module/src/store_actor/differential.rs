@@ -1181,6 +1181,18 @@ async fn module_options_with_render(
     gate: Option<Arc<Notify>>,
     render_config: Option<serde_json::Value>,
 ) -> Module {
+    let mut store_loop = executor(steps, gate);
+    store_loop.provider.render_config = render_config;
+    module_over(store_loop, cipher, step_events, idle_ttl).await
+}
+
+/// A module whose sessions run on `store_loop`.
+async fn module_over(
+    store_loop: super::tests::LoopExecutor,
+    cipher: Option<broca_session_store::keys::Cipher>,
+    step_events: Option<Arc<crate::step_events::StepEvents>>,
+    idle_ttl: Duration,
+) -> Module {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
     let dir = broca_test_support::scratch_root().join(format!(
@@ -1190,8 +1202,6 @@ async fn module_options_with_render(
     ));
     let _ = std::fs::remove_dir_all(&dir);
     // The session log's folder sits in the state root `dir`, beside the session store.
-    let mut store_loop = executor(steps.clone(), gate.clone());
-    store_loop.provider.render_config = render_config;
     let executor: Arc<dyn RunExecutor> = Arc::new(store_loop);
     let runtime = crate::store_open::StoreRuntime::open(
         &dir,
@@ -1235,21 +1245,24 @@ impl Module {
         conversation_key: Option<&str>,
     ) -> SendOutcome {
         self.registry
-            .route_submission_with_order(
+            .route_submission(
                 &self.key,
-                RunId(run_id.into()),
-                self.caller.shape(run_id, &SendKey::Minted, request),
-                RunKind::FreshOrResume,
-                SendKey::Minted,
-                false,
-                broca_protocol::Delivery::Queue,
-                None,
-                conversation_key.map(str::to_owned),
-                None,
-                None,
-                None,
-                false,
-                None,
+                crate::session_cmd::ActorSend {
+                    list_wait: Default::default(),
+                    session_class: None,
+                    retention: None,
+                    stop_sequences_named: false,
+                    conversation_key: conversation_key.map(str::to_owned),
+                    title: None,
+                    run_id: Some(RunId(run_id.into())),
+                    request: Box::new(self.caller.shape(run_id, &SendKey::Minted, request)),
+                    kind: RunKind::FreshOrResume,
+                    key: SendKey::Minted,
+                    skip_materialization: false,
+                    delivery: broca_protocol::Delivery::Queue,
+                    plan: None,
+                    order: None,
+                },
             )
             .await
             .expect("the session opens")
@@ -1557,6 +1570,7 @@ mod scopes;
 mod sign_in_waits;
 mod step_events;
 mod streams;
+mod unsaved;
 mod warm;
 
 pub(super) mod temperature;
@@ -1588,21 +1602,27 @@ async fn an_ordered_send_queued_behind_a_run_keeps_its_submission_id_on_both_sto
         behind.policy_allowed = Default::default();
         let outcome = module
             .registry
-            .route_submission_with_order(
+            .route_submission(
                 &module.key,
-                RunId("behind".into()),
-                behind,
-                RunKind::FreshOrResume,
-                SendKey::Minted,
-                false,
-                broca_protocol::Delivery::Queue,
-                None,
-                None,
-                None,
-                None,
-                None,
-                false,
-                Some(serde_json::from_value(serde_json::json!({"modes": ["idle_start"]})).unwrap()),
+                crate::session_cmd::ActorSend {
+                    list_wait: Default::default(),
+                    session_class: None,
+                    retention: None,
+                    stop_sequences_named: false,
+                    conversation_key: None,
+                    title: None,
+                    run_id: Some(RunId("behind".into())),
+                    request: Box::new(behind),
+                    kind: RunKind::FreshOrResume,
+                    key: SendKey::Minted,
+                    skip_materialization: false,
+                    delivery: broca_protocol::Delivery::Queue,
+                    plan: None,
+                    order: Some(Box::new(
+                        serde_json::from_value(serde_json::json!({"modes": ["idle_start"]}))
+                            .unwrap(),
+                    )),
+                },
             )
             .await
             .unwrap();
@@ -1673,21 +1693,27 @@ async fn unkeyed_direct_start_omits_send_id_on_both_storages() {
         request.policy_allowed = Default::default();
         let outcome = module
             .registry
-            .route_submission_with_order(
+            .route_submission(
                 &module.key,
-                RunId("unkeyed-ordered".into()),
-                request,
-                RunKind::FreshOrResume,
-                SendKey::Minted,
-                false,
-                broca_protocol::Delivery::Queue,
-                None,
-                None,
-                None,
-                None,
-                None,
-                false,
-                Some(serde_json::from_value(serde_json::json!({"modes": ["idle_start"]})).unwrap()),
+                crate::session_cmd::ActorSend {
+                    list_wait: Default::default(),
+                    session_class: None,
+                    retention: None,
+                    stop_sequences_named: false,
+                    conversation_key: None,
+                    title: None,
+                    run_id: Some(RunId("unkeyed-ordered".into())),
+                    request: Box::new(request),
+                    kind: RunKind::FreshOrResume,
+                    key: SendKey::Minted,
+                    skip_materialization: false,
+                    delivery: broca_protocol::Delivery::Queue,
+                    plan: None,
+                    order: Some(Box::new(
+                        serde_json::from_value(serde_json::json!({"modes": ["idle_start"]}))
+                            .unwrap(),
+                    )),
+                },
             )
             .await
             .unwrap();

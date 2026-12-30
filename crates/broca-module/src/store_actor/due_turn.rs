@@ -112,7 +112,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 .is_some_and(SendListWait::is_undecided)
     }
 
-    fn is_queued(&self, submission: &str) -> bool {
+    pub(super) fn is_queued(&self, submission: &str) -> bool {
         let mut queue = self.session.operations().queue.iter();
         queue.any(|pending| pending.submission_id == submission)
     }
@@ -129,7 +129,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     pub(super) fn serves_commands(&self, commands: &Commands) -> bool {
         match &self.run {
             Some(active) if !active.started => {
-                let first = commands.deferred.as_ref();
+                let first = commands.deferred.front();
                 self.admits_due_turn()
                     && !first.is_some_and(|first| self.waits_for_due_start(first))
             }
@@ -165,9 +165,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// The stop of the due send's run that waited for its start. It goes before anything the run
     /// asks for next, so the run sends no request.
     pub(super) fn stop_that_waited(&self, commands: &mut Commands) -> Option<LineageCmd> {
-        commands
-            .deferred
-            .take_if(|command| self.stops_active_run(command))
+        let mut waiting = commands.deferred.iter();
+        let at = waiting.position(|command| self.stops_active_run(command))?;
+        commands.deferred.remove(at)
     }
 
     /// Forgets the question about a send that has started or no longer starts first, and starts

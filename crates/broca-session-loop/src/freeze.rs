@@ -29,19 +29,29 @@ pub fn keeps_run(operations: &Operations) -> bool {
 /// call's result alone wouldn't let the run take its next step.
 pub fn person_pause(run: &Run) -> Option<PauseReason> {
     run.paused
-        .filter(|reason| matches!(reason, PauseReason::AuthRequired | PauseReason::SpendLimit))
-        .or_else(|| held_for_person(run).then_some(PauseReason::ToolHeld))
+        .filter(|reason| needs_person(*reason, Some(run)))
+        .or_else(|| held_for_person(run).map(|_| PauseReason::ToolHeld))
 }
 
-fn held_for_person(run: &Run) -> bool {
-    run.open_batch.as_ref().is_some_and(|batch| {
-        (0..batch.calls.len()).any(|position| {
-            batch.state(position) == CallState::ProviderHeld
-                && batch
-                    .held_reply(position)
-                    .is_some_and(|held| is_person_wait(&held.reason))
-        })
-    })
+/// Whether only a person ends a pause for `reason`. For held tool calls that depends on the calls
+/// that `run` has open.
+pub fn needs_person(reason: PauseReason, run: Option<&Run>) -> bool {
+    match reason {
+        PauseReason::AuthRequired | PauseReason::SpendLimit => true,
+        PauseReason::ToolHeld => run.is_some_and(|run| held_for_person(run).is_some()),
+        _ => false,
+    }
+}
+
+/// Since when a tool call of `run` waits for a person, the one that waits longest.
+pub fn held_for_person(run: &Run) -> Option<u64> {
+    let batch = run.open_batch.as_ref()?;
+    let held = (0..batch.calls.len())
+        .filter(|position| batch.state(*position) == CallState::ProviderHeld)
+        .filter_map(|position| batch.held_reply(position));
+    held.filter(|held| is_person_wait(&held.reason))
+        .map(|held| held.held_at_ms)
+        .min()
 }
 
 /// Whether the latest run is going on. A resumed run is, although the pause it was stopped with is

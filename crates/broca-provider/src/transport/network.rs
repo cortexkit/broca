@@ -12,6 +12,7 @@
 //! network has a network although the proxy is gone.
 
 use super::*;
+use broca_core::clock::SleepAwareInstant;
 use futures::stream::FuturesUnordered;
 use std::collections::HashMap;
 use tokio::net::TcpStream;
@@ -69,17 +70,18 @@ pub(super) fn no_proxy() -> ProxyOf {
 #[derive(Default)]
 struct Answers {
     /// When a host was last reached. That there is a network is true for every request.
-    reached: Option<Instant>,
+    reached: Option<SleepAwareInstant>,
     /// When a host was last found out of reach. That says nothing about the other hosts.
-    out_of_reach: HashMap<(String, u16), Instant>,
+    out_of_reach: HashMap<(String, u16), SleepAwareInstant>,
 }
 
 /// The answer, shared by every request of the process.
 pub(super) struct Network {
     dial: Box<dyn Dial>,
     proxy_of: ProxyOf,
-    /// When a provider last answered a request, which needs a connection to it.
-    provider_answered: std::sync::Mutex<Option<Instant>>,
+    /// When a provider last answered a request, which needs a connection to it. The second clock
+    /// tells whether the computer has slept since: it may be in another place by now.
+    provider_answered: std::sync::Mutex<Option<(Instant, SleepAwareInstant)>>,
     /// Locked while asking, so only one asks at a time and the others read its answer.
     answers: tokio::sync::Mutex<Answers>,
 }
@@ -132,16 +134,17 @@ impl Network {
             return true;
         }
         let mut answers = self.answers.lock().await;
-        let now = Instant::now();
         // Another request may have been answered while this one waited for its turn.
         if self.provider_answered_since(failed_at)
-            || answers.reached.is_some_and(|at| now < at + ANSWER_STANDS)
+            || answers
+                .reached
+                .is_some_and(|at| at.elapsed() < ANSWER_STANDS)
         {
             return true;
         }
         answers
             .out_of_reach
-            .retain(|_, at| now < *at + ANSWER_STANDS);
+            .retain(|_, at| at.elapsed() < ANSWER_STANDS);
         // The host the request connects to first, which is the proxy where one is set.
         let first = reqwest::Url::parse(url).ok().and_then(|url| {
             (self.proxy_of)(&url).or_else(|| {
@@ -161,10 +164,10 @@ impl Network {
             .collect();
         while let Some((connected, host)) = dials.next().await {
             if connected {
-                answers.reached = Some(Instant::now());
+                answers.reached = Some(SleepAwareInstant::now());
                 return true;
             }
-            answers.out_of_reach.insert(host, Instant::now());
+            answers.out_of_reach.insert(host, SleepAwareInstant::now());
         }
         false
     }
@@ -173,7 +176,7 @@ impl Network {
         let answered = self.provider_answered.lock();
         answered
             .unwrap_or_else(|poison| poison.into_inner())
-            .is_some_and(|answered| answered > at)
+            .is_some_and(|(answered, awake)| answered > at && awake.slept().is_zero())
     }
 }
 
@@ -207,7 +210,8 @@ impl ProviderHttpClient {
             .network
             .provider_answered
             .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = Some(Instant::now());
+            .unwrap_or_else(|poison| poison.into_inner()) =
+            Some((Instant::now(), SleepAwareInstant::now()));
     }
 }
 

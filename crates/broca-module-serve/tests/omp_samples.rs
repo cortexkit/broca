@@ -217,6 +217,7 @@ struct Rig {
     writer: tokio::io::WriteHalf<tokio::io::DuplexStream>,
     task: tokio::task::JoinHandle<()>,
     corr: u64,
+    registry: Arc<LineageRegistry>,
     _root: FixtureRoot,
 }
 
@@ -227,6 +228,15 @@ impl Drop for Rig {
 }
 
 impl Rig {
+    // Aborting a Tokio task only schedules its cleanup. On the single test thread that
+    // cleanup cannot run while the fixture waits for the database files to close.
+    async fn finish(mut self) {
+        use tokio::io::AsyncWriteExt as _;
+        self.writer.shutdown().await.unwrap();
+        (&mut self.task).await.unwrap();
+        assert!(self.registry.stop_and_seal().await);
+    }
+
     async fn start(session: &'static str) -> Self {
         let root = FixtureRoot::create();
         let state = Path::new(ROOT).join("state");
@@ -268,13 +278,14 @@ impl Rig {
         let (client, server) = tokio::io::duplex(128 * 1024);
         let (mut reader, mut writer) = tokio::io::split(client);
         let (server_read, server_write) = tokio::io::split(server);
+        let serving = registry.clone();
         let task = tokio::spawn(async move {
             broca_module_serve::serve_connection(
                 server_read,
                 server_write,
                 "broca",
-                Arc::new(FixedImportTime(registry.clone())),
-                registry,
+                Arc::new(FixedImportTime(serving.clone())),
+                serving,
                 broca_module_serve::serve::VaultGauge::not_in_use(),
             )
             .await
@@ -307,6 +318,7 @@ impl Rig {
             writer,
             task,
             corr: 1,
+            registry,
             _root: root,
         };
         rig.bind(1, session, "prefrontal-core", true, false).await;
@@ -493,6 +505,7 @@ async fn record_import_list_sources_omp() {
         .unwrap()
         .ends_with("/05-next-chat.jsonl"));
     assert!(second.get("next_after").is_none());
+    rig.finish().await;
     checksum_set(&path);
 }
 
@@ -622,6 +635,7 @@ async fn record_import_omp() {
             "unexpected {dropped}: {history}"
         );
     }
+    rig.finish().await;
     checksum_set(&path);
 }
 
@@ -795,6 +809,7 @@ async fn record_move_omp_parts(path: &Path) {
         json!([{"part":"0","kind":"text","empty":true}])
     );
     assert!(empty.get("numbers").is_none());
+    rig.finish().await;
 }
 
 #[tokio::test]
@@ -825,6 +840,7 @@ async fn record_move_row_numbers() {
             bytes,
             "use the build from before the writer"
         );
+        rig.finish().await;
     } else {
         assert_eq!(
             sealed["messages"][1]["numbers"],
@@ -840,7 +856,7 @@ async fn record_move_row_numbers() {
             baseline,
             "legacy sealed bytes changed"
         );
-        drop(rig);
+        rig.finish().await;
 
         let mut rig = Rig::start("synthetic-omp-destination").await;
         let source = rig.copy_journal("01-compaction", "compaction");
@@ -852,7 +868,7 @@ async fn record_move_row_numbers() {
         assert_eq!(sealed["source_harness"], "omp");
         assert_eq!(sealed["source_session"], OMP_01);
         assert_eq!(sealed["messages"][0]["source_mid"], "00000005");
-        drop(rig);
+        rig.finish().await;
         record_move_omp_parts(&path).await;
     }
     checksum_set(&path);
@@ -878,7 +894,9 @@ async fn capture_move_case(path: &Path, name: &str, session: &'static str) -> Ve
         }
         _ => panic!("unknown move sample: {name}"),
     };
-    capture_move(&mut rig, path, name, params).await
+    let bytes = capture_move(&mut rig, path, name, params).await;
+    rig.finish().await;
+    bytes
 }
 
 #[tokio::test]
@@ -991,6 +1009,7 @@ async fn record_move_row_numbers_v3_1() {
     params["move_list"] = seal();
 
     let bytes = capture_move(&mut rig, &path, "omp-text-ordinals", params).await;
+    rig.finish().await;
     let sealed: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(sealed["source_harness"], "omp");
     let [plain, thinking, image] = sealed["messages"].as_array().unwrap().as_slice() else {

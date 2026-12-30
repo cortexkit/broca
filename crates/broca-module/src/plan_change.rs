@@ -401,15 +401,16 @@ pub(crate) fn prefix_rebuilt(
 
 /// `model` as the model catalog names it. The catalog doesn't carry a provider that borrows
 /// another's rows, such as a company's gateway, so a question about its model names the provider
-/// that `latest`, the session's latest run, borrowed from.
+/// that the session's latest run borrowed from: `latest` is that run's model and that provider.
+/// What a run on another provider borrowed says nothing about `model`.
 pub(crate) fn listed_model<'a>(
-    latest: Option<&broca_session_loop::run::Admission>,
+    latest: Option<(&broca_protocol::ModelHandle, Option<&str>)>,
     model: &'a broca_protocol::ModelHandle,
 ) -> std::borrow::Cow<'a, broca_protocol::ModelHandle> {
     use std::borrow::Cow;
     let served = latest
-        .filter(|latest| latest.model.provider_module_id == model.provider_module_id)
-        .and_then(|latest| latest.served_provider.as_deref());
+        .filter(|(latest, _)| latest.provider_module_id == model.provider_module_id)
+        .and_then(|(_, served)| served);
     match served {
         Some(served) => Cow::Owned(broca_protocol::ModelHandle::new(served, &model.model_id)),
         None => Cow::Borrowed(model),
@@ -676,6 +677,21 @@ mod tests {
             }),
             ..ChangeFacts::default()
         }
+    }
+
+    #[test]
+    fn a_model_is_looked_up_under_the_provider_whose_rows_its_own_provider_borrows() {
+        let model = broca_protocol::ModelHandle::new;
+        let ran = model("gateway", "opus");
+        let looked_up =
+            |latest, asked: &broca_protocol::ModelHandle| listed_model(latest, asked).into_owned();
+        let gateway = Some((&ran, Some("anthropic")));
+        let sonnet = model("gateway", "sonnet");
+        assert_eq!(looked_up(gateway, &sonnet), model("anthropic", "sonnet"));
+        let elsewhere = model("openai", "gpt");
+        assert_eq!(looked_up(gateway, &elsewhere), elsewhere);
+        assert_eq!(looked_up(Some((&ran, None)), &sonnet), sonnet);
+        assert_eq!(looked_up(None, &sonnet), sonnet);
     }
 
     /// llm-runner `plan_notes`: an identical repeat carries the same note, so another note under

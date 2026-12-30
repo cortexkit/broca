@@ -41,14 +41,12 @@ serde_json.workspace = true
 
 [dev-dependencies]
 broca-catalog = { path = ".", features = ["test-support"] }
-broca-module-serve = { path = "../broca-module-serve" }
 broca-owner-only = { workspace = true, features = ["test-support"] }
 # Shared account-id vectors used by the Codex auth tests.
 cortexkit-chatgpt-policy = { workspace = true, features = ["test-vectors"] }
 # Test scratch paths live under one owned, self-reclaiming root; see that crate.
 broca-test-support = { path = "../broca-test-support" }
-# The catalog→live end-to-end test drives a real provider through the loop's
-# Provider trait, so it needs a runtime.
+# Transport tests use the runtime and a controlled clock.
 tokio = { workspace = true, features = ["test-util"] }
 # The mixed-pipe warm proof negotiates the same Responses socket compression as production.
 tokio-tungstenite.workspace = true

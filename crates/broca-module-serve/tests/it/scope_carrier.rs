@@ -1513,55 +1513,20 @@ async fn a_reopen_that_cannot_open_its_own_episode_now_is_refused_and_writes_not
 
 #[tokio::test]
 async fn role_describe_without_optional_handler_writers_matches_build_switches() {
-    #[derive(serde::Deserialize)]
-    struct RawReply<'a> {
-        #[serde(borrow)]
-        result: &'a serde_json::value::RawValue,
-    }
-    let mut rig = Rig::start("reader-describe", false, false).await;
+    let mut rig = Rig::start("describe-no-optional-writers", false, false).await;
     rig.bind_ok(7, None, None).await;
     let reply = rig
         .request(7, serde_json::json!({"method":"role.describe","params":{}}))
         .await;
     assert_eq!(reply.header.ty, FrameType::Response);
-    let raw: RawReply<'_> = serde_json::from_slice(&reply.body).unwrap();
-    let value: serde_json::Value = serde_json::from_str(raw.result.get()).unwrap();
-    let describe = cortexkit_role_llm_runner::describe::check_describe(&value).unwrap();
-    for group in ["run_status", "run_cancel", "retract"] {
+    let value: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
+    let describe = cortexkit_role_llm_runner::describe::check_describe(&value["result"]).unwrap();
+    for group in ["run_status", "run_cancel", "retract", "retention"] {
         assert!(describe.declares(group), "{group}");
     }
     assert!(!describe.declares("call-modes/v1"));
     assert!(!describe.declares("compaction"));
     assert!(!describe.declares("ordered_hook_phases"));
-    assert_eq!(
-        describe.declares("retention"),
-        broca_module_serve::RETENTION_WRITER_ENABLED
-    );
-    // The reader golden represents a build with the retention writer disabled.
-    // A writer build checks discovery above but must not overwrite that reader answer.
-    if broca_module_serve::RETENTION_WRITER_ENABLED {
-        assert!(
-            std::env::var_os("BROCA_REGENERATE_ROLE_DESCRIBE_GOLDEN").is_none(),
-            "disable the retention writer before regenerating its reader golden"
-        );
-        rig.finish().await;
-        return;
-    }
-    let version = serde_json::to_string(value["implementation_version"].as_str().unwrap()).unwrap();
-    let old = format!("\"implementation_version\":{version}");
-    assert_eq!(raw.result.get().matches(&old).count(), 1);
-    // Keep served member order; the build version alone is not part of the contract.
-    let served = raw.result.get().replacen(
-        &old,
-        "\"implementation_version\":\"0.0.0-reader-golden\"",
-        1,
-    );
-    let golden = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../broca-wire/tests/golden/role_describe_reader.json");
-    if std::env::var_os("BROCA_REGENERATE_ROLE_DESCRIBE_GOLDEN").is_some() {
-        std::fs::write(&golden, served.as_bytes()).unwrap();
-    }
-    assert_eq!(served.as_bytes(), std::fs::read(golden).unwrap());
     rig.finish().await;
 }
 

@@ -81,7 +81,7 @@ pub struct PartTags {
 }
 
 /// How a message written under the computed tag rules is numbered and exposed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ComputedTags {
     /// Whether the run that wrote the message rendered tags. Only then do its counted parts
     /// carry numbers.
@@ -91,11 +91,34 @@ pub struct ComputedTags {
     /// text is its output. Applies to assistant text only.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub clean: bool,
+    /// The rule projected from the transcript facts, not part of the serialized tag map.
+    #[serde(skip)]
+    pub reply_cleaning: ReplyCleaning,
     /// The highest number shown before this message's first part, so its counted parts are
     /// numbered `base + 1`, `base + 2`, ... in block order. Derived from the transcript, never
     /// recorded in the session's log; it lets a reader that holds only the last stored message
     /// continue numbering after it.
     pub base: u64,
+}
+
+/// Names the cleaning rule only when it isn't the original one, as a stored row does. The run
+/// loop's recorded requests are compared by this form (`broca_test_support::pins`), so a request
+/// without another rule still equals its recording from before there was one.
+impl std::fmt::Debug for ComputedTags {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            render,
+            clean,
+            reply_cleaning,
+            base,
+        } = self;
+        let mut tags = f.debug_struct("ComputedTags");
+        tags.field("render", render).field("clean", clean);
+        if *reply_cleaning != ReplyCleaning::LEGACY {
+            tags.field("reply_cleaning", reply_cleaning);
+        }
+        tags.field("base", base).finish()
+    }
 }
 
 impl Serialize for PartTags {
@@ -174,6 +197,12 @@ impl PartTags {
     /// Whether the model's text in this message is cleaned on every exposure.
     pub fn cleans_model_text(&self) -> bool {
         self.computed.is_some_and(|computed| computed.clean)
+    }
+
+    fn reply_cleaning(&self) -> Option<ReplyCleaning> {
+        self.computed
+            .filter(|tags| tags.clean)
+            .map(|tags| tags.reply_cleaning)
     }
 }
 
@@ -431,11 +460,56 @@ pub struct ComputedRules {
     pub clean: bool,
 }
 
+/// A supported plan version's assistant reply cleaning rule. Older replies predate the field
+/// that selects the rule; their bytes always come from version 3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct ReplyCleaning(u32);
+
+impl ReplyCleaning {
+    pub const LEGACY: Self = Self(3);
+    pub const SECTION_SIGNS: Self = Self(6);
+
+    pub fn from_plan_version(version: u32) -> Option<Self> {
+        (2..=Self::SECTION_SIGNS.0)
+            .contains(&version)
+            .then_some(Self(version))
+    }
+
+    /// The rule a run uses for a new reply, before there are any stored reply facts.
+    pub fn for_run(plan: Option<u32>) -> Self {
+        if plan.is_some_and(|plan| plan >= 6) {
+            Self::SECTION_SIGNS
+        } else {
+            Self::LEGACY
+        }
+    }
+
+    pub fn plan_version(self) -> u32 {
+        self.0
+    }
+
+    pub fn clean(self, text: &str) -> cortexkit_compaction_view::clean::CleanedReply {
+        cortexkit_compaction_view::clean::clean_reply_for_plan(self.0, text)
+            .expect("a reply cleaning rule is a supported plan version")
+    }
+}
+
+impl Default for ReplyCleaning {
+    fn default() -> Self {
+        Self::LEGACY
+    }
+}
+
 /// What a part of a `role` message is, as tag numbering sees it (llm-runner §9.6), with
 /// `clean` saying whether the model's text in it is cleaned on exposure. `None` for a part no
 /// rule names and that never shows a number: a tool result whose output is structured JSON,
 /// which a provider receives as a value a number cannot prefix.
-pub fn part_kind(role: Role, block: &ContentBlock, clean: bool) -> Option<PartKind> {
+pub fn part_kind(
+    role: Role,
+    block: &ContentBlock,
+    clean: Option<ReplyCleaning>,
+) -> Option<PartKind> {
     let text_kind = |text: &str, kind: PartKind| {
         if text.is_empty() {
             PartKind::EmptyText
@@ -516,18 +590,11 @@ fn parts_numbering(
     (tool_result_kind(&blocks), numbered_block_index(&blocks))
 }
 
-/// The model's text as every exposure shows it: cleaned of tag notation when `clean`, else as
+/// The model's text as every exposure shows it: cleaned by the selected rule, else as
 /// stored. The view library owns the reply-cleaning contract.
-pub fn exposed_model_text(clean: bool, text: &str) -> std::borrow::Cow<'_, str> {
-    if clean {
-        // Pinned to plan version 3's cleaning for every exposure that comes through here:
-        // requests, reads, history, `run.result` and live deltas. A run's requests
-        // must keep the cleaning it was recorded with, and clients hold the text already served.
-        // Moving to the newer rule is a separate change that steps `history_version` and freezes
-        // the cleaning per run.
-        let cleaned = cortexkit_compaction_view::clean::clean_reply_for_plan(3, text)
-            .expect("the view library cleans as plan version 3 did");
-        std::borrow::Cow::Owned(cleaned.text)
+pub fn exposed_model_text(clean: Option<ReplyCleaning>, text: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(clean) = clean {
+        std::borrow::Cow::Owned(clean.clean(text).text)
     } else {
         std::borrow::Cow::Borrowed(text)
     }
@@ -579,7 +646,17 @@ pub fn number_message(
     rules: ComputedRules,
     high: &mut u64,
 ) -> Result<(), NumberingOverflow> {
-    let clean = cleans(rules, message.role);
+    number_message_with_rule(message, rules, ReplyCleaning::LEGACY, high)
+}
+
+/// Number a message using the same cleaning rule its readers will use.
+pub fn number_message_with_rule(
+    message: &mut Message,
+    rules: ComputedRules,
+    reply_cleaning: ReplyCleaning,
+    high: &mut u64,
+) -> Result<(), NumberingOverflow> {
+    let clean = cleans(rules, message.role).then_some(reply_cleaning);
     let base = *high;
     let kinds = message
         .content
@@ -592,6 +669,7 @@ pub fn number_message(
         computed: Some(ComputedTags {
             render: rules.render,
             clean: rules.clean,
+            reply_cleaning,
             base,
         }),
     })));
@@ -612,37 +690,48 @@ pub fn high_after(messages: &[Message]) -> u64 {
 /// Whether `message`'s model text is cleaned on exposure: an assistant message a
 /// tag-rendering run wrote under the computed rules.
 pub fn cleans_model_text(message: &Message) -> bool {
-    message.role == Role::Assistant && message.part_tags().is_some_and(PartTags::cleans_model_text)
+    message_cleaning(message).is_some()
+}
+
+fn message_cleaning(message: &Message) -> Option<ReplyCleaning> {
+    if message.role == Role::Assistant {
+        message.part_tags().and_then(PartTags::reply_cleaning)
+    } else {
+        None
+    }
 }
 
 /// `message` as every exposure shows it: the model's text cleaned where the run that wrote it
 /// cleans ([`cleans_model_text`]), and otherwise unchanged. Never touches reasoning, tool-call
 /// arguments or tool results.
 pub fn exposed_message(message: &Message) -> std::borrow::Cow<'_, Message> {
-    exposed_reply(message, cleans_model_text(message))
+    exposed_reply(message, message_cleaning(message))
 }
 
-/// `message` with the model's text cleaned of tag notation when `clean` is true and the message
+/// `message` with the model's text cleaned by `clean`, if set, when the message
 /// is the model's own (an assistant message), and otherwise unchanged. Only text parts change:
-/// reasoning, tool-call arguments and tool results never do. Cleaning is idempotent, so a reply
-/// already cleaned comes back byte for byte.
+/// reasoning, tool-call arguments and tool results never do. Pass the original stored text:
+/// cleaning can expose a section reference that resembles an incomplete leading part number.
 ///
 /// A reply whose reasoning no request may send names the model that wrote it here
 /// ([`Message::made_by`]), never the mark that it is stored with.
-pub fn exposed_reply(message: &Message, clean: bool) -> std::borrow::Cow<'_, Message> {
+pub fn exposed_reply(
+    message: &Message,
+    clean: Option<ReplyCleaning>,
+) -> std::borrow::Cow<'_, Message> {
     if message.reasoning_is_only_shown() {
         let mut exposed = message.clone();
         exposed.origin = message.made_by().map(std::borrow::Cow::into_owned);
         let exposed = exposed_reply(&exposed, clean).into_owned();
         return std::borrow::Cow::Owned(exposed);
     }
-    if !clean || message.role != Role::Assistant {
+    if clean.is_none() || message.role != Role::Assistant {
         return std::borrow::Cow::Borrowed(message);
     }
     let mut exposed = message.clone();
     for block in &mut exposed.content {
         if let ContentBlock::Text { text } | ContentBlock::TextWithState { text, .. } = block {
-            if let std::borrow::Cow::Owned(cleaned) = exposed_model_text(true, text) {
+            if let std::borrow::Cow::Owned(cleaned) = exposed_model_text(clean, text) {
                 *text = cleaned.into();
             }
         }
@@ -656,7 +745,7 @@ pub fn exposed_part_text(message: &Message, index: usize) -> Option<String> {
     let block = message.content.get(index)?;
     Some(match block {
         ContentBlock::Text { text } | ContentBlock::TextWithState { text, .. } => {
-            exposed_model_text(cleans_model_text(message), text).into_owned()
+            exposed_model_text(message_cleaning(message), text).into_owned()
         }
         other => part_text(other),
     })
@@ -678,7 +767,8 @@ fn render_computed(
         match (role, block) {
             (Role::Assistant, ContentBlock::Text { text })
             | (Role::Assistant, ContentBlock::TextWithState { text, .. }) => {
-                let exposed = exposed_model_text(computed.clean, text);
+                let exposed =
+                    exposed_model_text(computed.clean.then_some(computed.reply_cleaning), text);
                 let rendered = match number {
                     Some(number) => {
                         cortexkit_role_llm_runner_v1::tags::render_counted_text(number, &exposed)
@@ -1294,6 +1384,43 @@ mod tests {
     /// A message's tags keep the bare-array form under the stored ledger, so stored rows keep
     /// their bytes, and carry their computed rules beside the parts otherwise.
     #[test]
+    fn reply_cleaning_decides_which_parts_take_a_runner_number() {
+        let texts = ["§ 433 BGB", "See §12§ there", "§"];
+        let original = Message::new(
+            Role::Assistant,
+            texts
+                .into_iter()
+                .map(|text| ContentBlock::Text { text: text.into() })
+                .collect(),
+        );
+        for (rule, tags, shown) in [
+            (
+                ReplyCleaning::LEGACY,
+                [Some(1), Some(2), None],
+                ["433 BGB", "See  there", ""],
+            ),
+            (
+                ReplyCleaning::SECTION_SIGNS,
+                [Some(1), Some(2), Some(3)],
+                ["§ 433 BGB", "See there", "§"],
+            ),
+        ] {
+            let mut message = original.clone();
+            let mut high = 0;
+            number_message_with_rule(&mut message, RENDERING, rule, &mut high).unwrap();
+            assert_eq!(message.part_tags().unwrap().parts, tags);
+            assert_eq!(high, tags.into_iter().flatten().max().unwrap());
+            assert_eq!(message, original);
+            for (index, expected) in shown.into_iter().enumerate() {
+                assert_eq!(
+                    exposed_part_text(&message, index).as_deref(),
+                    Some(expected)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn part_tags_keep_the_ledger_form_and_carry_computed_rules() {
         let ledger = PartTags::new(vec![Some(1), None]);
         assert_eq!(serde_json::to_string(&ledger).unwrap(), "[1,null]");
@@ -1306,6 +1433,7 @@ mod tests {
             computed: Some(ComputedTags {
                 render: true,
                 clean: true,
+                reply_cleaning: ReplyCleaning::LEGACY,
                 base: 4,
             }),
         };

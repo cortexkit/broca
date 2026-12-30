@@ -534,7 +534,7 @@ fn prompt<B: SessionBackend>(session: &Session<B>) -> Vec<Message> {
     let mut prompt: Vec<_> = messages
         .map(|(message, entry)| {
             let facts = entry.facts.as_ref();
-            let clean = facts.is_some_and(|facts| clean_entry(facts, imports));
+            let clean = facts.and_then(|facts| clean_entry(facts, imports));
             served_message(message.held().unwrap(), clean).into_owned()
         })
         .collect();

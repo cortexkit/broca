@@ -53,7 +53,8 @@ pub(crate) struct EffortUpdate {
 #[cfg(test)]
 thread_local! {
     /// How many effort plans this thread has computed past the model check. Each one parses
-    /// every episode's frozen config, so tests use this to show a render plans once.
+    /// every distinct frozen config of the episodes, so tests use this to show a render plans
+    /// once.
     pub(crate) static EFFORT_PLANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -67,7 +68,7 @@ thread_local! {
 /// must add it here, or those requests change bytes once history is sealed. A config that doesn't
 /// read as a render config has its own key, which [`effort_plan`] treats the same way.
 pub fn episode_render_key(frozen_config: &serde_json::Value) -> serde_json::Value {
-    let Ok(config) = serde_json::from_value::<FrozenRenderConfig>(frozen_config.clone()) else {
+    let Ok(config) = <FrozenRenderConfig as serde::Deserialize>::deserialize(frozen_config) else {
         return serde_json::json!({ "unreadable": true });
     };
     let effort = config.reasoning_effort.clone().or(match &config.reasoning {
@@ -179,13 +180,8 @@ pub(crate) fn effort_plan(
     }
     #[cfg(test)]
     EFFORT_PLANS.with(|plans| plans.set(plans.get() + 1));
-    let configs: Vec<FrozenRenderConfig> = opts
-        .render_episodes
-        .iter()
-        .map(|episode| serde_json::from_value(episode.frozen_config.clone()))
-        .collect::<Result<_, _>>()
-        .ok()?;
-    let first = configs.first()?;
+    let configs = crate::effort_change::episode_configs(&opts.render_episodes)?;
+    let first: &FrozenRenderConfig = configs.first()?;
     // The first episode's recorded flag decides whether the session uses input updates.
     // If it lacks the flag, even episodes appended after an upgrade keep the old request
     // shape: inserting updates would change bytes already admitted for that session.
@@ -598,12 +594,12 @@ mod tests {
                 EpisodeRenderInput {
                     prompt_start: 0,
                     first_user: Some(0),
-                    frozen_config: serde_json::to_value(config("high")).unwrap(),
+                    frozen_config: serde_json::to_value(config("high")).unwrap().into(),
                 },
                 EpisodeRenderInput {
                     prompt_start: 2,
                     first_user: Some(2),
-                    frozen_config: serde_json::to_value(&frozen).unwrap(),
+                    frozen_config: serde_json::to_value(&frozen).unwrap().into(),
                 },
             ]
             .into(),

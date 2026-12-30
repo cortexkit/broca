@@ -65,25 +65,28 @@ pub(super) async fn send(
     let order: Option<DeliveryOrder> =
         ordered.then(|| serde_json::from_value(json!({"modes":["steer","idle_start"]})).unwrap());
     side.registry
-        .route_submission_with_order(
+        .route_submission(
             &side.key,
-            RunId(id.into()),
-            request,
-            RunKind::FreshOrResume,
-            SendKey::Minted,
-            false,
-            if plan.is_some() {
-                Delivery::Queue
-            } else {
-                Delivery::Steer
+            crate::session_cmd::ActorSend {
+                list_wait: Default::default(),
+                session_class: None,
+                retention: None,
+                stop_sequences_named: false,
+                conversation_key: None,
+                title: None,
+                run_id: Some(RunId(id.into())),
+                request: Box::new(request),
+                kind: RunKind::FreshOrResume,
+                key: SendKey::Minted,
+                skip_materialization: false,
+                delivery: if plan.is_some() {
+                    Delivery::Queue
+                } else {
+                    Delivery::Steer
+                },
+                plan: plan.map(Box::new),
+                order: order.map(Box::new),
             },
-            plan,
-            None,
-            None,
-            None,
-            None,
-            false,
-            order,
         )
         .await
         .unwrap()
@@ -350,21 +353,26 @@ async fn legacy_steer_into_a_held_run_keeps_the_frozen_model_after_a_refresh() {
 
 async fn keyed_ordered_steer(side: &Side, text: &str) -> SendOutcome {
     side.registry
-        .route_submission_with_order(
+        .route_submission(
             &side.key,
-            RunId("steer-k1".into()),
-            inheriting(text),
-            RunKind::FreshOrResume,
-            SendKey::SendId("k1".into()),
-            false,
-            Delivery::Steer,
-            None,
-            None,
-            None,
-            None,
-            None,
-            false,
-            Some(serde_json::from_value(json!({"modes":["steer","idle_start"]})).unwrap()),
+            crate::session_cmd::ActorSend {
+                list_wait: Default::default(),
+                session_class: None,
+                retention: None,
+                stop_sequences_named: false,
+                conversation_key: None,
+                title: None,
+                run_id: Some(RunId("steer-k1".into())),
+                request: Box::new(inheriting(text)),
+                kind: RunKind::FreshOrResume,
+                key: SendKey::SendId("k1".into()),
+                skip_materialization: false,
+                delivery: Delivery::Steer,
+                plan: None,
+                order: Some(Box::new(
+                    serde_json::from_value(json!({"modes":["steer","idle_start"]})).unwrap(),
+                )),
+            },
         )
         .await
         .unwrap()

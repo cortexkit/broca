@@ -477,21 +477,24 @@ impl Rig {
     ) {
         let outcome = self
             .registry
-            .route_submission_with_order(
+            .route_submission(
                 &self.key,
-                RunId(run_id.into()),
-                request,
-                RunKind::FreshOrResume,
-                send_key,
-                false,
-                broca_protocol::Delivery::Queue,
-                plan,
-                None,
-                None,
-                None,
-                None,
-                false,
-                None,
+                broca_module::session_cmd::ActorSend {
+                    list_wait: Default::default(),
+                    session_class: None,
+                    retention: None,
+                    stop_sequences_named: false,
+                    conversation_key: None,
+                    title: None,
+                    run_id: Some(RunId(run_id.into())),
+                    request: Box::new(request),
+                    kind: RunKind::FreshOrResume,
+                    key: send_key,
+                    skip_materialization: false,
+                    delivery: broca_protocol::Delivery::Queue,
+                    plan: plan.map(Box::new),
+                    order: None,
+                },
             )
             .await
             .expect("the session opens");

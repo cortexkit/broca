@@ -145,13 +145,7 @@ impl NetworkRetry {
         trace: &AttemptTrace,
         delay: Duration,
     ) -> Option<Duration> {
-        if lost_connection(failure)
-            && self
-                .wait_out_outage(backoff, request, backoff.clock.mark(), &failure.error)
-                .await?
-        {
-            // A provider that can't be reached afterwards gets the whole `NETWORK_RETRY_WINDOW`.
-            self.first_failure = None;
+        if self.outage_passed(backoff, request, failure).await? {
             return Some(Duration::ZERO);
         }
         let run_id = request.run_id.as_deref();
@@ -159,6 +153,26 @@ impl NetworkRetry {
         backoff
             .wait(run_id, &failure.error, delay, next_attempt)
             .await
+    }
+
+    /// Waits while this computer has no network, if the failed attempt lost its connection. Says
+    /// whether there was a wait, after which the request can go out at once, or `None` when the
+    /// step was stopped meanwhile.
+    pub(super) async fn outage_passed(
+        &mut self,
+        backoff: &retry_wait::Backoff<'_>,
+        request: &PreparedHttpRequest,
+        failure: &AttemptFailure,
+    ) -> Option<bool> {
+        let waited = lost_connection(failure)
+            && self
+                .wait_out_outage(backoff, request, backoff.clock.mark(), &failure.error)
+                .await?;
+        if waited {
+            // A provider that can't be reached afterwards gets the whole `NETWORK_RETRY_WINDOW`.
+            self.first_failure = None;
+        }
+        Some(waited)
     }
 
     /// Waits while this computer has no network, in a step that waits out outages. Says whether

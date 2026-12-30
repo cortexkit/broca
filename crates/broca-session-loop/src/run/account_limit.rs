@@ -14,7 +14,7 @@ use broca_core::account_limit_pause::{FailedAccountLimitAttempt, PauseBudget};
 use broca_core::provider::Provider;
 use broca_protocol::{PauseReason, ProviderError, StepId};
 use broca_records::{
-    account_identity::{same_account, selection_uses_oauth},
+    account_identity::{evidence_account, same_account, selection_uses_oauth},
     record::{AccountLimitPause, AuthSelection},
 };
 use broca_session_store::record::Record;
@@ -87,7 +87,7 @@ pub(super) async fn account_limit_pause<W: Writer, P: Provider, T>(
         .attempt
         .served_account_ref
         .as_deref()
-        .or_else(|| selection.and_then(|selection| selection.account_ref.as_deref()));
+        .or_else(|| selection.map(evidence_account));
     let budget = PauseBudget {
         setting,
         cache_expiry_ms: if setting.enabled() {

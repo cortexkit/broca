@@ -16,6 +16,7 @@
   "catalog_version": 1,
   "models": {
     "anthropic/claude-opus-4-6": {
+      "capability.adaptive_thinking": true,
       "capability.attachment": true,
       "capability.reasoning": true,
       "capability.reasoning_options": [
@@ -513,6 +514,7 @@
       }
     },
     "anthropic/claude-opus-4-6-default": {
+      "capability.adaptive_thinking": true,
       "capability.attachment": true,
       "capability.reasoning": true,
       "capability.reasoning_options": [

@@ -687,6 +687,21 @@ mod gated {
             ANTHROPIC_RENDERER_VERSION,
             "Anthropic persona tool loop",
         );
+
+        // A long tool loop must still render through its final result in persona mode.
+        let mut long = tool_loop_request();
+        let thinking = "Thinking through the next tool call. ".repeat(64);
+        for n in 4..=1_000 {
+            long.prompt.push(assistant_step(n, &thinking));
+            long.prompt.push(tool_step(n));
+        }
+        let bytes = AnthropicMessages.render(&frozen, &long);
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let last = body["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!(
+            last["content"][0]["tool_use_id"].as_str(),
+            Some("toolu_step_1000")
+        );
     }
 
     /// A render config exactly as a run admitted with the keep-all echo scope recorded it, before

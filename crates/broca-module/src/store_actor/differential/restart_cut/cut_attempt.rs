@@ -668,13 +668,14 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// A transport that doesn't hand its attempt over within the actor's short wait leaves no
-/// attempt record, and the run still pauses for the restart.
+/// attempt record, and the run still pauses for the restart. The resume entry before the pause
+/// says that the step may have sent its request, as after a crash.
 #[tokio::test]
 async fn a_transport_that_never_hands_over_leaves_no_attempt_and_the_run_still_pauses() {
     let original = cut(OnSeal::NeverHandsOver).await;
     assert_eq!(
         original.story().await,
-        ["start r1", "step start 1", "pause Restart"]
+        ["start r1", "step start 1", "resumed", "pause Restart"]
     );
     let view = original.view().await;
     let run = view.operations.run.as_ref().unwrap();

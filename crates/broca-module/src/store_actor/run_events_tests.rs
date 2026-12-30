@@ -6,7 +6,7 @@ use broca_protocol::run_events::{RunEvent, RunEventDetail, StructuredOutputStatu
 use broca_protocol::{BindIdentity, RunFinishReason, RunId};
 use broca_session_loop::parts::{MemoryParts, SharedParts};
 use broca_session_store::backend::{MemoryBackend, SessionAddr};
-use broca_session_store::session::Session;
+use broca_session_store::session::{AppendWait, Session};
 use tokio::sync::{mpsc, Notify};
 
 use super::tests::{
@@ -29,13 +29,20 @@ struct Handed {
 struct Recorded(Mutex<Vec<Handed>>);
 
 impl RunEventSink for Recorded {
-    fn durable(&self, session: &BindIdentity, epoch: &str, through: u64, events: Vec<RunEvent>) {
+    fn durable(
+        &self,
+        session: &BindIdentity,
+        epoch: &str,
+        through: u64,
+        events: Vec<RunEvent>,
+    ) -> Option<AppendWait> {
         assert_eq!(session, &bind());
         self.0.lock().unwrap().push(Handed {
             epoch: epoch.to_owned(),
             through,
             events,
         });
+        None
     }
 }
 
@@ -242,11 +249,18 @@ async fn a_run_paused_for_sign_in_hands_run_paused() {
 struct Outbox(Arc<broca_store::SqliteStore>);
 
 impl RunEventSink for Outbox {
-    fn durable(&self, session: &BindIdentity, epoch: &str, _: u64, mut events: Vec<RunEvent>) {
+    fn durable(
+        &self,
+        session: &BindIdentity,
+        epoch: &str,
+        _: u64,
+        mut events: Vec<RunEvent>,
+    ) -> Option<AppendWait> {
         assert!(self
             .0
             .record_run_events(session, epoch, &mut events, 0)
             .unwrap());
+        None
     }
 }
 
@@ -329,15 +343,18 @@ fn routed() -> broca_records::record::AuthSelection {
 struct Ends(Mutex<Vec<crate::store_run_events::RoutedRunEnd>>);
 
 impl RunEventSink for Ends {
-    fn durable(&self, _: &BindIdentity, _: &str, _: u64, _: Vec<RunEvent>) {}
+    fn durable(&self, _: &BindIdentity, _: &str, _: u64, _: Vec<RunEvent>) -> Option<AppendWait> {
+        None
+    }
 
     fn routed_ends(
         &self,
         session: &BindIdentity,
         ends: Vec<crate::store_run_events::RoutedRunEnd>,
-    ) {
+    ) -> Option<AppendWait> {
         assert_eq!(session, &bind());
         self.0.lock().unwrap().extend(ends);
+        None
     }
 }
 

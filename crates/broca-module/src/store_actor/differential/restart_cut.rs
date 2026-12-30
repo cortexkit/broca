@@ -447,21 +447,24 @@ impl Rig {
     /// Sends `request` as `r1`, keyed by the send id `k1`, as a caller does.
     async fn send(&self, request: SubmissionRequest) -> SendOutcome {
         self.registry
-            .route_submission_with_order(
+            .route_submission(
                 &self.key,
-                RunId("r1".into()),
-                request,
-                RunKind::FreshOrResume,
-                SendKey::SendId("k1".into()),
-                false,
-                broca_protocol::Delivery::Queue,
-                None,
-                None,
-                None,
-                None,
-                None,
-                false,
-                None,
+                crate::session_cmd::ActorSend {
+                    list_wait: Default::default(),
+                    session_class: None,
+                    retention: None,
+                    stop_sequences_named: false,
+                    conversation_key: None,
+                    title: None,
+                    run_id: Some(RunId("r1".into())),
+                    request: Box::new(request),
+                    kind: RunKind::FreshOrResume,
+                    key: SendKey::SendId("k1".into()),
+                    skip_materialization: false,
+                    delivery: broca_protocol::Delivery::Queue,
+                    plan: None,
+                    order: None,
+                },
             )
             .await
             .unwrap()
@@ -699,6 +702,64 @@ fn whole_answer() -> Vec<Vec<NormalizedEvent>> {
     vec![super::super::tests::text_step("a1", "the whole answer")]
 }
 
+#[tokio::test]
+async fn a_pending_release_forgets_the_name_after_the_resumed_run_ends() {
+    use broca_core::SessionRefIndex;
+    use cortexkit_role_llm_runner::session_retention::ReleaseState;
+    async fn install(rig: &Rig) {
+        let leases = Arc::new(FileLeaseStore::new(rig.dir.join("leases")));
+        rig.registry.set_retention_service(Arc::new(
+            crate::retention::RetentionService::new(&rig.dir, leases).unwrap(),
+        ));
+        rig.registry.complete_part_names().await;
+    }
+    let original = Rig::new(Cutting::new(1, Vec::new(), Vec::new())).await;
+    install(&original).await;
+    let address = broca_core::session_addr(&original.key);
+    original
+        .export
+        .record_session(&address, &original.key)
+        .unwrap();
+    original.send_and_hang(request("hello")).await;
+    let release = original
+        .registry
+        .route_session_release(&original.key, None, &Default::default(), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        release,
+        crate::actor::ReleaseOutcome::Released(ReleaseState::pending())
+    );
+    original.stop().await;
+    assert!(original.view().await.operations.released_at_ms.is_some());
+
+    let restarted = original
+        .restart_snapshot(Cutting::new(0, Vec::new(), whole_answer()), None, true)
+        .await;
+    install(&restarted).await;
+    let index = broca_store::SessionInventory::open(restarted.dir.join("run-index.db")).unwrap();
+    assert!(index.identity_at(&address).unwrap().is_some());
+    restarted.recover().await;
+    let runtime = restarted.registry.store_runtime().unwrap();
+    broca_test_support::wait_until("the resumed release forgets the address", || async {
+        if runtime.holds(&restarted.key).unwrap()
+            || index.identity_at(&address).unwrap().is_some()
+            || !runtime.expiry_markers(&restarted.key).unwrap().is_empty()
+        {
+            Err("the chat's head, identity or marker remains".into())
+        } else {
+            Ok(())
+        }
+    })
+    .await;
+    assert_eq!(
+        restarted.provider.sent().len(),
+        1,
+        "the resumed run finished its step"
+    );
+    restarted.stop().await;
+}
+
 /// A run stopped by a short drain while its model request awaits a response pauses for the
 /// restart, though its send named no restart policy, and afterwards sends the same request bytes
 /// again and completes. Its readers count the step once. A retry of its send while it is paused
@@ -862,6 +923,7 @@ async fn a_cut_step_does_not_count_against_the_step_limit() {
 mod cut_attempt;
 mod harness_freeze;
 mod independent;
+mod interrupts;
 mod offline_wait;
 mod promoted;
 mod samples;

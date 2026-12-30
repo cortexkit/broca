@@ -15,6 +15,10 @@
 //!    If continuation is refused, the idle actor records the deposited answer and seals the
 //!    batch instead; model admission is not a prerequisite for retaining the provider's result.
 //!
+//! A result's pictures and other files wait here with it, decoded. The batch that takes the result
+//! hands them to its chat, which stores them before the record that names them. The slot keeps its
+//! own copy until then, because a batch that stops before that write takes nothing with it.
+//!
 //! A deposit nobody takes in time is answered as not delivered and stays in place. The entry
 //! is not acknowledged, so the next pull hands it over again, and a later resume still finds
 //! this deposit.
@@ -23,6 +27,10 @@
 //! takes the deposit. The call then has its terminal, written with the run's end, and no batch
 //! will look in the slot again. The session's actor says so (`settle_ended_calls`), which
 //! empties the slot and lets the delivery go on to the feed's next entry.
+//!
+//! A paused run can fail to go on, for example because its chat's plan can't be read. The actor then
+//! lets go of whoever waits on a deposit (`results_not_taken`): one chat must not hold up the
+//! results of every other chat from that provider.
 
 use std::{
     collections::HashMap,
@@ -42,7 +50,7 @@ use tokio::sync::{oneshot, Notify};
 
 use crate::late_results_puller::{HeldDelivery, HeldDeliveryOutcome, NoticeOutcome, YieldedCall};
 
-mod release;
+pub(crate) mod release;
 pub use release::{HeldReleaseTransport, HeldReleases};
 
 /// One held call's waiting slot.
@@ -86,7 +94,16 @@ pub struct HeldSlots {
 
 #[async_trait]
 pub trait HeldWithdrawal: Send + Sync {
+    /// Withdraws a held call that a cancel closed, once the run's records show it.
     async fn withdraw(&self, call: &ProviderHeldReply) -> Result<(), String>;
+
+    /// Withdraws a held call that was closed because its run's scope ended. Returns once the
+    /// withdrawal is kept as owed; the provider is asked meanwhile.
+    async fn withdraw_after_scope_end(&self, call: &ProviderHeldReply) -> Result<(), String>;
+
+    /// A run of the chat `bind` starts, so its scope is live: asks again, without waiting for the
+    /// answers, for the withdrawals that were refused because the chat's scope had ended.
+    fn run_starts(&self, _bind: &BindIdentity) {}
 
     fn release_allowed(&self, _module: &str, _call_key: &str) -> bool {
         true
@@ -298,6 +315,12 @@ impl ProviderHeldLifecycle for HeldSlots {
         }
     }
 
+    fn run_starts(&self, bind: &BindIdentity) {
+        if let Some(withdrawals) = self.withdrawals.get() {
+            withdrawals.run_starts(bind);
+        }
+    }
+
     fn close_held_releases(&self, bind: &BindIdentity, run_id: &str) {
         if let Some(releases) = self.releases.get() {
             releases.settle(|call| call.call.bind == *bind && call.run_id.0 == run_id);
@@ -340,6 +363,15 @@ impl ProviderHeldLifecycle for HeldSlots {
             None => Err("provider-held withdrawal transport is not installed".into()),
         }
     }
+
+    async fn withdraw_after_scope_end(&self, call: &ProviderHeldReply) -> Result<(), String> {
+        self.close_call_release(&call.module, &call.call_key);
+        match self.withdrawals.get() {
+            Some(withdrawals) => withdrawals.withdraw_after_scope_end(call).await,
+            None => Err("provider-held withdrawal transport is not installed".into()),
+        }
+    }
+
     async fn wait(
         &self,
         ctx: &BatchCtx,
@@ -362,7 +394,7 @@ impl ProviderHeldLifecycle for HeldSlots {
             // wait is not missed.
             notified.as_mut().enable();
             if let Some(result) = self.take_ready(&key, &reply.call_key) {
-                return DispatchResult::Completed(result);
+                return DispatchResult::Completed(result.capture_files(ctx).await);
             }
             notified.await;
         }
@@ -432,6 +464,15 @@ impl ProviderHeldLifecycle for HeldSlots {
                 Arc::strong_count(&slot.arrived) > 1
             });
     }
+
+    fn results_not_taken(&self, bind: &BindIdentity) {
+        let mut slots = self.slots.lock().expect("held slots");
+        for ((session, _), slot) in slots.iter_mut() {
+            if session == bind && slot.result.is_some() {
+                slot.delivered.clear();
+            }
+        }
+    }
 }
 
 /// Maps a late entry to the result it settles its held call with; `None` for an entry that is
@@ -494,6 +535,11 @@ pub struct HeldIntake {
 /// Why a late result isn't taken by a program that is about to restart: its run is paused
 /// already, so the next program takes the entry. This is no failure.
 pub(crate) const HELD_UNTIL_RESTART: &str = "the held call waits for the restart";
+
+/// Why a late result with files isn't taken while a freeze keeps its run: what is saved for the thaw
+/// has no place for them, so the result stays with its provider until the freeze is lifted. This is
+/// no failure.
+pub(crate) const HELD_UNTIL_THAW: &str = "a result with files waits for the thaw";
 
 #[doc(hidden)]
 pub enum HeldIntakeDecision {

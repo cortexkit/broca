@@ -4,10 +4,7 @@
 use std::num::NonZeroU64;
 
 use crate::{
-    fold::{
-        conversation::{ChangeMark, Conversation},
-        operations::Operations,
-    },
+    fold::{conversation::Conversation, operations::Operations},
     record::Record,
 };
 
@@ -34,8 +31,6 @@ pub(super) struct RequestHistoryIndex {
     applied: Option<RequestView>,
     applied_version: u64,
     pub(super) previous: Option<RequestHistory>,
-    accepted_through: u64,
-    accepted_changes: ChangeMark,
 }
 
 impl RequestHistoryIndex {
@@ -52,12 +47,6 @@ impl RequestHistoryIndex {
                     seq,
                     previous: self.latest.map(|view| view.seq),
                 });
-                self.accepted_through = if conversation.open_entry().is_some() {
-                    u64::MAX
-                } else {
-                    conversation.placed
-                };
-                self.accepted_changes = conversation.changes.mark();
             }
             Record::ViewApplied(view) => {
                 if self.applied_version != view.version {
@@ -86,21 +75,6 @@ impl RequestHistoryIndex {
             }
             _ => {}
         }
-    }
-
-    pub(super) fn latest(&self) -> Option<RequestView> {
-        self.latest
-    }
-
-    pub(super) fn applied(&self) -> Option<RequestView> {
-        self.applied
-    }
-
-    pub(super) fn accepted_on(&self, conversation: &Conversation) -> bool {
-        self.latest.is_some()
-            && self.accepted_through == conversation.placed
-            && self.accepted_changes == conversation.changes.mark()
-            && conversation.open_entry().is_none()
     }
 }
 

@@ -416,12 +416,12 @@ mod tests {
             EpisodeRenderInput {
                 prompt_start: 0,
                 first_user: Some(1),
-                frozen_config: serde_json::Value::Null,
+                frozen_config: Arc::default(),
             },
             EpisodeRenderInput {
                 prompt_start: 3,
                 first_user: Some(4),
-                frozen_config: serde_json::Value::Null,
+                frozen_config: Arc::default(),
             },
         ];
         translate_episodes(&mut episodes, &overlay);

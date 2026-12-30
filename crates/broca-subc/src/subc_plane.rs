@@ -37,9 +37,7 @@ use broca_protocol::{
 use futures::future::join_all;
 use subc_control::CatalogEntry;
 use subc_protocol::{
-    error_codes::{
-        is_retryable_route_open, SCOPE_CHANGED, SCOPE_NOT_LIVE, SCOPE_NOT_SYNCED, SCOPE_UNSUPPORTED,
-    },
+    error_codes::{SCOPE_CHANGED, SCOPE_NOT_LIVE, SCOPE_NOT_SYNCED, SCOPE_UNSUPPORTED},
     manifest::{Concurrency, ProviderRole},
     scope::{ParentState, ScopeSelector, ScopeStamp, ScopeStatus, CAP_SCOPES_V1},
     Principal,
@@ -64,6 +62,8 @@ mod held_release;
 mod late_registration;
 pub use held_release::release_held_call;
 pub use scope_reading::current_stamp;
+mod reconnect;
+use reconnect::earliest;
 mod run_transport;
 pub(crate) use run_transport::keep_admitted as keep_admitted_transport;
 mod scope_reading;
@@ -90,8 +90,8 @@ compile_error!("test-route-close must never be enabled in a shipping build");
 ///
 /// Tool dispatch only: vault, catalog, transform and routing opens keep the 3 s default
 /// patience. The wait, an open attempt in flight included, still ends at once on run
-/// cancel/stop or at the run's step deadline when that comes first (see [`ToolOpenGuard`]
-/// and [`OutageWait`]).
+/// cancel/stop, at the run's step deadline when that comes first (see [`ToolOpenGuard`]
+/// and [`OutageWait`]), or when the daemon says that the module won't come back.
 const TOOL_DISPATCH_PATIENCE: RouteOpenPatience = RouteOpenPatience {
     deadline: Duration::from_secs(90),
     // Backs off to 2s rather than polling every 100ms: at the flat interval a 90s wait is
@@ -217,13 +217,29 @@ struct RouteCacheGate {
 
 struct RouteState {
     handle: RouteHandle,
-    /// Bounds concurrent in-flight on this route to the provider's window.
+    /// Bounds concurrent in-flight on this route to the provider's window. It is resized in
+    /// place and never replaced, so calls that already wait on it see the new size.
     sem: Arc<Semaphore>,
+    /// How many permits `sem` has, given out or not.
+    window: usize,
     /// For a route opened under a scope: the stamp the daemon bound it with, as `scope.describe`
     /// reported it identically just before and just after the open. `None` for an unscoped
     /// route.
     stamp: Option<ScopeStamp>,
     last_used: Instant,
+}
+
+impl RouteState {
+    /// Let `window` calls run at once from now on. Permits that calls hold can't be taken back, so
+    /// a smaller window may take effect only in part; the next call on the route goes on with it.
+    fn fit_window(&mut self, window: usize) {
+        if window > self.window {
+            self.sem.add_permits(window - self.window);
+            self.window = window;
+        } else {
+            self.window -= self.sem.forget_permits(self.window - window);
+        }
+    }
 }
 
 enum RouteEnsureError {
@@ -548,6 +564,17 @@ trait ToolPlaneConnection: Send + Sync {
     /// Whether `route` is still open (no GOODBYE has closed it and its connection is current).
     fn route_is_open(&self, route: &RouteHandle) -> bool;
 
+    /// The connection to the daemon that requests go out on now; `None` while it is lost and the
+    /// next one isn't made yet. A connection that is never lost always gives the same answer.
+    fn current_socket(&self) -> Option<u64> {
+        Some(0)
+    }
+
+    /// Wait until there is a connection to the daemon again; false when there is none by `until`.
+    async fn wait_for_socket(&self, _until: Instant) -> bool {
+        true
+    }
+
     /// The availability gate of `module_id`'s tool routes, shared by every tool route open to
     /// that module on this connection (see [`ModuleGate`]). Test fakes have none unless a test
     /// supplies one.
@@ -683,6 +710,14 @@ impl ToolPlaneConnection for SubcConnection {
 
     fn route_is_open(&self, route: &RouteHandle) -> bool {
         SubcConnection::route_is_open(self, route)
+    }
+
+    fn current_socket(&self) -> Option<u64> {
+        SubcConnection::current_socket(self)
+    }
+
+    async fn wait_for_socket(&self, until: Instant) -> bool {
+        self.wait_for_active_generation(until).await
     }
 
     fn module_gate(&self, module_id: &str) -> Option<Arc<ModuleGate>> {
@@ -841,10 +876,10 @@ pub struct SubcToolPlane {
     catalog_memo: Mutex<Option<CatalogSnapshot>>,
     /// The at-most-once fence (keyed by (session, tool_call_id), evicted at batch terminal).
     fence: Mutex<Fence>,
-    /// Per-PROVIDER concurrency window, resolved from that provider's catalog entry at
-    /// route-open (NOT a single global memo — different providers declare different
-    /// windows). Cached per module_id so a second route to the same provider doesn't
-    /// re-fetch the catalog.
+    /// Per-PROVIDER concurrency window, by module id: what each provider last declared, for while
+    /// the catalog doesn't say (NOT a single global memo — different providers declare different
+    /// windows). Only what a provider declared is kept, never the fallback for one that hasn't
+    /// declared anything yet (see [`Self::declared_window`]).
     windows: Mutex<HashMap<String, usize>>,
     /// Per-session lifecycle cancel tokens: `close_session_routes` cancels (so in-flight
     /// `warm_bind` / late `route.open` completions never cache a route for a dead session)
@@ -1090,7 +1125,7 @@ impl SubcToolPlane {
                     if matches!(
                         &error,
                         ConnError::Rejected(message)
-                            if !is_retryable_route_open(message.code())
+                            if !crate::connection::route_open_may_clear(message)
                     ) {
                         return Err(conn_to_plane(error));
                     }
@@ -1650,6 +1685,14 @@ impl SubcToolPlane {
         Ok(fetched)
     }
 
+    /// Drop the snapshot if it still is `read`; another call may have read a newer one meanwhile.
+    fn forget_catalog_snapshot(&self, read: &Arc<crate::provider_catalog::ProviderCatalog>) {
+        self.catalog_memo
+            .lock()
+            .unwrap()
+            .take_if(|(_, held)| Arc::ptr_eq(held, read));
+    }
+
     fn clear_catalog_memo(&self) {
         self.catalog_memo.lock().unwrap().take();
     }
@@ -2143,16 +2186,17 @@ impl SubcToolPlane {
                             .cloned()
                             .expect("a held reply was decoded");
                         interim.held = None;
-                        let result =
-                            crate::content_v1::map_content_v1_result(&call.tool_call_id, &interim)
-                                .unwrap_or_else(|error| {
-                                    broca_core::tool_results::live_outcome_unknown_result(
-                                        &call.tool_call_id,
-                                        &format!("malformed handed-back tool reply: {error:?}"),
-                                    )
-                                    .into()
-                                })
-                                .with_data(data);
+                        let result = answer_with_files(&call.tool_call_id, &interim, &raw)
+                            .unwrap_or_else(|error| {
+                                broca_core::tool_results::live_outcome_unknown_result(
+                                    &call.tool_call_id,
+                                    &format!("malformed handed-back tool reply: {error:?}"),
+                                )
+                                .into()
+                            })
+                            .with_data(data)
+                            .capture_files(ctx)
+                            .await;
                         self.fence
                             .lock()
                             .unwrap()
@@ -2292,18 +2336,11 @@ impl SubcToolPlane {
                             };
                             (crate::content_v1::Versions::by_runner(error), Vec::new())
                         });
-                    let cut = versions.cut.is_some();
-                    let captures = versions
-                        .each()
-                        .zip(&capture_inputs)
-                        .filter(|_| ctx.media_capture.is_some())
-                        .map(|(version, input)| {
-                            tool_capture::content_v1_captures(
-                                version,
-                                if cut { input } else { &raw },
-                            )
-                        })
-                        .collect();
+                    let captures = if ctx.media_capture.is_some() {
+                        tool_capture::content_v1_files(&mut versions, &raw, &capture_inputs)
+                    } else {
+                        Vec::new()
+                    };
                     (versions, captures)
                 } else {
                     legacy::map(&call.tool_call_id, raw, ctx.media_capture.is_some())
@@ -2409,7 +2446,7 @@ impl SubcToolPlane {
                         ToolOutput::Error {
                             code: msg.structured_code().map(str::to_owned),
                             message: msg.message().to_owned(),
-                            detail: msg.provider_detail().map(|_| msg.detail()),
+                            detail: tool_refusals::model_detail_text(&msg),
                             module: Some(module_id.to_owned()),
                             nothing_sent: None,
                             retry: None,
@@ -2647,40 +2684,25 @@ impl SubcToolPlane {
         !guard.interrupted()
     }
 
-    /// Resolve the window for a SPECIFIC provider (`module_id`) from its catalog entry,
-    /// cached per provider so a second route to the same provider doesn't re-fetch the
-    /// catalog. Resolved per-route from that route's provider — NOT a single global memo
-    /// (different providers declare different windows; a global memo would apply the first
-    /// provider's window to every route). Defaults to Serial(1) if the provider/role can't
-    /// be read — the safe choice (never allow more concurrent in-flight calls than the
-    /// provider declares).
-    async fn resolve_window(&self, module_id: &str) -> Result<usize, ToolPlaneError> {
-        if let Some(w) = self.windows.lock().unwrap().get(module_id).copied() {
-            return Ok(w);
-        }
-        let generation = self.conn.catalog_generation();
-        let catalog = self.conn.provider_catalog().await.map_err(conn_to_plane)?;
-        self.catalog_memo
-            .lock()
-            .unwrap()
-            .get_or_insert_with(|| (generation, Arc::clone(&catalog)));
-        let window = crate::provider_catalog::find_module(&catalog, module_id)
+    /// The window `module_id` declares in `catalog`, or else the one it declared last; `None` for a
+    /// provider that hasn't declared one yet, as while it starts for the first time. `catalog` is
+    /// the plane's snapshot, which is read again when the daemon's catalog changes, so a provider
+    /// that declares another window with an update is followed without a read of its own.
+    fn declared_window(&self, catalog: &[CatalogEntry], module_id: &str) -> Option<usize> {
+        let mut windows = self.windows.lock().unwrap();
+        match crate::provider_catalog::find_module(catalog, module_id)
             .and_then(provider_concurrency)
-            .map(|c| window_for(&c))
-            .unwrap_or(1);
-        self.windows
-            .lock()
-            .unwrap()
-            .insert(module_id.to_string(), window);
-        Ok(window)
+        {
+            Some(concurrency) => {
+                let window = window_for(&concurrency);
+                windows.insert(module_id.to_string(), window);
+                Some(window)
+            }
+            None => windows.get(module_id).copied(),
+        }
     }
 
-    /// Ensure a route + its flow-control semaphore exist for `bind`; return the
-    /// route channel and a shared semaphore handle. This is the tool-dispatch open: a
-    /// module-availability refusal is retried for [`TOOL_DISPATCH_PATIENCE`], and one that
-    /// outlasts it becomes [`ToolPlaneError::ModuleUnavailable`] (proven undelivered).
-    /// `guard` ends the wait early on run cancel/stop, and `guard.deadline` caps it at the
-    /// step deadline that comes earlier.
+    /// Open a route with its original refusal detail for standalone tool discovery.
     async fn ensure_route(
         &self,
         bind: &BindIdentity,
@@ -2699,9 +2721,13 @@ impl SubcToolPlane {
             TOOL_DISPATCH_PATIENCE,
         )
         .await
-        .map_err(|error| map_tool_open_refusal(error, module_id))
+        .map_err(|error| {
+            map_tool_open_error(error, module_id, crate::connection::RejectedMessage::detail)
+        })
     }
 
+    /// Wait out a provider outage for up to [`TOOL_DISPATCH_PATIENCE`], ending early if the run
+    /// stops or reaches its deadline. A final refusal is attributed in the batch's tool results.
     async fn ensure_batch_route(
         &self,
         ctx: &BatchCtx,
@@ -2709,11 +2735,6 @@ impl SubcToolPlane {
         guard: &ToolOpenGuard,
     ) -> Result<(RouteHandle, Arc<Semaphore>), ToolPlaneError> {
         let shape = self.frozen_contract(ctx, module_id).route_shape();
-        if shape == RouteShape::default() {
-            return self
-                .ensure_route(&ctx.bind, ctx.scope.as_ref(), module_id, guard)
-                .await;
-        }
         let lifecycle = self.capture_session_lifecycle_token(&ctx.bind);
         self.ensure_result_route_for_lifecycle_inner(
             &ctx.bind,
@@ -3115,19 +3136,19 @@ impl SubcToolPlane {
                 "session closed before route open".into(),
             )));
         }
-        // A cold standalone route needs both concurrency and role metadata. Keep the
-        // manifest read for its window so declaring the role does not add another query.
-        let cold_catalog = self.catalog_memo.lock().unwrap().is_none();
-        let cold_window = !self.windows.lock().unwrap().contains_key(module_id);
-        if cold_catalog && cold_window {
-            self.resolve_window(module_id)
+        // Only a tool call's open waits for a lost connection: a route opened ahead of need can be
+        // opened again.
+        let mut gives_up = None;
+        let catalog = if patience.waits_out_outage {
+            let read = || self.catalog_snapshot();
+            self.read_on_next_connection(lifecycle, guard, retry_deadline, &mut gives_up, read)
                 .await
-                .map_err(RouteEnsureError::Plane)?;
+        } else {
+            self.catalog_snapshot().await
         }
-        let catalog = self
-            .catalog_snapshot()
-            .await
-            .map_err(RouteEnsureError::Plane)?;
+        .map_err(RouteEnsureError::Plane)?;
+        // Resolved per route from THIS route's provider, from the snapshot its role comes from too.
+        let window = self.declared_window(&catalog, module_id);
         let policy = crate::connection::ToolProviderRoutePolicy::for_provider(
             &catalog,
             module_id,
@@ -3158,31 +3179,53 @@ impl SubcToolPlane {
             let mut routes = self.routes.lock().unwrap();
             if let Some(route) = routes.get_mut(&key) {
                 route.last_used = Instant::now();
+                if let Some(window) = window {
+                    route.fit_window(window);
+                }
                 return Ok((route.handle, Arc::clone(&route.sem)));
             }
         }
         // A route may be opened before the session has a plan. Keep different role, identity
         // and reply-format declarations in separate cache entries, even when opens race.
-        // Resolve the window from THIS route's provider at open time (per-provider, cached
-        // per module_id) — not a single global memo.
-        let window = self
-            .resolve_window(module_id)
-            .await
-            .map_err(RouteEnsureError::Plane)?;
-        let (handle, stamp) = self
-            .route_open_for_lifecycle(
+        let scoped = scope.is_some() || self.direct_carrier_scope.is_some();
+        if scoped && patience.waits_out_outage {
+            // The open asks whether the daemon admits scoped routes. The answer is kept for as long
+            // as the connection lives, so asking here lets the open wait for the next one too.
+            let read = || self.conn.server_capabilities();
+            let answered = self
+                .read_on_next_connection(lifecycle, guard, retry_deadline, &mut gives_up, read)
+                .await;
+            if let (Err(error), Some(_)) = (answered, scope) {
+                return Err(scope_reading::capabilities_unread(error));
+            }
+        }
+        let open = |gives_up| {
+            self.route_open_for_lifecycle(
                 bind,
                 scope,
                 module_id,
                 lifecycle,
-                retry_deadline,
+                earliest(retry_deadline, gives_up),
                 guard,
                 patience,
                 shape,
                 &policy,
             )
-            .await?;
-        let sem = Arc::new(Semaphore::new(window));
+        };
+        let (handle, stamp) = if patience.waits_out_outage {
+            self.open_on_next_connection(lifecycle, guard, retry_deadline, &mut gives_up, open)
+                .await?
+        } else {
+            open(None).await?
+        };
+        // One call at a time until the provider's window is known: never more than it declares.
+        let sem = Arc::new(Semaphore::new(window.unwrap_or(1)));
+        if window.is_none() {
+            // The provider may have come up, and declared its window, only while this open waited
+            // for it. Without this snapshot the next call on the route reads the list again and
+            // widens the route.
+            self.forget_catalog_snapshot(&catalog);
+        }
         let cached = {
             let mut routes = self.routes.lock().unwrap();
             if lifecycle.is_cancelled() {
@@ -3422,7 +3465,13 @@ impl SubcToolPlane {
                 }
             }
         }
-        let mut catalog = self.catalog_snapshot().await?;
+        let lifecycle = self.capture_session_lifecycle_token(&ctx.bind);
+        let mut gives_up = None;
+        let mut catalog = self
+            .read_on_next_connection(&lifecycle, guard, guard.deadline, &mut gives_up, || {
+                self.catalog_snapshot()
+            })
+            .await?;
         let mut resolved = resolve_batch_routes(
             calls,
             manifest,
@@ -3437,7 +3486,11 @@ impl SubcToolPlane {
             // catalog into a failure. A provider can appear after the snapshot was captured,
             // and ambiguity can disappear when one provider unregisters, so every resolution
             // failure gets exactly one fresh catalog fetch before its result is frozen.
-            catalog = self.refresh_catalog_snapshot().await?;
+            catalog = self
+                .read_on_next_connection(&lifecycle, guard, guard.deadline, &mut gives_up, || {
+                    self.refresh_catalog_snapshot()
+                })
+                .await?;
             resolved = resolve_batch_routes(
                 calls,
                 manifest,
@@ -3469,10 +3522,14 @@ impl SubcToolPlane {
             return Ok(());
         }
 
+        // What the reads waited for a connection comes off the opens' patience.
+        let opens = guard
+            .clone()
+            .with_deadline(earliest(guard.deadline, gives_up));
         let route_results = join_all(
             modules
                 .iter()
-                .map(|module_id| self.ensure_batch_route(ctx, module_id, guard)),
+                .map(|module_id| self.ensure_batch_route(ctx, module_id, &opens)),
         )
         .await;
         // A live tool outage cannot hide proof that the run's host scope has ended.
@@ -4475,6 +4532,8 @@ fn cache_route_state(
         std::collections::btree_map::Entry::Vacant(entry) => {
             entry.insert(RouteState {
                 handle,
+                // A new route's semaphore has given nothing out yet.
+                window: sem.available_permits(),
                 sem: Arc::clone(&sem),
                 stamp,
                 last_used: Instant::now(),
@@ -4683,11 +4742,17 @@ fn conn_to_plane(e: ConnError) -> ToolPlaneError {
     }
 }
 
-/// Preserve every tool-dispatch route-open refusal, including terminal codes the protocol
-/// does not know. Refusal attribution is independent of retryability: no tool request was
-/// sent, and the model needs the module, code and bounded detail to understand why.
-/// Scoped refusals have already taken their separate scope-specific path.
 fn map_tool_open_refusal(error: RouteEnsureError, module_id: &str) -> ToolPlaneError {
+    map_tool_open_error(error, module_id, tool_refusals::model_outage_detail)
+}
+
+/// Attribute route-open failures, including terminal refusal codes this runner does not know.
+/// Scoped refusals have already taken their separate scope-specific path.
+fn map_tool_open_error(
+    error: RouteEnsureError,
+    module_id: &str,
+    detail_text: impl FnOnce(&crate::connection::RejectedMessage) -> String,
+) -> ToolPlaneError {
     match error {
         RouteEnsureError::Connection(ConnError::Rejected(message))
             if message.code() == cortexkit_role_tool_provider::errors::TOOL_ROLE_NOT_DECLARED =>
@@ -4698,7 +4763,7 @@ fn map_tool_open_refusal(error: RouteEnsureError, module_id: &str) -> ToolPlaneE
             ToolPlaneError::ModuleUnavailable {
                 module: module_id.to_owned(),
                 code: message.code().to_owned(),
-                detail: broca_protocol::bound_module_unavailable_detail(&message.detail()),
+                detail: broca_protocol::bound_module_unavailable_detail(&detail_text(&message)),
             }
         }
         error => error.into_plane(),
@@ -4782,12 +4847,13 @@ fn warm_bind_backoff(attempt: u32) -> Duration {
 
 mod legacy;
 mod tool_capture;
+pub(crate) use tool_capture::answer_with_files;
 
 /// Classify without storage I/O; dispatch captures the returned blobs before fencing.
 fn map_call_tool_result(
     id: &ToolCallId,
     raw: &serde_json::Value,
-) -> (broca_core::Mapped, Vec<tool_capture::PendingCapture>) {
+) -> (broca_core::Mapped, Vec<broca_core::tool_media::ArrivedFile>) {
     tool_capture::classify(id, raw)
 }
 

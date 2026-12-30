@@ -126,6 +126,184 @@ async fn a_length_cut_settles_only_the_incomplete_call_and_then_continues() {
     assert_eq!(intents[0]["tool_call_id"], "good");
 }
 
+/// A reply repeats a call id, and the provider cut the arguments of one copy. Which one it was can't
+/// be told from the id, so neither is sent. Both get a result, and the next request shows the
+/// model both calls with their results, in either order and after a crash at any write.
+#[tokio::test]
+async fn a_cut_copy_of_a_repeated_id_answers_every_copy_and_sends_none() {
+    let whole = || call("same", "json", json!({"a": 1}));
+    let partial = || call("same", "json", json!({}));
+    let cuts = [
+        (
+            FinishReason::Length,
+            "same:NotDispatched:arguments_incomplete",
+        ),
+        (
+            FinishReason::ToolCalls,
+            "same:Completed:tool_args_trailing_garbage",
+        ),
+    ];
+    for (reason, cut) in cuts {
+        for calls in [[whole(), partial()], [partial(), whole()]] {
+            let step = cut_call(answer("a1", calls.to_vec(), reason), "same", "json");
+            let scenario = scenario("json", vec![step, text_step("last", "done")]);
+            let source = new_source(&scenario, None, scenario.steps.clone()).await;
+            let outcome = &source.outcome;
+            assert_eq!(run_end_reason(outcome), "completed");
+            assert_eq!(call_outcomes(outcome), [cut, "same:Completed:"]);
+            assert!(dispatched(outcome).is_empty(), "{:?}", outcome.calls);
+            assert_eq!(outcome.requests.len(), 2);
+            let results = outcome.requests[1]
+                .prompt
+                .iter()
+                .flat_map(|message| &message.content)
+                .filter(|block| matches!(block, ContentBlock::ToolResult(_)))
+                .count();
+            assert_eq!(results, 2);
+            let records = source.records.len();
+            let ends = source.batch_ends.iter().copied();
+            for end in ends.filter(|&end| end < records) {
+                let steps = scenario.steps[source.answered(end)..].to_vec();
+                let resumed = Box::pin(new_source(&scenario, Some(source.cut(end)), steps)).await;
+                let context = format!("{reason:?}, cut after record {end} of {records}");
+                resume_invariants(&context, &source, end, &resumed, Requests::Same);
+                assert!(dispatched(&resumed.outcome).is_empty(), "{context}");
+            }
+        }
+    }
+}
+
+/// The calls of a reply in which the provider cut the arguments of the call `bad` short: that call
+/// alone, beside a complete copy with the same id, and beside another call.
+fn cut_replies() -> [Vec<ContentBlock>; 3] {
+    let whole = |id| call(id, "json", json!({"a": 1}));
+    let partial = || call("bad", "json", json!({}));
+    [
+        vec![partial()],
+        vec![whole("bad"), partial()],
+        vec![partial(), whole("good")],
+    ]
+}
+
+/// What a run holds once the write with its first answer is durable: the answer, its step's end and
+/// the results of the calls that the provider cut.
+fn through_first_answer(source: &Source) -> usize {
+    let answered = source
+        .records
+        .iter()
+        .position(|record| matches!(record, Record::BatchStart(_)))
+        .unwrap();
+    let mut ends = source.batch_ends.iter().copied();
+    ends.find(|&end| end > answered).unwrap()
+}
+
+fn outcomes_held(records: &[Record]) -> usize {
+    let outcomes = records.iter();
+    let outcomes = outcomes.filter(|record| matches!(record, Record::ToolOutcome(_)));
+    outcomes.count()
+}
+
+/// broca is killed right after a step that met a stop condition and whose calls the provider cut.
+/// After the restart the run ends as it would have, whichever of the calls had their results by
+/// then: the model isn't asked for a step beyond the limit, and no call is sent.
+#[tokio::test]
+async fn a_stop_condition_holds_after_a_kill_whichever_calls_were_cut() {
+    use broca_core::seal::SealCause;
+    let stops = [
+        (StopCondition::StepCount { n: 1 }, "max_steps"),
+        (
+            StopCondition::HasToolCall {
+                name: Some("json".into()),
+            },
+            "completed",
+        ),
+    ];
+    for (stop, reason) in stops {
+        for calls in cut_replies() {
+            let context = format!("{stop:?}, {calls:?}");
+            let step = cut_call(answer("a1", calls, FinishReason::Length), "bad", "json");
+            let last = text_step("last", "must not be requested");
+            let mut scenario = scenario("json", vec![step, last.clone()]);
+            scenario.stop_when = vec![stop.clone()];
+            let source = new_source(&scenario, None, scenario.steps.clone()).await;
+            assert_eq!(run_end_reason(&source.outcome), reason, "{context}");
+            assert_eq!(source.outcome.requests.len(), 1, "{context}");
+
+            let kept = through_first_answer(&source);
+            let ended = |records: &[Record]| {
+                let mut records = records.iter();
+                records.any(|record| matches!(record, Record::RunEnd(_)))
+            };
+            assert!(!ended(&source.records[..kept]), "{context}");
+            let killed = SEALING
+                .scope(
+                    SealCause::CrashOrphan,
+                    new_source(&scenario, Some(source.cut(kept)), Vec::new()),
+                )
+                .await;
+            assert!(!ended(&killed.records), "{context}: it goes on");
+            let restarted = killed.cut(killed.records.len());
+            let resumed = new_source(&scenario, Some(restarted), vec![last.clone()]).await;
+            assert_eq!(run_end_reason(&resumed.outcome), reason, "{context}");
+            assert!(resumed.outcome.requests.is_empty(), "{context}");
+            assert!(dispatched(&resumed.outcome).is_empty(), "{context}");
+            assert_eq!(
+                outcomes_held(&resumed.records),
+                outcomes_held(&source.records),
+                "{context}"
+            );
+
+            // An earlier version closed the answered batch first, and could be killed after that.
+            let Some(Record::BatchStart(batch)) = source.records[..kept]
+                .iter()
+                .find(|record| matches!(record, Record::BatchStart(_)))
+            else {
+                unreachable!("the answer's write starts its batch")
+            };
+            if outcomes_held(&source.records[..kept]) == batch.planned.len() {
+                let mut closed = source.cut(kept);
+                closed.snapshot = None;
+                closed
+                    .records
+                    .push(Record::BatchEnd(broca_session_store::record::BatchEnd {
+                        run_id: batch.run_id.clone(),
+                        batch_id: batch.batch_id.clone(),
+                    }));
+                let resumed = new_from(&scenario, Some(closed), vec![last.clone()]).await;
+                assert_eq!(run_end_reason(&resumed), reason, "{context}, closed");
+                assert!(resumed.requests.is_empty(), "{context}, closed");
+            }
+        }
+    }
+}
+
+/// The same with a cancel that was recorded before the kill: the run ends cancelled.
+#[tokio::test]
+async fn a_recorded_cancel_holds_after_a_kill_whichever_calls_were_cut() {
+    use broca_session_store::record::{CancelPoint, CancelRequest};
+    for calls in cut_replies() {
+        let context = format!("{calls:?}");
+        let step = cut_call(answer("a1", calls, FinishReason::Length), "bad", "json");
+        let last = text_step("last", "must not be requested");
+        let scenario = scenario("json", vec![step, last.clone()]);
+        let source = new_source(&scenario, None, scenario.steps.clone()).await;
+        let mut killed = source.cut(through_first_answer(&source));
+        killed.snapshot = None;
+        let run_id = killed.records.iter().find_map(|record| match record {
+            Record::RunStart(start) => Some(start.run_id.clone()),
+            _ => None,
+        });
+        killed.records.push(Record::CancelRequest(CancelRequest {
+            run_id: run_id.unwrap(),
+            at: CancelPoint::Now,
+        }));
+        let resumed = new_from(&scenario, Some(killed), vec![last]).await;
+        assert_eq!(run_end_reason(&resumed), "cancelled", "{context}");
+        assert!(resumed.requests.is_empty(), "{context}");
+        assert!(dispatched(&resumed).is_empty(), "{context}");
+    }
+}
+
 #[tokio::test]
 async fn the_third_identical_call_adds_one_model_facing_note() {
     let outcome = CURRENT_REPETITION_RULES

@@ -27,7 +27,9 @@ use crate::parts::MemoryParts;
 use crate::run::Seams;
 use crate::writer::Writer;
 
+mod held;
 mod keep_warm;
+mod killed;
 
 pub(crate) fn finished(
     content: Vec<ContentBlock>,
@@ -52,7 +54,7 @@ pub(crate) fn finished(
     ]
 }
 
-fn clock_call(id: &str, name: &str, input: serde_json::Value) -> ContentBlock {
+pub(crate) fn clock_call(id: &str, name: &str, input: serde_json::Value) -> ContentBlock {
     ContentBlock::ToolCall(ToolCall {
         thought_signature: None,
         provider_state: None,
@@ -121,7 +123,7 @@ impl broca_core::provider::Provider for Scripted {
     }
 }
 
-fn chatgpt_mode(start_ms: u64) -> persistent::ChatgptPersistent {
+pub(crate) fn chatgpt_mode(start_ms: u64) -> persistent::ChatgptPersistent {
     persistent::ChatgptPersistent {
         instructions: "Track the requested duration.".into(),
         turn_budget: persistent::TurnBudget {
@@ -191,39 +193,142 @@ async fn run_inner(
     warming: Option<keep_warm::SleepWarming>,
 ) -> Ran {
     let backend: &'static MemoryBackend = Box::leak(Box::default());
-    let triple = SessionTriple {
-        project_root: "/synthetic".into(),
-        harness: "persistent".into(),
-        session: "s1".into(),
+    let mut parts = MemoryParts::default();
+    let tools = StubToolPlane::new().with_canned_text("read", "fn main() {}");
+    let asks = Asks {
+        frozen,
+        steps,
+        before,
+        offered: Vec::new(),
     };
-    let bind = BindIdentity::new("/synthetic", "persistent", "s1");
-    let deployment = DeploymentKey::new(1, &[7; 32]).creating(Cipher::None);
-    let mut session = Session::create(
+    let (session, asked, finished, admission) = run_on(
         backend,
-        SessionAddr("5e55105e55105e55".into()),
-        triple,
-        &deployment,
-        false,
+        &mut parts,
+        asks,
+        now,
+        stop,
+        warming,
+        (&tools, None),
     )
-    .await
-    .unwrap();
-    if !before.is_empty() {
-        session.append(&before, true).await.unwrap();
+    .await;
+    Ran {
+        backend,
+        session,
+        asked,
+        reason: finished.reason,
+        admission,
+        parts,
+    }
+}
+
+/// What a test's run is started with.
+struct Asks {
+    frozen: broca_provider::wire::FrozenRenderConfig,
+    /// What the model answers, call by call.
+    steps: Vec<Vec<NormalizedEvent>>,
+    /// Records the chat holds before the run.
+    before: Vec<Record>,
+    /// The tools the send offers, as the wire names them.
+    offered: Vec<serde_json::Value>,
+}
+
+fn chat() -> (SessionAddr, SessionTriple, DeploymentKey) {
+    (
+        SessionAddr("5e55105e55105e55".into()),
+        SessionTriple {
+            project_root: "/synthetic".into(),
+            harness: "persistent".into(),
+            session: "s1".into(),
+        },
+        DeploymentKey::new(1, &[7; 32]).creating(Cipher::None),
+    )
+}
+
+/// The seams of a run on the clock `now`, whose calls go to `tools` and whose held calls are
+/// answered by `held`.
+fn seams<'a, T>(
+    provider: &'a Scripted,
+    now: &'a (dyn Fn() -> u64 + Sync),
+    (tools, held): (
+        &'a T,
+        Option<&'a dyn broca_core::tool_plane::ProviderHeldLifecycle>,
+    ),
+) -> Seams<'a, Scripted, T> {
+    Seams {
+        ordered: None,
+        steer_yields: None,
+        provider,
+        tools,
+        bind: BindIdentity::new("/synthetic", "persistent", "s1"),
+        out: None,
+        cancel: Default::default(),
+        stop: Default::default(),
+        held,
+        approval: &broca_core::capability::AllowAll,
+        hook_plane: None,
+        now_ms: now,
+        session_address: None,
+        compaction_plane: None,
+        compaction_session: None,
+        compaction_changes: false,
+        keep_warm: None,
+        account_reports: None,
+        max_same_account_wait: Default::default(),
+        auth_selection: None,
+        step_progress: None,
+        accepting_drain: None,
+        model_call_ready: None,
+        shutdown_seal: None,
+        pause_for_auth_at_start: None,
+        account_continue: None,
+    }
+}
+
+/// Starts the run of `asks` in a new chat on `backend`. Dropping the future kills the process: what
+/// `backend` and `parts` hold is what the next one finds.
+async fn run_on<T: broca_core::tool_plane::ToolPlane>(
+    backend: &'static MemoryBackend,
+    parts: &mut MemoryParts,
+    asks: Asks,
+    now: &(dyn Fn() -> u64 + Sync),
+    stop: tokio_util::sync::CancellationToken,
+    warming: Option<keep_warm::SleepWarming>,
+    calls: (
+        &T,
+        Option<&dyn broca_core::tool_plane::ProviderHeldLifecycle>,
+    ),
+) -> (
+    Session<&'static MemoryBackend>,
+    Vec<CallOptions>,
+    crate::run::Finished,
+    crate::run::Admission,
+) {
+    let (address, triple, deployment) = chat();
+    let mut session = Session::create(backend, address, triple, &deployment, false)
+        .await
+        .unwrap();
+    if !asks.before.is_empty() {
+        session.append(&asks.before, true).await.unwrap();
     }
     let provider = Scripted {
-        steps: Mutex::new(steps.into()),
+        steps: Mutex::new(asks.steps.into()),
         asked: Mutex::new(Vec::new()),
         frozen: None,
     };
-    let request: SubmissionRequest = serde_json::from_value(serde_json::json!({
+    let mut request = serde_json::json!({
         "model": {"provider_module_id": "stub", "model_id": "m"},
         "input": [{"role": "user", "content": [{"type": "text", "text": "wait a little"}]}],
-    }))
-    .unwrap();
+    });
+    if !asks.offered.is_empty() {
+        let names = asks.offered.iter().map(|tool| tool["name"].clone());
+        request["policy_allowed"] = names.collect::<Vec<_>>().into();
+        request["tools"] = asks.offered.into();
+    }
+    let request: SubmissionRequest = serde_json::from_value(request).unwrap();
     let mut request = broca_core::RunRequest::from_submission(
         request,
         RunId("persistent".into()),
-        bind.clone(),
+        BindIdentity::new("/synthetic", "persistent", "s1"),
         broca_protocol::SubmissionId(String::new()),
     );
     let control = broca_core::RunControl {
@@ -238,55 +343,40 @@ async fn run_inner(
         Some(now_ms()),
     )
     .unwrap();
-    admission.render_config = Arc::new(serde_json::to_value(&frozen).unwrap());
+    admission.render_config = Arc::new(serde_json::to_value(&asks.frozen).unwrap());
     // A restart continues the run, so a test can resume it.
     admission.on_restart = Some(broca_protocol::request::OnRestart::Resume);
-    let keep_warm = warming.map(|(policy, driver)| {
+    let mut seams = seams(&provider, now, calls);
+    seams.stop = stop;
+    seams.keep_warm = warming.map(|(policy, driver)| {
         admission.keep_warm = Some(policy);
         driver as Arc<dyn broca_core::keep_warm_wait::KeepWarmDriver<_>>
     });
-    let tools = StubToolPlane::new().with_canned_text("read", "fn main() {}");
-    let seams = Seams {
-        ordered: None,
-        steer_yields: None,
-        provider: &provider,
-        tools: &tools,
-        bind,
-        out: None,
-        cancel: Default::default(),
-        stop,
-        held: None,
-        approval: &broca_core::capability::AllowAll,
-        hook_plane: None,
-        now_ms: now,
-        session_address: None,
-        compaction_plane: None,
-        compaction_session: None,
-        compaction_changes: false,
-        keep_warm,
-        account_reports: None,
-        max_same_account_wait: Default::default(),
-        auth_selection: None,
-        step_progress: None,
-        accepting_drain: None,
-        model_call_ready: None,
-        shutdown_seal: None,
-        pause_for_auth_at_start: None,
-        account_continue: None,
-    };
     let admitted = admission.clone();
-    let mut parts = MemoryParts::default();
-    let finished = crate::run::run(&mut session, &mut parts, admission, &seams)
+    let finished = crate::run::run(&mut session, parts, admission, &seams)
         .await
         .unwrap();
     let asked = provider.asked.lock().unwrap().clone();
-    Ran {
-        backend,
-        session,
-        asked,
-        reason: finished.reason,
-        admission: admitted,
-        parts,
+    (session, asked, finished, admitted)
+}
+
+/// A model that answers "done", with the renderer a run frozen with `render_config` was started on.
+fn done_model(render_config: serde_json::Value) -> Scripted {
+    Scripted {
+        steps: Mutex::new(
+            vec![finished(
+                vec![ContentBlock::Text {
+                    text: "done".into(),
+                }],
+                FinishReason::Stop,
+            )]
+            .into(),
+        ),
+        asked: Mutex::new(Vec::new()),
+        frozen: Some((
+            render_config,
+            broca_core::render::CANONICAL_RENDERER_VERSION,
+        )),
     }
 }
 
@@ -584,51 +674,9 @@ async fn shutdown_case(
             clock.set(wake_at);
         }
     });
-    let provider = Scripted {
-        steps: Mutex::new(
-            vec![finished(
-                vec![ContentBlock::Text {
-                    text: "done".into(),
-                }],
-                FinishReason::Stop,
-            )]
-            .into(),
-        ),
-        asked: Mutex::new(Vec::new()),
-        frozen: Some((
-            ran.admission.render_config.as_ref().clone(),
-            ran.admission.renderer_version,
-        )),
-    };
+    let provider = done_model(ran.admission.render_config.as_ref().clone());
     let tools = StubToolPlane::new();
-    let seams = Seams {
-        ordered: None,
-        steer_yields: None,
-        provider: &provider,
-        tools: &tools,
-        bind: BindIdentity::new("/synthetic", "persistent", "s1"),
-        out: None,
-        cancel: Default::default(),
-        stop: Default::default(),
-        held: None,
-        approval: &broca_core::capability::AllowAll,
-        hook_plane: None,
-        now_ms: &now,
-        session_address: None,
-        compaction_plane: None,
-        compaction_session: None,
-        compaction_changes: false,
-        keep_warm: None,
-        account_reports: None,
-        max_same_account_wait: Default::default(),
-        auth_selection: None,
-        step_progress: None,
-        accepting_drain: None,
-        model_call_ready: None,
-        shutdown_seal: None,
-        pause_for_auth_at_start: None,
-        account_continue: None,
-    };
+    let seams = seams(&provider, &now, (&tools, None));
     let resumed = crate::run::resume(&mut ran.session, &ran.parts, &seams)
         .await
         .unwrap();
@@ -668,7 +716,7 @@ fn paused_for_restart(records: &[(u64, Record)]) -> bool {
     })
 }
 
-fn sleep_call(id: &str, ms: u64) -> ContentBlock {
+pub(crate) fn sleep_call(id: &str, ms: u64) -> ContentBlock {
     clock_call(
         id,
         persistent::SLEEP_TOOL,

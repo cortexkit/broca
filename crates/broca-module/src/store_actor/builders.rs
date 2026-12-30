@@ -5,8 +5,13 @@ use super::*;
 
 impl<B: SessionBackend> StoreActor<B> {
     /// Keeps the address's deletion generation as read under the writer lease.
-    pub(crate) fn with_deletion_generation(mut self, generation: u64) -> Self {
+    pub(crate) fn with_deletion_generation(
+        mut self,
+        generation: u64,
+        forgotten: Option<u64>,
+    ) -> Self {
         self.deletion_generation = generation;
+        self.forgotten_generation = forgotten;
         self
     }
 
@@ -190,11 +195,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
 
     /// Hands the send state notices of the session's durable records to `sink` from now on
     /// (see [`crate::store_send_states`]).
-    pub fn with_send_states(
+    pub async fn with_send_states(
         mut self,
         sink: Arc<dyn crate::store_send_states::SendStateSink>,
     ) -> Self {
-        crate::store_send_states::observe(&mut self.session, &self.key, sink);
+        crate::store_send_states::observe(&mut self.session, &self.key, sink).await;
         self
     }
 
@@ -247,6 +252,15 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             deployment,
             cipher,
         });
+        self
+    }
+
+    /// Asks again at once for a waiting queued send when `keys_loaded` changes.
+    pub(crate) fn with_key_arrivals(
+        mut self,
+        keys_loaded: tokio::sync::watch::Receiver<()>,
+    ) -> Self {
+        self.keys_loaded = Some(keys_loaded);
         self
     }
 

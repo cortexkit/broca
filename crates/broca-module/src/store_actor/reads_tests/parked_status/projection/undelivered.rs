@@ -152,6 +152,117 @@ async fn lineage(m: &Module) -> Value {
     page["lineage_state"].take()
 }
 
+/// The send's receipt and its run's error are two views of the same retraction. A reader
+/// must understand this ending before a runner starts writing it.
+#[tokio::test]
+async fn a_routing_refusal_keeps_its_run_error_and_receipt_after_sealing() {
+    let m = closed_run().await;
+    let id = "sample-m1";
+    let case = json!({
+        "send_status": {
+            "state": "not_delivered", "reason": "routing_refused",
+            "run_id": id, "submission_id": "sub-sample-m1",
+        },
+        "status": {
+            "state": "error", "awaits": {"party": "caller", "since_ms": 1_000_000},
+            "error": {
+                "class": "transient", "provider_code": "account_limit_exhausted",
+                "message": "no account is free",
+                "detail": {"routing_detail": {"reset_at_ms": 1_005_000}},
+            },
+        },
+    });
+    append(&m, &records(&case, true), false).await;
+    for sealed in [false, true] {
+        if sealed {
+            append(&m, &[], true).await;
+        }
+        assert_eq!(
+            compared(&m, &send(id, id, None), "not_delivered").await,
+            case["send_status"]
+        );
+        let status = compared(&m, &run(id), "error").await;
+        assert_eq!(status["error"], case["status"]["error"]);
+        assert_eq!(status["awaits"], case["status"]["awaits"]);
+        assert_eq!(result(&m, id).await["error"], status["error"]);
+    }
+}
+
+/// A receipt alone doesn't tell the sender whether to retry. The full error must
+/// stay readable even after the runner has sealed the undelivered message.
+#[tokio::test]
+async fn refused_starts_keep_their_receipt_and_full_error_after_sealing() {
+    for (id, reason, error) in [
+        (
+            "run-wait-4",
+            "start_refused",
+            json!({
+                "class":"transient", "provider_code":"concurrency_full",
+                "message":"the routing module refused to choose a provider account for this send (no_route); retry after 5 s",
+                "resets_at_ms":1005000, "retry_after_secs":5.0,
+                "detail":{"routing_detail":{"reason":"concurrency_full", "reset_at_ms":1005000}}
+            }),
+        ),
+        (
+            "run-wait-6",
+            "start_refused",
+            json!({
+                "class":"transient", "provider_code":"account_selection_refused",
+                "message":"AI Model Routing did not answer in time to choose an account for this message."
+            }),
+        ),
+        (
+            "run-wait-5",
+            "start_refused",
+            json!({
+                "class":"permanent", "provider_code":"model_unknown",
+                "message":"The model is no longer in the list.",
+                "detail":{"provider":"example-provider", "model":"example-model"}
+            }),
+        ),
+        (
+            "run-summary-1",
+            "spend_limit_reached",
+            json!({
+                "class":"permanent", "provider_code":"spend_limit_reached",
+                "message":"A person's spending limit was reached before the run started.",
+                "detail":{"limit":{
+                    "scope":"project", "id":"example-project", "period":"day",
+                    "limit_nanos":200_000_000, "spent_nanos":200_000_000, "resets_at_ms":1_900_000_300_000_u64
+                }}
+            }),
+        ),
+    ] {
+        let m = closed_run().await;
+        let case = json!({
+            "send_status": {
+                "state":"not_delivered", "reason":reason,
+                "run_id":id, "submission_id":format!("sub-{id}")
+            },
+            "status": {
+                "state":"error", "awaits":{"party":"nobody", "since_ms":1_900_000_600_000_u64},
+                "error":error
+            }
+        });
+        append(&m, &records(&case, true), false).await;
+        for sealed in [false, true] {
+            if sealed {
+                append(&m, &[], true).await;
+            }
+            assert_eq!(
+                compared(&m, &send(id, id, None), "not_delivered").await,
+                case["send_status"]
+            );
+            let status = compared(&m, &run(id), "error").await;
+            assert_eq!(status["error"], error);
+            assert_eq!(status["usage"]["steps"], 0);
+            let result = result(&m, id).await;
+            assert_eq!(result["run_id"], id);
+            assert_eq!(result["error"], error);
+        }
+    }
+}
+
 /// Every surface says the send was not delivered and why, and that its run ended in error when
 /// the record says, before and after the record is sealed into a checkpoint.
 #[tokio::test]

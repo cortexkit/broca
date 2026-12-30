@@ -161,7 +161,7 @@ fn resolve(step: Step, token: &str, client: ProviderHttpClient) -> Result<Resolv
     Ok(Resolved {
         family_id: resolution.family_id,
         provider: resolution.provider,
-        family: wire_family(resolution.family_id).ok_or("resolved wire family is unavailable")?,
+        family: wire_family(resolution.family_id),
         frozen,
         format: resolution.family,
         base_url: resolution.base_url,
@@ -813,7 +813,7 @@ mod tests {
         .unwrap();
         Resolved {
             frozen: serde_json::from_value(resolution.provider.render_config_blob()).unwrap(),
-            family: wire_family(resolution.family_id).unwrap(),
+            family: wire_family(resolution.family_id),
             family_id: resolution.family_id,
             provider: resolution.provider,
             format: resolution.family,

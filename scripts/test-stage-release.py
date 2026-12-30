@@ -666,6 +666,7 @@ CARGO_BUILDS = (
 CK_RUNS = (
     'echo "ck|$*" >> "$TOOL_LOG"\n'
     'while [ "$1" != -- ]; do [ "$1" = --return-path ] && back=$2; shift; done\n'
+    'if [ -L "$(dirname "$back")" ]; then echo "not returned: parent is a symlink" >&2; exit 0; fi\n'
     "shift\n"
     'here=$PWD; cd server; "$@" || exit\n'
     'cp "${back#"$here/"}" "$back"\n'
@@ -711,7 +712,7 @@ def run_build(root, uname, *, cargo=CARGO_BUILDS, ck=CK_RUNS, features="", here=
         (checkout / "scripts/lib").symlink_to(ROOT / "scripts/lib", target_is_directory=True)
         shutil.copy(ROOT / "scripts/build-mac-release.sh", checkout / "scripts")
         (checkout / "Cargo.lock").write_text("locked\n")
-        (checkout / "target").mkdir()
+        (checkout / "target").mkdir(exist_ok=True)
     older = root / "target/release/ck-broca.dSYM/older"
     older.parent.mkdir(parents=True)
     older.write_text("older")
@@ -765,6 +766,24 @@ class MacBuildArms(unittest.TestCase):
         dsym = self.root / "target/release/ck-broca.dSYM"
         self.assertEqual([path.name for path in dsym.iterdir()], ["Contents"])
         self.assertFalse((self.root / "target/mac-release.tar.xz").exists())
+
+    def test_the_server_can_return_a_pack_when_target_is_a_link(self):
+        external = self.root / "external"
+        external.mkdir()
+        (self.root / "target").symlink_to(external, target_is_directory=True)
+        proc = run_build(self.root, "Darwin")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertTrue((self.root / "target").is_symlink())
+        for program in ("ck-broca", "broca-session"):
+            self.assertEqual((external / "release" / program).read_bytes(),
+                             self.built(self.root / "server", program).read_bytes())
+        self.assertEqual(list(self.root.glob("*.tar.xz")), [])
+
+    def test_a_missing_return_file_stops_before_unpacking(self):
+        proc = run_build(self.root, "Darwin", ck="exit 0\n")
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn("did not return the build archive", proc.stderr)
+        self.assertFalse(self.built(self.root).exists())
 
     def test_build_here_uses_no_server(self):
         proc = run_build(self.root, "Darwin", here="1")
@@ -834,6 +853,6 @@ if __name__ == "__main__":
     # A dropped or renamed arm leaves the run green with fewer tests in it, so the count is pinned.
     anchors = unittest.defaultTestLoader.loadTestsFromModule(__import__(__name__)).countTestCases()
     print(f"stage-release suite anchors: {anchors}", flush=True)
-    if anchors != 30:
+    if anchors != 32:
         raise SystemExit("stage-release suite anchor count changed")
     unittest.main(verbosity=2)

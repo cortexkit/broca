@@ -234,7 +234,7 @@ const REPLAY_ROUTES: [(WireFamilyId, &str, &str); 6] = [
 #[test]
 fn whole_blocks_preserve_bytes_when_a_later_episode_changes_families_and_models() {
     for (family, provider, model) in REPLAY_ROUTES {
-        let wire = wire_family(family).unwrap();
+        let wire = wire_family(family);
         let mut frozen = frozen_config_for_family(family, model);
         let step_context = if family == WireFamilyId::GoogleCodeAssist {
             frozen.project_id = Some("project-golden-123".into());
@@ -282,7 +282,7 @@ fn whole_blocks_preserve_bytes_when_a_later_episode_changes_families_and_models(
 #[test]
 fn marked_chat_whole_blocks_preserve_bedrock_bytes_for_a_matching_handle() {
     let family = WireFamilyId::BedrockConverse;
-    let wire = wire_family(family).unwrap();
+    let wire = wire_family(family);
     for case in stream_cases(&MODES) {
         let (source, chat) = chat_source(case.mode);
         let (today, mut candidate) = case.replay_pair(&chat, source);
@@ -303,12 +303,12 @@ fn marked_chat_whole_blocks_preserve_bedrock_bytes_for_a_matching_handle() {
             EpisodeRenderInput {
                 prompt_start: 1,
                 first_user: Some(1),
-                frozen_config: marked(&chat),
+                frozen_config: marked(&chat).into(),
             },
             EpisodeRenderInput {
                 prompt_start: next_start,
                 first_user: Some(next_start),
-                frozen_config: serde_json::to_value(&frozen).unwrap(),
+                frozen_config: serde_json::to_value(&frozen).unwrap().into(),
             },
         ]));
         assert_equal(
@@ -322,7 +322,7 @@ fn marked_chat_whole_blocks_preserve_bedrock_bytes_for_a_matching_handle() {
             for source_config in [Value::Null, serde_json::to_value(&frozen).unwrap()] {
                 let mut unmarked = candidate.clone();
                 std::sync::Arc::make_mut(&mut unmarked.render_episodes).episodes[0].frozen_config =
-                    source_config;
+                    source_config.into();
                 let mut expected = expected.clone();
                 expected.swap(0, 1);
                 assert_eq!(

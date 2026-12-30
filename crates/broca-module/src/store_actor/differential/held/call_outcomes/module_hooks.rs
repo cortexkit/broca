@@ -250,21 +250,24 @@ impl Chat {
         });
         self.side()
             .registry
-            .route_submission_with_order(
+            .route_submission(
                 &self.side().key,
-                RunId(run_id.into()),
-                request,
-                RunKind::FreshOrResume,
-                key,
-                false,
-                delivery,
-                plan,
-                None,
-                None,
-                None,
-                None,
-                false,
-                None,
+                crate::session_cmd::ActorSend {
+                    list_wait: Default::default(),
+                    session_class: None,
+                    retention: None,
+                    stop_sequences_named: false,
+                    conversation_key: None,
+                    title: None,
+                    run_id: Some(RunId(run_id.into())),
+                    request: Box::new(request),
+                    kind: RunKind::FreshOrResume,
+                    key,
+                    skip_materialization: false,
+                    delivery,
+                    plan: plan.map(Box::new),
+                    order: None,
+                },
             )
             .await
             .unwrap()

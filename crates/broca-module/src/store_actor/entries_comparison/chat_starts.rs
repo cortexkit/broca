@@ -38,7 +38,7 @@ use super::tag_read_tests::{
 };
 use super::*;
 use crate::serve::{ServeHandler, SessionReadRequest};
-use crate::store_reads::{StoreReadReply, StoreReadRequest};
+use crate::store_reads::{query, StoreReadRequest};
 
 /// What each request was answered, in order, by a label naming it.
 #[derive(Default)]
@@ -637,17 +637,14 @@ async fn a_read_before_the_first_message_starts_at_it_or_finds_nothing() {
             .read(
                 &side.registry,
                 &side.key,
-                StoreReadRequest::HistoryHead {
+                query::HistoryHead {
                     mid: Some("a-message-of-an-earlier-part".into()),
                 },
             )
             .await
+            .expect("another read's reply")
             .unwrap()
             .unwrap();
-        let StoreReadReply::HistoryHead(head) = head else {
-            panic!("another read's reply");
-        };
-        let head = head.unwrap();
         assert_eq!((head.first_ordinal, head.mid_ordinal), (first, None));
     })
     .await;

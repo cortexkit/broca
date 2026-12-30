@@ -60,7 +60,7 @@ impl ScopedRouting {
     pub(super) fn forget(&self, route: RouteHandle) {
         if self.lifecycle.is_some() {
             self.plane
-                .forget_scoped_management_route(&self.bind, &self.scope, route);
+                .forget_scoped_account_route(&self.bind, &self.scope, route);
         }
     }
 
@@ -71,7 +71,7 @@ impl ScopedRouting {
     ) -> Result<RouteHandle, ConnError> {
         let route = self
             .plane
-            .scoped_management_route(
+            .scoped_account_route(
                 &self.bind,
                 &self.scope,
                 module,

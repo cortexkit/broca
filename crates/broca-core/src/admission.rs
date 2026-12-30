@@ -272,6 +272,14 @@ pub fn digest_client_message_id(stored: &str) -> Option<String> {
         .and_then(|digest| digest.client_message_id)
 }
 
+/// Whether the send of a stored identity digest asked for `yield`. A digest without the member, one
+/// from before it existed included, is of a send that didn't. For a retry of a queued send, whose
+/// request read back from its record doesn't have the flag.
+pub fn digest_yields(stored: &str) -> bool {
+    serde_json::from_str::<SubmissionIdentityDigestV1>(stored)
+        .is_ok_and(|digest| digest.urgent_yield)
+}
+
 /// Whether `request` has the messages that a stored identity digest was made from. `None` when the
 /// digest doesn't parse. A stored send can hold other words than its sender wrote, because a module
 /// may take some of them out; the digest is always that of the request as it came.

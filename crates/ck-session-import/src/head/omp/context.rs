@@ -63,7 +63,12 @@ fn enabled_custom_type(kind: &Value) -> bool {
 }
 
 pub(super) fn select<'a>(path: &[&'a Value]) -> Context<'a> {
-    let compaction = path.iter().rposition(|row| row["type"] == "compaction");
+    // The `magic-context` extension summarizes history for the model; import keeps the originals.
+    let compaction = path.iter().rposition(|row| {
+        row["type"] == "compaction"
+            && !(row["fromExtension"].as_bool() == Some(true)
+                && row["details"]["source"].as_str() == Some("magic-context"))
+    });
     let reset = path.iter().rposition(|row| row["type"] == "reset_boundary");
     let mut rows = Vec::new();
     let mut add = |index: usize, summary: bool| {

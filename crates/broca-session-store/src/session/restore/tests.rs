@@ -12,7 +12,7 @@ use crate::backend::{LocalBackend, SessionAddr, SessionBackend, HEAD_VERSION_KEE
 use crate::codec::{hex, Message as _};
 use crate::head::SessionTriple;
 use crate::keys::{Cipher, DeploymentKey};
-use crate::record::{Input, PartKind, Placement, Record, RunEnd, RunStart};
+use crate::record::{Input, PartKind, PartRef, Placement, QueuedSend, Record, RunEnd, RunStart};
 use crate::session::{NewInputMedia, Session, SessionError, StoredLedger};
 use crate::setup::SetupStore;
 
@@ -24,6 +24,7 @@ cipher_tests!(
     a_rollback_never_reissues_a_sequence_from_the_rejected_log,
     an_interrupted_cut_keeps_its_fence_across_reopen_and_retry,
     a_walk_that_passed_a_new_setup_part_cuts_the_log_before_its_record,
+    a_waiting_send_without_its_plan_costs_the_log_nothing,
     a_log_read_in_the_middle_of_a_batch_is_kept_as_a_torn_tail,
     a_complete_session_is_kept_and_nothing_is_written,
     a_file_every_version_names_leaves_the_session_unrecoverable_and_unchanged,
@@ -683,6 +684,76 @@ fn a_walk_that_passed_a_new_setup_part_cuts_the_log_before_its_record(cipher: Ci
     assert!(cut.lacking.starts_with("setup part "), "{cut:?}");
     let loaded = load(&copy.0, cipher).unwrap();
     assert_eq!(loaded, before);
+}
+
+/// A message that waits in the queue. Its receipt keeps the plan it was admitted with, which no
+/// run has frozen yet.
+fn queued(plan: &PartRef) -> Record {
+    let manifest = serde_json::json!({"parts": [plan], "rest": null});
+    Record::QueuedSend(QueuedSend {
+        submission_id: "waiting".into(),
+        send_id: Some("waiting".into()),
+        input: vec![text("ask when you can")],
+        setup: Vec::new(),
+        written_at_ms: None,
+        ts_ms: None,
+        request: None,
+        receipt: Some(serde_json::json!({"manifest": manifest}).into()),
+        delivery: None,
+        media: Vec::new(),
+        message_marks: None,
+        named_speaker: None,
+        kept_notice: None,
+    })
+}
+
+async fn store_plan(backend: &LocalBackend, cipher: Cipher) -> PartRef {
+    let key = deployment(cipher).setup_key_for(cipher).unwrap();
+    let setup = SetupStore::new(backend, &key);
+    let (plan, _) = setup.put(PartKind::Plan, b"{\"plan\":1}").await.unwrap();
+    plan
+}
+
+/// The queue of the session loaded from `root`.
+fn queue_at(root: &Path, cipher: Cipher) -> Vec<String> {
+    let backend = LocalBackend::new(root);
+    block_on(async {
+        let session = Session::load(&backend, addr(), &triple(), &deployment(cipher))
+            .await
+            .unwrap();
+        let queue = session.operations.queue.iter();
+        queue.map(|send| send.submission_id.clone()).collect()
+    })
+}
+
+/// The only record that names the plan of a message sent before the chat's first run is the
+/// message's own. A backup without that plan loses that message at most: it is kept with
+/// everything that came after the message, which stays queued until its turn comes.
+fn a_waiting_send_without_its_plan_costs_the_log_nothing(cipher: Cipher) {
+    let live = Root::new("live");
+    let backend = LocalBackend::new(&live.0);
+    let (without, with, expected) = block_on(async {
+        let mut session = history(&backend, cipher).await;
+        let without = Walk::list(&live.0);
+        let plan = store_plan(&backend, cipher).await;
+        session.append(&[queued(&plan)], true).await.unwrap();
+        let later = [start("c", Vec::new()), input("c", text("ask c")), end("c")];
+        session.append(&later, true).await.unwrap();
+        (without, Walk::list(&live.0), state(&session))
+    });
+    assert!(
+        with.listed.len() > without.listed.len(),
+        "no plan was stored"
+    );
+    for walk in [without, with] {
+        let copy = Root::new("copy");
+        walk.restore_into(&copy.0);
+        let stored = snapshot(&copy.0);
+        assert!(matches!(restore_at(&copy.0, cipher), Restored::Kept { .. }));
+        assert_eq!(snapshot(&copy.0), stored);
+        assert_eq!(load(&copy.0, cipher).unwrap(), expected);
+        assert_eq!(queue_at(&copy.0, cipher), ["waiting"]);
+    }
 }
 
 /// A walk reads a log while a batch is being appended, and stores it cut in the middle of that

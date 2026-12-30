@@ -13,6 +13,11 @@ use crate::codec::{hex, Id128, Message as _};
 use crate::head::SessionTriple;
 use crate::keys::{Cipher, DeploymentKey};
 
+mod forget;
+pub use forget::{forget_candidates, ForgetMarkers};
+mod forgotten;
+pub use forgotten::{forgotten, raise_forgotten};
+
 const FORMAT: u32 = 1;
 // Bound decoding and allocation even when the stored file is damaged. Exceeding either limit
 // refuses deletion rather than losing the ability to recognize an expired run.
@@ -41,6 +46,9 @@ crate::message! {
         /// older retention seconds deleted, and on every marker written before it was kept; an
         /// older build skips it and reads such a session as expired.
         9 opt policy_deleted: bool,
+        /// A release is an explicit request to forget the chat, not a timed expiry. Keep this
+        /// distinction after the head and its release record are gone.
+        10 opt released_at_ms: u64,
     }
 }
 
@@ -126,49 +134,62 @@ fn read_markers(
         if name.len() != 32 || !name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
             return Err(Error::Damaged("expiry name is not a session id".into()));
         }
-        let mut bytes = Vec::new();
-        std::fs::File::open(entry.path())?
-            .take(MAX_BYTES + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > MAX_BYTES {
-            return Err(Error::TooLarge);
-        }
-        let prefix = bytes
-            .get(..3)
-            .ok_or_else(|| Error::Damaged("expiry prefix".into()))?;
-        let cipher = match prefix[0] {
-            0 => Cipher::None,
-            1 => Cipher::XChaCha20Poly1305,
-            _ => return Err(Error::Damaged("expiry cipher".into())),
-        };
-        let id = u16::from_le_bytes([prefix[1], prefix[2]]);
-        let key = deployment
-            .expiry_key_for(cipher, id)
-            .ok_or(Error::KeyUnavailable)?;
-        let body = key
-            .open_unit(&aad(addr, name, prefix), &bytes[3..])
-            .ok_or_else(|| Error::Damaged("expiry authentication".into()))?;
-        let mut runs = 0;
-        for field in crate::codec::Fields::new(&body, "expiry marker") {
-            let field = field.map_err(|error| Error::Damaged(format!("{error:?}")))?;
-            if field.number == 7 {
-                runs += 1;
-                if runs > MAX_RUNS {
-                    return Err(Error::TooLarge);
-                }
-            }
-        }
-        let marker = Marker::decode(&body).map_err(|error| Error::Damaged(format!("{error:?}")))?;
+        let marker = read_marker(&entry.path(), addr, name, deployment)?;
         let expected = triple.or_else(|| markers.first().map(|first| &first.triple));
-        if marker.format != FORMAT || expected.is_some_and(|expected| &marker.triple != expected) {
-            return Err(Error::Damaged("expiry version or session identity".into()));
-        }
-        if marker.runs.len() > MAX_RUNS {
-            return Err(Error::TooLarge);
+        if expected.is_some_and(|expected| &marker.triple != expected) {
+            return Err(Error::Damaged("expiry session identity".into()));
         }
         markers.push(marker);
     }
     Ok(markers)
+}
+
+fn read_marker(
+    path: &Path,
+    addr: &SessionAddr,
+    name: &str,
+    deployment: &DeploymentKey,
+) -> Result<Marker, Error> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(Error::TooLarge);
+    }
+    let prefix = bytes
+        .get(..3)
+        .ok_or_else(|| Error::Damaged("expiry prefix".into()))?;
+    let cipher = match prefix[0] {
+        0 => Cipher::None,
+        1 => Cipher::XChaCha20Poly1305,
+        _ => return Err(Error::Damaged("expiry cipher".into())),
+    };
+    let id = u16::from_le_bytes([prefix[1], prefix[2]]);
+    let key = deployment
+        .expiry_key_for(cipher, id)
+        .ok_or(Error::KeyUnavailable)?;
+    let body = key
+        .open_unit(&aad(addr, name, prefix), &bytes[3..])
+        .ok_or_else(|| Error::Damaged("expiry authentication".into()))?;
+    let mut runs = 0;
+    for field in crate::codec::Fields::new(&body, "expiry marker") {
+        let field = field.map_err(|error| Error::Damaged(format!("{error:?}")))?;
+        if field.number == 7 {
+            runs += 1;
+            if runs > MAX_RUNS {
+                return Err(Error::TooLarge);
+            }
+        }
+    }
+    let marker = Marker::decode(&body).map_err(|error| Error::Damaged(format!("{error:?}")))?;
+    if marker.format != FORMAT {
+        return Err(Error::Damaged("expiry version".into()));
+    }
+    if marker.runs.len() > MAX_RUNS {
+        return Err(Error::TooLarge);
+    }
+    Ok(marker)
 }
 
 /// Writes and syncs a marker before its session is deleted. The caller holds the lease.
@@ -184,17 +205,30 @@ pub fn write(
     let previous = read(root, addr, &marker.triple, deployment)?;
     let dir = folder(root, addr)?;
     let name = hex(&session_id.0);
-    if dir.join(&name).try_exists()? {
-        return Ok(());
-    }
     marker.format = FORMAT;
-    marker.seq = previous
-        .iter()
-        .map(|marker| marker.seq)
-        .max()
-        .unwrap_or(0)
-        .checked_add(1)
-        .ok_or(Error::TooLarge)?;
+    let path = dir.join(&name);
+    if path.try_exists()? {
+        if marker.released_at_ms.is_none() {
+            return Ok(());
+        }
+        let stored = read_marker(&path, addr, &name, deployment)?;
+        if stored.released_at_ms.is_some() {
+            return Ok(());
+        }
+        // A release can arrive after timed expiry published its marker but before the head
+        // was removed. Persist the owner's new intent without starting a second deletion.
+        marker.seq = stored.seq;
+        marker.expired_at_ms = stored.expired_at_ms;
+    } else {
+        marker.seq = previous
+            .iter()
+            .map(|marker| marker.seq)
+            .max()
+            .unwrap_or(0)
+            .max(forgotten(root)?.unwrap_or(0))
+            .checked_add(1)
+            .ok_or(Error::TooLarge)?;
+    }
     marker.next_tag = marker
         .next_tag
         .max(previous.iter().map(|m| m.next_tag).max().unwrap_or(1));
@@ -230,7 +264,7 @@ pub fn write(
     file.write_all(&bytes)?;
     crate::durable::sync(&file)?;
     drop(file);
-    std::fs::rename(temp, dir.join(name))?;
+    std::fs::rename(temp, path)?;
     sync_dir(&dir)?;
     Ok(())
 }

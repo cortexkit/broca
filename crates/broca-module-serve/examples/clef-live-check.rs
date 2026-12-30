@@ -334,6 +334,7 @@ async fn main() -> Result<(), String> {
                 status,
                 code,
                 retry_after_ms,
+                ..
             } => format!(
                 "{name} ({at}): HTTP {status} in {elapsed} ms, error code {}, retry-after {}, so broca would record {}",
                 code.map_or("none".to_owned(), |code| code.to_string()),

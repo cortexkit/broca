@@ -336,12 +336,15 @@ A consumer can be both. The surface is **session-centric**: consumers address
   stamped `workdir`. A new pair without stamped workdir uses the fixed storage namespace
   `broca-unscoped-v1`, not a directory. The session's folders live in the state root's
   session store, at the inventory-assigned address. A stamp's `project_id` never
-  keys a session. Two inventory roots refuse `session_address_ambiguous` (permanent);
+  keys a session. A pair with two inventory roots keeps the one its chat is stored under; with
+  two stored chats, or none, it refuses `session_address_ambiguous` (permanent);
    Known pairs resolve immediately from positive inventory evidence even during repair.
    An absent pair waits on shared discovery readiness for at most 60 seconds; incomplete
-   discovery then refuses `session_address_unavailable` (transient), never a guess.
+   discovery then refuses `session_address_unavailable` (transient), never a guess. A chat
+   whose head is damaged for good doesn't hold new pairs up (`docs/agent-data-inventory.md`).
    Its `detail.reason` distinguishes `wait_expired`, `migration_failed` and a remaining
-   `gap_marker`. Boot and on-demand repairs are single-flight and do not block serve
+   `gap_marker`, and `session_moving` while a move is bringing the pair's chat to this computer
+   and its address isn't recorded here yet. Boot and on-demand repairs are single-flight and do not block serve
    startup. Existing-pair lookups use a read transaction; only absent pairs take the
    write lock, recheck discovery, and reserve a root before any actor or session opens.
    A stamped bind that reserves a new pair also records its stamp's owner and scope `ref`
@@ -477,12 +480,26 @@ send.status { send_id }
     → { state, run_id?, step?, last_error?, head: cursor, title?, usage } (state enum §14)
 ```
 
+`session.fork_ask` cleans part numbers from returned answers, including repeats, if the base run
+was set to render them and was not in final-text structured-output mode. Forks prepared before
+this rule still return the original text, and follow-up asks always carry the model's original text.
+
+A side question (`session.fork_ask`) runs only on the account the chat's request went to, because the
+provider's prompt cache is there. While routing holds that account, the question is refused as
+`fork_account_held`. If routing named a time, the refusal's `detail` says how long to wait before
+asking again: `retry_after_s` in whole seconds and `retry_after_secs` with the same number, named as
+in a refused send. The `message` says it in words. Without a time from routing, both are absent.
+
 `session.history` follows llm-runner §4.6 and §4.7 (`host_history`, `history_display`):
 absent `form` serves raw entries; `form: "display"` serves canonical rows with optional
 UTF-8 tool-payload `limits`. Newest pages and `before_*` seeks page backward; `from_*`
 seeks page forward. Entries are always oldest first, and opaque `older`/`newer` cursors
 are bound to the session's incarnation and history version. Ordinals start at one;
 normal appends keep the version, while destructive recovery advances it before serving history.
+A backward page is read from its newest end, as far as the largest reply has room. Older entries
+within its `limit` that don't fit are not looked at. An entry that can't be served, such as one too
+large for any reply (`reply_too_large`), therefore refuses the page that reaches back to it, and the
+newer entries are served until then.
 If the legacy `session.read` timestamp derivation has no creation time, history refuses the whole page with
 `history_unrepresentable`, class `permanent`, and `detail: {ordinal, field}` naming
 the first unrepresentable row and `written_at`. It never substitutes an
@@ -912,14 +929,25 @@ The `llm-runner/v1` role ops (`role.describe`, `session.head`, `run.result`, `ru
   unsupported routes skip to the next listed mode, or keep the send pending if none is
   possible. A stored system entry switched to an unsupported route renders as user text
   without changing the stored role, text or delivery mode.
+- Only the start of a turn records a scope. So a message that can't start one, because its list
+  has no `idle_start` or because it has expired, neither gives a session its scope nor reopens it
+  at a later epoch: it is refused `scope_freeze_busy`, before a hook is asked and before anything
+  is written. Without a run or a pause to name, the detail's `kind` is `queue_nonempty`. Once a
+  turn has started under that scope, the same message is taken.
 
-`role.describe` declares `routed_accounts: ["oauth", "chatgpt", "apikey"]` with the matching
-`routed_accounts` capability. Broca chooses subscription accounts and pooled API keys through
-`route.account_for` and reports their runs through `route.account_observe`.
-`antigravity` is not listed: its existing caller/configured credential selection is unchanged.
-For these methods, broca asks routing even with one eligible credential. A subscription pin
-without routing hints or a decision limits the offer to the named account; routing still admits
-the run. If broca cannot list the candidates, it refuses rather than using a static credential.
+`role.describe` lists all supported sign-in methods in `routed_accounts`: `oauth`, `chatgpt`,
+`apikey`, `antigravity` and `gateway`. Callers do not need to pin `auth.account` to use a pool.
+Broca asks AI Model Routing to choose an account through `route.account_for`, even with one
+eligible credential, and reports the run through `route.account_observe`. The exception is an
+explicitly pinned API key as described below. A subscription or gateway pin without routing
+hints or a decision limits the offer to the named account; routing still admits the run.
+If broca cannot list the candidates, it refuses rather than using a static credential.
+
+A provider's HTTP 429 alone does not trigger a switch. For a routed turn at a five-hour or
+seven-day quota limit, broca can ask routing to continue on another account. This requires
+the original routing decision and admission IDs and the identity of the account that hit the
+limit. The new credential must match the provider and sign-in method. An empty credit balance
+does not qualify for this retry.
 
 For a listed method, `auth.pool` is sent as `route.account_for.pool`, and optional
 `auth.credential_id` is sent only as `requested_account.credential_id`, a preference the router
@@ -947,14 +975,14 @@ vault row; if it is no longer listed, broca refuses permanently rather than usin
 Other API-key sends ask routing with
 `mode: "admit"` and load the answered `account.credential_id`, never the credential hint.
 Broca validates that the answer declares method `apikey` and names an active, readable API key
-in its own vault listing. Its `provider_ids` must contain the credential provider, or be empty
-(the legacy provider-unmapped case). Broca offers those keys as candidates and refuses an
+in its own vault listing. Its `provider_ids` must contain the credential provider. If that list
+is empty, the key's `serves` list must name exactly one provider known to the catalog, and
+it must be the requested one. Broca offers those keys as candidates and refuses an
 answer outside the offered account/credential pairs. A key's account id is the vault's
-`account_id`, or its credential id when that metadata is absent. Missing listings refuse
-hinted admissions rather than bypassing
-routing. `run_finished` with the admission id releases the routed key, just as for subscriptions.
+`account_id`, or its credential id when that metadata is absent. `run_finished` with the
+admission id releases the routed key, just as for subscriptions.
 
-For a run admitted by routing under any method (`oauth`, `chatgpt` or `apikey`), an uncleared
+For a run admitted by routing under any sign-in method, an uncleared
 provider error classified at its source as `transient` reports one `transient_backoff` before
 `run_finished`. The final model attempt's recorded outcome must be a failure, not a successful
 or cancelled attempt.
@@ -966,7 +994,8 @@ message text. A transient recovered by broca's own retries is not reported as ba
 The observation is sent only when the
 router's `role.describe` declares `observe_backoff`. Discovery uses the management route's
 capability cache, also used for `service_tier`, and refreshes when that route is reopened.
-Renewal (`mode: "renew"` with `expected_pin`) is not currently implemented for any routed method.
+Broca uses `mode: "renew"` with `expected_pin` to renew the lease of a routed classification
+batch, not for chat turns.
 
 For a routed admission ending in `billing_exhausted`, `credit_insufficient`,
 `account_not_entitled`, `usage_not_included`, `oauth_not_allowed_for_organization` or
@@ -975,8 +1004,10 @@ for every runner. The Anthropic code comes from HTTP 403 `permission_error` with
 `error.details.error_code` saying the organization no longer allows OAuth. The Google code comes
 from a Gemini or Code Assist `google.rpc.ErrorInfo` detail with reason `TOS_VIOLATION`, in an HTTP
 error or a stream error. These policy refusals end the run without a sign-in pause, since sign-in
-cannot restore access. API keys also report an unrecovered `auth_required` HTTP 401/403, including
-an `AuthRequired` pause: the pause is preserved and sends no `run_finished`.
+cannot restore access. A key also reports an unrecovered `auth_required` HTTP 401/403, including
+an `AuthRequired` pause: the pause is preserved and sends no `run_finished`. That goes for a
+provider's own API key (`apikey`) and for the key of a company's gateway (`gateway`), so a key that
+the company withdrew isn't chosen for the next run.
 Other OAuth and ChatGPT auth pauses send no credential refusal. The report
 names `admission_id`, includes `credential_id` when known and `provider_code` verbatim when present,
 and never includes `retry_at_ms`. It is sent only when the router declares
@@ -1048,18 +1079,28 @@ metered, as does a plan answer whose `charge_basis_until_ms` has passed. Prices 
 from the catalog.
 Resuming a run keeps the recorded speed. If its required prices are no longer available,
 broca stops before sending with `service_tier_unavailable`, also between two attempts of one
-request. A run already paused on the Spending Tracker's verdict ends that way too once the prices of
-its speed are gone, and stays paused while broca cannot rebuild its estimate for any other reason.
+request. This also applies after routing approves a choice of account. A step already waiting
+for the Spending Tracker to approve its estimated cost, however, stays paused while broca
+cannot rebuild that estimate. It does not switch levels.
 Flex reserves at the Standard price, but only while the catalog also has a Flex price.
 
 If the catalog has no Standard price for the model, broca can't estimate the step. To a Spending
 Tracker that declares `budget-unpriced/v1` and `budget-unpriced-extend/v1` it says so: the step's
 `budget.verdict` leaves `est_cost_nanos` out. Any other gets an estimate of 0. The two questions
 have different ids, `<run id>:step-<n>:unpriced` and `<run id>:step-<n>`, so an id always stands
-for one form. A step that paused the run is asked about again under the id of its first question,
-also after a restart and also when the catalog has learned or lost the price since. If the longer
-id would exceed the contract's 128 bytes, the step gets an estimate of 0. The question that opens
-the run's hold buys nothing and always has an estimate of 0.
+for one form. If the longer id would exceed the contract's 128 bytes, the initial estimate is 0.
+The question that opens the run's hold buys nothing and always has an estimate of 0.
+
+While a step is waiting for approval, broca checks again at least once a minute while running
+and when the chat reopens. It repeats the question with the same id. If a price needed for a
+previously estimated step disappears, broca waits for the price instead of asking about a free
+or partly priced step. A published zero still counts as a price. Once the price returns, the
+Spending Tracker must still allow the step. The person can stop the turn while it waits.
+
+When the estimate uses a separate count of reasoning tokens, those tokens are already part
+of the output. Broca counts them once. For a retry, it needs either their own price or an
+explicit catalog rule that bills them as output. In the latter case the output price must
+cover the applicable service level and prompt size. A missing rule is not a price.
 
 A refusal fallback is a second paid request: before broca sends one, it needs a price for its own
 model and a reservation of its own (`<run id>:step-<n>:fallback-<k>`, on the run's hold, asked for
@@ -1239,7 +1280,11 @@ compatibility with that recorded setting; no rendered setting changes. If the mo
 unavailable, the join compares temperatures literally. An omitted temperature still inherits
 the run's setting without re-normalizing it. For a routed admission, Broca freezes each token
 limit routing resolves. A caller's `context_limit` or `generation.max_output_tokens` can lower
-the corresponding limit, not raise it. The compaction provider (for example Magic Context)
+the corresponding limit, not raise it. While routing gives no answer and a run keeps the
+session's last account, it also keeps routing's own limits for that account, without what the
+last run's caller took off them. If the last run was moved to another account, the next one keeps
+the limits that run ended with, its caller's included, because nothing records that the new
+account allows more. The compaction provider (for example Magic Context)
 reserves the effective output cap, not the caller's pre-clamp value. Without a routed window,
 Broca uses the caller's `context_limit` when supplied and the catalog window otherwise. Without a
 routed output cap, Broca bounds an explicit cap by the model's catalog maximum when known.
@@ -1488,6 +1533,9 @@ never `""`. Usage export facts do not carry it.
 `"interrupt"`. It decides what the message does when a run is already active on the session.
 Any other value is refused as `invalid_params` naming `context_management`. The mode is part of the send's
 identity: the same `send_id` with another mode is refused `send_id_reuse` naming `delivery`.
+This holds from the moment the first send is queued: a message that still waits can't also join a
+turn, stop one or start one by being sent again in another mode. When broca can't read the first
+send's record for the moment, the repeat is refused with class `transient` and writes nothing.
 
 - `queue`: the message is durably queued and started as the next turn once the active run
   ends; the reply is `pending`. Unchanged from a send without the field, byte for byte.
@@ -1756,6 +1804,12 @@ The manifest lists `classifier/v1` in `capabilities.provides`.
   Batches a dead process left `running` are released at startup. A batch and its
   outcomes are deleted seven days after first admission. The file is excluded from
   Engram backups.
+- **Damaged decision database.** If `system-one.db` is damaged at startup, Model Runner
+  keeps it in place. `classify.run`, `extract.run` and the model tools refuse new calls with
+  `store_damaged` (`detail.class: "permanent"`, `detail.retryable: false`). Discovery and other
+  requests still work. Existing consent cards stay open. An approval settles the held model call
+  with `store_damaged` instead of sending it to the provider. Health stays degraded until Model
+  Runner restarts with a repaired or new database.
 - **Metering.** Each paid item commits an immutable measurement intent alongside its
   outcome, then publishes it to `run-index.db`'s `export_facts` before replying. Startup
   republishes pending intents idempotently. These sessionless facts carry
@@ -1789,8 +1843,9 @@ The manifest lists `classifier/v1` in `capabilities.provides`.
   with `apikey:cloudflare-workers-ai`, whose vault record carries the account id
   beside the token; their answers are read from the `result` member of Cloudflare's
   reply envelope. OpenAI Decisions uses `POST https://api.openai.com/v1/decisions`
-  with `gpt-6-luna` and the vault credential `apikey:openai:ualtinokgmail`, resolved through
-  row-based credential lookup like the other System One credentials.
+  with `gpt-6-luna` and the vault credential `apikey:openai`, resolved through
+  row-based credential lookup like the other System One credentials: a key saved under
+  exactly that id, or else the only active key for the provider.
   `providers.<id>.base_url` (`typesafe`, `cloudflare-workers-ai`, `openai`)
   replaces the corresponding base. The OpenAI override also applies to chat calls
   using that provider id. Decisions requests disable prompt caching with explicit
@@ -1973,7 +2028,9 @@ OpenAI Chat provider that cannot honour cache preferences returns `permanent`. A
 succeed when repeated is not answered `open_failed`: it takes the contract's retryable code
 `transient`, with `detail.class: "transient"` and `detail.cause` naming the cause
 (`key_unavailable` while the session store's key is still loading after a start), because
-callers decide retries by code alone. Corruption and errors whose causes were erased remain
+callers decide retries by code alone. A message that can't be saved because the disk is full is
+refused the same way, with the cause `disk_full`: nothing of it is stored, and it goes through once
+there is room. Corruption and errors whose causes were erased remain
 unclassified: `detail` is absent. Absent is not a retry recommendation; consumers retain their
 fallback only for absent classes. The served bytes are pinned by `open_failed_permanent.json`
 and `open_transient.json` under `crates/broca-wire/tests/golden/`.
@@ -2250,7 +2307,10 @@ keep their existing behavior and omit this diagnostic.
   `session.head` and the subscribe stream. It has no `next_ms` and no `deadline_ms`: nobody knows
   when, and broca doesn't give up. While there is a network and only the provider can't be
   reached, `awaits` is an ordinary `provider_retry` with `next_ms`. A lost connection is then
-  retried after the ordinary delay and within the ordinary limits. With or without a wait, the lost
+  retried after the ordinary delay and within the ordinary limits. A provider that takes a request
+  and sends no byte for 300 seconds may bill it all the same, so a second such silence in the same
+  step ends it, while this computer has a network. (Requests to OpenAI's Responses API, with an API key or a ChatGPT sign-in, follow
+  [Codex's retry rules](chatgpt-websocket.md#retries) instead.) With or without a wait, the lost
   attempt keeps its record and counts as a retry; the wait spends none of those limits. The plain
   30 minutes or the ordinary retries apply,
   and nothing is asked, for a host on this computer or in the local network (loopback, private and
@@ -2300,6 +2360,12 @@ keep their existing behavior and omit this diagnostic.
   have caused itself, and a `transient` one that can't pass for this send: the session's scope has
   ended, or the plan change waiting to apply is damaged in the store. A send started directly is
   refused at once, as before.
+  - **What the store can't give yet counts the same.** A queued send whose record, order, tools or
+    plan can't be read when its turn comes waits by this rule when the read can succeed later: a
+    failed read, or a part under a storage key that is granted and hasn't loaded. When a key loads,
+    its run is asked for at once. A part that is damaged, or that no granted key opens once all have
+    loaded, ends the send. So does a plan, class or service tier that refuses its run: with the
+    code, class and message that a direct send is refused with.
 - **A queued send that waits for the credential vault, recorded and told:** this build always
   stores the wait and tells the sender about it; builds from 0.4.285 on can read it. Its recorded
   answers are pinned for readers in
@@ -2391,7 +2457,11 @@ keep their existing behavior and omit this diagnostic.
     `{state: "error", error, awaits}`, where `awaits.since_ms` is when it ended. The send itself
     answers `{state: "not_delivered", run_id, submission_id, reason}`. This build writes one when a
     queued send waited in vain for the credential vault (`reason` `credential_vault_unavailable`);
-    other undelivered reasons in such a record, such as `catalog_withdrawn`, it only reads.
+    other undelivered reasons in such a record, such as `catalog_withdrawn`, it only reads;
+  - of unknown delivery, for good: the session's stored log was damaged while the send waited, so
+    nothing says whether it was delivered. The send answers
+    `{state: "finished", submission_id, delivered: {as: "unknown"}}` and names no run, and
+    `run.status` answers `{state: "unknown"}`. It may have run, so nobody sends it again.
   An identical re-send, `send.status`, and `session.send_status` report the queued send's fate
   (§9 of the llm-runner role contract). Once delivered into X, they answer X's state with `run_id: X` and
   `delivered: {as: "step", ref}` (below). Once a send starts its own run Y, whether immediately or
@@ -2526,8 +2596,10 @@ fences reads with retryable `history_rewriting` until its writer has durably fin
 `session.resolve`, tag rows and model-view read pages are not served in llm-runner 0.8.
 On the new storage, the base llm-runner `history_version` is one above the head's stored version
 because replies are cleaned of tag notation where their writing run says to clean them
-(`EntryFacts::clean_reply`). File imports, including harness moves, also clean tag notation from
-imported assistant replies on display. For these sessions, `session.read`, `session.history` and
+(`EntryFacts::clean_reply`). The display lanes and their attach snapshots show such a reply's text
+cleaned the same way; its `assistant_message` control unit keeps the text as written. File
+imports, including harness moves, also clean tag notation from imported assistant replies on
+display. For these sessions, `session.read`, `session.history` and
 `session.head` add `2^52` to the base version so a client discards pages cached with raw replies.
 Starting or ending a run and changing the applied view do not change this offset. Clients compare
 versions for equality, not order. Stored history versions, output-reference ids, compaction
@@ -2872,6 +2944,22 @@ not prove the sign-in is lost: the run keeps today's auth pause and does not ask
 timeout never triggers the exchange.
 A still-unexpired held token remains usable even when its refresh needs sign-in.
 
+**A sign-in that is taken out of the vault isn't used any more.** A run reads its key or token once,
+when it starts, and an API key never expires. So before each request of a run the runner looks at the
+vault's listing that it holds in memory; it asks the vault nothing for this. If the run's sign-in was
+in a listing before and is now missing, `retired`, or another sign-in under the same id (another
+`incarnation`), the runner drops the held token and sends nothing more with it. This counts as a lost
+sign-in with no usable token, as above: the run goes on with the account routing offers, or else
+pauses with `auth_required`. A request that is already on its way is not cut off. The run goes on as
+before when the listing proves nothing: it couldn't be read, is older than a minute, or never had
+this sign-in. A successful empty listing means that no sign-ins are visible. A run also stops
+using a key when it loses permission to read it.
+
+If the vault lists another version of the same API or gateway key, the runner reads it before
+the next attempt. This also covers a restore to an earlier version. If the read fails, the
+runner does not use the previous key. A normal OAuth renewal doesn't trigger this extra read.
+The runner follows the vault's change notices and also refreshes its listing every 45 seconds.
+
 An offer uses the existing durable account move before another send: `AuthRefrozen`, together
 with `ConfigRefrozen` when the renderer carries account identity. A live move writes no pause;
 a move of an already paused run writes the refreezes and `Resumed` in one batch. A hold retains
@@ -2895,10 +2983,9 @@ the next open. An unrelated admission failure leaves the pause unchanged during 
 does a now-usable original credential in a session that isn't a kept chat.
 There is no new storage record or reply member.
 
-**A kept chat resumes automatically once its sign-in works again.** This applies to every session
-in `session-store-durable/`, including imported chats kept for backup. The `backup_classes` setting
-lists the session classes kept for backup by default. Changing it does not move existing chats.
-The person does not need to resend the message. The runner checks the
+**A kept chat goes on by itself once its sign-in works again.** A kept chat is a session in the
+backed-up store, so one whose class is in `backup_classes`, by default a Fonso's chat. Nobody sends
+the paused run's message again there, so the run doesn't wait for that. The runner looks at the
 sign-in when the session opens, and again whenever the vault's listing has a usable sign-in that it
 didn't have before: one that was signed out, a new one, or another key under the same id. A renewed
 token doesn't count. A session that is closed is opened for this look. If the run's own sign-in
@@ -3217,7 +3304,12 @@ result. `held_calls` no longer lists the call, the model's next request has the 
 order of the calls, and a cancel or a crash before the step's end leaves the result in the chat, as
 it leaves that of a call answered on its dispatch. The one exception is a chat frozen for a move
 whose run needs a person: while other calls of the step run, the entry stays with the provider, and
-once only held calls are left the result is saved for the thaw. An entry whose call already has its terminal
+once only held calls are left the result is saved for the thaw. A result with a picture or another
+file is never saved that way, because the saved record has no place for the file: its entry stays with
+the provider, unacked, until `harness_move.abort` lifts the freeze, and is then taken like any other.
+Pictures and files of a late result are otherwise those of a result that came on the call itself: the
+same checks, limits and markers, stored as the session's own objects before the result that names
+them, and served by `session.media_read`. An entry whose call already has its terminal
 (including an inline answer), whose dispatching run has ended, whose kind is unknown, or which
 no registration names is acked as a no-op. A durable intent with no terminal or held record is
 pending only while its dispatching run is open; unreadable session storage remains blocked. An answer
@@ -3258,11 +3350,21 @@ isn't in the session yet, and a held call its provider never answered, whose wit
 still be owed and is sent again by withdrawal recovery. Such an obligation of an older run is
 lost with the database: its late entry is acked without delivery, and its withdrawal is not
 sent again. The rebuild
-retains each episode's original scope. Until that scan completes no entry is delivered or
-acked. Only roots with no registration history may skip a rebuild scan. An existing unheld
-database starts no scan, reads no session and gains no writes; boot adds only a read-only probe
-of the rebuild fence. An unreadable session keeps the rebuild fence pinned until a rescan
-succeeds.
+retains each episode's original scope. A chat that provably has no waiting call here is passed
+over: one that was left for another session, one that moved to another computer or into an archive,
+and one whose creation never finished. Anything that can't be told, such as an unreadable head,
+log, folder or mark, leaves the chat unread. After the first scan recovery goes on, and broca reads
+only the unread chats again, after 30 s and then at doubling intervals up to an hour, until each
+could be read or is gone. Until then an entry whose call no registration names is held back and
+pins the ack: its call may be one of an unread chat's. An entry of a registered call is delivered
+as always, also from behind one that is held back. Only roots with no registration history may skip
+a rebuild scan. An existing unheld database starts no scan, reads no session and gains no writes;
+boot adds only a read-only probe of the rebuild fence.
+
+Model Runner keeps a damaged `late-results.db` and its side files under a `.damaged-<UTC time>`
+name. If Model Runner finds damage only after it opens the database, it may keep only the main
+file. Health reports the possible loss for recent replacements. `ck doctor` reports the file for
+as long as it exists.
 
 After a held run's cancel seal is synced, broca first opens the original provider's tool route
 for `tool.withdraw` with the call's frozen scope, under broca's carrier identity. Only if the
@@ -3270,11 +3372,20 @@ daemon refuses that open with `scope_not_live` or `scope_ended` does broca check
 epoch of the same owner and scope ref, keeping any frozen run, flow and agent identity. If it
 finds one, it opens a route once under that epoch for the same withdrawal. A provider reply
 does not trigger this fallback, and neither the call nor its stored epoch changes. The
-cancellation outcome does not wait for withdrawal. A private SQLite outbox retains registrations
+cancellation outcome does not wait for withdrawal. A held call that broca closes because the
+run's scope ended is withdrawn the same way, right after its end is stored; the outbox row, not
+the run's records, then says that the withdrawal is owed. The daemon usually refuses that first one,
+since the scope has just ended. Such a withdrawal stays owed, counted in
+`provider_held.withdrawals.pending`, and broca asks again when the chat next runs and at each start,
+until seven days after the scope's end. A private SQLite outbox retains registrations
 independently of intake pruning and records attempts and replies, so recovery retries the
-seal-to-send crash gap without reopening or dispatching the call. Transport failures and
-transient route refusals have at most three attempts in a retry cycle; a later startup can ask
-a failed withdrawal again with a fresh budget. A database rebuild cannot recover prior attempt
+seal-to-send crash gap without reopening or dispatching the call. An attempt that reached the
+provider, or may have, counts: after three that got no answer, or a refusal that may
+lift, the withdrawal is failed. An attempt that never reached it doesn't count: the provider is being restarted, its route
+is gone, or the connection to the daemon is being made again. Those go on for up to ten minutes, at
+most 30 seconds apart, before the withdrawal is failed; a stop of Model Runner ends that wait and
+leaves the withdrawal pending. A provider the daemon doesn't expect back has three attempts too. A
+later startup can ask a failed withdrawal again with a fresh budget. A database rebuild cannot recover prior attempt
 counts. Final answers and terminal route refusals end the current retry cycle. Providers that
 implement tool-provider before 0.15.43 refuse a later epoch with `withdraw_not_permitted`.
 That refusal and an `unknown_call` answer are final even across a restart; broca logs either
@@ -3286,7 +3397,8 @@ registry's stop signal suppresses new withdrawal attempts and retries during dra
 request may already have reached the provider. Health exposes pending/failed withdrawals and
 their refusal codes. Route refusals `scope_not_live` and `scope_ended` with no usable later route
 mean no withdrawal was confirmed, not that the held call was cancelled or its outcome is known.
-They count in `provider_held.withdrawals.scope_gone`, not `failed`, and do not degrade
+For a call a person's stop closed, and for one closed at its scope's end after those seven days,
+they count in `provider_held.withdrawals.scope_gone`, not `failed`, and do not degrade
 health; `scope_gone_details` retains at most ten diagnostics with the same `code`, `answer`
 and `reason` fields as `failure_details`. All other refusals and errors still count as failures.
 After a cancelled call's terminal is durable, a later result is only receipted and acked as a
@@ -3338,10 +3450,20 @@ due while a run is active or paused. Before the first registration, `late-result
 is synced at the state root so losing the rebuildable database cannot erase that history.
 Recreating a missing projection with held history leaves `late-results-rebuild-required` set.
 That fence also resumes a rebuild when a partial database exists after restart. It is removed
-and its directory synced only after the scan over the session store's inventory has succeeded
-and all rebuilt rows are committed with SQLite synchronous FULL. An unreadable session keeps
+and its directory synced only after every chat in the session store's inventory has been read
+and all rebuilt rows are committed with SQLite synchronous FULL. An unread chat keeps
 the fence. Calls created after the scan register durably in this same database before
 dispatch. A crash after commit and before removal repeats the scan safely.
+
+An undone update or a restored backup can put back an older `late-results.db` beside newer
+chats. A call registered since that copy would be missing from it, and its late answer would be
+acknowledged as nobody's. So before a process registers its first call it writes a new random
+number both into the database (SQLite's `application_id`; no table and no schema number changes)
+and into `late-results.copy-number` beside it, which must not be copied or put back with the
+database. When the two differ at a start, broca sets `late-results-rebuild-required` before it
+reads any feed. A copy made and put back between two starts holds the newest number and isn't
+noticed. `run-index.db` has the same number in `run-index.copy-number`, renewed at every start;
+an older copy of it lists the stored chats again.
 
 ## 20. Persistence + storage
 
@@ -3503,7 +3625,7 @@ refused `session_in_two_classes`.
 Engram captures only `session-store-durable/`. A Fonso's main chat is backed up only when it is
 created with `session_class: "head"` (or another label listed in `backup_classes`). A file
 import (`session.import` with a file source, which brings a Fonso's main chat from OpenCode 1,
-OpenCode 2 or Pi into broca) carries no label. It uses ephemeral storage if it carries a retention
+OpenCode 2, Pi or Oh My Pi into broca) carries no label. It uses ephemeral storage if it carries a retention
 policy, else `session-store-durable/`, whatever `backup_classes` lists. Its optional
 `retention` (seconds, with a send's limits; a larger value is `invalid_params`) is that policy:
 the seeded run records it, and the session is deleted once that long passes after its last
@@ -3537,19 +3659,26 @@ send) may replace an assigned policy once; another sender's different policy ref
 
 A session is deleted at its deadline: last activity plus `days`, or last run end plus
 `max_unreleased_hold_ms` for `keep: "none"`, or the release time once released. Nothing is
-due while a run is active or paused or a send is queued. A session outside the ephemeral root
-that can come due is marked (`retained/<address>` in its root), so retention's pass reads it
-without reading every head.
+due while a run is active or paused or a send is queued; a released session is kept only by a
+queued send that can start a run. A session outside the ephemeral root that can come due is marked
+(`retained/<address>` in its root), so retention's pass reads it without reading every head.
 
 `session.release {}` answers `{state}`: `deleted` when the session was deleted before the
-answer, `pending` while a run, a pause or a queued send holds it, and `absent` when no session
-is at the name. Only the principal of the session's first send may release it; another
-principal, a parent scope's owner included, refuses `scope_owner_mismatch`. A session that no
+answer, `pending` while a run, a pause or a queued send that can start a run holds it, and
+`absent` when no session is at the name. Only the principal of the session's first send may release
+it; another principal, a parent scope's owner included, refuses `scope_owner_mismatch`. A session that no
 send has started and that holds nothing belongs to nobody, so any caller may release it. An
 import that is refused leaves such an empty session behind. A release stops
 idle cache warming at once. Until deletion, `session.head` carries `released: {at_ms,
 delete_after_ms}`, reads serve as before, and every send refuses `session_released` with
 `detail.delete_after_ms`.
+
+A queued send whose list has no `idle_start` waits for a run that another send starts, and a
+released session takes no such send any more. So the release takes it back in the same write, or
+right after the run that is still going on has ended without it. `session.send_status` then answers
+`send_retracted` for it, as after `session.retract`, until the session is deleted. A re-send hears
+`session_released` like every other send. A session that is frozen for a move answers
+`not_delivered` with `session_moved` instead.
 
 To release only the revision you read, pass `session.release {expect: {incarnation,
 history_version, last_ordinal?}}` with values copied from `session.head`. Omit `last_ordinal`
@@ -3557,9 +3686,23 @@ only if the head omitted it (an empty transcript). After checking ownership, bro
 already released or absent session as it does without `expect`. Otherwise it compares the three
 values before checking for work: a mismatch refuses `revision_changed` with the current
 `session.head` result in `detail.head`. A matching head with work refuses `run_active` with
-`detail.state` (`active`, `paused` or `queued`). Neither refusal records a release. Read the
-head again and decide again before retrying. Without `expect`, release still records while a
-run or queued send holds the session.
+`detail.state` (`active`, `paused` or `queued`). `queued` counts every queued send, also one that
+can't start a run, because the head you compared doesn't show it. Neither refusal records a
+release. Read the head again and decide again before retrying. Without `expect`, release still
+records while a run or queued send holds the session.
+
+A session that is held elsewhere, because it moved to another computer or into an archive, can be
+released too. broca deletes the copy that it kept here and answers `deleted`; a repeat answers
+`absent`. The same rules hold for the owner and for `expect`. What an archived session's runs
+spent and didn't export yet is written to the usage export first. The name stays held: sends and
+every other operation go on refusing `session_held_elsewhere`, and only a move back or a restore
+clears that. While a move is under way the release refuses `session_moving`. A session that was
+left in a harness switch answers `sealed_part_in_use` first, while a part of a chat holds its
+messages.
+
+Deleting a session, for whatever reason, leaves its setup parts (its system prompt, tools and
+other settings, stored once under the name of their content), because other sessions may use the
+same ones. Nothing deletes setup parts today. Usage facts that wait in the export stay as well.
 
 `session.head` carries `retention_policy` (the frozen or assigned policy, exactly as accepted)
 and `retention_state: {source, request_dumps_unsupported?}`. broca saves no request dumps
@@ -3568,6 +3711,12 @@ and `retention_state: {source, request_dumps_unsupported?}`. broca saves no requ
 refuse `unknown_session`, `session.media_read` refuses `unknown_media`, and the next send starts
 a new incarnation. Its expiry marker stays: it holds no content, only the next free tag and
 notice numbers, so a session started again at the name never reuses a number.
+
+For Oh My Pi, `import.list_sources` and `session.import` each look for the installed agent
+folders and profiles at the time of the request. A new installation needs no runner restart.
+On the chat's active branch in the Oh My Pi journal, a summary marked `fromExtension: true` and
+`details.source: "magic-context"` does not replace the original messages during import.
+Resets and other compactions still limit the history. This does not change previous imports.
 
 A file import records its attested owner and scope but applies no plan. Its owner's first
 `session.send` must carry `plan` and passes ordinary plan admission, including compaction
@@ -3655,7 +3804,9 @@ the answer says `idle: true`:
   `login_capture` as its reason. The answer names it in `paused` as `auth_required`, `spend_limit`
   or `tool_held`. `awaits.party` stays `runner` for every held call. One call for a person keeps
   its whole batch. What arrives meanwhile starts nothing and isn't lost: late results are saved,
-  as their `post_tool` hooks and the cut left them, and after the abort the run takes them.
+  as their `post_tool` hooks and the cut left them, and after the abort the run takes them. One with
+  a picture or another file waits at its provider instead, and the answer goes on naming the held
+  call, as it also does once a late result is saved.
 - A run whose account limit is known to last more than 15 minutes from now is named as well, as
   `account_limit`. It keeps its timer, so it goes on at that time if the freeze still stands.
 - After `idle: true` nothing runs in the session until the freeze is lifted, in this process or a
@@ -4061,6 +4212,19 @@ request: a provider's context-length refusal asks for a fold (a ride with cause 
 If the ride goes unanswered, the run ends `error` with `provider_code: context_overflow` and
 the original provider message, including any counts it reported. Otherwise broca resends once,
 and a second refusal ends the run `context_ceiling`.
+
+broca waits as long as the ride's `deadline_ms` says: 15 seconds, or 30 when `cache_expired` is
+among the causes. Setup and notices get 2 seconds. When the provider gave no answer to Setup, up
+to 4 seconds of the ride's time go to sending Setup again: once it is accepted, the ride gets the
+time that is left, and otherwise the request goes out without a ride. A cancel, an interrupting
+send or the end of the process ends the wait at once: a cancelled run ends as it does during a
+model call, and a run cut by a restart pauses and rides again when it resumes, also when an
+earlier view is applied. A step whose request may have gone out before the restart keeps the view
+it had. No view is accepted from a ride that was cut, and the provider can still push the view
+with `session.apply_view`. An accepting drain doesn't cut a ride; its deadline does. The same
+signals end the wait for an answer to Setup, both the two seconds of one call and the up to two
+minutes a chat without a view waits for a provider that gives no answer. The chat's next request
+then asks for Setup again.
 
 ### Negotiated media limits
 

@@ -52,6 +52,9 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
             .as_ref()
             .and_then(|driver| driver.step_seal())
     });
+    if let Some(seal) = &send_seal {
+        seal.calling(StepId(step_id));
+    }
     // The call's options are shared with the provider. The published progress names them
     // weakly, so the session's owner can size the request in flight without keeping it.
     in_flight.start(StepId(step_id), (seams.now_ms)(), &opts);
@@ -123,6 +126,8 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
     let mut order = block_order::BlockOrder::new(seams.provider.announces_block_order());
     let mut join = display::LaneJoins::new(order.on());
     let lanes = display::Lanes::of(seams);
+    let clean = writer.reply_cleaning();
+    let mut reply = live_reply::LiveReply::new(clean);
     let step_mid = display::step_mid(writer);
     if order.on() {
         match continued {
@@ -130,14 +135,21 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
             // blocks after that answer's, as they are stored. An answer the ordered lane no
             // longer shows (a retry that didn't serve withdrew it) is announced again first.
             Some(prefix) => {
+                let shown = AssistantMessage {
+                    message_id: broca_protocol::MessageId(String::new()),
+                    content: prefix,
+                };
                 if !live_display.ordered {
-                    let shown = AssistantMessage {
-                        message_id: broca_protocol::MessageId(String::new()),
-                        content: prefix.clone(),
-                    };
-                    display::settle_ordered(lanes, &shown, step_mid.as_deref(), live_display, true);
+                    display::settle_ordered(
+                        lanes,
+                        &shown,
+                        clean,
+                        step_mid.as_deref(),
+                        live_display,
+                        true,
+                    );
                 }
-                order.continuing(prefix);
+                order.continuing(live_reply::served(&shown, clean).into_owned().content);
             }
             // Any other attempt starts after a reset of the ordered lane, so no order is
             // announced twice for the message.
@@ -170,25 +182,36 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
         match event {
             Some(NormalizedEvent::Display(display)) => {
                 if seams.out.is_some() {
-                    for (lane, display) in order.take(display) {
-                        join.send(lanes, lane, display, step_mid.as_deref(), live_display)
-                            .await;
+                    for display in reply.take(display) {
+                        for (lane, display) in order.take(display) {
+                            if reply.shows(&display) {
+                                join.send(lanes, lane, display, step_mid.as_deref(), live_display)
+                                    .await;
+                            }
+                        }
                     }
                 }
             }
             Some(NormalizedEvent::Control(ProviderControl::AssistantMessage { message: m })) => {
                 // Every block the message holds is announced on the ordered lane before the step
-                // goes on to store it, including blocks that never streamed.
+                // goes on to store it, including blocks that never streamed. The words held back
+                // until the message was complete go out first.
                 if seams.out.is_some() {
-                    for display in order.assembled(&m) {
-                        join.send(
-                            lanes,
-                            block_order::Lane::Ordered,
-                            display,
-                            step_mid.as_deref(),
-                            live_display,
-                        )
-                        .await;
+                    let mut last: Vec<_> = reply
+                        .finish()
+                        .into_iter()
+                        .flat_map(|display| order.take(display))
+                        .collect();
+                    last.extend(
+                        order
+                            .assembled(&live_reply::served(&m, clean))
+                            .into_iter()
+                            .map(|display| (block_order::Lane::Ordered, display)),
+                    );
+                    last.retain(|(_, display)| reply.shows(display));
+                    for (lane, display) in last {
+                        join.send(lanes, lane, display, step_mid.as_deref(), live_display)
+                            .await;
                     }
                 }
                 message = Some(m);

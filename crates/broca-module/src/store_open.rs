@@ -47,6 +47,7 @@ use crate::store_actor::{Lifecycle, StoreActor};
 const COMMANDS: usize = 64;
 
 mod authorization;
+pub(crate) mod blocking;
 #[path = "store_expiry.rs"]
 mod expiry;
 #[path = "store_expiry_repair.rs"]
@@ -98,6 +99,13 @@ enum Stay {
     Passing,
 }
 
+/// What [`StoreRuntime::read_checked`] returns for a question whose answer is `A`: an outer `Err`
+/// is a refusal of the read itself (never a reply mismatch), `Ok(None)` is a session the store
+/// doesn't hold, and inside `Ok(Some(..))` is the result of checking the reply, whose `Err` is
+/// only a `Query::check_reply` mismatch and whose `Ok` holds `A` (including `A`'s own inner error).
+pub(crate) type CheckedRead<A> =
+    Result<Option<Result<A, crate::serve::ServeError>>, crate::serve::ServeError>;
+
 /// What the module needs to serve sessions kept in the session store. Keys are installed into
 /// the shared runtime as they arrive, so already-open sessions see new setup name spaces too.
 pub struct StoreRuntime {
@@ -105,6 +113,8 @@ pub struct StoreRuntime {
     /// The mode of the sessions this runtime creates.
     new_sessions: Cipher,
     deployment: Arc<DeploymentKey>,
+    /// Changes each time a deployment key is installed ([`StoreRuntime::install_key`]).
+    keys_loaded: tokio::sync::watch::Sender<()>,
     /// Each class root's setup parts, by [`StorageClass::index`]. A root keeps its own, so a
     /// part stored in one root never counts as stored in another: a session's root holds every
     /// part its runs name.
@@ -250,6 +260,14 @@ impl Parts for EncryptedParts {
         self.parts.put(kind, value)
     }
 
+    fn put_checked(
+        &mut self,
+        kind: PartKind,
+        value: &serde_json::Value,
+    ) -> Result<PartRef, broca_session_loop::parts::PartReadError> {
+        self.parts.put_checked(kind, value)
+    }
+
     fn get(&self, part: &PartRef) -> Result<serde_json::Value, String> {
         let pending = self.deployment.has_pending_keys();
         self.parts.get(part).map_err(|error| {
@@ -304,7 +322,7 @@ impl StoreRuntime {
             idle_ttl,
         )
         .await?;
-        if !runtime.deployment.install(deployment) {
+        if !runtime.install_key(deployment) {
             return Err("the deployment key offered has not loaded".into());
         }
         Ok(runtime)
@@ -382,6 +400,7 @@ impl StoreRuntime {
             state_root: state_root.to_path_buf(),
             new_sessions,
             deployment,
+            keys_loaded: tokio::sync::watch::Sender::new(()),
             roots,
             executor,
             idle_ttl,
@@ -465,11 +484,21 @@ impl StoreRuntime {
         self.deployment.is_loaded()
     }
 
+    /// Installs `key` and tells the open sessions, whose queued sends may wait for what it opens.
+    /// `false` when it was installed before.
+    fn install_key(&self, key: DeploymentKey) -> bool {
+        let installed = self.deployment.install(key);
+        if installed {
+            self.keys_loaded.send_replace(());
+        }
+        installed
+    }
+
     /// Installs `deployment` into a runtime opened without it, as the module's key loader does
     /// once the vault answers.
     #[cfg(test)]
     pub(crate) fn load_key_for_test(&self, deployment: DeploymentKey) -> Result<(), String> {
-        self.deployment.install(deployment);
+        self.install_key(deployment);
         Ok(())
     }
 
@@ -652,16 +681,6 @@ impl StoreRuntime {
             self.refuse_left(&SessionAddr(broca_core::session_addr(key)))?;
         }
         let write = access == MoveAccess::Write;
-        let sidecar = self
-            .state_root
-            .join("session-store-moves/fences")
-            .join(broca_core::session_addr(key));
-        let read = |error: std::io::Error| {
-            tracing::warn!(session = ?key, ?error, "read the session's move fence");
-            OpenError::Open(
-                "broca could not check whether this session has moved. Try again.".into(),
-            )
-        };
         // The session's head, when a root keeps it.
         let head = || -> Result<Option<broca_session_store::head::Head>, OpenError> {
             let Some(class) = self.class_of(key)? else {
@@ -683,19 +702,21 @@ impl StoreRuntime {
         };
         use broca_records::move_fence::Tombstone;
         if let Some(tombstone) =
-            broca_records::move_fence::read_json::<Tombstone>(&sidecar.with_extension("moved"))
-                .map_err(read)?
+            broca_records::move_fence::read_json::<Tombstone>(&self.moved_file(key))
+                .map_err(|error| fence_unread(key, &error))?
         {
             if let Tombstone::Archived(archived) = tombstone {
                 return Err(OpenError::SessionArchived {
                     archive: archived.archive,
                 });
             }
-            // The fence names the new computer only by its backup author id, which a caller is
-            // never told. The head names its box id when the release gave one; a head that
-            // can't be read yet still leaves the session refused, naming no computer.
-            let holder = match head() {
-                Ok(Some(head)) => match head.residence {
+            // The fence names the new computer by its backup author id, which a caller is never
+            // told. The head names its box id when the release gave one, and the fence does
+            // once the head is deleted. A head that can't be read yet still leaves the session
+            // refused, naming no computer.
+            let holder = match (tombstone, head()) {
+                (Tombstone::Moved(moved), _) if moved.holder_box.is_some() => moved.holder_box,
+                (_, Ok(Some(head))) => match head.residence {
                     broca_session_store::head::Residence::Moved(moved) => moved.holder_box,
                     _ => None,
                 },
@@ -704,16 +725,7 @@ impl StoreRuntime {
             return Err(OpenError::SessionMoved { holder });
         }
         if write {
-            if let Some(freeze) = broca_records::move_fence::read_json::<
-                broca_records::move_fence::Freeze,
-            >(&sidecar.with_extension("moving"))
-            .map_err(read)?
-            {
-                return Err(OpenError::SessionMoving {
-                    cut_id: freeze.cut_id,
-                });
-            }
-            self.check_arrives(key)?;
+            self.refuse_unfinished_move(key)?;
         }
         let Some(head) = head()? else {
             return Ok(());
@@ -734,16 +746,48 @@ impl StoreRuntime {
         }
     }
 
+    /// Refuses the session `key` while a move takes it away or brings it here, whatever its head
+    /// says. A release that is being finished has already written that the session moved, and an
+    /// arrival leaves that in place until its last step.
+    pub(crate) fn refuse_unfinished_move(&self, key: &BindIdentity) -> Result<(), OpenError> {
+        use broca_records::move_fence::{read_json, Freeze};
+        let moving = self.moved_file(key).with_extension("moving");
+        match read_json::<Freeze>(&moving).map_err(|error| fence_unread(key, &error))? {
+            Some(freeze) => Err(OpenError::SessionMoving {
+                cut_id: freeze.cut_id,
+            }),
+            None => self.check_arrives(key),
+        }
+    }
+
+    /// Refuses the session `key`, which no root holds, when it moved away and its copy here was
+    /// deleted since: its name stays held until it comes back. With `write`, also while a move
+    /// brings it here.
+    pub(crate) fn check_absent(&self, key: &BindIdentity, write: bool) -> Result<(), OpenError> {
+        use broca_records::move_fence::{read_json, Tombstone};
+        let fence = read_json::<Tombstone>(&self.moved_file(key))
+            .map_err(|error| fence_unread(key, &error))?;
+        match fence {
+            Some(_) => self.check_move(key, write),
+            None if write => self.check_arrives(key),
+            None => Ok(()),
+        }
+    }
+
+    /// The file that says that the session `key` has moved to another computer or into an archive.
+    pub(crate) fn moved_file(&self, key: &BindIdentity) -> PathBuf {
+        self.state_root
+            .join("session-store-moves/fences")
+            .join(broca_core::session_addr(key))
+            .with_extension("moved")
+    }
+
     /// Whether the session `key` has moved to another computer or into an archive, by its move
     /// fence alone. Every finished release leaves that file and only the session's return removes
     /// it, so a caller that asks often needn't look for the session's head as
     /// [`check_move`](Self::check_move) does. A fence that can't be read counts as still here.
     pub(crate) fn has_left(&self, key: &BindIdentity) -> bool {
-        let fence = self
-            .state_root
-            .join("session-store-moves/fences")
-            .join(broca_core::session_addr(key))
-            .with_extension("moved");
+        let fence = self.moved_file(key);
         broca_records::move_fence::read_json::<broca_records::move_fence::Tombstone>(&fence)
             .is_ok_and(|tombstone| tombstone.is_some())
     }
@@ -769,10 +813,12 @@ impl StoreRuntime {
         }
     }
 
-    /// The store of the root of `class`.
+    /// The store of the root of `class`. Its writes don't hold up the runtime's other tasks while
+    /// they wait for the disk (see [`blocking::section`]).
     pub(crate) fn backend(&self, class: StorageClass) -> LocalBackend {
         let backend =
-            LocalBackend::for_state_root(class.store_root(&self.state_root), &self.state_root);
+            LocalBackend::for_state_root(class.store_root(&self.state_root), &self.state_root)
+                .with_blocking_section(blocking::section);
         #[cfg(all(test, feature = "test-clock"))]
         let backend = backend
             .with_log_reads_for_test(
@@ -1036,10 +1082,10 @@ impl StoreRuntime {
         self.current_view_in(key, class, reason).await
     }
 
-    /// Serves `request` on the session `key`: by its store actor when the registry holds one open,
-    /// else from the session as stored (see `store_reads`). `None` for a session whose creation
-    /// never committed, which holds no record.
-    pub(crate) async fn read(
+    /// Serves raw `request` on the session `key` without checking its reply variant, for tests
+    /// that compare raw replies or exercise the untyped channel.
+    #[cfg(test)]
+    pub(crate) async fn read_raw(
         &self,
         registry: &crate::LineageRegistry,
         key: &BindIdentity,
@@ -1052,29 +1098,71 @@ impl StoreRuntime {
             .map(|served| served.map(|(reply, _)| reply))
     }
 
-    /// [`read`](Self::read), starting from `probe`, the root and position
-    /// [`closed_position`](Self::closed_position) just read, rather than probing the session
-    /// again. With the reply comes the position of the session as stored it was served from,
-    /// when no actor held the session or a slot for it.
-    pub(crate) async fn read_probed(
+    /// Serves the typed `question` on the session `key` through the shared read core.
+    /// The outer `None` means the session holds no records and an outer `Err` is a
+    /// refusal or a reply mismatch; a matching reply's own payload, including its inner result,
+    /// is inside `Some`. Flattens [`read_checked`](Self::read_checked).
+    pub(crate) async fn read<Q: crate::store_reads::query::Query>(
         &self,
         registry: &crate::LineageRegistry,
         key: &BindIdentity,
-        request: crate::store_reads::StoreReadRequest,
+        question: Q,
+    ) -> Result<Option<Q::Answer>, crate::serve::ServeError> {
+        self.read_checked(registry, key, question)
+            .await?
+            .transpose()
+    }
+
+    /// Serves `question` like [`read`](Self::read), keeping a reply mismatch apart
+    /// from the read's own outer errors: an outer `Err` is only a refusal from the read itself
+    /// (never a reply mismatch), `Ok(None)` is a session the store doesn't hold, and inside
+    /// `Ok(Some(..))` is the result of `Q::check_reply` whose `Err` is only a reply mismatch
+    /// (`Q::Answer` itself, inside `Ok`, keeps any inner error the matching reply carried).
+    /// Callers that treat a mismatch differently from an ordinary refusal use this directly.
+    pub(crate) async fn read_checked<Q: crate::store_reads::query::Query>(
+        &self,
+        registry: &crate::LineageRegistry,
+        key: &BindIdentity,
+        question: Q,
+    ) -> CheckedRead<Q::Answer> {
+        let served =
+            Box::pin(self.read_inner(registry, key, question.into_request(), None, None, false))
+                .await?
+                .map(|(reply, _)| reply);
+        Ok(served.map(Q::check_reply))
+    }
+
+    /// [`read`](Self::read), starting from `probe`, the root and position
+    /// [`closed_position`](Self::closed_position) just read, rather than probing the session
+    /// again. With the answer comes the position of the session as stored it was served from,
+    /// when no actor held the session or a slot for it.
+    pub(crate) async fn read_probed<Q: crate::store_reads::query::Query>(
+        &self,
+        registry: &crate::LineageRegistry,
+        key: &BindIdentity,
+        question: Q,
         probe: Option<(StorageClass, Position)>,
         saw_actor: bool,
-    ) -> Result<
-        Option<(crate::store_reads::StoreReadReply, Option<Position>)>,
-        crate::serve::ServeError,
-    > {
-        Box::pin(self.read_inner(registry, key, request, probe, None, saw_actor)).await
+    ) -> Result<Option<(Q::Answer, Option<Position>)>, crate::serve::ServeError> {
+        let served = Box::pin(self.read_inner(
+            registry,
+            key,
+            question.into_request(),
+            probe,
+            None,
+            saw_actor,
+        ))
+        .await?;
+        served
+            .map(|(reply, at)| Q::check_reply(reply).map(|answer| (answer, at)))
+            .transpose()
     }
 
     /// The session `key` as stored up to its durable end, for a read that runs its own code over
     /// the session rather than one [`execute`](crate::store_reads::execute) runs. It passes the
-    /// same checks as [`read`](Self::read): the expiry check, a recovery before a closed
-    /// session that needs one is read, and an open actor making its records durable first, so
-    /// the view never holds records a power loss could still take back. `reason` counts a load
+    /// same checks as [`read`](Self::read): the expiry check, a recovery before a
+    /// closed session that needs one is read, and an open actor making its records durable first,
+    /// so the view never holds records a power loss could still take back. `reason` counts a load
     /// in the memory report. `None` for a session whose creation never committed.
     pub(crate) async fn durable_view(
         &self,
@@ -1083,7 +1171,7 @@ impl StoreRuntime {
         reason: &'static str,
     ) -> Result<Option<Arc<crate::store_read::StoredView<LocalBackend>>>, crate::serve::ServeError>
     {
-        use crate::store_reads::{StoreReadReply, StoreReadRequest};
+        use crate::store_reads::query::{self, Query as _};
         let Some(class) = self.class_of(key)? else {
             return Ok(None);
         };
@@ -1092,15 +1180,14 @@ impl StoreRuntime {
             let read = self.read_inner(
                 registry,
                 key,
-                StoreReadRequest::DurableView(reason),
+                query::DurableView(reason).into_request(),
                 None,
                 Some(&mut served),
                 false,
             );
             let position = match Box::pin(read).await? {
-                Some((StoreReadReply::Position(position), _)) => position,
+                Some((reply, _)) => query::DurableView::check_reply(reply)?,
                 None => return Ok(None),
-                Some(_) => return Err(crate::store_reads::mismatched()),
             };
             // A closed session was read from a view loaded at that position: serve it again
             // rather than load it twice when it was too large to keep.
@@ -1118,8 +1205,8 @@ impl StoreRuntime {
         Err(view_error(key, SessionError::Moved).into())
     }
 
-    /// [`read`](Self::read), keeping in `served` the view a closed session's read was served
-    /// from, when it was served from one.
+    /// [`read`](Self::read), keeping in `served` the view a closed session's read was
+    /// served from, when it was served from one.
     async fn read_inner(
         &self,
         registry: &crate::LineageRegistry,
@@ -1444,46 +1531,44 @@ impl StoreRuntime {
         Some(StoreReadReply::Head(Ok(Box::new(head))))
     }
 
-    /// Serves `request`, a read broca makes for itself (see `StoreReadRequest::is_internal`), on
-    /// the session `key`: by its store actor, from memory, when the `registry` holds one open,
-    /// else from the session as stored. Unlike [`read`](Self::read) it checks no expiry and
-    /// opens no actor for a recovery: a session that needs one refuses, and the caller reads it
-    /// again later. An actor that refuses the read leaves it to the session as stored. `None`
+    /// Serves `question`, the held-calls read broca makes for itself (see
+    /// `StoreReadRequest::is_internal`), on the session `key`: by its store actor, from memory,
+    /// when the `registry` holds one open, else from the session as stored. Unlike
+    /// [`read`](Self::read) it checks no expiry and opens no actor for a recovery: a
+    /// session that needs one refuses, and the caller reads it again later. Only held calls may
+    /// take this path. An actor that refuses the read leaves it to the session as stored. `None`
     /// for a session the store doesn't hold.
     pub(crate) async fn read_own(
         &self,
         registry: Option<&crate::LineageRegistry>,
         key: &BindIdentity,
-        request: &crate::store_reads::StoreReadRequest,
-    ) -> Result<Option<crate::store_reads::StoreReadReply>, crate::serve::ServeError> {
+        question: crate::store_reads::query::HeldCalls,
+    ) -> Result<
+        Option<<crate::store_reads::query::HeldCalls as crate::store_reads::query::Query>::Answer>,
+        crate::serve::ServeError,
+    > {
+        use crate::store_reads::query::{self, Query as _};
+        use crate::store_reads::StoreReadRequest;
         let Some(class) = self.class_of(key)? else {
             return Ok(None);
         };
+        let request = question.into_request();
         if let Some(registry) = registry {
             if let ByActor::Answered(Ok(reply)) = self
-                .read_by_actor(registry, key, class, request, None)
+                .read_by_actor(registry, key, class, &request, None)
                 .await
             {
-                return Ok(Some(*reply));
+                return query::HeldCalls::check_reply(*reply).map(Some);
             }
         }
-        if let crate::store_reads::StoreReadRequest::HeldCalls { call_keys } = request {
-            return self
-                .read_held_calls(key, class, call_keys, None)
+        let StoreReadRequest::HeldCalls { call_keys } = &request else {
+            unreachable!("a held-calls question always becomes a held-calls request");
+        };
+        let stored: Result<Option<crate::store_reads::StoreReadReply>, crate::serve::ServeError> =
+            self.read_held_calls(key, class, call_keys, None)
                 .await
                 .map_err(|error| view_error(key, error).into());
-        }
-        let Some(view) = self
-            .current_view_in(key, class, request.name())
-            .await
-            .map_err(|error| view_error(key, error))?
-        else {
-            return Ok(None);
-        };
-        let slot = registry.and_then(|registry| registry.slot_state(key));
-        Ok(Some(
-            self.read_stored(key, class, &view, slot, request, 0).await,
-        ))
+        stored?.map(query::HeldCalls::check_reply).transpose()
     }
 
     /// The held calls `call_keys` as the session `key` stands at `position`, or now when no actor
@@ -1505,9 +1590,11 @@ impl StoreRuntime {
                 .ok()
                 .flatten(),
         };
-        if let Some(held) = at.and_then(|at| self.held_calls.get(&addr.0, at, call_keys)) {
-            return Ok(Some(StoreReadReply::HeldCalls(Ok(held))));
-        }
+        let call_keys = match at.map(|at| self.held_calls.get(&addr.0, at, call_keys)) {
+            Some(Ok(held)) => return Ok(Some(StoreReadReply::HeldCalls(Ok(held)))),
+            Some(Err(with_kept)) => with_kept,
+            None => call_keys.to_vec(),
+        };
         let Some(ledger) = broca_session_store::session::StoredLedger::replay_at(
             self.backend(class),
             SessionAddr(broca_core::session_addr(key)),
@@ -1520,12 +1607,12 @@ impl StoreRuntime {
             return Ok(None);
         };
         let at = ledger.position();
-        let held = crate::late_results_puller::held_call_records_replayed(ledger, call_keys)
+        let held = crate::late_results_puller::held_call_records_replayed(ledger, &call_keys)
             .await
             .map(Arc::new)
             .map_err(|error| format!("{error:?}"));
         if let Ok(held) = &held {
-            self.held_calls.keep(addr.0, at, call_keys, held);
+            self.held_calls.keep(addr.0, at, &call_keys, held);
         }
         Ok(Some(StoreReadReply::HeldCalls(held)))
     }
@@ -1831,8 +1918,10 @@ impl StoreRuntime {
                 .ok_or_else(|| open_error(key, SessionError::Missing, false))?,
         };
         let backend = self.backend(class);
-        let floors = probe.time("expiry_markers", || {
-            step(Step::ExpiryMarkers, || self.expiry_markers(key))
+        let (floors, forgotten) = probe.time("expiry_markers", || {
+            step(Step::ExpiryMarkers, || {
+                Ok::<_, OpenError>((self.expiry_markers(key)?, self.forgotten_generation()?))
+            })
         })?;
         let mut session = if create.is_some() {
             // Before the head exists, fence rollback to builds that cannot read the store
@@ -1890,10 +1979,11 @@ impl StoreRuntime {
             Arc::clone(&self.executor),
             Box::new(self.parts_for(class, cipher).clone()),
         )
-        .with_deletion_generation(expiry::deletion_generation(&floors))
+        .with_deletion_generation(expiry::deletion_generation(&floors), forgotten)
         .with_recovery_index(class.store_root(&self.state_root))
         .with_restart_cache(&self.state_root, self.restart_shapes.clone())
         .with_deployment_storage(self.backend(class), self.deployment_shared(), cipher)
+        .with_key_arrivals(self.keys_loaded.subscribe())
         .with_class_placement(class, registry.backup_classes())
         .with_settled(Arc::clone(&self.settled))
         .with_sealed_view_summaries(Arc::clone(&self.sealed_view_summaries))
@@ -1950,7 +2040,7 @@ impl StoreRuntime {
             actor = actor.with_run_events(Arc::clone(sink));
         }
         if let Some(sink) = &self.send_states {
-            actor = actor.with_send_states(Arc::clone(sink));
+            actor = Box::pin(actor.with_send_states(Arc::clone(sink))).await;
         }
         actor = actor.with_run_outcomes();
         let first_episode = actor
@@ -2244,7 +2334,7 @@ impl StoreSlot {
         // Installed under the lock `holding` records refusals under, so a session refused just
         // before the key arrived is in the set `take_refused` returns afterwards.
         let _refused = self.refused.lock().unwrap_or_else(|e| e.into_inner());
-        runtime.deployment.install(deployment);
+        runtime.install_key(deployment);
         Ok(())
     }
 
@@ -2328,8 +2418,6 @@ impl Drop for LetGoIfOpened<'_> {
     }
 }
 
-/// The refusal of a session kept in the session store while its deployment key `key_id` hasn't
-/// loaded. Transient: the key loads without a restart, and the session is served then.
 /// How the store actor of a session answered a read (see `StoreRuntime::read_by_actor`).
 enum ByActor {
     Answered(Result<Box<crate::store_reads::StoreReadReply>, crate::serve::ServeError>),
@@ -2350,6 +2438,8 @@ fn stored_view_reason(
     }
 }
 
+/// The refusal of a session kept in the session store while its deployment key `key_id` hasn't
+/// loaded. Transient: the key loads without a restart, and the session is served then.
 pub fn key_unavailable(key_id: impl Into<Option<u16>>) -> OpenError {
     OpenError::Classified {
         reason: match key_id.into() {
@@ -2483,6 +2573,12 @@ const POSITION_TRIES: usize = 3;
 
 fn recovery_changes_reads(view: &Session<LocalBackend>) -> bool {
     crate::store_actor::recovery_changes_reads(&view.operations)
+}
+
+/// The refusal when a file that says where the session `key` is can't be read.
+fn fence_unread(key: &BindIdentity, error: &std::io::Error) -> OpenError {
+    tracing::warn!(session = ?key, ?error, "read the session's move fence");
+    OpenError::Open("broca could not check whether this session has moved. Try again.".into())
 }
 
 /// A view that couldn't be loaded, as the opener reports it.

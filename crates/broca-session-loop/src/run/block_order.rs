@@ -8,16 +8,17 @@
 //! whose arguments arrive whole. A block's deltas carry that same position as their `part`.
 //!
 //! The step's display events go out on two lanes. The plain lane is what a subscriber that didn't
-//! opt in reads: the provider's events exactly as they streamed before announcements existed,
-//! with no announcement, no held delta and no reset of the ordered lane's own. The ordered lane
-//! is what a subscriber that opted in reads: the announcements in order, and each block's words
-//! only once its block is announced. An announcement that arrives ahead of an earlier block's
-//! waits, and so do the deltas of a block not announced yet. A delta of the next block in order
+//! opt in reads: the provider's events exactly as they streamed before announcements existed
+//! (after [`super::live_reply`] cleaned copied part numbers out of a reply's text), with no
+//! announcement, no held delta and no reset of the ordered lane's own. The ordered lane is what
+//! a subscriber that opted in reads: the announcements in order, and each block's words only
+//! once its block is announced. An announcement that arrives ahead of an earlier block's waits,
+//! and so do the deltas of a block not announced yet. A delta of the next block in order
 //! announces its block itself when the provider sent no announcement for it. When the provider
 //! hands over the assembled message, every block not announced yet is announced from it. If what
 //! was announced doesn't match the assembled message exactly (a block the provider dropped,
 //! moved, renamed or started out of order), the ordered lane alone is reset and the message is
-//! streamed on it again as it will be stored.
+//! streamed on it again as reads will serve it.
 
 use std::collections::BTreeMap;
 

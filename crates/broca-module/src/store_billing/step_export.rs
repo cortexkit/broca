@@ -26,6 +26,9 @@ const MAX_QUEUED_BATCHES: usize = 64;
 pub(crate) struct StepExports(Arc<Mutex<Option<Pending>>>);
 
 struct Pending {
+    run_id: String,
+    /// Whether the run's provider reports its attempts, which the run's writer sets.
+    evidence: Arc<AtomicBool>,
     sender: mpsc::Sender<Batch>,
     unsynced: Batch,
 }
@@ -38,6 +41,10 @@ impl StepExports {
         exports
     }
 
+    /// Starts projecting the run `run_id`, whose writer sets the returned flag. A `resumed` run
+    /// goes on with the projection it had when it paused in this open of its session, which has
+    /// seen every record since. Only without one is the run read again from its start: after a
+    /// reopen, or when a full queue, a revert or an error ended the projection.
     pub(crate) async fn start<B: SessionBackend>(
         &self,
         session: &Session<B>,
@@ -47,6 +54,9 @@ impl StepExports {
         run_id: &str,
         resumed: bool,
     ) -> Option<Arc<AtomicBool>> {
+        if let Some(evidence) = self.projecting(run_id).filter(|_| resumed) {
+            return Some(evidence);
+        }
         let history = if resumed {
             match session_records(session, run_id).await {
                 Ok(history) => history,
@@ -59,11 +69,13 @@ impl StepExports {
             Vec::new()
         };
         let (sender, receiver) = mpsc::channel(MAX_QUEUED_BATCHES);
+        let evidence = Arc::new(AtomicBool::new(false));
         *self.0.lock().ok()? = Some(Pending {
+            run_id: run_id.to_owned(),
+            evidence: Arc::clone(&evidence),
             sender,
             unsynced: Vec::new(),
         });
-        let evidence = Arc::new(AtomicBool::new(false));
         tokio::spawn(project(
             billing.clone(),
             bind.clone(),
@@ -74,6 +86,14 @@ impl StepExports {
             receiver,
         ));
         Some(evidence)
+    }
+
+    /// The flag of the run `run_id` while its projection goes on.
+    fn projecting(&self, run_id: &str) -> Option<Arc<AtomicBool>> {
+        let slot = self.0.lock().ok()?;
+        slot.as_ref()
+            .filter(|pending| pending.run_id == run_id && !pending.sender.is_closed())
+            .map(|pending| Arc::clone(&pending.evidence))
     }
 
     fn appended(&self, appended: Appended<'_>) {
@@ -222,6 +242,8 @@ pub(crate) fn measure_enqueue(records: &[Record]) -> (u128, u128) {
     let inactive = StepExports::default();
     let (sender, mut receiver) = mpsc::channel(1);
     *active.0.lock().unwrap() = Some(Pending {
+        run_id: String::new(),
+        evidence: Arc::default(),
         sender,
         unsynced: Vec::new(),
     });
@@ -242,4 +264,55 @@ pub(crate) fn measure_enqueue(records: &[Record]) -> (u128, u128) {
     }
     additional.sort_unstable();
     (additional[1_000], additional[1_800])
+}
+
+#[cfg(test)]
+mod tests {
+    use broca_session_loop::parts::MemoryParts;
+    use broca_session_store::backend::{MemoryBackend, SessionAddr};
+    use broca_session_store::head::SessionTriple;
+    use broca_session_store::keys::DeploymentKey;
+
+    use super::*;
+
+    /// A turn that pauses for a held call at every step goes on with one projection, and doesn't
+    /// read all of its steps again each time. One whose projection ended reads them once.
+    #[tokio::test]
+    async fn a_resumed_run_goes_on_with_its_projection() {
+        let backend = MemoryBackend::default();
+        let triple = SessionTriple {
+            project_root: "/project".into(),
+            harness: "broca".into(),
+            session: "s1".into(),
+        };
+        let mut session = Session::create(
+            &backend,
+            SessionAddr("0123456789abcdef".into()),
+            triple,
+            &DeploymentKey::new(1, &[5; 32]),
+            false,
+        )
+        .await
+        .unwrap();
+        let start = crate::store_send_states::tests::run_start("r1", None, None);
+        session.append(&[start], true).await.unwrap();
+        let exports = StepExports::attach(&mut session);
+        let billing = StoreBilling {
+            index: Arc::new(broca_store::SqliteStore::open_in_memory().unwrap()),
+        };
+        let bind = BindIdentity::new("/project", "broca", "s1");
+        let parts = SharedParts::new(Box::new(MemoryParts::default()));
+        let begin = async |resumed| {
+            let begun = exports.start(&session, &billing, &bind, &parts, "r1", resumed);
+            begun.await.unwrap()
+        };
+        let first = begin(false).await;
+        for _ in 0..100 {
+            assert!(Arc::ptr_eq(&first, &begin(true).await));
+        }
+
+        *exports.0.lock().unwrap() = None;
+        let again = begin(true).await;
+        assert!(!Arc::ptr_eq(&first, &again));
+    }
 }

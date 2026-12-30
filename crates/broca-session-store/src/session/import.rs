@@ -690,15 +690,18 @@ impl<B: SessionBackend> Session<B> {
 
     /// Takes `reloaded`, this session loaded again after its head moved to a history written
     /// elsewhere (an import's replacement published over it), in this writer's place. What the
-    /// load can't know carries over: the observer of this writer's appends, and the retired-tag
-    /// floor (the tag floor the address's expiry markers carry across a deletion, which the
-    /// opener raised on this writer). The observer is told the history was replaced, since none of the new
-    /// history's records were appended through it.
+    /// load can't know carries over: the observer of this writer's appends with the place where it
+    /// leaves what they wait for, and the retired-tag floor (the tag floor the address's expiry
+    /// markers carry across a deletion, which the opener raised on this writer). The observer is
+    /// told the history was replaced, since none of the new history's records were appended through
+    /// it.
     pub fn replace_with(&mut self, reloaded: Session<B>) {
         let observer = self.observer.take();
+        let waits = std::mem::take(&mut self.append_waits);
         let floor = self.retired_tag_floor;
         *self = reloaded;
         self.observer = observer;
+        self.append_waits = waits;
         self.raise_retired_tag_floor(floor);
         self.observed(Appended::Replaced);
     }

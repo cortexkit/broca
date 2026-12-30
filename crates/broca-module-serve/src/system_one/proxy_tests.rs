@@ -9,9 +9,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use super::credential::NoCredential;
-use super::openai_decisions::{OpenAiDecisions, MODEL};
-use super::typesafe::TypeSafe;
-use super::workers_ai::{WorkersAi, CLEF_MODEL_PATH};
 use super::{ClassifierProvider, ProviderReply};
 
 const CHILD: &str = "BROCA_SERVE_PROXY_TEST";
@@ -50,25 +47,12 @@ fn set_proxy(port: u16) {
 }
 
 /// Each client for this host, whose name leads nowhere, with a request it accepts.
-fn clients(scheme: &str) -> Vec<(Arc<dyn ClassifierProvider>, String)> {
-    let base = format!("{scheme}://decisions.example/v1");
-    let (base, limit) = (Some(base.as_str()), Duration::from_secs(30));
-    let decision = serde_json::json!({"model": MODEL, "state": "evidence",
-        "questions": {"q": {"type": "noul", "instructions": "Is it true?"}}});
-    vec![
-        (
-            Arc::new(TypeSafe::new(base, Arc::new(NoCredential), limit).unwrap()),
-            "{}".to_owned(),
-        ),
-        (
-            Arc::new(OpenAiDecisions::new(base, Arc::new(NoCredential), limit).unwrap()),
-            decision.to_string(),
-        ),
-        (
-            Arc::new(WorkersAi::new(base, CLEF_MODEL_PATH, Arc::new(NoCredential), limit).unwrap()),
-            "{}".to_owned(),
-        ),
-    ]
+fn clients(scheme: &str) -> [(Arc<dyn ClassifierProvider>, String); 3] {
+    super::send_once_tests::clients(
+        &format!("{scheme}://decisions.example/v1"),
+        Arc::new(NoCredential),
+        Duration::from_secs(30),
+    )
 }
 
 #[tokio::test]

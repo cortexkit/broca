@@ -148,10 +148,12 @@ pub enum ForkCallRefusal {
     /// Routing held the account (`routing_code` one of `account_hold`, `account_pool_exhausted`,
     /// `account_selection_unavailable`), or chose an account, credential or service tier other
     /// than the head's (`mismatch` one of `account`, `credential`, `service_tier`; absent tier
-    /// means `standard`). Answered retryable `fork_account_held {routing_code?, mismatch?}`.
+    /// means `standard`). Answered retryable `fork_account_held {routing_code?, mismatch?}`, with
+    /// `retry_after_s` and `retry_after_secs` when routing named the time to ask again.
     AccountHeld {
         routing_code: Option<String>,
         mismatch: Option<String>,
+        retry_after_s: Option<u64>,
     },
     /// Any other routing refusal. Answered non-retryable `fork_account_blocked {routing_code}`.
     AccountBlocked { routing_code: String },

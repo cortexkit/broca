@@ -1,0 +1,20 @@
+{
+  "config": {
+    "computed_tags": { "checkpoint": 0 },
+    "context_epoch": 0,
+    "frozen_render_config": { "render_config": "stateless" },
+    "generation": {},
+    "model": { "model_id": "m", "provider_module_id": "stub" },
+    "render_tags": true,
+    "renderer_version": 1,
+    "response_format": { "type": "text" },
+    "stop_when": [{ "n": 3, "type": "step_count" }],
+    "tool_choice": { "type": "auto" },
+    "tools": [],
+    "tools_were_omitted": true
+  },
+  "prepared_sha256": "dc315ce447542fb7e7e5efe12980404a712bafbaf26640eedca4c4e0e7f2237f",
+  "request_body_sha256": "ec0140e7d8c80b3b2462f3d37ca3d4d155a807d183a9bd8a03ba2b95bc2bac58",
+  "run_id": "r1",
+  "step_id": 1
+}

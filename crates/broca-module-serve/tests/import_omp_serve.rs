@@ -399,6 +399,31 @@ async fn omp_refuses_an_oversized_blob() {
 }
 
 #[tokio::test]
+async fn omp_imports_a_profile_in_an_xdg_agent_created_after_setup() {
+    let mut rig = Rig::start("late-xdg").await;
+    let profile = rig.root.join("xdg/omp/profiles/late");
+    let journal = profile.join("sessions/fixture/01-compaction.jsonl");
+    fs::create_dir_all(journal.parent().unwrap()).unwrap();
+    fs::copy(
+        fixtures().join("sessions/fixture/01-compaction.jsonl"),
+        &journal,
+    )
+    .unwrap();
+    fs::create_dir_all(profile.join("blobs")).unwrap();
+    let image = Path::new("blobs").join(IMAGE);
+    fs::copy(fixtures().join(&image), profile.join(image)).unwrap();
+
+    let (kind, body) = rig
+        .request(
+            1,
+            json!({"method":"session.import", "params":journal_request(&journal)}),
+        )
+        .await;
+    assert_eq!(kind, FrameType::Response, "{body}");
+    assert_eq!(body["result"]["imported_messages"], 4);
+}
+
+#[tokio::test]
 async fn omp_refuses_a_journal_outside_its_agent_even_under_import_roots() {
     let mut rig = Rig::start("outside").await;
     let path = rig.home.join("sessions/fixture/outside.jsonl");
@@ -675,16 +700,20 @@ fn omp_agent_candidates_are_canonical_and_include_profiles() {
     let home = root.join("home");
     let legacy = home.join(".omp/agent");
     let xdg = root.join("xdg");
-    let profile = xdg.join("omp/profiles/synthetic");
+    let profiles = xdg.join("omp/profiles");
+    let profile = profiles.join("synthetic");
     let fallback = home.join(".local/share");
-    for path in [&legacy, &profile, &fallback] {
+    let outside = root.join("outside");
+    for path in [&legacy, &profile, &fallback, &outside.join("moved")] {
         fs::create_dir_all(path).unwrap();
     }
     std::os::unix::fs::symlink(xdg.join("omp"), fallback.join("omp")).unwrap();
+    std::os::unix::fs::symlink(&profile, profiles.join("alias")).unwrap();
+    std::os::unix::fs::symlink(&outside, legacy.join("profiles")).unwrap();
     let folders = OmpAgentFolders::from_home(Some(&home), Some(&xdg));
     let mut expected = [legacy, xdg.join("omp"), profile].map(|path| path.canonicalize().unwrap());
     expected.sort();
-    assert_eq!(folders.paths(), &expected);
+    assert_eq!(folders.snapshot().paths(), &expected);
     broca_test_support::remove_rig_dir(root);
 }
 

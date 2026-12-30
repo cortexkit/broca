@@ -44,9 +44,10 @@ pub(super) fn admit(
         }
         other => Refusal::invalid_params("arguments", other.to_string()),
     })?;
-    let (key, _) = call_id(principal, stamped, call_key)?;
+    let id = call_id(principal, stamped, call_key)?;
     // Consent storage and in-flight calls share a key space with classify and complete.
-    let batch_id = format!("{BATCH_PREFIX}{key}");
+    let prefixed = |key: String| format!("{BATCH_PREFIX}{key}");
+    let batch_id = prefixed(id.key);
     #[derive(Deserialize)]
     struct RawArguments<'a> {
         #[serde(borrow)]
@@ -82,6 +83,7 @@ pub(super) fn admit(
     Ok(Admission {
         scope,
         batch_id,
+        earlier_batch_id: id.earlier.map(prefixed),
         args_digest: hash(&value),
         params,
         routing_consumer: None,
@@ -90,14 +92,27 @@ pub(super) fn admit(
 
 /// Embed the original result rather than decoding provider numbers into JSON values.
 pub(super) fn tool_result(body: &RawValue) -> Result<Box<RawValue>, serde_json::Error> {
+    use cortexkit_role_tool_provider::result::MAX_RESULT_BYTES;
+
     #[derive(Serialize)]
     struct Wrapped<'a> {
         content: Value,
         #[serde(rename = "structuredContent")]
         structured: &'a RawValue,
     }
-    serde_json::value::to_raw_value(&Wrapped {
-        content: json!([{"type":"text","text":body.get()}]),
-        structured: body,
-    })
+    let encode = |text: &str| {
+        serde_json::value::to_raw_value(&Wrapped {
+            content: json!([{"type":"text","text":text}]),
+            structured: body,
+        })
+    };
+    // The echoed state fits once, but quoting it again in the text can push the reply over
+    // the tool limit. Keep the exact program result, including its cost, in structuredContent.
+    if body.get().len() < MAX_RESULT_BYTES / 2 {
+        let both = encode(body.get())?;
+        if both.get().len() < MAX_RESULT_BYTES {
+            return Ok(both);
+        }
+    }
+    encode("Extraction succeeded. The data is in structuredContent, not in this text.")
 }

@@ -26,7 +26,12 @@
       "broca/record-fields-v18",
       "broca/record-fields-v19",
       "broca/record-fields-v20",
-      "broca/record-fields-v21"
+      "broca/record-fields-v21",
+      "broca/record-fields-v22",
+      "broca/record-fields-v23",
+      "broca/record-fields-v38",
+      "broca/sealed-import-v1",
+      "broca/sealed-import-v2"
     ],
     "writes": {
       "broca-sealed-part": "broca/record-fields-v8",

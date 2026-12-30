@@ -126,6 +126,7 @@ pub fn map_content_v1_result(
 
 /// What an [`UncutResult`] is made of, while its files can still be captured in every version of the
 /// answer at once.
+#[derive(Clone)]
 pub(crate) struct Versions {
     /// All of the answer, which within the limits is all there is.
     pub whole: Mapped,

@@ -122,7 +122,8 @@ pub trait ProviderHeldRecorder: Send + Sync {
 pub trait ProviderHeldLifecycle: Send + Sync {
     /// A deposited result still owned by the waiting slot. Recovery uses this only after
     /// continuation admission is refused, so recording the provider's answer needs no model
-    /// credentials or renderer. The slot retains it until `terminal_synced`.
+    /// credentials or renderer. The slot retains it until `terminal_synced`. The caller captures the
+    /// files that came with it ([`UncutResult::capture_files`]).
     fn deposited_result(&self, _ctx: &BatchCtx, _reply: &ProviderHeldReply) -> Option<UncutResult> {
         None
     }
@@ -134,6 +135,8 @@ pub trait ProviderHeldLifecycle: Send + Sync {
         true
     }
 
+    /// The held call's late result, once there is one, with the files that came with it captured for
+    /// the batch `ctx`, as those of a result that came on the call itself are.
     async fn wait(
         &self,
         ctx: &BatchCtx,
@@ -150,6 +153,11 @@ pub trait ProviderHeldLifecycle: Send + Sync {
     /// late result deposited for any other call answers one that already has a durable terminal,
     /// so no batch will take it. Forget it and tell whoever handed it over to stop waiting.
     fn settle_ended_calls(&self, _bind: &BindIdentity, _waiting: &[&str]) {}
+
+    /// No run of the session `bind` takes its deposited late results now: the paused run they
+    /// belong to could not go on. The results stay deposited, but whoever handed them over is told
+    /// to stop waiting. Its provider's entry stays unacknowledged, so it is handed over again.
+    fn results_not_taken(&self, _bind: &BindIdentity) {}
 
     /// The batch has synced the terminal of a call its provider, `carrier`, handed back for the
     /// person's steer ([`DispatchResult::Yielded`]). The provider still owes the call's own
@@ -176,6 +184,18 @@ pub trait ProviderHeldLifecycle: Send + Sync {
     async fn withdraw_held(&self, _call: &ProviderHeldReply) -> Result<(), String> {
         Ok(())
     }
+
+    /// The batch has synced the end of a held call that it closed because the run's scope ended.
+    /// Keep that its provider is to stop, and ask it to without waiting for its reply. The run's
+    /// records don't show that a withdrawal is owed, as they do after a cancel, so only what is
+    /// kept here does.
+    async fn withdraw_after_scope_end(&self, _call: &ProviderHeldReply) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// A run of the session `bind` starts, so its scope is live. Withdrawals that its provider
+    /// couldn't be asked for because the scope had ended can go through now.
+    fn run_starts(&self, _bind: &BindIdentity) {}
 }
 
 #[derive(Clone, Copy)]
@@ -280,13 +300,34 @@ impl std::fmt::Display for ToolPlaneError {
 
 impl std::error::Error for ToolPlaneError {}
 
+/// Project the detail of a new refusal for a tool result without changing the source.
+/// Omit only the top-level `causes` member; it is for people, not the model.
+pub fn model_refusal_detail(
+    detail: Option<&serde_json::Value>,
+) -> Option<std::borrow::Cow<'_, serde_json::Value>> {
+    use std::borrow::Cow;
+
+    let detail = detail?;
+    match detail {
+        serde_json::Value::Object(fields) if fields.contains_key("causes") => {
+            if fields.len() == 1 {
+                return None;
+            }
+            let mut fields = fields.clone();
+            fields.remove("causes");
+            Some(Cow::Owned(serde_json::Value::Object(fields)))
+        }
+        _ => Some(Cow::Borrowed(detail)),
+    }
+}
+
 /// Keep terminal refusal attribution in conversation data instead of calling it an outage.
 pub fn permanent_refusal_output(
     code: &str,
     detail: Option<&serde_json::Value>,
 ) -> broca_protocol::ToolOutput {
     broca_protocol::ToolOutput::Json {
-        value: serde_json::json!({"class":"permanent", "code":code, "detail":detail}).into(),
+        value: serde_json::json!({"class":"permanent", "code":code, "detail":model_refusal_detail(detail)}).into(),
     }
 }
 
@@ -1035,6 +1076,31 @@ pub enum ApprovalExecution {
 #[cfg(test)]
 mod release_baseline_tests {
     use super::*;
+
+    #[test]
+    fn permanent_refusal_model_text_only_omits_top_level_causes() {
+        use serde_json::json;
+
+        let nested = json!({"nested":{"causes":["nested"],"pin":"abc"},"role":"tool-provider"});
+        let mut with_causes = nested.clone();
+        with_causes["causes"] = json!(["app-only"]);
+        let string = json!(r#"{"causes":["string contents"]}"#);
+        for (detail, expected) in [
+            (None, json!(null)),
+            (Some(json!({})), json!({})),
+            (Some(json!({"causes":["app-only"]})), json!(null)),
+            (Some(with_causes), nested),
+            (Some(string.clone()), string),
+        ] {
+            let output = permanent_refusal_output("tool_role_not_declared", detail.as_ref());
+            assert_eq!(
+                output.model_text(),
+                json!({"class":"permanent", "code":"tool_role_not_declared", "detail":expected})
+                    .to_string(),
+                "{detail:?}"
+            );
+        }
+    }
 
     #[test]
     fn only_the_tool_and_its_pins_stay_of_a_refusal_that_a_hook_changed() {

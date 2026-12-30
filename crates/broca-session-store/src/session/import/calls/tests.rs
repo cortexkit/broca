@@ -48,6 +48,7 @@ impl Row {
                 turn_end_word: None,
                 imported_display: None,
                 changed_by: Vec::new(),
+                reply_cleaning: None,
             },
             turn: None,
         }

@@ -23,6 +23,8 @@
 //!   backup lacks, the log is cut back to where the batch holding the first such record starts.
 //!   Everything the kept records name was written before them, so the prefix is complete. The
 //!   bytes cut are kept in a file beside the log, `<log>.restore-cut-<ms>`, never deleted.
+//!   A setup part that only a queued send names is no reason to cut, since that would take
+//!   everything after the send too: the send ends as undeliverable when its turn comes.
 //! - **A new read identity.** A rollback or a log cut publishes a new incarnation and history
 //!   version, and keeps the writer's sequence floor above the records the backup still holds.
 //!
@@ -57,6 +59,7 @@ use crate::keys::{random_id, DataKey, DeploymentKey};
 use crate::log::ReadLog;
 use crate::record::{
     EnrolledEntries, ImportReceipt, ImportedIdMap, ImportedIds, MediaObject, PartRef, Record,
+    SetupParts,
 };
 use crate::segment::Segment;
 use crate::setup::{LookupError, SetupError, SetupReader};
@@ -339,27 +342,16 @@ enum Named {
     MediaIndex(String),
 }
 
-/// The setup parts `record` names, which were stored before it was appended.
-fn named_parts(record: &Record) -> &[PartRef] {
-    match record {
-        Record::RunStart(start) => &start.setup,
-        Record::SetupStub(stub) => &stub.parts,
-        Record::SessionRefresh(refresh) => &refresh.setup,
-        Record::SessionAdopted(adopted) => adopted
-            .opening
-            .as_ref()
-            .map_or(&[], |open| open.setup.as_slice()),
-        _ => &[],
-    }
-}
-
-/// Every file `record` names, each written before the record was appended.
+/// Every file the session needs because it has `record`, each written before the record was
+/// appended. What only a queued send names isn't among them.
 fn named_by(record: &Record) -> Vec<Named> {
     let mut named: Vec<Named> = media::record_objects(record)
         .into_iter()
         .map(|(sha256, object)| Named::Medium { sha256, object })
         .collect();
-    named.extend(named_parts(record).iter().cloned().map(Named::Setup));
+    if let SetupParts::Kept(parts) = record.setup_parts() {
+        named.extend(parts.iter().cloned().map(Named::Setup));
+    }
     match record {
         Record::RunStart(start) => named.extend(
             start

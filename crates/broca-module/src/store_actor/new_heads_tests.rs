@@ -107,21 +107,26 @@ pub(super) async fn send(
 ) -> Result<SendOutcome, OpenError> {
     module
         .registry
-        .route_submission_with_order(
+        .route_submission(
             &module.key,
-            RunId(run_id.into()),
-            request,
-            RunKind::FreshOrResume,
-            SendKey::Minted,
-            false,
-            broca_protocol::Delivery::Queue,
-            None,
-            None,
-            None,
-            retention,
-            class.map(str::to_owned),
-            false,
-            order.map(|order| serde_json::from_value(order).expect("an order decodes")),
+            crate::session_cmd::ActorSend {
+                list_wait: Default::default(),
+                session_class: class.map(str::to_owned),
+                retention,
+                stop_sequences_named: false,
+                conversation_key: None,
+                title: None,
+                run_id: Some(RunId(run_id.into())),
+                request: Box::new(request),
+                kind: RunKind::FreshOrResume,
+                key: SendKey::Minted,
+                skip_materialization: false,
+                delivery: broca_protocol::Delivery::Queue,
+                plan: None,
+                order: order
+                    .map(|order| serde_json::from_value(order).expect("an order decodes"))
+                    .map(Box::new),
+            },
         )
         .await
 }
@@ -269,21 +274,26 @@ async fn head_send(
 ) -> SendOutcome {
     module
         .registry
-        .route_submission_with_order(
+        .route_submission(
             &module.key,
-            RunId("r1".into()),
-            request,
-            kind,
-            SendKey::Minted,
-            false,
-            delivery,
-            None,
-            None,
-            None,
-            None,
-            Some(HEAD_SESSION_CLASS.into()),
-            false,
-            order.map(|order| serde_json::from_value(order).expect("an order decodes")),
+            crate::session_cmd::ActorSend {
+                list_wait: Default::default(),
+                session_class: Some(HEAD_SESSION_CLASS.into()),
+                retention: None,
+                stop_sequences_named: false,
+                conversation_key: None,
+                title: None,
+                run_id: Some(RunId("r1".into())),
+                request: Box::new(request),
+                kind,
+                key: SendKey::Minted,
+                skip_materialization: false,
+                delivery,
+                plan: None,
+                order: order
+                    .map(|order| serde_json::from_value(order).expect("an order decodes"))
+                    .map(Box::new),
+            },
         )
         .await
         .expect("the head opens")

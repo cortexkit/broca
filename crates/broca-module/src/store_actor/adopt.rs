@@ -93,7 +93,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             if service_tier::manifest_has_tier(&manifest) {
                 self.require_tier_floor()
                     .await
-                    .map_err(ServeError::Transient)?;
+                    .map_err(|error| ServeError::Transient(error.into()))?;
             }
             let mut setup = Vec::new();
             let manifest =
@@ -103,6 +103,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         adopt_transient(&self.key, "prepare its plan", "missing manifest facts")
                     })?;
             Some(SessionOpening {
+                import_generation: None,
                 principal: serde_json::to_value(
                     principal.expect("adopt requires an attested principal"),
                 )

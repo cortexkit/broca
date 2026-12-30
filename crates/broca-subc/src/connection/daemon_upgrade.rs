@@ -62,6 +62,12 @@ impl SubcConnection {
         })
     }
 
+    /// The socket that requests go out on now, or `None` while it is lost and not replaced yet.
+    pub(crate) fn current_socket(&self) -> Option<u64> {
+        let current = self.shared.current.lock().unwrap();
+        current.active.then_some(current.runtime.conn.0)
+    }
+
     pub(crate) async fn wait_for_active_generation(&self, deadline: Instant) -> bool {
         while Instant::now() < deadline {
             if self.shared.current.lock().unwrap().active {

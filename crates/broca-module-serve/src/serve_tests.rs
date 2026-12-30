@@ -162,6 +162,35 @@ fn refused_session_send_logs_identity_code_and_class_without_error_text() {
     assert!(!format!("{:?}", log.fields).contains("private prompt and argument content"));
 }
 
+#[test]
+fn creating_send_address_refusals_keep_the_binds_code_class_and_reason() {
+    use broca_store::session_address::SessionAddressError;
+    for (failure, code, class, reason) in [
+        (
+            SessionAddressError::Ambiguous,
+            "session_address_ambiguous",
+            "permanent",
+            None,
+        ),
+        (
+            SessionAddressError::store_error("unreadable index"),
+            "session_address_unavailable",
+            "transient",
+            Some("store_error"),
+        ),
+    ] {
+        let error = ServeError::from(broca_module::registry::OpenError::SessionAddress(
+            failure.clone(),
+        ));
+        let encoded =
+            serde_json::to_value(session_address_error_body(&failure, error.to_string())).unwrap();
+        assert_eq!(encoded["code"], code);
+        assert_eq!(encoded["detail"]["class"], class);
+        assert_eq!(encoded["detail"]["reason"].as_str(), reason);
+        assert_eq!(refused_send_class(&error), class);
+    }
+}
+
 /// The log gives a refusal the class its reply has, so one worth retrying isn't logged as final.
 #[test]
 fn a_send_refused_for_its_model_list_is_logged_as_transient() {
@@ -800,6 +829,7 @@ async fn cancelled_subscription_logs(
             false,
             handler,
             cancel.clone(),
+            CancellationToken::new(),
             Some("reader".into()),
             broca_module::reader_admission::ReadAccess::default(),
         ),
@@ -1756,6 +1786,7 @@ async fn subscribe_transport_terminals_keep_stream_sequence_and_event() {
             false,
             handler,
             CancellationToken::new(),
+            CancellationToken::new(),
             None,
             broca_module::reader_admission::ReadAccess::default(),
         )
@@ -1793,78 +1824,81 @@ async fn subscribe_transport_terminals_keep_stream_sequence_and_event() {
     }
 }
 
+/// A stream stopped while the writer's queue is full drops its subscription at once. While its
+/// route is open its end waits for the writer; once the route is closed nothing waits any more.
 #[tokio::test]
-async fn test_subscribe_forward_task_cancel_while_blocked() {
+async fn a_stream_stopped_at_a_full_writer_ends_once_unless_its_route_closed() {
     use broca_protocol::display::DisplayEvent;
     use std::time::Duration;
 
-    let (sink_tx, mut sink_rx) = mpsc::channel(1);
-    let handler = Arc::new(MockSubscribeHandler {
-        sink_tx,
-        refuse_session: std::sync::atomic::AtomicBool::new(false),
-        read_checks: Default::default(),
-    });
+    for route_closes in [false, true] {
+        let (sink_tx, mut sink_rx) = mpsc::channel(1);
+        let handler = Arc::new(MockSubscribeHandler {
+            sink_tx,
+            refuse_session: std::sync::atomic::AtomicBool::new(false),
+            read_checks: Default::default(),
+        });
+        // The writer's queue holds one frame.
+        let (writer_tx, mut written) = broca_diagnostics::channel::<Frame>(1, Arc::default());
+        let route_closed = CancellationToken::new();
+        let cancel = route_closed.child_token();
+        start_subscribe_stream(
+            writer_tx,
+            1, // ver
+            1, // channel
+            1, // epoch
+            1, // corr
+            BrocaBindIdentity::new("/tmp/project-a", "runner", "s1"),
+            SubscribeFrom::Start,
+            None,
+            false,
+            handler,
+            cancel.clone(),
+            route_closed.clone(),
+            None,
+            broca_module::reader_admission::ReadAccess::default(),
+        )
+        .await
+        .unwrap();
+        let sink = sink_rx.recv().await.unwrap();
 
-    // Bounded channel of size 1 for the writer.
-    let (writer_tx, _writer_rx) = broca_diagnostics::channel::<Frame>(1, Arc::default());
-
-    let cancel = CancellationToken::new();
-    let session = BrocaBindIdentity::new("/tmp/project-a", "runner", "s1");
-
-    let start_res = start_subscribe_stream(
-        writer_tx,
-        1, // ver
-        1, // channel
-        1, // epoch
-        1, // corr
-        session,
-        SubscribeFrom::Start,
-        None,
-        false,
-        handler,
-        cancel.clone(),
-        None,
-        broca_module::reader_admission::ReadAccess::default(),
-    )
-    .await;
-    assert!(start_res.is_ok());
-
-    let delivery_sink = sink_rx.recv().await.unwrap();
-
-    // Send first delivery to fill the writer channel buffer.
-    let delivery1 = Delivery::Display(Arc::new(DisplayEvent::DisplayReset));
-    delivery_sink.send(delivery1).await.unwrap();
-
-    // Send second delivery. The forward task will receive it and block on writer.send(frame).await.
-    let delivery2 = Delivery::Display(Arc::new(DisplayEvent::DisplayReset));
-    delivery_sink.send(delivery2).await.unwrap();
-
-    // Give the forward task a moment to block on writer.send.
-    tokio::time::sleep(Duration::from_millis(50)).await;
-
-    // Cancel the stream.
-    cancel.cancel();
-
-    // The forward task should unblock and exit, dropping the deliveries receiver.
-    // We verify this by checking that sending a third delivery returns an error.
-    let delivery3 = Delivery::Display(Arc::new(DisplayEvent::DisplayReset));
-
-    let mut success = false;
-    for _ in 0..20 {
-        if delivery_sink.send(delivery3.clone()).await.is_err() {
-            success = true;
-            break;
+        // The first delivery fills the queue, and the forward task blocks on the second.
+        for _ in 0..2 {
+            sink.send(Delivery::Display(Arc::new(DisplayEvent::DisplayReset)))
+                .await
+                .unwrap();
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if route_closes {
+            route_closed.cancel();
+        } else {
+            cancel.cancel();
+        }
+        tokio::time::timeout(Duration::from_secs(5), sink.closed())
+            .await
+            .expect("the stopped stream must drop its subscription");
+        assert_eq!(
+            next_written(&mut written).await.header.ty,
+            FrameType::StreamData
+        );
+        if !route_closes {
+            let end = next_written(&mut written).await;
+            assert_eq!(end.header.ty, FrameType::StreamEnd);
+            let body: serde_json::Value = serde_json::from_slice(&end.body).unwrap();
+            assert_eq!(body["seq"], 2);
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), written.recv())
+                .await
+                .expect("the forward task still holds the writer")
+                .is_none(),
+            "a frame followed the end"
+        );
     }
-    assert!(
-        success,
-        "forward task did not exit after cancel while blocked on send"
-    );
 }
 
-/// A handler whose session status parks until the test releases it, so the test decides
-/// exactly when a route request task finishes.
+/// A handler whose session status and send status park until the test releases them, so the test
+/// decides exactly when a route request task finishes.
 struct GatedStatusHandler {
     gate_auth: bool,
     entered: tokio::sync::Notify,
@@ -1892,6 +1926,28 @@ impl ServeHandler for GatedStatusHandler {
         _scope: &broca_protocol::SendScope,
     ) -> Result<(), ServeError> {
         self.authorize_session(session, principal).await
+    }
+
+    async fn check_migration(
+        &self,
+        session: &BrocaBindIdentity,
+        _write: bool,
+    ) -> Result<(), ServeError> {
+        if session.session == "moved-away" {
+            return Err(ServeError::Transient("the session moved away".into()));
+        }
+        Ok(())
+    }
+
+    async fn send_status(
+        &self,
+        _session: &BrocaBindIdentity,
+        _send_id: &str,
+        _principal: Option<&broca_protocol::BindPrincipal>,
+    ) -> Result<broca_wire::SendReplyWire, ServeError> {
+        self.entered.notify_one();
+        self.release.notified().await;
+        Err(ServeError::UnknownSend)
     }
 
     async fn send(&self, _req: SendRequest) -> Result<SendResponse, ServeError> {
@@ -2309,6 +2365,82 @@ async fn accepted_replacement_makes_old_generation_goodbye_stale() {
     ingress.assert_delivery(&sink, 2, 20).await;
 }
 
+/// A newer subscription on the same route stops the older one, and the daemon hears of each
+/// end: it counts a stream as open until then, and allows only so many on one route.
+#[tokio::test]
+async fn every_stream_a_newer_subscription_replaces_ends_once() {
+    let registry = Arc::new(test_registry(LineageRegistry::new(Arc::new(
+        RefusingOpener,
+    ))));
+    let mut ingress = BindIngress::new(registry);
+    ingress.bind(1, "published", false).await;
+    next_written(&mut ingress.written).await;
+    let mut sinks = vec![ingress.subscribe(1, 10).await];
+    for corr in 11..=60 {
+        sinks.push(ingress.subscribe_sink(1, corr).await);
+        let end = next_written(&mut ingress.written).await;
+        assert_eq!(
+            (end.header.ty, end.header.epoch, end.header.corr),
+            (FrameType::StreamEnd, 1, corr - 1)
+        );
+    }
+    ingress.assert_delivery(sinks.last().unwrap(), 1, 60).await;
+    assert!(
+        ingress.written.try_recv().is_err(),
+        "a replaced stream sent something after its end"
+    );
+}
+
+/// A stream stopped before its subscription is attached ends like any other.
+#[tokio::test]
+async fn a_stream_stopped_while_it_attaches_ends_once() {
+    let registry = Arc::new(test_registry(LineageRegistry::new(Arc::new(
+        RefusingOpener,
+    ))));
+    let mut ingress = BindIngress::new(registry);
+    ingress.bind(1, "published", false).await;
+    next_written(&mut ingress.written).await;
+    // The handler hands each subscription to this queue; while it is full, attaching waits.
+    let (waiting, _held) = mpsc::channel(1);
+    while ingress.handler.sink_tx.try_send(waiting.clone()).is_ok() {}
+    ingress
+        .frame(
+            Frame::build(
+                FrameType::Request,
+                control_flags(),
+                7,
+                1,
+                10,
+                serde_json::to_vec(&RouteRequest {
+                    method: OP_SUBSCRIBE.into(),
+                    params: serde_json::json!({}),
+                })
+                .unwrap(),
+            )
+            .unwrap(),
+        )
+        .await;
+    let slot = ingress.routes.subscribe_cancel[&7].clone();
+    broca_test_support::wait_until("the subscription starts to attach", || async {
+        slot.current
+            .lock()
+            .unwrap()
+            .is_some()
+            .then_some(())
+            .ok_or_else(|| "not started".to_owned())
+    })
+    .await;
+    ingress.goodbye(1).await;
+    let end = next_written(&mut ingress.written).await;
+    assert_eq!(
+        (end.header.ty, end.header.epoch, end.header.corr),
+        (FrameType::StreamEnd, 1, 10)
+    );
+    let answered = ingress.requests.join_next().await.unwrap().unwrap();
+    assert!(answered.is_ok());
+    assert!(ingress.written.try_recv().is_err());
+}
+
 /// Publishing a replacement generation ends the stream the replaced generation opened, whose
 /// own GOODBYE is ignored from then on, while a stream opened under the replacement lives on.
 #[tokio::test]
@@ -2321,7 +2453,7 @@ async fn accepted_replacement_retires_the_old_generation_stream() {
     store.entered.notified().await;
     drop(release);
     ingress.complete_bind().await;
-    // A cancelled stream's StreamEnd is best-effort and may precede the acknowledgement.
+    // The replaced stream's StreamEnd may precede the acknowledgement.
     let ack = loop {
         let frame = next_written(&mut ingress.written).await;
         if (frame.header.ty, frame.header.epoch) != (FrameType::StreamEnd, 1) {
@@ -2959,6 +3091,15 @@ async fn bind_test_route(daemon: &mut tokio::io::DuplexStream, session: &str) {
 }
 
 async fn test_request(daemon: &mut tokio::io::DuplexStream, method: &str, corr: u64) {
+    test_request_with(daemon, method, corr, serde_json::Value::Null).await;
+}
+
+async fn test_request_with(
+    daemon: &mut tokio::io::DuplexStream,
+    method: &str,
+    corr: u64,
+    params: serde_json::Value,
+) {
     write_frame(
         daemon,
         &Frame::build(
@@ -2969,7 +3110,7 @@ async fn test_request(daemon: &mut tokio::io::DuplexStream, method: &str, corr: 
             corr,
             serde_json::to_vec(&RouteRequest {
                 method: method.into(),
-                params: serde_json::Value::Null,
+                params,
             })
             .unwrap(),
         )
@@ -3507,6 +3648,7 @@ async fn test_frame_loop<H: ServeHandler + 'static>(
         vault_auditor: None,
         scope_describer,
         agent_data: None,
+        database_faults: Vec::new(),
         system_one: None,
         llm_tools: None,
     };
@@ -4495,4 +4637,72 @@ async fn a_cancelled_write_that_started_finishes_and_answers_normally() {
     .await
     .unwrap();
     assert_eq!(serve.await.unwrap().unwrap(), ServeEnd::Goodbye);
+}
+
+/// Asking what became of a sent message changes nothing, so a CANCEL stops the question while it
+/// is being answered: the caller gets `cancelled` at once and nothing more, and the next request
+/// gets its answer. The question is still taken for a session that moved away, which a read of
+/// the session is not.
+#[tokio::test]
+async fn a_cancelled_question_about_a_sent_message_is_answered_cancelled_at_once() {
+    for method in [OP_SEND_STATUS, OP_SESSION_SEND_STATUS] {
+        let (mut daemon, module) = tokio::io::duplex(64 * 1024);
+        let (reader, writer) = tokio::io::split(module);
+        let handler = Arc::new(GatedStatusHandler {
+            gate_auth: false,
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        let serve = tokio::spawn(serve_connection(
+            reader,
+            writer,
+            "broca",
+            handler.clone(),
+            Arc::new(test_registry(LineageRegistry::new(Arc::new(
+                RefusingOpener,
+            )))),
+            VaultGauge::not_in_use(),
+        ));
+        bind_test_route(&mut daemon, "moved-away").await;
+        test_request(&mut daemon, OP_STATUS, 3).await;
+        let refused = next_daemon_frame(&mut daemon).await;
+        assert_eq!(
+            (refused.header.ty, refused.header.corr),
+            (FrameType::Error, 3),
+            "{method}"
+        );
+        let params = serde_json::json!({"send_id": "sent"});
+        test_request_with(&mut daemon, method, 4, params).await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            handler.entered.notified(),
+        )
+        .await
+        .expect("the question reaches the handler");
+
+        write_frame(&mut daemon, &cancel_frame(1, 4)).await.unwrap();
+        let cancelled = next_daemon_frame(&mut daemon).await;
+        assert_eq!(
+            (cancelled.header.ty, cancelled.header.corr),
+            (FrameType::Error, 4),
+            "{method}"
+        );
+        assert_eq!(error_code(&cancelled), "cancelled", "{method}");
+
+        handler.release.notify_one();
+        test_request(&mut daemon, OP_ROLE_DESCRIBE, 5).await;
+        let next = next_daemon_frame(&mut daemon).await;
+        assert_eq!(
+            (next.header.ty, next.header.corr),
+            (FrameType::Response, 5),
+            "{method} was answered twice, or kept the next request waiting"
+        );
+        write_frame(
+            &mut daemon,
+            &Frame::build(FrameType::Goodbye, control_flags(), 0, 0, 6, vec![]).unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(serve.await.unwrap().unwrap(), ServeEnd::Goodbye);
+    }
 }

@@ -186,9 +186,7 @@ impl CapturingVaultDaemon {
         };
     }
 
-    fn hold_next_scoped_read(
-        &self,
-    ) -> (
+    fn hold_next_scoped_read(&self) -> (
         tokio::sync::oneshot::Receiver<()>,
         tokio::sync::oneshot::Sender<()>,
     ) {
@@ -303,8 +301,7 @@ struct StandInRecord {
     listing: Option<ListingReply>,
     scoped_daemon_refusals: std::collections::VecDeque<&'static str>,
     /// Per-credential read scripts; the final reply remains until the test changes it.
-    credential_replies:
-        std::collections::HashMap<String, std::collections::VecDeque<serde_json::Value>>,
+    credential_replies: std::collections::HashMap<String, std::collections::VecDeque<serde_json::Value>>,
     /// Bumped by each refresh; 0 means "not read yet" and is shown as version 1.
     version: u64,
     stale: bool,
@@ -466,24 +463,22 @@ async fn serve_capturing_vault(
                     }
                 }
                 let response = match request {
-                    ClientControlRequest::CatalogList { .. } => {
-                        ClientControlResponse::CatalogList {
-                            generation: 1,
-                            modules: vec![CatalogEntry::new(
-                                broca_module_serve::consumer_routes::CREDENTIALS_MODULE_ID,
-                                Vec::new(),
-                                vec![
-                                    "credential.get".into(),
-                                    "credential.get_scoped".into(),
-                                    "credential.status".into(),
-                                    "credential.report_auth_failure".into(),
-                                ],
-                            )
-                            .with_module_version(Some("stand-in".into()))
-                            .with_ready(true)],
-                            subc_ops: Vec::new(),
-                        }
-                    }
+                    ClientControlRequest::CatalogList { .. } => ClientControlResponse::CatalogList {
+                        generation: 1,
+                        modules: vec![CatalogEntry::new(
+                            broca_module_serve::consumer_routes::CREDENTIALS_MODULE_ID,
+                            Vec::new(),
+                            vec![
+                                "credential.get".into(),
+                                "credential.get_scoped".into(),
+                                "credential.status".into(),
+                                "credential.report_auth_failure".into(),
+                            ],
+                        )
+                        .with_module_version(Some("stand-in".into()))
+                        .with_ready(true)],
+                        subc_ops: Vec::new(),
+                    },
                     ClientControlRequest::RouteOpen { .. } => {
                         next_route += 1;
                         ClientControlResponse::RouteOpen {
@@ -505,25 +500,19 @@ async fn serve_capturing_vault(
                 if method == "credential.list_scoped" {
                     let script = record.lock().unwrap().listing.clone();
                     if let Some(script) = script {
-                        requests
-                            .lock()
-                            .unwrap()
-                            .push((method, request["params"].clone()));
+                        requests.lock().unwrap().push((method, request["params"].clone()));
                         match script {
                             ListingReply::Silent => {}
                             ListingReply::Locked => {
-                                let body =
-                                    br#"{"result":{"error":{"code":"vault_locked"}}}"#.to_vec();
+                                let body = br#"{"result":{"error":{"code":"vault_locked"}}}"#.to_vec();
                                 respond(&mut stream, &frame, Priority::Interactive, body).await?;
                             }
                             ListingReply::Listed { listing, release } => {
                                 if let Some(release) = release {
                                     release.notified().await;
                                 }
-                                let body = serde_json::to_vec(
-                                    &serde_json::json!({"result": listing.as_ref()}),
-                                )
-                                .map_err(|error| error.to_string())?;
+                                let body = serde_json::to_vec(&serde_json::json!({"result": listing.as_ref()}))
+                                    .map_err(|error| error.to_string())?;
                                 respond(&mut stream, &frame, Priority::Interactive, body).await?;
                             }
                         }
@@ -575,31 +564,19 @@ async fn serve_capturing_vault(
                         }
                     }
                     let mut state = record.lock().unwrap();
-                    if expiry
-                        .drop_read
-                        .is_some_and(|wanted| state.scoped_reads + 1 >= wanted)
-                    {
+                    if expiry.drop_read.is_some_and(|wanted| state.scoped_reads + 1 >= wanted) {
                         state.scoped_reads += 1;
                         return Ok(());
                     }
                     let codes = &mut state.scoped_daemon_refusals;
-                    let code = if codes.len() > 1 {
-                        codes.pop_front()
-                    } else {
-                        codes.front().copied()
-                    };
-                    if code.is_some() {
-                        state.scoped_reads += 1;
-                    }
+                    let code = if codes.len() > 1 { codes.pop_front() } else { codes.front().copied() };
+                    if code.is_some() { state.scoped_reads += 1; }
                     code
                 } else {
                     None
                 };
                 if let Some(code) = daemon_refusal {
-                    requests
-                        .lock()
-                        .unwrap()
-                        .push((method, request["params"].clone()));
+                    requests.lock().unwrap().push((method, request["params"].clone()));
                     let body = serde_json::to_vec(&serde_json::json!({
                         "code": code,
                         "message": "stand-in refusal"
@@ -621,23 +598,14 @@ async fn serve_capturing_vault(
                 }
                 let scripted = if method == "credential.get_scoped" {
                     let mut state = record.lock().unwrap();
-                    let replies = request["params"]["credential_id"]
-                        .as_str()
+                    let replies = request["params"]["credential_id"].as_str()
                         .and_then(|id| state.credential_replies.get_mut(id));
                     let reply = replies.and_then(|replies| {
-                        if replies.len() > 1 {
-                            replies.pop_front()
-                        } else {
-                            replies.front().cloned()
-                        }
+                        if replies.len() > 1 { replies.pop_front() } else { replies.front().cloned() }
                     });
-                    if reply.is_some() {
-                        state.scoped_reads += 1;
-                    }
+                    if reply.is_some() { state.scoped_reads += 1; }
                     reply
-                } else {
-                    None
-                };
+                } else { None };
                 let reply = match method.as_str() {
                     _ if scripted.is_some() => scripted.unwrap(),
                     "credential.get" => token(1, None),
@@ -687,7 +655,8 @@ async fn serve_capturing_vault(
                                 // The admission read. Its token is served with whatever life
                                 // the script gives it, standing in for a token read long ago.
                                 record.version = 1;
-                                record.expires_at_ms = expiry.first_ttl_ms.map(|ttl| now_ms + ttl);
+                                record.expires_at_ms =
+                                    expiry.first_ttl_ms.map(|ttl| now_ms + ttl);
                             } else {
                                 // A stale record, or one whose token cannot meet the read's
                                 // `min_ttl_ms`, refreshes on this read, as claustrum's engine
@@ -842,9 +811,7 @@ async fn admission_reads_every_credential_kind_by_grant_and_never_sends_credenti
                 daemon.assert_healthy();
                 panic!("vault-resolved admission of {key}: {error:?}")
             });
-        let selection = auth
-            .selection
-            .expect("a fresh vault run freezes a selection");
+        let selection = auth.selection.expect("a fresh vault run freezes a selection");
         assert_eq!(selection.credential_id, key);
         selections.push(selection);
     }
@@ -856,11 +823,10 @@ async fn admission_reads_every_credential_kind_by_grant_and_never_sends_credenti
         vec!["credential.get_scoped", "credential.get_scoped"],
         "one scoped read per credential, and no credential.get at all: {requests:?}"
     );
-    for ((_, sent), (selection, key)) in requests.iter().zip(
-        selections
-            .iter()
-            .zip(["oauth:anthropic", "apikey:deepseek"]),
-    ) {
+    for ((_, sent), (selection, key)) in requests
+        .iter()
+        .zip(selections.iter().zip(["oauth:anthropic", "apikey:deepseek"]))
+    {
         assert_eq!(sent["credential_id"], key);
         assert_eq!(sent.get("handle"), None);
         assert_eq!(sent.get("force_refresh"), None);
@@ -892,6 +858,7 @@ fn fresh_vault_root(label: &str) -> std::path::PathBuf {
     root
 }
 
+
 /// A credentials module that is restarting refuses `route.open` with `target_unavailable`
 /// until it is back. Admission must wait that out and get a fresh token from the vault.
 ///
@@ -911,10 +878,7 @@ async fn a_temporarily_refused_vault_route_is_retried_and_served_by_the_vault() 
     .await;
     let executor =
         executor_with_capturing_vault_within(&root, &daemon, crate::VAULT_READY_TIMEOUT).await;
-    let vault = executor
-        .vault
-        .as_ref()
-        .expect("the vault auth source is wired");
+    let vault = executor.vault.as_ref().expect("the vault auth source is wired");
     assert!(
         vault.cache.get("apikey:deepseek").is_none(),
         "the cache must start empty, or a cached token could admit the run"
@@ -960,20 +924,14 @@ async fn a_terminal_vault_route_refusal_fails_at_once_without_retry() {
         "terminal vault refusal",
         executor.decide_auth("deepseek", None, true, Some(AuthMethod::ApiKey), None),
         || format!("route opens: {}", daemon.route_open_count()),
-    )
-    .await;
+    ).await;
     daemon.assert_healthy();
 
     assert!(
         matches!(result, Err(RunError::Config(ref message)) if message.contains("unknown_module")),
-        "the terminal wire refusal must reach admission: {:?}",
-        result.err()
+        "the terminal wire refusal must reach admission: {:?}", result.err()
     );
-    assert_eq!(
-        daemon.route_open_count(),
-        1,
-        "a terminal refusal is never retried"
-    );
+    assert_eq!(daemon.route_open_count(), 1, "a terminal refusal is never retried");
     assert!(daemon.requests().is_empty());
 
     drop(executor);
@@ -987,35 +945,20 @@ async fn a_terminal_vault_route_refusal_fails_at_once_without_retry() {
 async fn a_vault_route_refusal_that_never_clears_gives_up_within_the_ready_budget() {
     let root = fresh_vault_root("route-refused-forever");
     let daemon = CapturingVaultDaemon::start_with(
-        &root,
-        RouteOpenScript::RefuseForever("target_unavailable"),
-    )
-    .await;
+        &root, RouteOpenScript::RefuseForever("target_unavailable")
+    ).await;
     // Setup and socket authentication use real time. A long injected budget keeps the
     // observed retry barrier independent of runner speed; expiration itself is virtual.
     let budget = Duration::from_secs(3600);
     let executor = executor_with_capturing_vault_within(&root, &daemon, budget).await;
     let auth = tokio::spawn(async move {
-        executor
-            .decide_auth("deepseek", None, true, Some(AuthMethod::ApiKey), None)
-            .await
+        executor.decide_auth("deepseek", None, true, Some(AuthMethod::ApiKey), None).await
     });
     broca_test_support::wait_until("a retry of the vault route", || async {
-        if daemon.route_open_count() > 1 {
-            Ok(())
-        } else {
-            Err(format!(
-                "opens: {}, auth finished: {}",
-                daemon.route_open_count(),
-                auth.is_finished()
-            ))
-        }
-    })
-    .await;
-    assert!(
-        !auth.is_finished(),
-        "a retryable refusal must wait for its deadline"
-    );
+        if daemon.route_open_count() > 1 { Ok(()) }
+        else { Err(format!("opens: {}, auth finished: {}", daemon.route_open_count(), auth.is_finished())) }
+    }).await;
+    assert!(!auth.is_finished(), "a retryable refusal must wait for its deadline");
     tokio::time::pause();
     tokio::time::advance(budget).await;
     let expired = tokio::time::Instant::now();
@@ -1024,24 +967,17 @@ async fn a_vault_route_refusal_that_never_clears_gives_up_within_the_ready_budge
     tokio::time::resume();
     let result = broca_test_support::wait_for("vault readiness deadline", auth, || {
         format!("route opens: {}", daemon.route_open_count())
-    })
-    .await
-    .unwrap();
-    assert!(
-        matches!(result, Err(RunError::Transient(ref message)) if message.contains("target_unavailable")),
-        "the last retryable wire refusal must reach admission as transient: {:?}",
-        result.err()
-    );
+    }).await.unwrap();
+    assert!(matches!(result, Err(RunError::Transient(ref message)) if message.contains("target_unavailable")),
+        "the last retryable wire refusal must reach admission as transient: {:?}", result.err());
     daemon.assert_healthy();
     assert!(daemon.route_open_count() > 1);
     // The daemon can receive a route-open frame after the clock advance even if the client
     // started the open beforehand.
     let starts = daemon.route_open_starts.lock().unwrap().clone();
     assert!(starts.len() > 1, "the client must have recorded its retry");
-    assert!(
-        starts.iter().all(|at| *at < expired),
-        "no route open may start after the readiness deadline"
-    );
+    assert!(starts.iter().all(|at| *at < expired),
+        "no route open may start after the readiness deadline");
     assert!(daemon.requests().is_empty());
     drop(daemon);
     let _ = std::fs::remove_dir_all(root);
@@ -1054,17 +990,12 @@ async fn a_vault_route_refusal_that_never_clears_gives_up_within_the_ready_budge
 #[tokio::test]
 async fn a_refused_vault_route_served_from_cache_records_no_request() {
     let root = fresh_vault_root("route-refused-cache-served");
-    let daemon = CapturingVaultDaemon::start_with(
-        &root,
-        RouteOpenScript::RefuseForever("target_unavailable"),
-    )
-    .await;
+    let daemon =
+        CapturingVaultDaemon::start_with(&root, RouteOpenScript::RefuseForever("target_unavailable"))
+            .await;
     let executor =
         executor_with_capturing_vault_within(&root, &daemon, Duration::from_secs(1)).await;
-    let vault = executor
-        .vault
-        .as_ref()
-        .expect("the vault auth source is wired");
+    let vault = executor.vault.as_ref().expect("the vault auth source is wired");
     vault.cache.insert(
         "apikey:deepseek".to_string(),
         VaultToken {
@@ -1100,9 +1031,7 @@ async fn a_refused_vault_route_served_from_cache_records_no_request() {
         daemon.requests().is_empty(),
         "the vault never received a read"
     );
-    let selection = auth
-        .selection
-        .expect("a fresh vault run freezes a selection");
+    let selection = auth.selection.expect("a fresh vault run freezes a selection");
     assert_eq!(
         selection.vault_request, None,
         "the vault never saw the request, so the run must not claim one"
@@ -1159,9 +1088,7 @@ fn vault_reload_test_request(root: &std::path::Path) -> broca_core::RunRequest {
     req.model = broca_protocol::request::ModelHandle::new("deepseek", "alias-model");
     req.input = vec![broca_protocol::Message::new(
         broca_protocol::Role::User,
-        vec![broca_protocol::ContentBlock::Text {
-            text: "hello".into(),
-        }],
+        vec![broca_protocol::ContentBlock::Text { text: "hello".into() }],
     )];
     req
 }
@@ -1189,10 +1116,7 @@ async fn fresh_store_run_refused_by_vault(
     }
     let end = serve_store_run(&executor, &mut session, &parts, req, StoreRunMode::Fresh).await;
     assert_scoped_refusal_pair(&daemon);
-    assert!(
-        session.operations.run.is_none(),
-        "refused admission must not write RunStart"
-    );
+    assert!(session.operations.run.is_none(), "refused admission must not write RunStart");
     assert!(provider.requests.lock().unwrap().is_empty());
 
     drop(executor);
@@ -1207,14 +1131,12 @@ async fn fresh_store_run_refused_by_vault(
 #[tokio::test]
 async fn vault_reload_proof_requires_both_scoped_refusals_on_a_fresh_queued_run() {
     let _catalog = install_deepseek_test_catalog();
-    let proved =
-        fresh_store_run_refused_by_vault("queued-double-reload", DOUBLE_VAULT_RELOAD, true).await;
+    let proved = fresh_store_run_refused_by_vault("queued-double-reload", DOUBLE_VAULT_RELOAD, true).await;
     let control = fresh_store_run_refused_by_vault(
         "queued-mixed-refusals",
         ["unknown_channel", "module_reloading"],
         true,
-    )
-    .await;
+    ).await;
     let RunError::VaultReloadRefused(proved_text) = &proved else {
         panic!("expected the double reload proof, got {proved:?}");
     };
@@ -1229,12 +1151,8 @@ async fn vault_reload_proof_requires_both_scoped_refusals_on_a_fresh_queued_run(
 #[tokio::test]
 async fn vault_reload_proof_also_marks_fresh_direct_admission() {
     let _catalog = install_deepseek_test_catalog();
-    let error =
-        fresh_store_run_refused_by_vault("direct-double-reload", DOUBLE_VAULT_RELOAD, false).await;
-    assert!(
-        matches!(error, RunError::VaultReloadRefused(ref text) if text == VAULT_RELOAD_TRANSIENT_TEXT),
-        "{error:?}"
-    );
+    let error = fresh_store_run_refused_by_vault("direct-double-reload", DOUBLE_VAULT_RELOAD, false).await;
+    assert!(matches!(error, RunError::VaultReloadRefused(ref text) if text == VAULT_RELOAD_TRANSIENT_TEXT), "{error:?}");
 }
 
 #[tokio::test]
@@ -1242,8 +1160,7 @@ async fn vault_reload_proof_does_not_change_resume_refusal() {
     use broca_module::executor::{StoreRunError, StoreRunMode};
     let _catalog = install_deepseek_test_catalog();
     let root = fresh_vault_root("resume-double-reload");
-    let daemon =
-        CapturingVaultDaemon::start_handling_reports(&root, ReportScript::NeedsReauth).await;
+    let daemon = CapturingVaultDaemon::start_handling_reports(&root, ReportScript::NeedsReauth).await;
     daemon.record.lock().unwrap().reported = true;
     let provider = resume_http_fixture().await;
     let executor = executor_with_capturing_vault(&root, &daemon)
@@ -1255,20 +1172,9 @@ async fn vault_reload_proof_does_not_change_resume_refusal() {
     ));
     // Let the first admission write a real RunStart but pause without calling the provider.
     let mut req = vault_reload_test_request(&root);
-    let paused = serve_store_run(
-        &executor,
-        &mut session,
-        &parts,
-        req.clone(),
-        StoreRunMode::Fresh,
-    )
-    .await
-    .result
-    .unwrap();
-    assert_eq!(
-        paused.paused,
-        Some(broca_protocol::PauseReason::AuthRequired)
-    );
+    let paused = serve_store_run(&executor, &mut session, &parts, req.clone(), StoreRunMode::Fresh)
+        .await.result.unwrap();
+    assert_eq!(paused.paused, Some(broca_protocol::PauseReason::AuthRequired));
     assert_eq!(methods(&daemon.requests()), ["credential.get_scoped"]);
     assert_eq!(daemon.route_open_count(), 1);
 
@@ -1280,10 +1186,7 @@ async fn vault_reload_proof_does_not_change_resume_refusal() {
     assert_eq!(daemon.route_open_count(), 2);
     assert!(provider.requests.lock().unwrap().is_empty());
     let Err(StoreRunError::Admission(error @ RunError::Transient(_))) = end.result else {
-        panic!(
-            "a resumed run must keep the original transient refusal, got {:?}",
-            end.result
-        );
+        panic!("a resumed run must keep the original transient refusal, got {:?}", end.result);
     };
     let original = RunError::Transient(VAULT_RELOAD_TRANSIENT_TEXT.into());
     assert_eq!(error.to_string(), original.to_string());
@@ -1333,31 +1236,18 @@ async fn assert_vault_health_serving_cached(
     let opener = broca_module::DefaultOpener::new(
         Arc::new(broca_core::FileLeaseStore::new(root.join("leases"))),
         Arc::new(NeverRuns),
-        Arc::new(broca_module::store_open::StoreSlot::awaiting_key(
-            root, None,
-        )),
+        Arc::new(broca_module::store_open::StoreSlot::awaiting_key(root, None)),
     );
     let registry = Arc::new(broca_module::LineageRegistry::new(Arc::new(opener)));
     let (mut client, server) = tokio::io::duplex(64 * 1024);
     let (read, write) = tokio::io::split(server);
-    let serve = broca_module_serve::serve_connection(
-        read,
-        write,
-        "broca",
-        registry.clone(),
-        registry,
-        gauge,
-    );
+    let serve = broca_module_serve::serve_connection(read, write, "broca", registry.clone(), registry, gauge);
     let probe = async move {
         let flags = Flags::new(false, Priority::Passive, false);
         let hello = read_frame(&mut client).await.unwrap().unwrap();
         assert_eq!(hello.header.ty, FrameType::Hello);
         let ack = Frame::build(
-            FrameType::HelloAck,
-            flags,
-            0,
-            0,
-            hello.header.corr,
+            FrameType::HelloAck, flags, 0, 0, hello.header.corr,
             serde_json::to_vec(&ModuleHelloAckBody {
                 resume_token: None,
                 negotiated_ver: PROTOCOL_VERSION,
@@ -1365,49 +1255,29 @@ async fn assert_vault_health_serving_cached(
                 subc_capabilities: vec![],
                 storage: None,
                 machine_id: None,
-            })
-            .unwrap(),
-        )
-        .unwrap();
+            }).unwrap(),
+        ).unwrap();
         write_frame(&mut client, &ack).await.unwrap();
         let probe = Frame::build(
-            FrameType::Request,
-            flags,
-            0,
-            0,
-            2,
+            FrameType::Request, flags, 0, 0, 2,
             serde_json::to_vec(&ModuleControlRequest::HealthCheck {}).unwrap(),
-        )
-        .unwrap();
+        ).unwrap();
         write_frame(&mut client, &probe).await.unwrap();
         let reply = read_frame(&mut client).await.unwrap().unwrap();
-        assert_eq!(
-            (reply.header.ty, reply.header.channel, reply.header.corr),
-            (FrameType::Response, 0, 2)
-        );
+        assert_eq!((reply.header.ty, reply.header.channel, reply.header.corr), (FrameType::Response, 0, 2));
         serde_json::from_slice::<ModuleControlResponse>(&reply.body).unwrap()
     };
     let (served, health) = broca_test_support::wait_for(
         "the vault health reply",
         async { tokio::join!(serve, probe) },
         || "the health probe uses an in-memory connection".into(),
-    )
-    .await;
+    ).await;
     served.unwrap();
-    let ModuleControlResponse::HealthCheck {
-        status,
-        detail,
-        metrics,
-        ..
-    } = health
-    else {
+    let ModuleControlResponse::HealthCheck { status, detail, metrics, .. } = health else {
         panic!("expected a health.check response");
     };
     assert_eq!(status, HealthStatus::Degraded);
-    assert_eq!(
-        detail.as_deref(),
-        Some("vault unreachable; serving cached credentials")
-    );
+    assert_eq!(detail.as_deref(), Some("vault unreachable; serving cached credentials"));
     assert_eq!(metrics.unwrap()["vault"], "broken");
 }
 
@@ -1431,13 +1301,7 @@ async fn a_missing_paid_account_pin_does_not_read_the_only_other_account() {
     .await;
 
     let result = executor
-        .decide_auth(
-            "synthetic",
-            None,
-            true,
-            Some(AuthMethod::ApiKey),
-            Some("removed"),
-        )
+        .decide_auth("synthetic", None, true, Some(AuthMethod::ApiKey), Some("removed"))
         .await;
     daemon.assert_healthy();
     assert!(
@@ -1448,21 +1312,11 @@ async fn a_missing_paid_account_pin_does_not_read_the_only_other_account() {
     assert!(daemon.scoped_reads().is_empty());
 
     let listed_pin = executor
-        .decide_auth(
-            "synthetic",
-            None,
-            true,
-            Some(AuthMethod::ApiKey),
-            Some("main"),
-        )
+        .decide_auth("synthetic", None, true, Some(AuthMethod::ApiKey), Some("main"))
         .await
         .unwrap_or_else(|error| panic!("the listed pin must still resolve: {error:?}"));
     assert_eq!(
-        listed_pin
-            .selection
-            .unwrap()
-            .resolved_credential_id
-            .as_deref(),
+        listed_pin.selection.unwrap().resolved_credential_id.as_deref(),
         Some("apikey:synthetic:main")
     );
     let reads = daemon.scoped_reads();
@@ -1479,10 +1333,7 @@ async fn a_remapped_key_cannot_use_the_old_vault_record_during_an_outage() {
     let root = fresh_vault_root("remapped-key-outage");
     let daemon = CapturingVaultDaemon::start_expiring(
         &root,
-        ExpiryScript {
-            drop_read: Some(2),
-            ..ExpiryScript::default()
-        },
+        ExpiryScript { drop_read: Some(2), ..ExpiryScript::default() },
     )
     .await;
     let listing = synthetic_rows();
@@ -1496,28 +1347,15 @@ async fn a_remapped_key_cannot_use_the_old_vault_record_during_an_outage() {
     .await;
 
     let admit = || executor.decide_auth("synthetic", None, true, Some(AuthMethod::ApiKey), None);
-    let initial = admit()
-        .await
-        .unwrap_or_else(|error| panic!("initial read failed: {error:?}"));
+    let initial = admit().await.unwrap_or_else(|error| panic!("initial read failed: {error:?}"));
     let selection = initial.selection.unwrap();
     assert_eq!(selection.credential_id, "apikey:synthetic");
-    assert_eq!(
-        selection.resolved_credential_id.as_deref(),
-        Some("apikey:synthetic:main")
-    );
+    assert_eq!(selection.resolved_credential_id.as_deref(), Some("apikey:synthetic:main"));
 
-    let cached = admit()
-        .await
-        .unwrap_or_else(|error| panic!("the same record should serve from cache: {error:?}"));
+    let cached = admit().await.unwrap_or_else(|error| panic!("the same record should serve from cache: {error:?}"));
     let selection = cached.selection.unwrap();
-    assert_eq!(
-        selection.resolved_credential_id.as_deref(),
-        Some("apikey:synthetic:main")
-    );
-    assert!(
-        selection.vault_request.is_none(),
-        "the stand-in dropped the read"
-    );
+    assert_eq!(selection.resolved_credential_id.as_deref(), Some("apikey:synthetic:main"));
+    assert!(selection.vault_request.is_none(), "the stand-in dropped the read");
 
     let replacement = listed_credentials([("apikey:synthetic", "apikey:synthetic:replacement")]);
     listing.store((*replacement.get().unwrap().0).clone());
@@ -1593,9 +1431,7 @@ async fn a_key_is_read_by_grant_as_its_resolved_row_and_records_get_scoped() {
         .all(|identity| identity.as_deref() == Some("broca")));
 
     for (auth, key) in [(mapped, "apikey:synthetic"), (unmapped, "apikey:other")] {
-        let selection = auth
-            .selection
-            .expect("a fresh vault run freezes a selection");
+        let selection = auth.selection.expect("a fresh vault run freezes a selection");
         // The routing key is what the run froze; the alias only changes what the vault is asked.
         assert_eq!(selection.credential_id, key);
         assert_eq!(
@@ -1647,48 +1483,15 @@ async fn a_resume_reads_its_frozen_selection_verbatim_or_as_a_broca_key() {
     let resume = |frozen: &'static str, method: Option<&'static str>| {
         let executor = &executor;
         async move {
-            executor
-                .decide_auth_with_account(
-                    "anthropic",
-                    Some(frozen),
-                    method,
-                    None,
-                    false,
-                    None,
-                    None,
-                    &AccountChoice::NotApplicable,
-                    None,
-                    false,
-                    false,
-                )
+            executor.decide_auth_with_account("anthropic", Some(frozen), method, None, false, None, None, &AccountChoice::NotApplicable, None, false, false)
                 .await
         }
     };
     for (frozen, method, read, expected) in [
-        (
-            "work-claude",
-            Some("oauth"),
-            "work-claude",
-            AuthMethod::Oauth,
-        ),
-        (
-            "apikey:openai:x",
-            Some("oauth"),
-            "apikey:openai:x",
-            AuthMethod::Oauth,
-        ),
-        (
-            "oauth:anthropic:work",
-            Some("oauth"),
-            "oauth:anthropic:work",
-            AuthMethod::Oauth,
-        ),
-        (
-            "oauth:anthropic:work",
-            None,
-            "vault-alias-id",
-            AuthMethod::Oauth,
-        ),
+        ("work-claude", Some("oauth"), "work-claude", AuthMethod::Oauth),
+        ("apikey:openai:x", Some("oauth"), "apikey:openai:x", AuthMethod::Oauth),
+        ("oauth:anthropic:work", Some("oauth"), "oauth:anthropic:work", AuthMethod::Oauth),
+        ("oauth:anthropic:work", None, "vault-alias-id", AuthMethod::Oauth),
     ] {
         let before = daemon.requests().len();
         let resolved = resume(frozen, method).await.unwrap_or_else(|error| {
@@ -1700,10 +1503,7 @@ async fn a_resume_reads_its_frozen_selection_verbatim_or_as_a_broca_key() {
         assert_eq!(requests[before].1["credential_id"], read, "{frozen}");
         assert_eq!(resolved.method, Some(expected), "{frozen}");
         let selection = resolved.selection.expect("a resume keeps its selection");
-        assert_eq!(
-            selection.credential_id, frozen,
-            "the frozen id is kept verbatim"
-        );
+        assert_eq!(selection.credential_id, frozen, "the frozen id is kept verbatim");
         assert_eq!(selection.auth_method.as_deref(), method, "{frozen}");
     }
     let before = daemon.requests().len();
@@ -1798,18 +1598,11 @@ async fn a_scoped_read_without_a_consumer_identity_is_refused_before_sending() {
     daemon.assert_healthy();
 
     assert!(daemon.requests().is_empty(), "the stand-in saw a request");
-    assert_eq!(
-        daemon.route_open_count(),
-        0,
-        "the stand-in saw a route open"
-    );
+    assert_eq!(daemon.route_open_count(), 0, "the stand-in saw a route open");
     let RunError::Config(message) = refusal else {
         panic!("a missing identity is a configuration refusal, got {refusal:?}");
     };
-    assert!(
-        message.contains("no supervised consumer identity"),
-        "{message}"
-    );
+    assert!(message.contains("no supervised consumer identity"), "{message}");
     assert!(message.contains("supervised broca module"), "{message}");
     assert!(message.contains("apikey:synthetic:main"), "{message}");
 
@@ -1833,10 +1626,7 @@ async fn a_wire_auth_failure_is_reported_by_credential_id_on_the_exact_wire_shap
         supervised_broca_identity(),
     )
     .await;
-    let vault = executor
-        .vault
-        .as_ref()
-        .expect("the vault auth source is wired");
+    let vault = executor.vault.as_ref().expect("the vault auth source is wired");
 
     let key = |credential_id: &str| broca_core::AuthSelection {
         billing_vault_facts: None,
@@ -1941,14 +1731,8 @@ async fn refresh_after_a_rejection(label: &str, reports: ReportScript, status: u
     );
 
     let (refreshed, logs) = capture_credential_logs(async {
-        refresh
-            .refresher
-            .0
-            .refresh_rejected_secret(status)
-            .await
-            .into_token()
-    })
-    .await;
+        refresh.refresher.0.refresh_rejected_secret(status).await.into_token()
+    }).await;
     daemon.assert_healthy();
     let cached = executor
         .vault
@@ -1988,9 +1772,7 @@ const REPORT_THEN_REREAD: [&str; 3] = [
 #[tokio::test]
 async fn an_applied_report_then_a_newer_token_re_sends_once() {
     let recovery = refresh_after_a_401("in-run-applied", ReportScript::MarksStale).await;
-    let refreshed = recovery
-        .refreshed
-        .expect("the re-read served a newer token");
+    let refreshed = recovery.refreshed.expect("the re-read served a newer token");
     assert!(
         refreshed.secret == "stand-in-token-v2",
         "the refreshed secret is the newer token: false"
@@ -2006,24 +1788,10 @@ async fn an_applied_report_then_a_newer_token_re_sends_once() {
         }
     );
     assert_eq!(recovery.served, 2, "the run now uses the refreshed version");
-    assert_eq!(
-        recovery.cached,
-        Some(2),
-        "the cache holds the refreshed token"
-    );
-    assert_eq!(
-        recovery.reported,
-        Some(1),
-        "the rejected version counts as reported"
-    );
+    assert_eq!(recovery.cached, Some(2), "the cache holds the refreshed token");
+    assert_eq!(recovery.reported, Some(1), "the rejected version counts as reported");
     assert_eq!(recovery.logs.len(), 1);
-    assert!(
-        recovery.logs[0].contains("outcome=refreshed")
-            && recovery.logs[0].contains("old_version=1")
-            && recovery.logs[0].contains("new_version=2"),
-        "{}",
-        recovery.logs[0]
-    );
+    assert!(recovery.logs[0].contains("outcome=refreshed") && recovery.logs[0].contains("old_version=1") && recovery.logs[0].contains("new_version=2"), "{}", recovery.logs[0]);
     assert!(!recovery.logs[0].contains("stand-in-token"));
     assert_eq!(methods(&recovery.requests), REPORT_THEN_REREAD);
     let (admission, report, reread) = (
@@ -2031,10 +1799,7 @@ async fn an_applied_report_then_a_newer_token_re_sends_once() {
         &recovery.requests[1].1,
         &recovery.requests[2].1,
     );
-    assert_eq!(
-        reread, admission,
-        "the re-read is the same credential and demand"
-    );
+    assert_eq!(reread, admission, "the re-read is the same credential and demand");
     assert_eq!(
         report,
         &serde_json::json!({
@@ -2051,7 +1816,8 @@ async fn an_applied_report_then_a_newer_token_re_sends_once() {
 /// hard-coded 401 cannot pass.
 #[tokio::test]
 async fn the_in_step_report_carries_the_rejections_own_status() {
-    let recovery = refresh_after_a_rejection("in-run-status", ReportScript::MarksStale, 403).await;
+    let recovery =
+        refresh_after_a_rejection("in-run-status", ReportScript::MarksStale, 403).await;
     assert_eq!(methods(&recovery.requests), REPORT_THEN_REREAD);
     assert_eq!(
         recovery.requests[1].1,
@@ -2076,26 +1842,12 @@ async fn a_not_applied_report_with_an_unchanged_version_pauses_without_re_sendin
         "an unchanged version must not be re-sent"
     );
     assert_eq!(recovery.served, 1);
-    assert_eq!(
-        recovery.cached, None,
-        "the rejected version is not cached again"
-    );
+    assert_eq!(recovery.cached, None, "the rejected version is not cached again");
     assert_eq!(recovery.reported, Some(1));
     assert_eq!(methods(&recovery.requests), REPORT_THEN_REREAD);
     assert_eq!(recovery.logs.len(), 1);
-    assert!(
-        recovery.logs[0].starts_with("message=credential reread "),
-        "{}",
-        recovery.logs[0]
-    );
-    assert!(
-        recovery.logs[0].contains("outcome=same_version")
-            && recovery.logs[0].contains("rejected_version=1")
-            && recovery.logs[0].contains("served_version=1")
-            && recovery.logs[0].contains("expires_at_ms=none"),
-        "{}",
-        recovery.logs[0]
-    );
+    assert!(recovery.logs[0].starts_with("message=credential reread "), "{}", recovery.logs[0]);
+    assert!(recovery.logs[0].contains("outcome=same_version") && recovery.logs[0].contains("rejected_version=1") && recovery.logs[0].contains("served_version=1") && recovery.logs[0].contains("expires_at_ms=none"), "{}", recovery.logs[0]);
     assert!(!recovery.logs[0].contains("stand-in-token"));
 }
 
@@ -2117,24 +1869,12 @@ async fn a_stale_report_then_a_newer_token_from_another_reader_re_sends_once() {
 #[tokio::test]
 async fn needs_reauth_on_the_re_read_yields_no_token() {
     let recovery = refresh_after_a_401("in-run-reauth", ReportScript::NeedsReauth).await;
-    assert!(
-        recovery.refreshed.is_none(),
-        "needs_reauth must not produce a token"
-    );
+    assert!(recovery.refreshed.is_none(), "needs_reauth must not produce a token");
     assert_eq!(recovery.served, 1);
-    assert_eq!(
-        recovery.cached, None,
-        "neither the rejected token nor anything else is cached"
-    );
+    assert_eq!(recovery.cached, None, "neither the rejected token nor anything else is cached");
     assert_eq!(methods(&recovery.requests), REPORT_THEN_REREAD);
     assert_eq!(recovery.logs.len(), 1);
-    assert!(
-        recovery.logs[0].contains("outcome=reread_failed")
-            && recovery.logs[0].contains("error_class=CredentialUnusable")
-            && recovery.logs[0].contains("vault_replied=true"),
-        "{}",
-        recovery.logs[0]
-    );
+    assert!(recovery.logs[0].contains("outcome=reread_failed") && recovery.logs[0].contains("error_class=CredentialUnusable") && recovery.logs[0].contains("vault_replied=true"), "{}", recovery.logs[0]);
     assert!(!recovery.logs[0].contains("stand-in-token"));
 }
 
@@ -2180,8 +1920,7 @@ async fn pre_send_check(label: &str, expiry: ExpiryScript, then_401: bool) -> Pr
             ExpiringRefresh::Unavailable => None,
             ExpiringRefresh::NeedsReauth { .. } => panic!("this script never loses its sign-in"),
         }
-    })
-    .await;
+    }).await;
     daemon.assert_healthy();
     let served = refresh.served_version.load(Ordering::SeqCst);
     let served_expires_at_ms = *refresh.served_expires_at_ms.lock().unwrap();
@@ -2195,12 +1934,7 @@ async fn pre_send_check(label: &str, expiry: ExpiryScript, then_401: bool) -> Pr
         .map(|token| token.record_version);
     let requests = daemon.requests();
     let after_401 = if then_401 {
-        refresh
-            .refresher
-            .0
-            .refresh_rejected_secret(401)
-            .await
-            .into_token()
+        refresh.refresher.0.refresh_rejected_secret(401).await.into_token()
     } else {
         None
     };
@@ -2264,10 +1998,7 @@ async fn an_expiring_token_is_re_read_before_the_send_without_a_failure_report()
         ["credential.get_scoped", "credential.get_scoped"],
         "admission and one re-read, and no failure report"
     );
-    assert_eq!(
-        check.requests[1].1, check.requests[0].1,
-        "the same credential and demand"
-    );
+    assert_eq!(check.requests[1].1, check.requests[0].1, "the same credential and demand");
     assert_eq!(check.served, 2, "the run now uses the refreshed version");
     assert!(
         check
@@ -2303,9 +2034,9 @@ async fn a_token_with_thirty_minutes_left_is_not_re_read() {
     assert_eq!(check.served, 1);
 }
 
-/// An API key has no expiry, so the check never asks the vault anything.
+/// With no change in the listing, an API key has no reason to be read again.
 #[tokio::test]
-async fn an_api_key_without_an_expiry_is_never_re_read() {
+async fn an_unchanged_api_key_without_an_expiry_is_not_re_read() {
     let check = pre_send_check("pre-send-api-key", ExpiryScript::default(), false).await;
     assert!(check.refreshed.is_none());
     assert_eq!(
@@ -2318,6 +2049,41 @@ async fn an_api_key_without_an_expiry_is_never_re_read() {
     assert_eq!(check.logs.len(), 1);
     assert!(check.logs[0].contains("has no expiry"));
     assert!(!check.logs[0].contains("stand-in-token"));
+}
+
+/// The service notifies us of a replaced key and, later, of an older backup restored over
+/// it. No provider rejection or expiry is needed. The vault is asked once per change.
+#[tokio::test]
+async fn a_running_turn_follows_a_replaced_or_restored_api_key() {
+    let root = fresh_vault_root("static-key-changed");
+    let daemon = CapturingVaultDaemon::start(&root).await;
+    let mut executor = executor_with_capturing_vault(&root, &daemon).await;
+    let vault = Arc::get_mut(executor.vault.as_mut().unwrap()).unwrap();
+    vault.cache = VaultLkgCache::following(vault.listing.clone());
+    let auth = executor
+        .decide_auth("deepseek", None, true, Some(AuthMethod::ApiKey), None)
+        .await
+        .unwrap();
+    let vault = executor.vault.as_ref().unwrap();
+    let refresh = executor.run_refresher(&auth).unwrap();
+    let id = "apikey:deepseek";
+    for version in [2, 1] {
+        let mut listing = (*vault.listing.get().unwrap().0).clone();
+        let row = listing.credentials.iter_mut().find(|row| row.id == id).unwrap();
+        row.record_version = version;
+        daemon.record.lock().unwrap().version = version;
+        vault.listing.store(listing);
+        assert!(vault.cache.get(id).is_none(), "the previous key is no longer a fallback");
+        let ExpiringRefresh::Token(token) = refresh.0.refresh_expiring_secret().await else {
+            panic!("expected a fresh read of key version {version}");
+        };
+        assert_eq!(token.evidence.record_version, Some(version));
+        assert_eq!(token.evidence.reason.as_deref(), Some("replaced"));
+        assert_eq!(vault.cache.get(id).unwrap().record_version, version);
+        assert!(matches!(refresh.0.refresh_expiring_secret().await, ExpiringRefresh::Unavailable));
+    }
+    assert_eq!(methods(&daemon.requests()), ["credential.get_scoped"; 3]);
+    daemon.assert_healthy();
 }
 
 /// The vault refuses the pre-send re-read: no token comes back, so the attempt goes out with
@@ -2335,10 +2101,7 @@ async fn a_failed_pre_send_re_read_keeps_the_held_token_and_a_401_still_recovers
         true,
     )
     .await;
-    assert!(
-        check.refreshed.is_none(),
-        "a refused re-read yields no token"
-    );
+    assert!(check.refreshed.is_none(), "a refused re-read yields no token");
     assert_eq!(check.served, 1, "the run keeps the held version");
     let recovered = check.after_401.expect("the 401 path still recovers");
     assert_eq!(recovered.evidence.record_version, Some(2));
@@ -2379,10 +2142,7 @@ fn the_run_end_report_names_only_a_rejection_nothing_has_reported() {
         record_version,
     };
     // In-step refresh already reported v1, the version the run last sent.
-    assert_eq!(
-        run_end_report_target(Some(&in_run(2, Some(1), None)), 1, 401),
-        None
-    );
+    assert_eq!(run_end_report_target(Some(&in_run(2, Some(1), None)), 1, 401), None);
     // The refreshed v2 was sent and rejected too: report v2 alone, with its own status.
     assert_eq!(
         run_end_report_target(Some(&in_run(2, Some(1), Some(rejection(403, 2)))), 2, 401),
@@ -2410,10 +2170,7 @@ struct ChatgptRouting {
 #[async_trait::async_trait]
 impl broca_module_serve::account_routing::RoutingTransport for ChatgptRouting {
     async fn request(&self, body: Vec<u8>) -> broca_module_serve::account_routing::RoutingReply {
-        self.requests
-            .lock()
-            .unwrap()
-            .push(serde_json::from_slice(&body).unwrap());
+        self.requests.lock().unwrap().push(serde_json::from_slice(&body).unwrap());
         Ok(Ok(serde_json::to_vec(&serde_json::json!({"result": {
             "account": {"provider": "openai", "method": "chatgpt", "account_id": "chatgpt-b", "credential_id": "chatgpt:openai:second"},
             "reason": {"decision_id": "chatgpt-decision"}
@@ -2422,117 +2179,51 @@ impl broca_module_serve::account_routing::RoutingTransport for ChatgptRouting {
 }
 
 async fn routed_chatgpt_choice() -> AccountChoice {
-    use broca_module_serve::account_routing::{
-        choose_account, ChoiceInputs, RoutingClient, ADMISSION_BUDGET,
-    };
-    let routing = Arc::new(ChatgptRouting {
-        requests: Default::default(),
-    });
-    let client = RoutingClient::new(
-        routing.clone(),
-        broca_module_serve::account_routing::AccountSelectionConfig::default(),
-    );
-    let candidates = [
-        ("chatgpt:openai", "chatgpt-a"),
-        ("chatgpt:openai:second", "chatgpt-b"),
-    ]
-    .into_iter()
-    .map(|(id, account)| broca_subc::vault::ScopedCredential {
-        id: id.into(),
-        categories: vec!["openai".into()],
-        credential_type: "chatgpt".into(),
-        serves: vec!["openai".into()],
-        refresh_adapter: Some("openai".into()),
-        state: "active".into(),
-        record_version: 1,
-        operations: vec!["read".into()],
-        account_id: Some(account.into()),
-        email: None,
-        org_name: None,
-        provider_ids: vec!["openai".into()],
-        auth_method: Some("chatgpt".into()),
-        charge_basis: None,
-        charge_basis_source: None,
-        charge_basis_until_ms: None,
-        incarnation: None,
-    })
-    .collect();
+    use broca_module_serve::account_routing::{choose_account, ChoiceInputs, RoutingClient, ADMISSION_BUDGET};
+    let routing = Arc::new(ChatgptRouting { requests: Default::default() });
+    let client = RoutingClient::new(routing.clone(), broca_module_serve::account_routing::AccountSelectionConfig::default());
+    let candidates = [ ("chatgpt:openai", "chatgpt-a"), ("chatgpt:openai:second", "chatgpt-b") ]
+        .into_iter().map(|(id, account)| broca_subc::vault::ScopedCredential {
+            id: id.into(), categories: vec!["openai".into()], credential_type: "chatgpt".into(),
+            serves: vec!["openai".into()], refresh_adapter: Some("openai".into()), state: "active".into(),
+            record_version: 1, operations: vec!["read".into()], account_id: Some(account.into()),
+            email: None, org_name: None,
+            provider_ids: vec!["openai".into()], auth_method: Some("chatgpt".into()),
+            charge_basis: None, charge_basis_source: None, charge_basis_until_ms: None, incarnation: None,
+        }).collect();
     let listing = Arc::new(broca_subc::vault::ScopedList {
-        credentials: candidates,
-        grants: 1,
-        grant_tuples: Vec::new(),
-        view: "chatgpt-view".into(),
+        credentials: candidates, grants: 1, grant_tuples: Vec::new(), view: "chatgpt-view".into(),
     });
     let credential = broca_module_serve::CredentialId::parse("chatgpt:openai").unwrap();
-    let choice = choose_account(
-        &client,
-        ChoiceInputs {
-            catalog_serves: &|_: &str| true,
-            decision_id: None,
-            account_route: None,
-            service_tier: None,
-            pool: None,
-            credential_id: None,
-            hold_cap: Default::default(),
-            conversation_key: None,
-            inherited_conversation_key: None,
-            static_credential: &credential,
-            caller_named_account: false,
-            model: "gpt-6.1",
-            session: &broca_protocol::BindIdentity::new("/tmp", "broca", "chatgpt"),
-            send_id: None,
-            run_id: "chatgpt-run",
-            initial_input_bytes: 42,
-            head_turn: false,
-            warm_credential: None,
-        },
-        async { Some(listing) },
-        tokio::time::Instant::now() + ADMISSION_BUDGET,
-    )
-    .await
-    .unwrap();
+    let choice = choose_account(&client, ChoiceInputs { catalog_serves: &|_: &str| true, decision_id: None, account_route: None, service_tier: None, pool: None, credential_id: None,
+    hold_cap: Default::default(),
+    conversation_key: None, inherited_conversation_key: None,
+    static_credential: &credential, caller_named_account: false,
+    model: "gpt-6.1", session: &broca_protocol::BindIdentity::new("/tmp", "broca", "chatgpt"),
+    send_id: None,
+    run_id: "chatgpt-run", initial_input_bytes: 42,
+    head_turn: false,
+    warm_credential: None,
+    }, async { Some(listing) }, tokio::time::Instant::now() + ADMISSION_BUDGET).await.unwrap();
     let requests = routing.requests.lock().unwrap();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0]["params"]["provider"], "openai");
-    assert_eq!(
-        requests[0]["params"]["candidates"]["accounts"],
-        serde_json::json!([
-            {"account_id": "chatgpt-a", "credential_id": "chatgpt:openai"},
-            {"account_id": "chatgpt-b", "credential_id": "chatgpt:openai:second"}
-        ])
-    );
+    assert_eq!(requests[0]["params"]["candidates"]["accounts"], serde_json::json!([
+        {"account_id": "chatgpt-a", "credential_id": "chatgpt:openai"},
+        {"account_id": "chatgpt-b", "credential_id": "chatgpt:openai:second"}
+    ]));
     choice
 }
 
 #[tokio::test]
 async fn routed_chatgpt_reads_the_second_credential_and_freezes_the_decision() {
     let root = fresh_vault_root("chatgpt-routed");
-    let daemon = CapturingVaultDaemon::start_expiring(
-        &root,
-        ExpiryScript {
-            account_id: Some("chatgpt-b"),
-            ..ExpiryScript::default()
-        },
-    )
-    .await;
+    let daemon = CapturingVaultDaemon::start_expiring(&root, ExpiryScript {
+        account_id: Some("chatgpt-b"), ..ExpiryScript::default()
+    }).await;
     let executor = executor_with_capturing_vault(&root, &daemon).await;
     let choice = routed_chatgpt_choice().await;
-    let resolved = executor
-        .decide_auth_with_account(
-            "openai",
-            None,
-            None,
-            None,
-            true,
-            Some(AuthMethod::Chatgpt),
-            None,
-            &choice,
-            None,
-            false,
-            false,
-        )
-        .await
-        .unwrap();
+    let resolved = executor.decide_auth_with_account("openai", None, None, None, true, Some(AuthMethod::Chatgpt), None, &choice, None, false, false).await.unwrap();
     let selection = resolved.selection.unwrap();
     assert_eq!(selection.credential_id, "chatgpt:openai:second");
     assert_eq!(selection.account_ref.as_deref(), Some("chatgpt-b"));
@@ -2540,10 +2231,7 @@ async fn routed_chatgpt_reads_the_second_credential_and_freezes_the_decision() {
     assert_eq!(selection.auth_method.as_deref(), Some("chatgpt"));
     let frozen = serde_json::to_value(selection).unwrap();
     assert_eq!(frozen["account_decision"]["path"], "routed");
-    assert_eq!(
-        frozen["account_decision"]["decision_id"],
-        "chatgpt-decision"
-    );
+    assert_eq!(frozen["account_decision"]["decision_id"], "chatgpt-decision");
     let requests = daemon.requests();
     assert_eq!(methods(&requests), ["credential.get_scoped"]);
     assert_eq!(requests[0].1["credential_id"], "chatgpt:openai:second");
@@ -2554,125 +2242,55 @@ async fn routed_chatgpt_reads_the_second_credential_and_freezes_the_decision() {
 #[tokio::test]
 async fn routed_chatgpt_refuses_a_different_vault_account_identity() {
     let root = fresh_vault_root("chatgpt-mismatch");
-    let daemon = CapturingVaultDaemon::start_expiring(
-        &root,
-        ExpiryScript {
-            account_id: Some("chatgpt-wrong"),
-            ..ExpiryScript::default()
-        },
-    )
-    .await;
+    let daemon = CapturingVaultDaemon::start_expiring(&root, ExpiryScript {
+        account_id: Some("chatgpt-wrong"), ..ExpiryScript::default()
+    }).await;
     let executor = executor_with_capturing_vault(&root, &daemon).await;
     let choice = routed_chatgpt_choice().await;
-    match executor
-        .decide_auth_with_account(
-            "openai",
-            None,
-            None,
-            None,
-            true,
-            Some(AuthMethod::Chatgpt),
-            None,
-            &choice,
-            None,
-            false,
-            false,
-        )
-        .await
-    {
-        Err(RunError::Config(message)) => assert!(
-            message.starts_with("account_identity_mismatch:"),
-            "{message}"
-        ),
+    match executor.decide_auth_with_account("openai", None, None, None, true, Some(AuthMethod::Chatgpt), None, &choice, None, false, false).await {
+        Err(RunError::Config(message)) => assert!(message.starts_with("account_identity_mismatch:"), "{message}"),
         _ => panic!("a token for another account must refuse admission"),
     }
-    assert_eq!(
-        daemon.requests()[0].1["credential_id"],
-        "chatgpt:openai:second"
-    );
+    assert_eq!(daemon.requests()[0].1["credential_id"], "chatgpt:openai:second");
     daemon.assert_healthy();
 }
 
 #[tokio::test]
 async fn account_mismatch_does_not_populate_lkg() {
     let root = fresh_vault_root("chatgpt-mismatch-cache");
-    let daemon = CapturingVaultDaemon::start_expiring(
-        &root,
-        ExpiryScript {
-            account_id: Some("chatgpt-wrong"),
-            ..ExpiryScript::default()
-        },
-    )
-    .await;
+    let daemon = CapturingVaultDaemon::start_expiring(&root, ExpiryScript {
+        account_id: Some("chatgpt-wrong"), ..ExpiryScript::default()
+    }).await;
     let mut executor = executor_with_capturing_vault(&root, &daemon).await;
     let choice = routed_chatgpt_choice().await;
     let credential_id = "chatgpt:openai:second";
-    match executor
-        .decide_auth_with_account(
-            "openai",
-            None,
-            None,
-            None,
-            true,
-            Some(AuthMethod::Chatgpt),
-            None,
-            &choice,
-            None,
-            false,
-            false,
-        )
-        .await
-    {
-        Err(RunError::Config(message)) => assert!(
-            message.starts_with("account_identity_mismatch:"),
-            "{message}"
-        ),
+    match executor.decide_auth_with_account("openai", None, None, None, true, Some(AuthMethod::Chatgpt), None, &choice, None, false, false).await {
+        Err(RunError::Config(message)) => assert!(message.starts_with("account_identity_mismatch:"), "{message}"),
         _ => panic!("a token for another account must refuse admission"),
     }
-    assert!(
-        executor
-            .vault
-            .as_ref()
-            .unwrap()
-            .cache
-            .get(credential_id)
-            .is_none(),
-        "the refused account must not enter the shared fallback cache"
-    );
+    assert!(executor.vault.as_ref().unwrap().cache.get(credential_id).is_none(),
+        "the refused account must not enter the shared fallback cache");
     daemon.assert_healthy();
 
     // Keep the same cache, but point its client at a restarting vault that cannot open
     // a route. Both routed and static admissions must refuse rather than resurrect it.
     let outage_root = fresh_vault_root("chatgpt-mismatch-outage");
-    let outage_daemon = CapturingVaultDaemon::start_with(
-        &outage_root,
-        RouteOpenScript::RefuseForever("target_unavailable"),
-    )
-    .await;
+    let outage_daemon = CapturingVaultDaemon::start_with(&outage_root,
+        RouteOpenScript::RefuseForever("target_unavailable")).await;
     let mut outage_executor = executor_with_capturing_vault_within(
-        &outage_root,
-        &outage_daemon,
-        Duration::from_millis(100),
-    )
-    .await;
+        &outage_root, &outage_daemon, Duration::from_millis(100)).await;
     let outage_vault = Arc::try_unwrap(outage_executor.vault.take().unwrap())
         .unwrap_or_else(|_| panic!("outage fixture must own its vault"));
-    Arc::get_mut(executor.vault.as_mut().unwrap())
-        .unwrap()
-        .client = outage_vault.client;
+    Arc::get_mut(executor.vault.as_mut().unwrap()).unwrap().client = outage_vault.client;
 
-    assert!(
-        matches!(executor.decide_auth_with_account("openai", None, None, None, true,
+    assert!(matches!(executor.decide_auth_with_account("openai", None, None, None, true,
         Some(AuthMethod::Chatgpt), None, &choice, None, false, false).await,
         Err(RunError::Transient(message)) if message.contains("target_unavailable")),
-        "a routed admission must not serve the mismatched token during an outage"
-    );
-    assert!(
-        matches!(executor.decide_auth("openai", None, true,
+        "a routed admission must not serve the mismatched token during an outage");
+    assert!(matches!(executor.decide_auth("openai", None, true,
         Some(AuthMethod::Chatgpt), Some("second")).await,
         Err(RunError::Transient(message)) if message.contains("target_unavailable")),
-        "a static admission sharing the credential key must not serve the mismatched token"
-    );
+        "a static admission sharing the credential key must not serve the mismatched token");
     assert!(outage_daemon.requests().is_empty());
     assert!(outage_daemon.route_open_count() >= 2);
     outage_daemon.assert_healthy();
@@ -2683,6 +2301,7 @@ async fn account_mismatch_does_not_populate_lkg() {
     let _ = std::fs::remove_dir_all(root);
     let _ = std::fs::remove_dir_all(outage_root);
 }
+
 
 /// Collect formatted credentials events while exercising a real refresher.
 async fn capture_credential_logs<F: std::future::Future>(future: F) -> (F::Output, Vec<String>) {
@@ -2703,63 +2322,31 @@ async fn capture_credential_logs<F: std::future::Future>(future: F) -> (F::Outpu
     (output, logs)
 }
 
+
 #[tokio::test]
 async fn rejected_reread_with_no_reply_is_logged_once_without_secret() {
     let root = fresh_vault_root("in-run-no-reply-log");
     let daemon = CapturingVaultDaemon::start_scripted(
-        &root,
-        RouteOpenScript::Accept,
-        false,
-        ReportScript::NotApplied,
-        ExpiryScript {
-            drop_read: Some(2),
-            ..ExpiryScript::default()
-        },
-    )
-    .await;
+        &root, RouteOpenScript::Accept, false, ReportScript::NotApplied,
+        ExpiryScript { drop_read: Some(2), ..ExpiryScript::default() },
+    ).await;
     let executor = executor_with_capturing_vault(&root, &daemon).await;
-    let auth = executor
-        .decide_auth("deepseek", None, true, Some(AuthMethod::ApiKey), None)
-        .await
-        .unwrap();
+    let auth = executor.decide_auth("deepseek", None, true, Some(AuthMethod::ApiKey), None).await.unwrap();
     let refresh = auth.in_run_refresh.unwrap();
-    let (_, logs) =
-        capture_credential_logs(async { refresh.refresher.0.refresh_rejected_secret(401).await })
-            .await;
+    let (_, logs) = capture_credential_logs(async { refresh.refresher.0.refresh_rejected_secret(401).await }).await;
     assert_eq!(logs.len(), 1);
-    assert!(
-        logs[0].contains("outcome=reread_failed")
-            && logs[0].contains("rejected_version=1")
-            && logs[0].contains("vault_replied=false")
-            && logs[0].contains("error_class=Connectivity"),
-        "{}",
-        logs[0]
-    );
+    assert!(logs[0].contains("outcome=reread_failed") && logs[0].contains("rejected_version=1") && logs[0].contains("vault_replied=false") && logs[0].contains("error_class=Connectivity"), "{}", logs[0]);
     assert!(!logs[0].contains("stand-in-token"));
-    drop(executor);
-    drop(daemon);
-    let _ = std::fs::remove_dir_all(root);
+    drop(executor); drop(daemon); let _ = std::fs::remove_dir_all(root);
 }
 
 #[tokio::test]
 async fn pre_send_same_version_is_logged_once_without_secret() {
-    let check = pre_send_check(
-        "pre-send-same-version-log",
-        ExpiryScript {
-            first_ttl_ms: Some(2 * 60 * 1000),
-            unchanged_read: Some(2),
-            ..ExpiryScript::default()
-        },
-        false,
-    )
-    .await;
+    let check = pre_send_check("pre-send-same-version-log", ExpiryScript {
+        first_ttl_ms: Some(2 * 60 * 1000), unchanged_read: Some(2), ..ExpiryScript::default()
+    }, false).await;
     assert_eq!(check.logs.len(), 1);
-    assert!(
-        check.logs[0].contains("outcome=same_version")
-            && check.logs[0].contains("served_version=1"),
-        "{}",
-        check.logs[0]
-    );
+    assert!(check.logs[0].contains("outcome=same_version") && check.logs[0].contains("served_version=1"), "{}", check.logs[0]);
     assert!(!check.logs[0].contains("stand-in-token"));
 }
 
@@ -2972,11 +2559,9 @@ fn assert_chatgpt_refreshed_headers(headers: &str) {
         "acct-chatgpt"
     ));
     // The session's prompt-cache key, which broca derives from the session.
-    assert!(headers
-        .lines()
-        .any(|line| line.split_once(':').is_some_and(|(key, value)| key
-            .eq_ignore_ascii_case("session-id")
-            && !value.trim().is_empty())));
+    assert!(headers.lines().any(|line| line
+        .split_once(':')
+        .is_some_and(|(key, value)| key.eq_ignore_ascii_case("session-id") && !value.trim().is_empty())));
     assert!(chatgpt_header_is(headers, "originator", "codex_cli_rs"));
     assert!(headers.lines().any(|line| line
         .to_ascii_lowercase()
@@ -3104,11 +2689,7 @@ async fn chatgpt_refreshed_token_rejected_again_is_reported_once_per_version() {
     )
     .await;
     assert_eq!(run.summary.paused, Some(PauseReason::AuthRequired));
-    assert_eq!(
-        run.sent.len(),
-        2,
-        "one in-step recovery, then the step ends"
-    );
+    assert_eq!(run.sent.len(), 2, "one in-step recovery, then the step ends");
     assert_chatgpt_refreshed_headers(&run.sent[1].0);
     assert_eq!(failure_reports(&run.requests), [(401, 1), (401, 2)]);
 }
@@ -3173,8 +2754,7 @@ async fn chatgpt_expiring_vault_account_mismatch_is_never_sent() {
             ..Default::default()
         },
         false,
-    )
-    .await;
+    ).await;
     assert!(run.sent.is_empty());
     assert_eq!(run.summary.paused, Some(PauseReason::AuthRequired));
     assert_eq!(run.pause_code.as_deref(), Some("account_changed"));
@@ -3191,24 +2771,18 @@ async fn chatgpt_expiring_jwt_account_mismatch_is_never_sent() {
             ..Default::default()
         },
         false,
-    )
-    .await;
+    ).await;
     assert!(run.sent.is_empty());
     assert_eq!(run.summary.paused, Some(PauseReason::AuthRequired));
     assert_eq!(run.pause_code.as_deref(), Some("account_changed"));
 }
 
 /// Preload the metadata the stand-in vault would list, without adding list calls to read tests.
-fn listed_credentials<const N: usize>(
-    pairs: [(&str, &str); N],
-) -> Arc<broca_module_serve::account_routing::ListingCache> {
+fn listed_credentials<const N: usize>(pairs: [(&str, &str); N]) -> Arc<broca_module_serve::account_routing::ListingCache> {
     let mut rows = std::collections::BTreeMap::from([
-        ("oauth:anthropic", "oauth:anthropic"),
-        ("apikey:deepseek", "apikey:deepseek"),
-        ("chatgpt:openai", "chatgpt:openai"),
-        ("apikey:openai", "apikey:openai"),
-        ("antigravity:google", "antigravity:google"),
-        ("apikey:other", "apikey:other"),
+        ("oauth:anthropic", "oauth:anthropic"), ("apikey:deepseek", "apikey:deepseek"),
+        ("chatgpt:openai", "chatgpt:openai"), ("apikey:openai", "apikey:openai"),
+        ("antigravity:google", "antigravity:google"), ("apikey:other", "apikey:other"),
     ]);
     rows.retain(|key, _| {
         let key = broca_module_serve::CredentialId::parse(key).unwrap();
@@ -3225,41 +2799,21 @@ fn listed_credentials<const N: usize>(
             "operations":["read"], "auth_method":key.method.as_token(), "provider_ids":[key.provider]})).unwrap()
     }).collect();
     let cache = Arc::new(broca_module_serve::account_routing::ListingCache::default());
-    cache.store(broca_subc::vault::ScopedList {
-        credentials,
-        grants: 1,
-        grant_tuples: vec![],
-        view: "fixture".into(),
-    });
+    cache.store(broca_subc::vault::ScopedList { credentials, grants:1, grant_tuples:vec![], view:"fixture".into() });
     cache
 }
 
 /// A listing of paid Anthropic keys filed the way the vault files them: under the
 /// `anthropic-platform` route, serving the catalog's `anthropic` rows. `extra` adds rows as JSON.
-fn pool_listing(
-    extra: &[serde_json::Value],
-) -> Arc<broca_module_serve::account_routing::ListingCache> {
-    let mut rows: Vec<serde_json::Value> = ["acct1", "acct2"]
-        .iter()
-        .map(|label| {
-            serde_json::json!({
+fn pool_listing(extra: &[serde_json::Value]) -> Arc<broca_module_serve::account_routing::ListingCache> {
+    let mut rows: Vec<serde_json::Value> = ["acct1", "acct2"].iter().map(|label| serde_json::json!({
         "id": format!("apikey:anthropic:{label}"), "type": "apikey", "categories": ["llm"],
         "serves": ["anthropic"], "state": "active", "record_version": 1, "operations": ["read"],
-        "auth_method": "apikey", "provider_ids": ["anthropic-platform"]})
-        })
-        .collect();
+        "auth_method": "apikey", "provider_ids": ["anthropic-platform"]})).collect();
     rows.extend(extra.iter().cloned());
-    let credentials = rows
-        .into_iter()
-        .map(|row| serde_json::from_value(row).unwrap())
-        .collect();
+    let credentials = rows.into_iter().map(|row| serde_json::from_value(row).unwrap()).collect();
     let cache = Arc::new(broca_module_serve::account_routing::ListingCache::default());
-    cache.store(broca_subc::vault::ScopedList {
-        credentials,
-        grants: 1,
-        grant_tuples: vec![],
-        view: "fixture".into(),
-    });
+    cache.store(broca_subc::vault::ScopedList { credentials, grants: 1, grant_tuples: vec![], view: "fixture".into() });
     cache
 }
 
@@ -3269,9 +2823,7 @@ fn pool_listing(
 #[tokio::test]
 async fn a_provider_outside_the_catalog_borrows_the_rows_its_credentials_serve() {
     // It replaces the process-wide catalog, so it runs in a child process of its own.
-    if !run_catalog_drift_child(
-        "a_provider_outside_the_catalog_borrows_the_rows_its_credentials_serve",
-    ) {
+    if !run_catalog_drift_child("a_provider_outside_the_catalog_borrows_the_rows_its_credentials_serve") {
         return;
     }
     let _catalog = install_test_catalog();
@@ -3284,14 +2836,8 @@ async fn a_provider_outside_the_catalog_borrows_the_rows_its_credentials_serve()
     let unserved = serde_json::json!({"id": "apikey:nowhere", "type": "apikey", "categories": ["llm"],
         "serves": ["not-a-catalog-provider"], "state": "active", "record_version": 1,
         "operations": ["read"], "auth_method": "apikey", "provider_ids": ["nowhere"]});
-    let executor = executor_with_vault_addressing(
-        &root,
-        &daemon,
-        Duration::from_secs(2),
-        pool_listing(&[other, unserved]),
-        supervised_broca_identity(),
-    )
-    .await;
+    let executor = executor_with_vault_addressing(&root, &daemon, Duration::from_secs(2),
+        pool_listing(&[other, unserved]), supervised_broca_identity()).await;
 
     let model = "claude-haiku-4-5";
     assert_eq!(
@@ -3338,32 +2884,16 @@ async fn a_provider_outside_the_catalog_borrows_the_rows_its_credentials_serve()
     let mut list = one_key.get().unwrap().0.as_ref().clone();
     list.credentials.truncate(1);
     one_key.store(list);
-    let mut single = executor_with_vault_addressing(
-        &root,
-        &daemon,
-        Duration::from_secs(2),
-        one_key,
-        supervised_broca_identity(),
-    )
-    .await;
+    let mut single = executor_with_vault_addressing(&root, &daemon, Duration::from_secs(2), one_key,
+        supervised_broca_identity()).await;
     single.provider_base_url = None;
     let plan = |model: &str| serde_json::json!({"model": {"provider": "anthropic-platform", "model": model}});
     let selected = single.check_plan_selection(&plan("claude-haiku-4-5")).await;
-    assert!(
-        matches!(&selected, Ok(Some(model)) if model.provider == "anthropic-platform"),
-        "{selected:?}"
-    );
-    assert_eq!(
-        single
-            .check_plan_selection(&plan("not-an-anthropic-model"))
-            .await,
-        Err(cortexkit_role_llm_runner::head_selection::PlanModelProblem::UnsupportedModel)
-    );
+    assert!(matches!(&selected, Ok(Some(model)) if model.provider == "anthropic-platform"), "{selected:?}");
+    assert_eq!(single.check_plan_selection(&plan("not-an-anthropic-model")).await,
+        Err(cortexkit_role_llm_runner::head_selection::PlanModelProblem::UnsupportedModel));
     drop(single);
-    let unread = executor_with_vault_addressing(
-        &root,
-        &daemon,
-        Duration::from_secs(2),
+    let unread = executor_with_vault_addressing(&root, &daemon, Duration::from_secs(2),
         Arc::new(broca_module_serve::account_routing::ListingCache::default()),
         supervised_broca_identity(),
     )

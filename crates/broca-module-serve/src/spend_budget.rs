@@ -132,7 +132,7 @@ impl Client {
         // This is the runner's reserved principal, not a route acting as the spending agent.
         let route = self
             .conn
-            .route_open_management_within(
+            .route_open_spending_within(
                 module,
                 &self.identity,
                 RouteOpenRetry::within(Duration::ZERO, Duration::ZERO),
@@ -364,6 +364,12 @@ impl BudgetOwner for Client {
         broca_catalog::runtime::catalog()
             .ok()?
             .warm_cost_schedule(provider, model)
+    }
+
+    fn step_rates(&self, provider: &str, model: &str, context: u64) -> Option<CostSchedule> {
+        broca_catalog::runtime::catalog()
+            .ok()?
+            .spend_standard_rates(provider, model, context)
     }
 
     /// From the newest list, for the reason given at `rates`.

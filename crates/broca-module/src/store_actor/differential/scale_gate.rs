@@ -317,21 +317,24 @@ async fn scale_gate_imported_head() {
         let started = Instant::now();
         let outcome = module
             .registry
-            .route_submission_with_order(
+            .route_submission(
                 &module.key,
-                RunId(run.clone()),
-                module.caller.shape(&run, &SendKey::Minted, ask),
-                RunKind::FreshOrResume,
-                SendKey::Minted,
-                false,
-                broca_protocol::Delivery::Queue,
-                Some(plan()),
-                None,
-                None,
-                None,
-                None,
-                false,
-                None,
+                crate::session_cmd::ActorSend {
+                    list_wait: Default::default(),
+                    session_class: None,
+                    retention: None,
+                    stop_sequences_named: false,
+                    conversation_key: None,
+                    title: None,
+                    run_id: Some(RunId(run.clone())),
+                    request: Box::new(module.caller.shape(&run, &SendKey::Minted, ask)),
+                    kind: RunKind::FreshOrResume,
+                    key: SendKey::Minted,
+                    skip_materialization: false,
+                    delivery: broca_protocol::Delivery::Queue,
+                    plan: Some(Box::new(plan())),
+                    order: None,
+                },
             )
             .await
             .expect("the session opens");

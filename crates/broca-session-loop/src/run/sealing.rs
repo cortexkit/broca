@@ -11,16 +11,23 @@ pub const RESTART_RESENDS: usize = 2;
 
 /// Whether a run cut off where it stands, by a stopping broca or by a crash, continues after the
 /// restart rather than ending `Interrupted`, as far as the run's state folded from its records
-/// decides it: nobody asked it to stop, and either no batch started or its last batch has all
-/// its outcomes. A model request cut mid-way is sent again from its start. A batch that only
-/// lacks its close can be finished without dispatching any of its calls again.
+/// decides it: nobody asked it to stop, and either no batch started or its last batch owes
+/// nothing to anyone but the runner ([`OpenBatch::runner_can_finish`]). A model request cut
+/// mid-way is sent again from its start. A batch that only lacks its close can be finished without
+/// dispatching any of its calls again, and one in a `clock.sleep` waits for what is left of it. A run
+/// whose last step met a stop condition sends none of that step's calls: after the restart it only
+/// takes the end that condition gives it.
 ///
 /// The restart cut bound ([`RESTART_RESENDS`]) is read from the log by [`seal`], so a run this
 /// says continues may still end at that bound.
 pub fn continues_after_cut(run: &broca_session_store::fold::operations::Run) -> bool {
     run.finished.is_none()
         && run.cancel.is_none()
-        && run.open_batch.as_ref().is_none_or(batch_has_all_outcomes)
+        && (run.stop_met
+            || run
+                .open_batch
+                .as_ref()
+                .is_none_or(OpenBatch::runner_can_finish))
         && run.resolution() == Resolution::Resume
 }
 
@@ -75,16 +82,17 @@ async fn restart_cuts<W: Writer>(writer: &W, run_id: &str) -> Result<usize, Loop
 /// model step with the request rendered as before the cut. On a graceful stop, the actor trips the
 /// run's shutdown seal and waits a short bound for the transport to hand over the attempt it
 /// had in flight (`broca_core::ShutdownSeal`); that record, outcome `sealed_in_flight`, is
-/// appended ahead of the pause or the close-out below. It can carry reported counters and
-/// estimates based on the request and its streamed response. A hard crash can instead leave
-/// just the durable step boundary; where the same request can be rebuilt, record its estimated
-/// input without assuming any response. A cut past [`RESTART_RESENDS`] of the same
-/// step ends the run as below, naming `restart_loop`.
+/// appended ahead of the pause or the close-out below. When that record doesn't come and none of
+/// the step's requests is recorded, the pause follows a resume entry instead, as after a crash: a
+/// restart pause right after a step's start says that the step sent nothing. The record can carry
+/// reported counters and estimates based on the request and its streamed response. A hard crash
+/// can instead leave just the durable step boundary; where the same request can be rebuilt,
+/// record its estimated input without assuming any response. A cut past [`RESTART_RESENDS`] of the
+/// same step ends the run as below, naming `restart_loop`.
 ///
 /// A durable submit ends the run with its recorded answer. Otherwise a run that cannot pause
-/// ends `Interrupted`. An open batch closes as a crash resume closes it ([`open_batch_close_out`]);
-/// with no open batch, undispatched calls are answered as never run. The same write ends the run,
-/// naming the crash or the shutdown.
+/// ends `Interrupted`. A tool turn it left open closes as a crash resume closes it
+/// ([`turn_close_out`]). The same write ends the run, naming the crash or the shutdown.
 ///
 /// Only a run that was running is sealed here: a paused run waits for its own resume, and a run
 /// whose last step already ended is finished by [`resume`].
@@ -152,7 +160,8 @@ where
             admission.compaction_plan_version.is_some(),
             admission.manifest.as_deref(),
             &admission.render_config,
-        ),
+        )
+        .with_plan_version(admission.compaction_plan_version),
         inner: writer,
     };
     let writer = &mut placed;
@@ -205,6 +214,19 @@ where
         {
             records.push(record);
         }
+    } else if continues
+        && seams
+            .shutdown_seal
+            .as_ref()
+            .is_some_and(|seal| seal.attempted(broca_protocol::StepId(step_id)))
+        && attempt::next_attempt(&writer.open_log_records().await?, &run_id, step_id) == 0
+    {
+        // The step's request may have gone out, and no record of it came back in time. Without a
+        // trace the pause below would say that the step sent nothing
+        // (`mid_run::restarts_cut_it_unsent`), so the run is recorded as one a crash left.
+        let mut resumed = resumed_record(writer, &resolution);
+        resumed.redone.clear();
+        records.push(Record::Resumed(resumed));
     }
     let resend_limit = if continues {
         let cuts = restart_cuts(writer, &run_id).await?;
@@ -233,15 +255,8 @@ where
     } else {
         None
     };
-    // An open batch closes regardless of its calls' state; only when there is no open batch is
-    // a never-dispatched tool turn kept.
-    let (close_out, withdrawn) =
-        open_batch_close_out(writer, &run_id, now, RunFinishReason::Interrupted);
-    if close_out.is_empty() {
-        records.extend(never_dispatched_close_out(writer, &run_id, now));
-    } else {
-        records.extend(close_out);
-    }
+    let (close_out, withdrawn) = turn_close_out(writer, &run_id, now, RunFinishReason::Interrupted);
+    records.extend(close_out);
     let mut end = run_end(writer, &run_id, RunFinishReason::Interrupted, now);
     if let Record::RunEnd(end) = &mut end {
         for record in &records {

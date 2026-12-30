@@ -112,21 +112,24 @@ pub(super) async fn send_titled(
 ) -> SendOutcome {
     module
         .registry
-        .route_submission_with_order(
+        .route_submission(
             &module.key,
-            RunId(run_id.into()),
-            module.caller.shape(run_id, &SendKey::Minted, request),
-            RunKind::FreshOrResume,
-            SendKey::Minted,
-            false,
-            broca_protocol::Delivery::Queue,
-            plan,
-            None,
-            title.map(str::to_owned),
-            None,
-            None,
-            false,
-            None,
+            crate::session_cmd::ActorSend {
+                list_wait: Default::default(),
+                session_class: None,
+                retention: None,
+                stop_sequences_named: false,
+                conversation_key: None,
+                title: title.map(str::to_owned),
+                run_id: Some(RunId(run_id.into())),
+                request: Box::new(module.caller.shape(run_id, &SendKey::Minted, request)),
+                kind: RunKind::FreshOrResume,
+                key: SendKey::Minted,
+                skip_materialization: false,
+                delivery: broca_protocol::Delivery::Queue,
+                plan: plan.map(Box::new),
+                order: None,
+            },
         )
         .await
         .expect("the session opens")

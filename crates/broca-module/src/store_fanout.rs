@@ -36,8 +36,8 @@
 //!   step at attach, then live deltas, with gaps reported in band. The step a delta belongs to
 //!   is taken from the records: a step's start resets the replay and names the message its
 //!   deltas belong to.
-//! - **Read access.** Access is checked for a stream's whole life: a change that takes it
-//!   away ends the streams at that change (see [`StoreFanout::end_read_access`]).
+//! - **Read access.** An accepted policy change wakes each subscriber to recheck its own
+//!   access before sending more data (see [`StoreFanout::recheck_read_access`]).
 
 use std::sync::{Arc, Mutex};
 
@@ -90,9 +90,6 @@ pub(crate) enum LiveItem {
     Unit(Arc<ControlEvent>),
     /// The live projection lost continuity: every subscriber resumes from its last cursor.
     Detach,
-    /// Read access ended at this point (see [`StoreFanout::end_read_access`]).
-    #[cfg_attr(not(test), allow(dead_code))]
-    AccessEnded(Box<broca_core::ScopeRefusal>),
 }
 
 enum Live {
@@ -823,21 +820,6 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreFanout<B> {
         }
     }
 
-    /// Ends every stream at this point with `refusal`, the error a new subscribe would get: the
-    /// hook for an accepted change that takes read access away, a refresh that drops the
-    /// subscribers' principal or an adoption that changes the owner. No event recorded after it
-    /// reaches them.
-    ///
-    /// Nothing calls it yet: this storage accepts no scope refresh, and no adoption it accepts
-    /// changes the owner.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn end_read_access(&mut self, refusal: broca_core::ScopeRefusal) {
-        let mut publisher = self.publisher.lock().unwrap();
-        publisher
-            .ring
-            .send(LiveItem::AccessEnded(Box::new(refusal)));
-    }
-
     /// Wake idle streams after durable policy acceptance. Each route checks its own caller,
     /// leaving subscribers whose admission is unchanged connected.
     pub(crate) fn recheck_read_access(&self) {
@@ -1196,7 +1178,8 @@ enum CatchUp {
 /// Replays `reader`'s records through `head` for an attach from `from`, from the start of the log
 /// holding `start`, a chunk at a time, sending each chunk's units on `chunks`. A resume cursor is
 /// checked before any unit goes: its record is the first the replay reaches. Stops when the
-/// subscriber stops reading.
+/// subscriber stops reading: before the log is read, and before each chunk, since a chunk that
+/// holds nothing for the subscriber sends nothing that could fail.
 #[allow(clippy::too_many_arguments)]
 fn catch_up<R: SessionBackend>(
     runtime: &tokio::runtime::Handle,
@@ -1211,6 +1194,9 @@ fn catch_up<R: SessionBackend>(
     let failed = |error: broca_session_store::session::SessionError| {
         CatchUp::Failed(format!("the session's records can't be read: {error:?}"))
     };
+    if chunks.is_closed() {
+        return;
+    }
     // The log holding `start` is replayed from its checkpoint a chunk at a time, its records
     // before `start` included: they build the projection the units after it come from.
     let checkpoint = match runtime.block_on(reader.log_start(start)) {
@@ -1227,6 +1213,9 @@ fn catch_up<R: SessionBackend>(
     // empty, yet none may go before the cursor is checked.
     let mut held = Vec::new();
     loop {
+        if chunks.is_closed() {
+            return;
+        }
         let first = through + 1;
         through = head.min(through.saturating_add(CATCH_UP_CHUNK));
         let mut fed = match runtime.block_on(reader.replay_between(&checkpoint, first, through)) {
@@ -1758,10 +1747,6 @@ impl LiveTail {
             }
             Ok(LiveItem::Detach) | Err(broadcast::error::RecvError::Lagged(_)) => {
                 let _ = deliver(sink, cancel, Delivery::Detached).await;
-                return ControlFlow::Break(());
-            }
-            Ok(LiveItem::AccessEnded(refusal)) => {
-                let _ = deliver(sink, cancel, Delivery::AccessEnded(refusal)).await;
                 return ControlFlow::Break(());
             }
             Err(broadcast::error::RecvError::Closed) => return ControlFlow::Break(()),

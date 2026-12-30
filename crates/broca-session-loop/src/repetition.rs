@@ -242,7 +242,7 @@ mod tests {
         let episode = EpisodeRenderInput {
             prompt_start: 0,
             first_user: None,
-            frozen_config: json!({"repetition_after_input":true}),
+            frozen_config: json!({"repetition_after_input":true}).into(),
         };
         repetition_guidance(&mut window, &[episode], 4, Some(&seed), None).unwrap();
         let final_message = serde_json::to_string(window.last().unwrap()).unwrap();

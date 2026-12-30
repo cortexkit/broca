@@ -203,7 +203,7 @@ fn ordinary_catalog_request_caps_preserve_under_cap_wire_bytes() {
             20_000_000,
         ),
     ] {
-        let family = crate::registry::wire_family(id).unwrap();
+        let family = crate::registry::wire_family(id);
         let mut spec: ModelSpec = serde_json::from_value(json!({
             "id": model,
             "input_modalities": {"image":true},
@@ -454,7 +454,7 @@ async fn failed_image_capture_keeps_the_numbered_label_before_its_failure_line()
         WireFamilyId::OpenAiResponses,
         WireFamilyId::Gemini,
     ] {
-        let family = crate::registry::wire_family(id).unwrap();
+        let family = crate::registry::wire_family(id);
         let frozen = frozen_config_for_family(id, "model");
         let mut bundle = prepare(
             &session,
@@ -581,7 +581,7 @@ fn prepared_tool_tag_table_preserves_text_targets_and_image_labels_on_every_fami
         WireFamilyId::Gemini,
         WireFamilyId::GoogleCodeAssist,
     ] {
-        let family = crate::registry::wire_family(id).unwrap();
+        let family = crate::registry::wire_family(id);
         let quirk = match id {
             WireFamilyId::AnthropicMessages => Some(crate::media_profile::MediaQuirk::Anthropic),
             WireFamilyId::OpenAiChat | WireFamilyId::OpenAiResponses => {
@@ -835,7 +835,7 @@ fn native_media_provenance_uses_the_same_bytes_and_durable_source_for_every_fami
         WireFamilyId::Gemini,
         WireFamilyId::GoogleCodeAssist,
     ] {
-        let family = crate::registry::wire_family(id).unwrap();
+        let family = crate::registry::wire_family(id);
         let mut frozen = frozen_config_for_family(id, "model");
         frozen.project_id = Some("synthetic-project".into());
         let profile =
@@ -937,7 +937,7 @@ fn frozen_profiles_leave_text_only_request_bytes_unchanged_in_every_family() {
         if id == WireFamilyId::GoogleCodeAssist {
             legacy.project_id = Some("synthetic-project".into());
         }
-        let family = crate::registry::wire_family(id).unwrap();
+        let family = crate::registry::wire_family(id);
         let expected = family.render(&legacy, &opts);
         let mut with = legacy.clone();
         let quirk = match id {

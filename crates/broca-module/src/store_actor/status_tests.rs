@@ -111,21 +111,24 @@ impl Side {
     async fn send_keyed(&self, run_id: &str, text: &str, key: SendKey) -> SendOutcome {
         let request = self.caller.shape(run_id, &key, request(text));
         self.registry
-            .route_submission_with_order(
+            .route_submission(
                 &self.key,
-                RunId(run_id.into()),
-                request,
-                RunKind::FreshOrResume,
-                key,
-                false,
-                broca_protocol::Delivery::Queue,
-                None,
-                None,
-                None,
-                None,
-                None,
-                false,
-                None,
+                crate::session_cmd::ActorSend {
+                    list_wait: Default::default(),
+                    session_class: None,
+                    retention: None,
+                    stop_sequences_named: false,
+                    conversation_key: None,
+                    title: None,
+                    run_id: Some(RunId(run_id.into())),
+                    request: Box::new(request),
+                    kind: RunKind::FreshOrResume,
+                    key,
+                    skip_materialization: false,
+                    delivery: broca_protocol::Delivery::Queue,
+                    plan: None,
+                    order: None,
+                },
             )
             .await
             .expect("the session opens")
@@ -218,25 +221,28 @@ async fn admission_case(scoped: bool) {
     let request = side.caller.shape("admitted", &key, request);
     let outcome = side
         .registry
-        .route_submission_with_order(
+        .route_submission(
             &side.key,
-            RunId("admitted".into()),
-            request,
-            RunKind::FreshOrResume,
-            key,
-            false,
-            broca_protocol::Delivery::Queue,
-            Some(crate::actor::SendPlan {
-                identity: "admission-plan".into(),
-                manifest: Some(Arc::new(manifest)),
-                model_check: None,
-            }),
-            None,
-            None,
-            None,
-            Some("sidekick".into()),
-            false,
-            None,
+            crate::session_cmd::ActorSend {
+                list_wait: Default::default(),
+                session_class: Some("sidekick".into()),
+                retention: None,
+                stop_sequences_named: false,
+                conversation_key: None,
+                title: None,
+                run_id: Some(RunId("admitted".into())),
+                request: Box::new(request),
+                kind: RunKind::FreshOrResume,
+                key,
+                skip_materialization: false,
+                delivery: broca_protocol::Delivery::Queue,
+                plan: Some(Box::new(crate::actor::SendPlan {
+                    identity: "admission-plan".into(),
+                    manifest: Some(Arc::new(manifest)),
+                    model_check: None,
+                })),
+                order: None,
+            },
         )
         .await
         .unwrap();

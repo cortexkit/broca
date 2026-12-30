@@ -698,6 +698,7 @@ fn facts(ordinal: u64) -> Record {
         turn_end_word: None,
         imported_display: None,
         changed_by: Vec::new(),
+        reply_cleaning: None,
         runner_tag_base: Some(ordinal),
         legacy_view_seq: None,
         ordinal,
@@ -956,82 +957,4 @@ async fn tool_history<B: SessionBackend>(
         .await;
     }
     (session, ordinal)
-}
-
-/// What loading a session holds and allocates, measured with the test binary's counting
-/// allocator on a session of about 2,000 messages and 12,000 records in ten runs. It prints its
-/// numbers and checks nothing: run it by name with `--run-ignored only` to compare two builds.
-#[test]
-#[ignore = "a measurement, run by name"]
-fn memory_of_a_loaded_session() {
-    use broca_test_support::alloc::Counting;
-    let backend = MemoryBackend::default();
-    block_on(async {
-        let (session, messages) = tool_history(&backend, Cipher::XChaCha20Poly1305, 10, 100).await;
-        let records = session.next_seq();
-        let log_bytes = session.open_log().1;
-        drop(session);
-        let counting = Counting::start();
-        let mut loaded = Session::load(
-            &backend,
-            addr(),
-            &triple(),
-            &deployment(Cipher::XChaCha20Poly1305),
-        )
-        .await
-        .unwrap();
-        let counts = counting.read();
-        let (held, during, peak) = (counts.held, counts.allocated, counts.peak);
-        // What dropping a part frees: the bytes it held.
-        let freed = |free: &mut dyn FnMut()| -> isize {
-            let counting = Counting::start();
-            free();
-            -counting.read().held
-        };
-        let crate::idindex::OpenIdsParts {
-            ids,
-            held: memory,
-            in_kept,
-            places,
-        } = loaded.open_ids.parts();
-        let filed = ids.len();
-        let ids_bytes = freed(&mut || drop(std::mem::take(ids)));
-        let placed = places.len();
-        let places_bytes = freed(&mut || drop(std::mem::take(places)));
-        let kept_for_index = in_kept.len();
-        let in_kept_bytes = freed(&mut || drop(std::mem::take(in_kept)));
-        // The records held in memory, by kind: each kind's bytes are what removing its records
-        // frees.
-        let mut kinds: std::collections::BTreeMap<String, Vec<u64>> = Default::default();
-        for (seq, record) in memory.iter() {
-            let name = format!("{record:?}");
-            let name = name.split('(').next().unwrap_or_default().to_owned();
-            kinds.entry(name).or_default().push(*seq);
-        }
-        let mut by_kind = Vec::new();
-        let mut kinds_bytes = 0;
-        for (name, seqs) in &kinds {
-            let bytes = freed(&mut || {
-                for seq in seqs {
-                    memory.remove(seq);
-                }
-            });
-            kinds_bytes += bytes;
-            by_kind.push(format!("{name} {} records, {bytes} B", seqs.len()));
-        }
-        let held_bytes = freed(&mut || drop(std::mem::take(memory)));
-        let index = ids_bytes + places_bytes + in_kept_bytes + kinds_bytes + held_bytes;
-        let kept_records = loaded.kept.len();
-        let kept_capacity = loaded.kept.records.capacity();
-        let kept = freed(&mut || drop(std::mem::take(&mut loaded.kept)));
-        println!(
-            "messages {messages}, records {records}, log bytes {log_bytes}\n\
-             load: held {held} B, allocated {during} B, peak {peak} B\n\
-             id index: {index} B: {filed} ids filed, {ids_bytes} B; {placed} places, \
-             {places_bytes} B; {kept_for_index} records left with the kept records, \
-             {in_kept_bytes} B; held in memory: {}\n\
-             kept records: {kept_records} records in {kept_capacity} slots, {kept} B",
-            by_kind.join("; ")
-        );
-    });
 }

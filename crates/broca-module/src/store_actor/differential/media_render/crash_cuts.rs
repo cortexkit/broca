@@ -264,25 +264,30 @@ async fn send(
 ) -> SendOutcome {
     let key = crate::actor::SendKey::Minted;
     side.registry
-        .route_submission_with_order(
+        .route_submission(
             &side.key,
-            broca_protocol::RunId(run_id.into()),
-            side.caller.shape(run_id, &key, super::planned(request)),
-            crate::executor::RunKind::FreshOrResume,
-            key,
-            false,
-            broca_protocol::Delivery::Queue,
-            plan.map(|plan| crate::actor::SendPlan {
-                identity: plan.plan_identity.clone(),
-                manifest: Some(Arc::clone(plan)),
-                model_check: None,
-            }),
-            None,
-            None,
-            None,
-            None,
-            false,
-            None,
+            crate::session_cmd::ActorSend {
+                list_wait: Default::default(),
+                session_class: None,
+                retention: None,
+                stop_sequences_named: false,
+                conversation_key: None,
+                title: None,
+                run_id: Some(broca_protocol::RunId(run_id.into())),
+                request: Box::new(side.caller.shape(run_id, &key, super::planned(request))),
+                kind: crate::executor::RunKind::FreshOrResume,
+                key,
+                skip_materialization: false,
+                delivery: broca_protocol::Delivery::Queue,
+                plan: plan
+                    .map(|plan| crate::actor::SendPlan {
+                        identity: plan.plan_identity.clone(),
+                        manifest: Some(Arc::clone(plan)),
+                        model_check: None,
+                    })
+                    .map(Box::new),
+                order: None,
+            },
         )
         .await
         .expect("the session opens")

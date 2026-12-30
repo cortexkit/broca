@@ -1,6 +1,7 @@
 //! Model-facing selection for providers without negotiated result types.
 use super::{map_call_tool_result, map_legacy_call_tool_result, tool_capture, ToolCallId};
 use crate::content_v1::Versions;
+use broca_core::tool_media::ArrivedFile;
 use cortexkit_role_llm_runner::tool_result_limit::{
     self as limit, LegacyModelProjection as Projection, ResultCut,
 };
@@ -18,7 +19,7 @@ pub(super) fn map(
     id: &ToolCallId,
     mut raw: Value,
     capture: bool,
-) -> (Versions, Vec<Vec<tool_capture::PendingCapture>>) {
+) -> (Versions, Vec<Vec<ArrivedFile>>) {
     let failed = raw.get("isError").and_then(Value::as_bool) == Some(true);
     let selected = if raw.is_string() {
         select(limit::cut_legacy(&raw), limit::project_legacy(&raw))

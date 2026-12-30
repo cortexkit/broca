@@ -102,6 +102,7 @@ async fn estimate<W: Writer>(
         &transcript.entries,
         &rides,
         view.as_ref().map_or(&[][..], |view| &view.edits),
+        super::view_plan_version(admission),
         v2::host::image_reference,
     )
     .map_err(LoopError::Parts)?;
@@ -212,6 +213,7 @@ pub(super) fn check_restore(
                 boundary.entries,
                 &Default::default(),
                 &view.edits,
+                boundary.plan_version,
                 v2::host::image_reference,
             )
             .ok()?;

@@ -23,7 +23,7 @@ fn script_reply(id: WireFamilyId, reason: &str, parts: Vec<Value>) -> ScriptResp
     }
 }
 
-async fn run<F: WireFamily + 'static>(
+pub(super) async fn run<F: WireFamily + 'static>(
     family: F,
     id: WireFamilyId,
     server: &ScriptedServer,
@@ -77,11 +77,20 @@ fn assert_failed_usage(attempt: &Attempt) {
 }
 
 async fn retries_then_answers<F: WireFamily + 'static>(family: F, id: WireFamilyId, reason: &str) {
-    let server = ScriptedServer::start(vec![
-        script_reply(id, reason, vec![json!({"text": "failed partial"})]),
-        script_reply(id, "STOP", vec![json!({"text": "second answer"})]),
-    ])
-    .await;
+    let failed = script_reply(id, reason, vec![json!({"text": "failed partial"})]);
+    let whole = script_reply(id, "STOP", vec![json!({"text": "second answer"})]);
+    answers_at_the_second_try(family, id, [failed, whole], reason).await;
+}
+
+/// Runs a step whose first reply streams `failed partial` and breaks off for `reason`, and whose
+/// second one is `second answer`. Each reports 11 tokens of input and 7 of output.
+pub(super) async fn answers_at_the_second_try<F: WireFamily + 'static>(
+    family: F,
+    id: WireFamilyId,
+    replies: [ScriptResponse; 2],
+    reason: &str,
+) {
+    let server = ScriptedServer::start(replies.into()).await;
     let (run, events, waits) = run(family, id, &server).await;
     assert_eq!(run.finished.reason, RunFinishReason::Completed, "{reason}");
     assert_eq!(run.finished.retries_used, 1, "{reason}");

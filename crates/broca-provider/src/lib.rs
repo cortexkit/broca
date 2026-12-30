@@ -96,5 +96,14 @@ pub use display_parts::index_resets as display_index_resets;
 pub use display_parts::BLOCKS_MOVED;
 
 #[cfg(test)]
-#[path = "../tests/session_loop_rig.rs"]
+#[path = "../tests/support/session_loop_rig.rs"]
 pub(crate) mod session_loop_rig;
+
+fn system_time_millis(time: std::time::SystemTime) -> u64 {
+    u64::try_from(
+        time.duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+    )
+    .unwrap_or(u64::MAX)
+}

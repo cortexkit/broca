@@ -44,7 +44,8 @@ phase integration 'integration tests' "$nextest_filter" \
 # The one unit test that needs the real service.
 phase program 'the service test inside ck-broca' 'test(/::session_close_releases_hook_and_compaction_routes$/)' \
   -p broca-module-serve --bin ck-broca "${cargo_feature_args[@]}"
-# The runner contract once more with pictures, as the Mac release lanes run it.
+# The media tests and the shared conformance suite for model runners once more with picture
+# attachments switched on, as the Mac release lanes run them.
 phase pictures 'tests with pictures' '(binary(it) and test(media_)) or test(=ck_broca_passes_the_llm_runner_conformance_suite)' \
   -p broca-module-serve "${cargo_feature_args[@]}" -F broca-module-serve/test-attachments --test it --test llm_runner_conformance
 BROCA_EXIT_GUARD_FINISHED=1

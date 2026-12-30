@@ -27,12 +27,13 @@ use crate::actor::{LineageCmd, SendKey, SendOutcome};
 use crate::executor::{RunExecutor, RunKind};
 use crate::registry::LineageRegistry;
 use crate::store_reads::{
-    execute, PageRequest, ReadContext, StoreReadOutcome, StoreReadReply, StoreReadRequest,
+    execute, query, PageRequest, ReadContext, StoreReadOutcome, StoreReadReply, StoreReadRequest,
 };
 use crate::store_status::SettledRuns;
 
 mod capability_tests;
 mod durable_view_tests;
+mod typed_status_tests;
 
 /// A memory backend that records how far the session's log is written and how far a barrier
 /// made it durable, and can fail the next barrier.
@@ -612,25 +613,29 @@ impl Module {
 
     /// Sends `text` as the module's caller sends it.
     async fn send(&self, run_id: &str, text: &str) -> SendOutcome {
-        self.registry
-            .route_submission_with_order(
-                &self.key,
-                RunId(run_id.into()),
-                self.caller.shape(run_id, &SendKey::Minted, request(text)),
-                RunKind::FreshOrResume,
-                SendKey::Minted,
-                false,
-                broca_protocol::Delivery::Queue,
-                None,
-                None,
-                None,
-                None,
-                None,
-                false,
-                None,
-            )
-            .await
-            .expect("the session opens")
+        // Boxed so `submission_admission_future_stays_small` measures this helper without
+        // inlining the whole route future.
+        Box::pin(self.registry.route_submission(
+            &self.key,
+            crate::session_cmd::ActorSend {
+                list_wait: Default::default(),
+                session_class: None,
+                retention: None,
+                stop_sequences_named: false,
+                conversation_key: None,
+                title: None,
+                run_id: Some(RunId(run_id.into())),
+                request: Box::new(self.caller.shape(run_id, &SendKey::Minted, request(text))),
+                kind: RunKind::FreshOrResume,
+                key: SendKey::Minted,
+                skip_materialization: false,
+                delivery: broca_protocol::Delivery::Queue,
+                plan: None,
+                order: None,
+            },
+        ))
+        .await
+        .expect("the session opens")
     }
 
     /// Sends `request`, already shaped as the module's caller sends it. Kept apart from
@@ -643,21 +648,24 @@ impl Module {
         request: broca_protocol::SubmissionRequest,
     ) -> SendOutcome {
         self.registry
-            .route_submission_with_order(
+            .route_submission(
                 &self.key,
-                RunId(run_id.into()),
-                request,
-                RunKind::FreshOrResume,
-                SendKey::Minted,
-                false,
-                broca_protocol::Delivery::Queue,
-                None,
-                None,
-                None,
-                None,
-                None,
-                false,
-                None,
+                crate::session_cmd::ActorSend {
+                    list_wait: Default::default(),
+                    session_class: None,
+                    retention: None,
+                    stop_sequences_named: false,
+                    conversation_key: None,
+                    title: None,
+                    run_id: Some(RunId(run_id.into())),
+                    request: Box::new(request),
+                    kind: RunKind::FreshOrResume,
+                    key: SendKey::Minted,
+                    skip_materialization: false,
+                    delivery: broca_protocol::Delivery::Queue,
+                    plan: None,
+                    order: None,
+                },
             )
             .await
             .expect("the session opens")
@@ -666,21 +674,24 @@ impl Module {
     /// Sends `text` as the module's caller sends it, under `key`.
     async fn send_keyed(&self, run_id: &str, text: &str, key: SendKey) -> SendOutcome {
         self.registry
-            .route_submission_with_order(
+            .route_submission(
                 &self.key,
-                RunId(run_id.into()),
-                self.caller.shape(run_id, &key, request(text)),
-                RunKind::FreshOrResume,
-                key,
-                false,
-                broca_protocol::Delivery::Queue,
-                None,
-                None,
-                None,
-                None,
-                None,
-                false,
-                None,
+                crate::session_cmd::ActorSend {
+                    list_wait: Default::default(),
+                    session_class: None,
+                    retention: None,
+                    stop_sequences_named: false,
+                    conversation_key: None,
+                    title: None,
+                    run_id: Some(RunId(run_id.into())),
+                    request: Box::new(self.caller.shape(run_id, &key, request(text))),
+                    kind: RunKind::FreshOrResume,
+                    key,
+                    skip_materialization: false,
+                    delivery: broca_protocol::Delivery::Queue,
+                    plan: None,
+                    order: None,
+                },
             )
             .await
             .expect("the session opens")
@@ -689,7 +700,7 @@ impl Module {
     /// The read as the module serves it: by the actor while one is open, else from kept views.
     async fn served(&self, request: &StoreReadRequest) -> StoreReadReply {
         self.runtime()
-            .read(&self.registry, &self.key, request.clone())
+            .read_raw(&self.registry, &self.key, request.clone())
             .await
             .expect("the read is served")
             .expect("the session holds records")
@@ -1393,7 +1404,7 @@ async fn compare_reads_at_every_step_at() {
 async fn store_read_future_keeps_recovery_off_the_callers_stack() {
     let m = module(Vec::new()).await;
     let runtime = m.runtime();
-    let read = runtime.read(&m.registry, &m.key, StoreReadRequest::Head);
+    let read = runtime.read(&m.registry, &m.key, query::Head);
     assert!(
         std::mem::size_of_val(&read) < 4096,
         "composed request futures must not inline the actor-opening recovery future: {} bytes",
@@ -1935,6 +1946,28 @@ async fn session_head_serves_the_cursor_a_read_page_serves() {
     );
     assert_eq!(closed_head, head, "closing moved nothing");
 }
+
+/// The setup parts of another store without the values it holds decoded: each part that is asked for
+/// is decoded.
+struct Undecoded<'a>(&'a dyn broca_session_loop::parts::Parts);
+
+impl broca_session_loop::parts::Parts for Undecoded<'_> {
+    fn put(
+        &mut self,
+        _: broca_session_store::record::PartKind,
+        _: &serde_json::Value,
+    ) -> Result<broca_session_store::record::PartRef, String> {
+        unreachable!("a read stores no part")
+    }
+
+    fn get(
+        &self,
+        part: &broca_session_store::record::PartRef,
+    ) -> Result<serde_json::Value, String> {
+        self.0.get(part)
+    }
+}
+
 /// A run's part-number rules (whether its requests showed the model numbered parts, and whether
 /// its replies are cleaned of those numbers) are decoded from its render config once: every later
 /// read of the same run's rules, as each page showing the run's messages asks for them, decodes
@@ -1954,7 +1987,10 @@ async fn a_runs_part_number_rules_are_decoded_once() {
         broca_records::session_storage::StorageClass::Ordinary,
         broca_session_store::keys::Cipher::XChaCha20Poly1305,
     );
-    let rules = || crate::store_output_refs::run_rules(&view, &*parts, "r1");
+    // The status reads above keep the config decoded for a while. A read that needs the config must
+    // show here, also when it would find it decoded.
+    let parts = Undecoded(parts);
+    let rules = || crate::store_output_refs::run_rules(&view, &parts, "r1");
     let before = broca_session_loop::parts::decodes_on_this_thread();
     let first = rules().await.unwrap();
     assert!(
@@ -2651,11 +2687,18 @@ async fn a_read_of_a_closed_session_gives_its_turn_back_before_it_loads_the_sess
     runtime.log_reads.store(0, Ordering::Relaxed);
     let given_back_after = Arc::new(AtomicUsize::new(usize::MAX));
     let turn = Turn(Arc::clone(&runtime), Arc::clone(&given_back_after));
-    let read = runtime.read(&m.registry, &m.key, entries());
+    let read = runtime.read(
+        &m.registry,
+        &m.key,
+        query::Entries {
+            from: 1,
+            limit: 100,
+        },
+    );
     let reply = crate::store_reads::turn::giving_back(turn, read)
         .await
         .unwrap();
-    assert!(matches!(reply, Some(StoreReadReply::Entries(Ok(entries))) if entries.len() == 2));
+    assert!(matches!(reply, Some(Ok(entries)) if entries.len() == 2));
     assert_eq!(given_back_after.load(Ordering::Relaxed), 0);
     assert!(
         runtime.log_reads.load(Ordering::Relaxed) > 0,
@@ -2701,7 +2744,7 @@ async fn a_read_overtaken_by_a_send_answers_from_one_moment() {
             let turn = Arc::new(());
             let mut overtaken = Box::pin(crate::store_reads::turn::giving_back(
                 Arc::clone(&turn),
-                runtime.read(&m.registry, &m.key, request.clone()),
+                runtime.read_raw(&m.registry, &m.key, request.clone()),
             ));
             let mut answer = None;
             for _ in 0..waits {

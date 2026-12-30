@@ -21,8 +21,16 @@ async fn in_memory(
     cipher: Cipher,
     executor: Arc<Warming>,
 ) -> (StoreActor<&'static MemoryBackend>, &'static MemoryBackend) {
+    in_memory_with_history(side, converted(name), cipher, executor).await
+}
+
+pub(super) async fn in_memory_with_history(
+    side: &super::super::super::Side,
+    converted: Converted,
+    cipher: Cipher,
+    executor: Arc<Warming>,
+) -> (StoreActor<&'static MemoryBackend>, &'static MemoryBackend) {
     let backend: &'static MemoryBackend = Box::leak(Box::default());
-    let converted = converted(name);
     let addr = SessionAddr(broca_core::session_addr(&bind()));
     let triple = SessionTriple {
         project_root: "/project".into(),

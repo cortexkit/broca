@@ -32,7 +32,7 @@ thread_local! {
     pub(super) static AFTER_READ_HOOK: std::cell::RefCell<Option<AfterReadHook>> = const { std::cell::RefCell::new(None) };
 }
 
-fn pending_unreadable_count(conn: &Connection) -> Result<u64, StoreError> {
+pub(super) fn pending_unreadable_count(conn: &Connection) -> Result<u64, StoreError> {
     Ok(conn.query_row(
         "SELECT count(*) FROM agent_data_census_unreadable u
          JOIN agent_data_census c ON c.address=u.address WHERE c.covered=0",
@@ -80,10 +80,14 @@ pub(super) fn run(
             &mut counts.writes,
             paced,
             |tx, address| {
-                tx.execute(
-                    "INSERT OR IGNORE INTO agent_data_census(address) VALUES(?1)",
-                    [address],
-                )?;
+                // The folder may have been deleted and its rows retired after the listing.
+                // Recheck with the writer lock so a stale listing can't queue it again.
+                if sessions.folder_may_remain(address) {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO agent_data_census(address) VALUES(?1)",
+                        [address],
+                    )?;
+                }
                 Ok(())
             },
             |_, _| Ok(()),
@@ -134,15 +138,6 @@ pub(super) fn run(
             if !attempted.insert(address.clone()) {
                 continue;
             }
-            if !addresses.contains(&address) {
-                actions.push(Action::Unreadable(
-                    address,
-                    "inventory_unobserved: this pass found no stored session at this address"
-                        .into(),
-                ));
-                processed += 1;
-                continue;
-            }
             let represented: bool = conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM agent_data_session_ref WHERE address=?1)
                 AND NOT EXISTS(SELECT 1 FROM agent_data_census_inflight WHERE address=?1)",
@@ -152,6 +147,11 @@ pub(super) fn run(
             if !represented {
                 counts.not_represented += 1;
             }
+            // An address this pass didn't list may still wait here from an earlier pass, or be
+            // checked again because the index names nothing there. The listing succeeded, so
+            // its folder was gone, and reading it now finds a session that came since. A
+            // session moved in whose row the index couldn't take leaves the incomplete marker,
+            // which outlives this pass and has the next one check the address again.
             match sessions.identity(&address) {
                 Ok(Stored::Session { identity, bytes }) => {
                     counts.bytes_read += bytes;
@@ -164,7 +164,12 @@ pub(super) fn run(
                     }
                 }
                 Ok(Stored::NoSession) => {}
-                Err(reason) => {
+                // The index already names this session, because an address belongs to one
+                // identity only. A damaged head hides nothing here, and opening the session
+                // reports the damage.
+                Err(_) if represented => {}
+                Err(unreadable) => {
+                    let reason = unreadable.reason();
                     tracing::warn!(%address, %reason, "session-ref census quarantined an unreadable session; coverage remains incomplete");
                     actions.push(Action::Unreadable(address, reason));
                     processed += 1;
@@ -191,12 +196,22 @@ pub(super) fn run(
                     match action {
                         Action::Begin(address) => {
                             tx.execute(
-                                "INSERT OR IGNORE INTO agent_data_census_inflight VALUES(?1)",
+                                "INSERT OR IGNORE INTO agent_data_census_inflight(address)
+                                 SELECT ?1 WHERE EXISTS(SELECT 1 FROM agent_data_census WHERE address=?1 AND covered=0)",
                                 [address],
                             )?;
                         }
                         Action::Candidate(address, session) => {
-                            insert(tx, address, session)?;
+                            // Retention removes pending and in-flight rows with the aliases.
+                            // A head read before that commit must not put an alias back.
+                            let pending: bool = tx.query_row(
+                                "SELECT EXISTS(SELECT 1 FROM agent_data_census_inflight WHERE address=?1)",
+                                [address],
+                                |row| row.get(0),
+                            )?;
+                            if pending {
+                                insert(tx, address, session)?;
+                            }
                         }
                         Action::Covered(address) => {
                             tx.execute(
@@ -274,6 +289,22 @@ pub(super) fn run(
     Ok(counts)
 }
 
+/// The addresses that an earlier pass has checked, and for which the index names no session. Often
+/// there was only an empty folder at that time.
+const CHECKED_AND_UNNAMED: &str = "covered=1 AND NOT EXISTS (SELECT 1 FROM agent_data_session_ref
+    WHERE agent_data_session_ref.address=agent_data_census.address)";
+
+/// Has the next pass list every stored session again and check each address for which the index
+/// names none: the database is an older copy, and any of them can have got a session since.
+pub(crate) fn begin_again(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM agent_data_census_done", [])?;
+    conn.execute(
+        &format!("UPDATE agent_data_census SET covered=0 WHERE {CHECKED_AND_UNNAMED}"),
+        [],
+    )?;
+    Ok(())
+}
+
 /// Runs the census (a pass that lists every stored session and records the rows the index
 /// lacks) on its own SQLite connection, so an agent move looking up refs meanwhile reads the
 /// index as incomplete instead of waiting on the serving connection's mutex.
@@ -309,8 +340,9 @@ pub fn migrate(
             |_, _| Ok(()),
         )?;
         let reset = {
-            let mut statement = conn.prepare("SELECT address FROM agent_data_census WHERE covered=1 AND NOT EXISTS
-                (SELECT 1 FROM agent_data_session_ref WHERE agent_data_session_ref.address=agent_data_census.address)")?;
+            let mut statement = conn.prepare(&format!(
+                "SELECT address FROM agent_data_census WHERE {CHECKED_AND_UNNAMED}"
+            ))?;
             let rows = statement
                 .query_map([], |row| row.get::<_, String>(0))?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -336,8 +368,13 @@ pub fn migrate(
     }
     let mut counts = run(&mut conn, sessions, None, true)?;
     counts.writes.merge(writes);
-    if incomplete && counts.complete {
-        counts.complete = match repair {
+    // Without a row for only the damaged heads, this pass has listed every folder and read every
+    // head the index may have lost, so the lost write is made up for. The damaged addresses stay
+    // uncovered, which keeps the index incomplete without the marker.
+    let only_damaged =
+        !counts.complete && matches!(super::discovery(&conn)?, super::Discovery::OnlyDamaged(_));
+    if incomplete && (counts.complete || only_damaged) {
+        let removed = match repair {
             Some(repair) => repair.finish().map_err(|_| {
                 StoreError::InconsistentSnapshot(
                     "cannot durably remove session-ref projection incomplete marker",
@@ -345,6 +382,7 @@ pub fn migrate(
             })?,
             None => false,
         };
+        counts.complete &= removed;
     }
     if broca_core::session_projection_incomplete(root).map_err(|_| {
         StoreError::InconsistentSnapshot("cannot inspect repaired session-ref projection marker")

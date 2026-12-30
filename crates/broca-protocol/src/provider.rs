@@ -568,8 +568,8 @@ pub enum AccountLimitScope {
     Account,
 }
 
-/// A token refresh performed inside one step: either after the provider rejected the token the
-/// step was sent with, or just before an attempt because the held token was about to expire.
+/// A token refresh performed inside one step: after a rejection, before expiry or when a
+/// static key was replaced in place.
 /// The credential itself is the one frozen at admission and never changes; only the token served
 /// for it does. Holds request parameters and a version counter, never secret material.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -588,9 +588,8 @@ pub struct CredentialRefresh {
     /// The vault's record version of the token served by the refresh, when it reported one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub record_version: Option<u64>,
-    /// Why the token was refreshed: [`CredentialRefresh::REASON_REJECTED`] after a 401, or
-    /// [`CredentialRefresh::REASON_EXPIRING`] before a send whose held token was close to its
-    /// expiry. Absent on records written before the field existed, which were all rejections.
+    /// Why the token was refreshed: `rejected`, `expiring` or `replaced`. Absent on records
+    /// written before the field existed, which were all rejections.
     /// Kept as a string so a reason a later build writes still decodes, verbatim.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -602,6 +601,8 @@ impl CredentialRefresh {
     /// The held token had too little life left to carry the next request, so it was replaced
     /// before sending. No provider rejected it and no failure was reported to the vault.
     pub const REASON_EXPIRING: &'static str = "expiring";
+    /// The vault advertised a different version of the same static key.
+    pub const REASON_REPLACED: &'static str = "replaced";
 }
 
 /// One entry of a provider's report of how it altered the request input, kept as the provider

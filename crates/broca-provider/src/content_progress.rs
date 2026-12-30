@@ -243,7 +243,7 @@ impl ContentObserver {
             tally.unknown = Some(true);
         }
         if content {
-            let now = now_ms.unwrap_or_else(crate::transport::now_millis);
+            let now = now_ms.unwrap_or_else(|| broca_core::clock::epoch_millis().unwrap_or(0));
             if let Some(previous) = self.progress.last_content_at_ms {
                 let gap = now.saturating_sub(previous);
                 if self.progress.max_content_gap_ms.is_none_or(|max| gap > max) {

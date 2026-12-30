@@ -31,6 +31,21 @@ pub fn selection_uses_oauth(selection: &crate::record::AuthSelection) -> bool {
     }) == Some("oauth")
 }
 
+/// The name under which a session remembers what a selection's account last accepted. The vault
+/// names no account for an API key: such a credential is an account of its own.
+pub fn evidence_account(selection: &crate::record::AuthSelection) -> &str {
+    selection
+        .account_ref
+        .as_deref()
+        .unwrap_or(&selection.credential_id)
+}
+
+/// Whether a stored `auth_selection` is the credential `account` that names no account of its own
+/// ([`evidence_account`]).
+pub fn is_unnamed_credential(selection: &serde_json::Value, account: &str) -> bool {
+    selection["account_ref"].is_null() && selection["credential_id"].as_str() == Some(account)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

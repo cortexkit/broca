@@ -9,6 +9,8 @@ use broca_core::tool_plane::ProviderHeldReply;
 use broca_records::record::RunCancelAt;
 use broca_session_store::record::CallOutcome;
 
+mod files;
+
 const LATE: &str = "late answer from event-1";
 
 /// The calls the runner asked their provider to give up.
@@ -20,6 +22,10 @@ impl crate::held_slots::HeldWithdrawal for Withdrawn {
     async fn withdraw(&self, call: &ProviderHeldReply) -> Result<(), String> {
         self.0.lock().unwrap().push(call.tool_call_id.0.clone());
         Ok(())
+    }
+
+    async fn withdraw_after_scope_end(&self, _: &ProviderHeldReply) -> Result<(), String> {
+        unreachable!("these runs have no scope")
     }
 }
 
@@ -360,21 +366,24 @@ async fn an_ended_run_keeps_the_late_result_like_a_live_one() {
                 let mut message = request("stop and do this");
                 message.tools = None;
                 message.principal = Some(owner());
-                let sent = side.registry.route_submission_with_order(
+                let sent = side.registry.route_submission(
                     &side.key,
-                    RunId("r2".into()),
-                    message,
-                    RunKind::FreshOrResume,
-                    SendKey::Minted,
-                    false,
-                    broca_protocol::Delivery::Interrupt,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    false,
-                    None,
+                    crate::session_cmd::ActorSend {
+                        list_wait: Default::default(),
+                        session_class: None,
+                        retention: None,
+                        stop_sequences_named: false,
+                        conversation_key: None,
+                        title: None,
+                        run_id: Some(RunId("r2".into())),
+                        request: Box::new(message),
+                        kind: RunKind::FreshOrResume,
+                        key: SendKey::Minted,
+                        skip_materialization: false,
+                        delivery: broca_protocol::Delivery::Interrupt,
+                        plan: None,
+                        order: None,
+                    },
                 );
                 let sent = sent.await.unwrap();
                 assert!(!matches!(sent, SendOutcome::Error(_)), "{sent:?}");

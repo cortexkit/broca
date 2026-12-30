@@ -311,3 +311,116 @@ fn held_parts_stay_within_their_bound_and_unstored_ones_are_kept() {
     assert_eq!(usage.store_reads, 2);
     assert_eq!(usage.reads_after_eviction, 1);
 }
+
+/// A store whose reads fail for the moment while `failing` is set.
+struct Failing {
+    inner: MemoryParts,
+    failing: std::sync::atomic::AtomicBool,
+}
+
+impl Parts for Failing {
+    fn put(&mut self, kind: PartKind, value: &Value) -> Result<PartRef, String> {
+        self.inner.put(kind, value)
+    }
+
+    fn get(&self, part: &PartRef) -> Result<Value, String> {
+        self.get_checked(part).map_err(String::from)
+    }
+
+    fn get_checked(&self, part: &PartRef) -> Result<Value, PartReadError> {
+        if self.failing.load(Ordering::Relaxed) {
+            return Err(PartReadError::Transient("too many open files".into()));
+        }
+        self.inner.get_checked(part)
+    }
+}
+
+/// What reads several parts and reports a failure in words alone still tells whether reading them
+/// again can succeed.
+#[test]
+fn a_checked_read_tells_a_failed_read_from_a_missing_or_useless_part() {
+    let mut parts = Failing {
+        inner: MemoryParts::default(),
+        failing: false.into(),
+    };
+    let text = parts.put(PartKind::SystemText, &json!("text")).unwrap();
+    let read = |parts: &Failing, part: &PartRef| {
+        read_checked(parts, |parts| {
+            let value = shared_value(parts, part)?;
+            value
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| "not a text".to_owned())
+        })
+    };
+    assert_eq!(read(&parts, &text).unwrap(), "text");
+    let missing = PartRef {
+        kind: PartKind::SystemText,
+        digest: Digest([7; 32]),
+    };
+    assert!(matches!(
+        read(&parts, &missing),
+        Err(PartReadError::Damaged(_))
+    ));
+    let number = parts.put(PartKind::SystemText, &json!(7)).unwrap();
+    assert!(matches!(
+        read(&parts, &number),
+        Err(PartReadError::Damaged(text)) if text == "not a text"
+    ));
+    parts.failing = true.into();
+    for part in [&text, &missing, &number] {
+        assert!(matches!(
+            read(&parts, part),
+            Err(PartReadError::Transient(_))
+        ));
+    }
+}
+
+/// A setup store whose next reads fail for the moment, as many of them as it says.
+struct Stumbling(std::sync::atomic::AtomicUsize);
+
+impl StoredParts for Stumbling {
+    fn read(&self, digest: &Digest) -> Result<Option<Arc<[u8]>>, String> {
+        self.read_checked(digest).map_err(String::from)
+    }
+
+    fn read_checked(&self, _: &Digest) -> Result<Option<Arc<[u8]>>, PartReadError> {
+        let left = self
+            .0
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(1)
+            });
+        match left {
+            Ok(_) => Err(PartReadError::Transient("too many open files".into())),
+            Err(_) => Ok(None),
+        }
+    }
+}
+
+/// A part is looked up before it is stored. When that look fails, the error says that storing it
+/// can succeed later; one failed read that succeeds at once again is no error.
+#[test]
+fn a_part_that_cannot_be_looked_up_for_a_moment_can_be_stored_later() {
+    let store = |failures: usize| DeploymentParts::stored(Arc::new(Stumbling(failures.into())));
+    let put = {
+        let value = json!("text");
+        move |parts: &mut DeploymentParts| parts.put_checked(PartKind::SystemText, &value)
+    };
+    assert!(put(&mut store(1)).is_ok());
+    let mut parts = store(2);
+    assert!(matches!(put(&mut parts), Err(PartReadError::Transient(_))));
+    assert!(put(&mut parts).is_ok());
+}
+
+/// A restore boundary refused for an unfinished run or a non-empty queue left nothing written
+/// and can succeed once the run ends or the queue drains, so it isn't damage.
+#[test]
+fn a_restore_boundary_refusal_is_transient_not_damage() {
+    let error = broca_session_store::session::SessionError::RestoreBoundaryRefused(
+        "the latest run is unfinished",
+    );
+    assert!(matches!(
+        PartReadError::session(&error),
+        PartReadError::Transient(_)
+    ));
+}

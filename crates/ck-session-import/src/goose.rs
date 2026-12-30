@@ -575,8 +575,8 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
-    use broca_module_serve::wire::{ImportOriginKind, ImportOriginParams, ImportParams};
     use broca_protocol::{ContentBlock, Role, ToolOutput};
+    use broca_wire::{ImportOriginKind, ImportOriginParams, ImportParams};
     use serde_json::{json, Value};
 
     use super::{convert_tool_response, GooseReader, HarnessReader, STRIPPED_CONTENT_KINDS};

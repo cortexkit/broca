@@ -32,7 +32,7 @@ fn old_bedrock_and_meta_configs_resume_with_exact_request_bytes() {
             Message::new(Role::User, vec![ContentBlock::Text { text: "next".into() }]),
         ]);
         opts.target_model = Some(model);
-        let family = wire_family(frozen.family_id).unwrap();
+        let family = wire_family(frozen.family_id);
         let before_resume = family.render(&frozen, &opts);
         assert_eq!(before_resume, case["body"].as_str().unwrap().as_bytes());
         let recorded = serde_json::to_vec(&frozen).unwrap();

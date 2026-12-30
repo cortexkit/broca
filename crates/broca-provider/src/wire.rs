@@ -677,8 +677,8 @@ impl FrozenRenderConfig {
     /// `broca_core::signed_floor::drops_reasoning_before_change` makes the same decision over
     /// the config's JSON form, which the run loop and compaction views read:
     /// - `preserved_reasoning: false` never drops, on any family;
-    /// - `true` drops on Anthropic Messages with renderer version 4 or later, OpenAI Responses
-    ///   and ChatGPT Responses, the families broca knows how to drop on safely;
+    /// - `true` drops on Anthropic Messages with renderer version 4 or later, OpenAI Responses,
+    ///   ChatGPT Responses and Bedrock Converse, the families broca knows how to drop on safely;
     /// - unknown drops on Anthropic Messages with renderer version 4 or later only, which is
     ///   what every run did before the fact existed.
     pub fn drops_reasoning_before_change(&self) -> bool {
@@ -690,7 +690,9 @@ impl FrozenRenderConfig {
                 anthropic_v4
                     || matches!(
                         self.family_id,
-                        WireFamilyId::OpenAiResponses | WireFamilyId::OpenAiResponsesChatgpt
+                        WireFamilyId::OpenAiResponses
+                            | WireFamilyId::OpenAiResponsesChatgpt
+                            | WireFamilyId::BedrockConverse
                     )
             }
             None => anthropic_v4,
@@ -1813,7 +1815,7 @@ mod output_cap_tests {
             WireFamilyId::BedrockConverse,
         ] {
             let frozen = frozen_config_for_family(family_id, "m");
-            let family = crate::registry::wire_family(family_id).unwrap();
+            let family = crate::registry::wire_family(family_id);
             let unchanged = opts(None);
             assert!(matches!(
                 frozen.for_step(&unchanged),

@@ -553,22 +553,29 @@ async fn sleep<W: Writer, P, T>(
         }
     };
     let elapsed_ms = (seams.now_ms)().saturating_sub(started_ms);
-    let text = match end {
-        SleepEnd::Completed => persistent::sleep_output(elapsed_ms, false),
-        SleepEnd::NewInput => persistent::sleep_output(elapsed_ms, true),
-        SleepEnd::Stopped | SleepEnd::Restart => persistent::sleep_stopped_output(elapsed_ms),
+    let id = &call.tool_call_id;
+    let result = match end {
+        SleepEnd::Completed => sleep_result(id, persistent::sleep_output(elapsed_ms, false)),
+        SleepEnd::NewInput => sleep_result(id, persistent::sleep_output(elapsed_ms, true)),
+        SleepEnd::Stopped | SleepEnd::Restart => stopped_sleep(id, elapsed_ms),
     };
-    Ok((
-        broca_protocol::ToolResult {
-            tool_call_id: call.tool_call_id.clone(),
-            output: ToolOutput::Text { text: text.into() },
-            cut: None,
-            provider_error_code: None,
-            refused: false,
-            is_error: false,
-        },
-        end,
-    ))
+    Ok((result, end))
+}
+
+/// The answer of a sleep that the run's stop cut short after `elapsed_ms`.
+pub(super) fn stopped_sleep(id: &ToolCallId, elapsed_ms: u64) -> ToolResult {
+    sleep_result(id, persistent::sleep_stopped_output(elapsed_ms))
+}
+
+fn sleep_result(id: &ToolCallId, text: String) -> ToolResult {
+    ToolResult {
+        tool_call_id: id.clone(),
+        output: ToolOutput::Text { text: text.into() },
+        cut: None,
+        provider_error_code: None,
+        refused: false,
+        is_error: false,
+    }
 }
 
 /// `opts` with the session's recorded notes placed after the messages they follow. A session

@@ -180,7 +180,7 @@ async fn the_sweep_keeps_a_settled_marker_while_a_writer_holds_the_lease() {
 }
 
 #[tokio::test]
-async fn recovery_slots_are_shared_across_roots_and_actor_waits_leave_load_slots_free() {
+async fn chats_waiting_for_admission_hold_up_neither_another_chat_nor_the_load_slots() {
     use broca_session_store::backend::SessionAddr;
     let _capacity_test = crate::closed_view_load::CAPACITY_TEST.lock().await;
     let (dir, keys) = seeded_chats(&StorageClass::ALL).await;
@@ -205,7 +205,7 @@ async fn recovery_slots_are_shared_across_roots_and_actor_waits_leave_load_slots
     let sweep = tokio::spawn(async move { registry.recover_store_crash_orphans().await.unwrap() });
     for gate in &gates {
         broca_test_support::wait_for(
-            "an occupied recovery slot",
+            "a chat waiting for its admission",
             gate.reached.cancelled(),
             || format!("{} did not reach restart admission", gate.key.session),
         )
@@ -221,7 +221,9 @@ async fn recovery_slots_are_shared_across_roots_and_actor_waits_leave_load_slots
         || "a recovery actor held a disk-load permit".into(),
     )
     .await;
-    let view = crate::closed_view_load::view(
+    // The rig's own chat is the third.
+    rig.ended().await;
+    crate::closed_view_load::view(
         runtime.backend(StorageClass::Ephemeral),
         &SessionAddr(broca_core::session_addr(third)),
         &crate::store_open::triple(third),
@@ -230,24 +232,14 @@ async fn recovery_slots_are_shared_across_roots_and_actor_waits_leave_load_slots
     )
     .await
     .unwrap();
-    assert_eq!(
-        view.operations.run.as_ref().unwrap().paused,
-        Some(broca_protocol::PauseReason::Restart)
-    );
-    assert!(
-        rig.registry.slot_state(third).is_none(),
-        "two other roots occupy the shared recovery window"
-    );
-    drop(view);
-
-    gates[0].release.notify_one();
-    rig.ended().await;
-    let blocked = runtime.current_view(&keys[1]).await.unwrap().unwrap();
-    assert_eq!(
-        blocked.operations.run.as_ref().unwrap().paused,
-        Some(broca_protocol::PauseReason::Restart)
-    );
-    gates[1].release.notify_one();
+    for (key, gate) in keys.iter().zip(&gates) {
+        let blocked = runtime.current_view(key).await.unwrap().unwrap();
+        assert_eq!(
+            blocked.operations.run.as_ref().unwrap().paused,
+            Some(broca_protocol::PauseReason::Restart)
+        );
+        gate.release.notify_one();
+    }
     assert_eq!(sweep.await.unwrap().recovered, 3);
     rig.stop().await;
 }

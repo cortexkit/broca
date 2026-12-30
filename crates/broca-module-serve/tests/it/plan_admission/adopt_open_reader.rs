@@ -66,6 +66,7 @@ async fn adopted_ledger_opens_without_a_run_and_the_first_send_inherits_the_plan
         plan_identity: parsed.identity.clone(),
         last_ordinal: None,
         opening: Some(SessionOpening {
+            import_generation: None,
             principal,
             scope,
             setup,

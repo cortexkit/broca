@@ -18,11 +18,12 @@ use serde_json::Value;
 use subc_protocol::scope::{ScopeSelector, CAP_SCOPES_V1};
 use subc_protocol::tool_call::ToolCallRequest;
 
-use crate::connection::{RouteHandle, SubcConnection};
+use crate::connection::{not_coming_back, refused_before_delivery, RouteHandle, SubcConnection};
 use crate::role_route::open_error;
 
 /// The refusal code a provider answers a fetch with when the same fetch may succeed if sent
-/// again; admission retries such a refusal until its deadline.
+/// again; admission retries such a refusal, and one from before the provider got the fetch, until
+/// its deadline.
 const TRANSIENT: &str = "transient";
 
 /// How long one fetch waits for silence to end on its route. Admission's own deadline is the
@@ -254,7 +255,7 @@ impl SubcPlanFetcher {
             .await
             .map_err(|error| {
                 if let crate::ConnError::Rejected(refusal) = &error {
-                    if not_returning(refusal) {
+                    if not_coming_back(refusal) {
                         return FetchError::NotReturning {
                             code: refusal.code().to_owned(),
                         };
@@ -275,7 +276,7 @@ impl SubcPlanFetcher {
         {
             Ok(Ok(reply)) => decode_reply(provider, &reply),
             Ok(Err(refusal)) => {
-                let retryable = refusal.code == TRANSIENT;
+                let retryable = refusal.code == TRANSIENT || refused_before_delivery(&refusal.code);
                 Err(FetchError::provider_refused(
                     refusal.code,
                     refusal.detail,
@@ -419,7 +420,7 @@ impl broca_fetch_plan::PlanAdmitter for SubcPlanAdmitter {
         if let Some(describer) = &self.describer {
             fetcher = fetcher.with_scope_describer(describer.clone());
         }
-        let read_at = tokio::time::Instant::now();
+        let read_at = broca_core::clock::SleepAwareInstant::now();
         let admitted = broca_fetch_plan::admit(
             plan,
             &fetcher,
@@ -509,15 +510,6 @@ impl Fetcher for SubcPlanFetcher {
             .describe(provider, &self.identity, self.scope.as_ref(), self.deadline)
             .await
     }
-}
-
-/// Whether the daemon refused a route in a way that is otherwise worth waiting out, and says that
-/// waiting won't bring the module back.
-fn not_returning(refusal: &crate::connection::RejectedMessage) -> bool {
-    use subc_protocol::error_codes::{is_retryable_route_open, is_retryable_route_open_refusal};
-    let mut body = subc_protocol::ErrorBody::new(refusal.code(), refusal.message());
-    body.detail = refusal.provider_detail().cloned();
-    is_retryable_route_open(refusal.code()) && !is_retryable_route_open_refusal(&body)
 }
 
 #[cfg(test)]

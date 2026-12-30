@@ -2,6 +2,7 @@
 //! or is drained from a durable queue.
 
 use super::ServeError;
+use crate::store_actor::DISK_FULL;
 use broca_core::RunError;
 use broca_protocol::{ErrorClass, ProviderError};
 use cortexkit_role_llm_runner::errors;
@@ -145,6 +146,11 @@ pub fn admission_refusal(error: &ServeError) -> Option<AdmissionRefusal> {
             "open_failed",
             class.map(|class| json!({"class": class.shared_class()})),
         ),
+        // Clears once the person has made room, so an app can say so and keep the message.
+        ServeError::Transient(reason) if leading_code(reason) == Some(DISK_FULL) => (
+            "transient",
+            Some(json!({"class": "transient", "cause": DISK_FULL})),
+        ),
         // The cause clears by itself (a catalog or credential listing not loaded yet, a
         // dependency that did not answer), so the same send may be admitted on retry.
         ServeError::Transient(_) => ("transient", Some(json!({"class": "transient"}))),
@@ -237,17 +243,17 @@ pub fn admission_refusal(error: &ServeError) -> Option<AdmissionRefusal> {
 /// in "key_unavailable: the session store's deployment key 1 has not loaded yet"), or
 /// `open_failed` for a reason that starts with none.
 fn open_cause(reason: &str) -> &str {
-    match reason.split_once(':') {
-        Some((code, _))
-            if !code.is_empty()
-                && code
-                    .bytes()
-                    .all(|byte| byte.is_ascii_lowercase() || byte == b'_') =>
-        {
-            code
-        }
-        _ => "open_failed",
-    }
+    leading_code(reason).unwrap_or("open_failed")
+}
+
+/// The code before the first colon of `reason`, when it starts with one.
+fn leading_code(reason: &str) -> Option<&str> {
+    let (code, _) = reason.split_once(':')?;
+    let is_code = !code.is_empty()
+        && code
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte == b'_');
+    is_code.then_some(code)
 }
 
 pub fn send_field_of(differing: &str) -> Option<&'static str> {
@@ -310,6 +316,54 @@ pub(crate) fn vault_unavailable_error(cause: &str) -> ProviderError {
         account_continue: None,
         media_failure: None,
         provider_details: None,
+    }
+}
+
+/// The code and words of a refused send whose plan needs a scope that the send doesn't have.
+pub const SCOPE_REQUIRED: (&str, &str) = (
+    "scope_required",
+    "a plan with a worker tool preset requires a daemon-attested session scope",
+);
+
+/// The error of a queued send that ends because its run could not be prepared: the code, class and
+/// words that a send started directly is refused with for the same `outcome`.
+pub(crate) fn queued_outcome_error(outcome: crate::actor::SendOutcome) -> ProviderError {
+    let (base, _) = queued_admission_error(RunError::Config(
+        "the queued send could not start its run".into(),
+    ));
+    let Err(served) = super::send_response(outcome) else {
+        return base;
+    };
+    let class = match &served {
+        ServeError::Open(_, Some(class)) => *class,
+        ServeError::AccountSelectionRefused(refusal) => refusal.class,
+        ServeError::PlanRefused(refusal) if refusal.retryable() => ErrorClass::Transient,
+        ServeError::Transient(_)
+        | ServeError::CredentialsUnavailable
+        | ServeError::CatalogWithdrawn(_)
+        | ServeError::RoutingUnavailable(_)
+        | ServeError::ScopeFreezeBusy { .. } => ErrorClass::Transient,
+        _ => ErrorClass::Permanent,
+    };
+    let (code, message) = match (admission_refusal(&served), &served) {
+        (Some(AdmissionRefusal::AccountSelection(body)), _) => (body.code, body.message),
+        (Some(AdmissionRefusal::RoutingUnavailable(body)), _) => (body.code, body.message),
+        (Some(AdmissionRefusal::Other(body)), _) => (body.code, body.message),
+        (None, ServeError::PlanRefused(refusal)) => (refusal.code().into(), refusal.message()),
+        (None, ServeError::ServiceTierInvalid { message, .. }) => {
+            (errors::INVALID_PARAMS.into(), message.clone())
+        }
+        (None, ServeError::ScopeRefused(broca_core::ScopeRefusal::ScopeRequired { .. })) => {
+            (SCOPE_REQUIRED.0.into(), SCOPE_REQUIRED.1.into())
+        }
+        // A run's preparation gives no other refusal.
+        (None, _) => return base,
+    };
+    ProviderError {
+        class,
+        message,
+        provider_code: Some(code),
+        ..base
     }
 }
 
@@ -474,6 +528,63 @@ mod tests {
             body["message"],
             "There is not enough room for this upload right now. Try again later."
         );
+    }
+
+    /// A queued send that its session's plan refuses ends with what a direct send is told, never
+    /// with the program's own text for the outcome.
+    #[test]
+    fn a_queued_send_ends_with_the_words_of_a_direct_refusal() {
+        use crate::actor::SendOutcome;
+        let mismatch = broca_fetch_plan::Refusal::PlanModelMismatch {
+            provider: "prefrontal-core".into(),
+            plan_model: json!({"provider": "stub", "id": "m2"}),
+            send_model: json!({"provider": "stub", "id": "m"}),
+        };
+        for (outcome, code, class, words) in [
+            (
+                SendOutcome::PlanRefused(mismatch),
+                "plan_model_mismatch",
+                ErrorClass::Permanent,
+                "provider prefrontal-core has a plan model different from the send model",
+            ),
+            (
+                SendOutcome::Transient("broca could not read this session's plan.".into()),
+                "transient",
+                ErrorClass::Transient,
+                "transient admission failure: broca could not read this session's plan.",
+            ),
+            (
+                SendOutcome::ServiceTierInvalid {
+                    reason: "unsupported_tier",
+                    message: "this model has no such tier".into(),
+                },
+                "invalid_params",
+                ErrorClass::Permanent,
+                "this model has no such tier",
+            ),
+            (
+                SendOutcome::ScopeRefused(broca_core::ScopeRefusal::ScopeRequired {
+                    preset: "worker",
+                }),
+                "scope_required",
+                ErrorClass::Permanent,
+                "a plan with a worker tool preset requires a daemon-attested session scope",
+            ),
+            (
+                SendOutcome::ClassifiedError {
+                    reason: "the plan's cache is unknown".into(),
+                    class: ErrorClass::Permanent,
+                },
+                "open_failed",
+                ErrorClass::Permanent,
+                "open failed: the plan's cache is unknown",
+            ),
+        ] {
+            let error = queued_outcome_error(outcome);
+            assert_eq!(error.provider_code.as_deref(), Some(code));
+            assert_eq!(error.class, class, "{code}");
+            assert_eq!(error.message, words);
+        }
     }
 
     #[test]
@@ -747,6 +858,36 @@ mod tests {
                 expected,
                 "{code}: {reason}"
             );
+        }
+    }
+
+    /// A sender hears that the disk is full, and only then: any other cause that passes is named
+    /// by the code alone.
+    #[test]
+    fn a_full_disk_is_named_as_the_cause_of_a_refused_message() {
+        use crate::actor::SendOutcome;
+        use broca_session_store::{backend::BackendError, session::SessionError};
+        use std::io::{Error, ErrorKind};
+
+        for (kind, detail) in [
+            (
+                ErrorKind::StorageFull,
+                json!({"class": "transient", "cause": "disk_full"}),
+            ),
+            (
+                ErrorKind::QuotaExceeded,
+                json!({"class": "transient", "cause": "disk_full"}),
+            ),
+            (ErrorKind::Interrupted, json!({"class": "transient"})),
+        ] {
+            let error = SessionError::Backend(BackendError::Io(Error::from(kind)));
+            let SendOutcome::Transient(message) = crate::store_actor::unsaved(&error) else {
+                panic!("{kind:?} passes");
+            };
+            let refused = admission_refusal(&ServeError::Transient(message)).unwrap();
+            let body = serde_json::to_value(refused).unwrap();
+            assert_eq!(body["code"], "transient", "{kind:?}");
+            assert_eq!(body["detail"], detail, "{kind:?}");
         }
     }
 

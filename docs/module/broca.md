@@ -191,6 +191,10 @@ New sessions are encrypted by default. Each encrypted session has its own key, p
 storage key kept in the vault. You can turn encryption off for new sessions with
 [`/session_storage/encryption`](#/session_storage/encryption).
 
+Deleting a chat deletes its messages, tool results and files. The instructions and the tool list that a
+chat started with are stored once for all chats that share them, and stay in the data folder. They are
+encrypted, unless encryption is off for that chat.
+
 A tool can answer with more text than a model takes in. The Model Runner then cuts the answer and
 writes the whole text into a file, so that the model can read on, if a tool of the chat can open
 such files. The files are in `cortexkit/tool-outputs/broca` in the same base folder as the data
@@ -590,8 +594,14 @@ what it is waiting for, and session calls are asked to retry.
 or quotation mark. `ck health broca` names the file, and the setting if only one is wrong. Chats
 go on as soon as the file is right; you don't have to restart anything.
 
-**It says that a damaged database was replaced.** Your chats aren't kept in those databases.
-`ck doctor` says what was lost, and the old file stays in the data folder until you delete it.
+**It says that Model Runner replaced a damaged database.** Your chats aren't kept in those databases.
+`ck doctor` says what was lost. Model Runner keeps the old file in its data folder. Health stops
+reporting the replacement on the first startup more than 24 hours later.
+
+**It refuses decision requests with `store_damaged`.** Model Runner keeps the damaged decision
+database, `system-one.db`, in its data folder. Repair it or move it with any `system-one.db-wal`,
+`system-one.db-shm` and `system-one.db-journal` files, then restart Model Runner. Chats and other
+requests that do not need that database still work.
 
 **A settings change didn't take effect.** Most settings apply only the next time the Model
 Runner starts with the new settings. Health can list settings waiting for a restart, but not for
@@ -666,7 +676,8 @@ It never ran, so you can send it again. `ck health` shows which module has a pro
 **A restored session is missing files.** Run `broca-session restore-from-backup` for that
 session, or with `--all` to check every stored session. If the backup missed only the format
 marker for a saved spending request, the command restores the marker and keeps the full chat.
-It cannot repair every kind of damage.
+It cannot repair every kind of damage. Encrypted chats that come back from a backup can only be
+read with the storage key from the old computer's vault.
 
 ## For developers
 

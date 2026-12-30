@@ -35,6 +35,19 @@ pub use broca_provider::wire::{
 
 pub use broca_protocol::AuthMethod;
 
+/// A credential method's wire-family override. The serving layer uses this same mapping
+/// to select the renderer and to check at run start that it matches the credential.
+///
+/// `None` keeps the catalog family. The resolver can still apply method-specific quirks
+/// and auth headers without changing the wire grammar.
+pub fn family_for_method(method: AuthMethod) -> Option<WireFamilyId> {
+    match method {
+        AuthMethod::ApiKey | AuthMethod::Oauth | AuthMethod::Gateway => None,
+        AuthMethod::Antigravity => Some(WireFamilyId::GoogleCodeAssist),
+        AuthMethod::Chatgpt => Some(WireFamilyId::OpenAiResponsesChatgpt),
+    }
+}
+
 mod client_plan;
 mod reasoning_mode;
 mod service_tier;
@@ -1118,6 +1131,7 @@ fn resolve_provider_inner(
             None,
             None,
             None,
+            None,
         )?;
         // The override endpoint is opaque, so broca has no tier bytes for it: any requested
         // tier is refused as unmapped.
@@ -1363,7 +1377,11 @@ fn resolve_provider_inner(
             options_spec
                 .as_ref()
                 .and_then(|spec| spec.reasoning_default_effort.as_deref())
+                .or_else(|| {
+                    catalog.makers_claude_default_effort(provider_id, catalog_model_id, family)
+                })
                 .filter(|_| opts.reasoning_mode.is_none()),
+            catalog.adaptive_thinking(provider_id, catalog_model_id, family),
         )?;
         if family == WireFamilyId::GoogleCodeAssist && episode_render.admitted_output_cap.is_some()
         {
@@ -1434,7 +1452,6 @@ fn resolve_provider_inner(
             catalog.persistent_reasoning(provider_id, catalog_model_id),
             opts.variant,
         )?;
-        freeze_adaptive_thinking_default(&mut frozen, opts.variant)?;
         let resolved_base_url = frozen
             .base_url
             .clone()
@@ -1603,7 +1620,9 @@ fn resolve_provider_inner(
         model_spec
             .reasoning_default_effort
             .as_deref()
+            .or_else(|| catalog.makers_claude_default_effort(provider_id, model_id, family))
             .filter(|_| opts.reasoning_mode.is_none()),
+        catalog.adaptive_thinking(provider_id, model_id, family),
     )?;
     apply_service_tier(
         &mut frozen,
@@ -1682,6 +1701,8 @@ fn resolve_provider_inner(
         model_spec.persistent_reasoning,
         opts.variant,
     )?;
+    // Before the fallback models are frozen, which take the run's own renderer version.
+    freeze_catalog_facts_version(&mut frozen, provider_id, auth_method);
     let fallback_cap = |output_limit, context_limit| {
         let catalog_cap = max_tokens_for(family, output_limit, context_limit);
         episode_render
@@ -1726,11 +1747,6 @@ fn resolve_provider_inner(
             },
         );
     }
-    // The fallback plan inherits explicit choices, not the primary model's adaptive default.
-    freeze_adaptive_thinking_default(&mut frozen, opts.variant)?;
-    // Likewise only the episode's own model takes the thinking-binding renderer version; a
-    // fallback target keeps the version it was frozen with above.
-    freeze_thinking_binding_version(&mut frozen, provider_id, auth_method);
     if let Some(window) = episode_render.admitted_context_limit {
         frozen.bound_fallback_limits(None, Some(window));
     }
@@ -1966,13 +1982,21 @@ fn apply_variant(
     options: Option<&ReasoningOptions>,
     output_limit: Option<u64>,
     default_effort: Option<&str>,
+    adaptive_thinking: Option<bool>,
 ) -> Result<(), ResolutionError> {
     let code_assist = frozen.family_id == WireFamilyId::GoogleCodeAssist;
     if let Some(restored) = restored {
         return freeze_variant(frozen, restored.clone()).map_err(ResolutionError::Config);
     }
     let Some(requested) = requested else {
-        apply_default_effort(frozen, catalog_model, options, output_limit, default_effort);
+        apply_default_effort(
+            frozen,
+            catalog_model,
+            options,
+            output_limit,
+            default_effort,
+            adaptive_thinking,
+        );
         return Ok(());
     };
     if code_assist {
@@ -1991,9 +2015,9 @@ fn apply_variant(
     let variant = resolve_variant(
         frozen.family_id,
         catalog_model,
-        &frozen.wire_model_id,
         options.unwrap_or(&ReasoningOptions::Unstated),
         output_limit,
+        adaptive_thinking,
         requested,
     )
     .map_err(ResolutionError::VariantUnsupported)?;
@@ -2001,17 +2025,23 @@ fn apply_variant(
 }
 /// A fresh episode that names no variant sends the effort its vendor documents as the model's
 /// default (`default_effort`), explicitly, so the effort a run used is known rather than left to
-/// the provider. Only where a variant of that effort sends the effort and nothing else: the
-/// OpenAI families. An Anthropic or Google effort variant also turns thinking on, which a run
-/// that named no variant didn't ask for, so those keep sending nothing. A run that already
-/// freezes an effort of its own (a ChatGPT `reasoning_effort`) keeps it, and a default the
-/// family can't send is dropped, never refused: the run asked for nothing.
+/// the provider. It must not turn on or off anything else:
+///
+/// - The OpenAI families' effort variants send the effort and nothing else.
+/// - A Claude run that already thinks trades the family's fixed thinking budget, which the newest
+///   models refuse, for the default effort with adaptive thinking. A model without adaptive
+///   thinking keeps the budget: its effort variant would stop the thinking.
+/// - A Google effort variant also turns thinking on, so those runs keep sending nothing.
+///
+/// A run that already freezes an effort of its own (a ChatGPT `reasoning_effort`) keeps it, and a
+/// default the family can't send is dropped, never refused: the run asked for nothing.
 fn apply_default_effort(
     frozen: &mut FrozenRenderConfig,
     catalog_model: &str,
     options: Option<&ReasoningOptions>,
     output_limit: Option<u64>,
     default_effort: Option<&str>,
+    adaptive_thinking: Option<bool>,
 ) {
     let (Some(default), Some(options)) = (default_effort, options) else {
         return;
@@ -2022,18 +2052,25 @@ fn apply_default_effort(
     let Ok(variant) = resolve_variant(
         frozen.family_id,
         catalog_model,
-        &frozen.wire_model_id,
         options,
         output_limit,
+        adaptive_thinking,
         default,
     ) else {
         return;
     };
-    if matches!(
-        variant.request,
-        broca_provider::variant::VariantRequest::OpenAiResponses { .. }
-            | broca_provider::variant::VariantRequest::OpenAiChat { .. }
-    ) {
+    let sends_only_the_effort = match &variant.request {
+        VariantRequest::OpenAiResponses { .. } | VariantRequest::OpenAiChat { .. } => true,
+        VariantRequest::Anthropic { thinking, .. } => {
+            thinking.is_some()
+                && matches!(
+                    frozen.reasoning,
+                    ReasoningPolicy::AnthropicInterleaved { .. }
+                )
+        }
+        VariantRequest::Gemini { .. } => false,
+    };
+    if sends_only_the_effort {
         let mut with_default = frozen.clone();
         if freeze_variant(&mut with_default, variant).is_ok() {
             *frozen = with_default;
@@ -2041,46 +2078,13 @@ fn apply_default_effort(
     }
 }
 
-/// These models reject manual thinking. Replace the manual default only on fresh admission,
-/// after auth and variant resolution, and leave the provider to choose the effort.
-fn freeze_adaptive_thinking_default(
-    frozen: &mut FrozenRenderConfig,
-    requested: Option<&str>,
-) -> Result<(), ResolutionError> {
-    if requested.is_some()
-        || frozen.variant.is_some()
-        || frozen.family_id != WireFamilyId::AnthropicMessages
-        || !matches!(
-            frozen.wire_model_id.as_str(),
-            "claude-opus-5-6" | "claude-sonnet-5-6"
-        )
-        || !matches!(
-            frozen.reasoning,
-            ReasoningPolicy::AnthropicInterleaved { .. }
-        )
-    {
-        return Ok(());
-    }
-    freeze_variant(
-        frozen,
-        FrozenVariant {
-            name: "adaptive".into(),
-            request: VariantRequest::Anthropic {
-                thinking: Some(serde_json::json!({"type": "adaptive", "display": "summarized"})),
-                effort: None,
-            },
-        },
-    )
-    .map_err(ResolutionError::Config)
-}
-
-/// Admit a fresh direct run on Claude Opus 5.6 or Sonnet 5.6 at the Anthropic renderer version
-/// that binds the signed reasoning it sends back (see
-/// [`broca_provider::families::ANTHROPIC_THINKING_BINDING_RENDERER_VERSION`]). Direct means
-/// Model Runner's own requests to Anthropic on the `anthropic` provider, with a Claude sign-in
-/// or an Anthropic API key (the `anthropic-platform` accounts borrow this provider). A company
-/// gateway's key, any other provider and every other model keep the default version.
-fn freeze_thinking_binding_version(
+/// Admit a fresh direct run at the Anthropic renderer version whose request choices follow the
+/// catalog's facts (see
+/// [`broca_provider::families::ANTHROPIC_CATALOG_FACTS_RENDERER_VERSION`]). Direct means Model
+/// Runner's own requests to Anthropic on the `anthropic` provider, with a Claude sign-in or an
+/// Anthropic API key (the `anthropic-platform` accounts borrow this provider). A company
+/// gateway's key and any other provider keep the default version.
+fn freeze_catalog_facts_version(
     frozen: &mut FrozenRenderConfig,
     provider_id: &str,
     auth_method: Option<AuthMethod>,
@@ -2089,10 +2093,9 @@ fn freeze_thinking_binding_version(
         && matches!(auth_method, Some(AuthMethod::Oauth | AuthMethod::ApiKey))
         && frozen.family_id == WireFamilyId::AnthropicMessages
         && frozen.renderer_version == renderer_version_for(WireFamilyId::AnthropicMessages)
-        && broca_provider::families::binds_signed_thinking_model(&frozen.wire_model_id)
     {
         frozen.renderer_version =
-            broca_provider::families::ANTHROPIC_THINKING_BINDING_RENDERER_VERSION;
+            broca_provider::families::ANTHROPIC_CATALOG_FACTS_RENDERER_VERSION;
     }
 }
 
@@ -2129,22 +2132,18 @@ fn apply_code_assist_variant(
     let variant = resolve_variant(
         frozen.family_id,
         catalog_model,
-        &frozen.wire_model_id,
         options,
         output_limit,
+        None,
         requested,
     )
     .map_err(ResolutionError::VariantUnsupported)?;
-    let defined: Vec<String> = broca_provider::variant::derive_variants(
-        frozen.family_id,
-        &frozen.wire_model_id,
-        options,
-        output_limit,
-    )
-    .names()
-    .into_iter()
-    .map(str::to_owned)
-    .collect();
+    let defined: Vec<String> =
+        broca_provider::variant::derive_variants(frozen.family_id, options, output_limit, None)
+            .names()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
     let tiers: Vec<String> = defined
         .iter()
         .filter(|level| route.tier(level).is_some())
@@ -2487,6 +2486,24 @@ mod tests {
     mod live_calls;
     mod moonshot_hour;
     mod thinking_binding;
+
+    #[test]
+    fn family_for_method_drives_wire_changing_families() {
+        use super::{family_for_method, AuthMethod, WireFamilyId};
+
+        for method in [AuthMethod::ApiKey, AuthMethod::Oauth, AuthMethod::Gateway] {
+            assert_eq!(family_for_method(method), None);
+        }
+        assert_eq!(
+            family_for_method(AuthMethod::Antigravity),
+            Some(WireFamilyId::GoogleCodeAssist)
+        );
+        assert_eq!(
+            family_for_method(AuthMethod::Chatgpt),
+            Some(WireFamilyId::OpenAiResponsesChatgpt)
+        );
+    }
+
     #[test]
     fn temperature_catalog_resolution_and_join_use_current_model_facts() {
         use broca_protocol::request::ModelHandle;
@@ -3263,7 +3280,7 @@ mod tests {
             assert_eq!(body["fallbacks"], "default");
             assert_eq!(
                 frozen.renderer_version,
-                renderer_version_for(frozen.family_id)
+                broca_provider::families::ANTHROPIC_CATALOG_FACTS_RENDERER_VERSION
             );
 
             // The control: the same episode with the switch off renders exactly the bytes it

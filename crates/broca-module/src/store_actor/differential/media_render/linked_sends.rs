@@ -169,21 +169,24 @@ async fn keyed_send(store: &Rendered, run: &str, id: &str, uploads: &[&str]) -> 
     store
         .side
         .registry
-        .route_submission_with_order(
+        .route_submission(
             &store.side.key,
-            RunId(run.into()),
-            request,
-            RunKind::FreshOrResume,
-            key,
-            false,
-            Delivery::Queue,
-            None,
-            None,
-            None,
-            None,
-            None,
-            false,
-            None,
+            crate::session_cmd::ActorSend {
+                list_wait: Default::default(),
+                session_class: None,
+                retention: None,
+                stop_sequences_named: false,
+                conversation_key: None,
+                title: None,
+                run_id: Some(RunId(run.into())),
+                request: Box::new(request),
+                kind: RunKind::FreshOrResume,
+                key,
+                skip_materialization: false,
+                delivery: broca_protocol::Delivery::Queue,
+                plan: None,
+                order: None,
+            },
         )
         .await
         .unwrap()

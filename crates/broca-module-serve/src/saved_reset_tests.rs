@@ -294,29 +294,31 @@ async fn a_queued_message_waits_for_a_saved_reset_and_its_turn_runs_once() {
     let (reply, answered) = tokio::sync::oneshot::channel();
     commands
         .send(LineageCmd::Send {
-            list_wait: Default::default(),
-            session_class: None,
-            retention: None,
-            stop_sequences_named: false,
-            conversation_key: Some("broca-session:signed-out".into()),
-            title: None,
-            run_id: Some(broca_protocol::RunId("queued-run".into())),
-            request: Box::new(
-                serde_json::from_value(json!({
-                    "model":{"provider_module_id":"openai","model_id":"gpt-5"},
-                    "input":[{"role":"user","content":[{"type":"text","text":"hello"}]}],
-                    "tools":[], "stop_when":[{"type":"step_count","n":1}]
-                }))
-                .unwrap(),
-            ),
-            kind: broca_module::executor::RunKind::FreshOrResume,
-            key: SendKey::RunId,
-            skip_materialization: false,
-            delivery: broca_protocol::Delivery::Queue,
-            plan: None,
-            order: Some(Box::new(
-                serde_json::from_value(json!({"modes":["idle_start"]})).unwrap(),
-            )),
+            send: broca_module::session_cmd::ActorSend {
+                list_wait: Default::default(),
+                session_class: None,
+                retention: None,
+                stop_sequences_named: false,
+                conversation_key: Some("broca-session:signed-out".into()),
+                title: None,
+                run_id: Some(broca_protocol::RunId("queued-run".into())),
+                request: Box::new(
+                    serde_json::from_value(json!({
+                        "model":{"provider_module_id":"openai","model_id":"gpt-5"},
+                        "input":[{"role":"user","content":[{"type":"text","text":"hello"}]}],
+                        "tools":[], "stop_when":[{"type":"step_count","n":1}]
+                    }))
+                    .unwrap(),
+                ),
+                kind: broca_module::executor::RunKind::FreshOrResume,
+                key: SendKey::RunId,
+                skip_materialization: false,
+                delivery: broca_protocol::Delivery::Queue,
+                plan: None,
+                order: Some(Box::new(
+                    serde_json::from_value(json!({"modes":["idle_start"]})).unwrap(),
+                )),
+            },
             reply,
         })
         .unwrap();

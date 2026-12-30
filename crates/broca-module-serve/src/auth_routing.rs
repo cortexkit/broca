@@ -8,35 +8,6 @@ use std::sync::Arc;
 
 pub use broca_catalog::live::AuthMethod;
 
-/// The wire family a method IMPLIES, when the method selects a distinct wire grammar.
-///
-/// This is the SINGLE authority mapping method → family override. The serve binary
-/// consults it for BOTH the family DRIVER (the catalog resolver's `family_override`,
-/// which builds the run with this family) AND the run-start consistency check — so the
-/// family a run renders with and the family the guard asserts can never come from two
-/// sources, hence can never drift to a mismatched (family, credential) pair.
-///
-/// A same-family method (`ApiKey`/`Oauth`/`Gateway`) returns `None` → the catalog's family is
-/// used unchanged. A gateway key borrows the rows of the provider its gateway serves. The catalog still receives the method separately because Anthropic API key
-/// changes frozen quirks and auth headers without changing the family. A wire-changing
-/// method returns its family: `Antigravity` renders the Code-Assist envelope
-/// (`GoogleCodeAssist`), `Chatgpt` renders the codex `/responses`
-/// (`OpenAiResponsesChatgpt`).
-///
-/// It lives in the library rather than the binary because resolving a model handle the
-/// way production resolves it requires this mapping, and a test that cannot reach it
-/// cannot check the composition that actually decides whether a model serves.
-pub fn family_for_method(method: AuthMethod) -> Option<broca_catalog::live::WireFamilyId> {
-    use broca_catalog::live::WireFamilyId;
-    match method {
-        // Same family: catalog resolution applies any method-specific quirks/auth kind.
-        AuthMethod::ApiKey | AuthMethod::Oauth | AuthMethod::Gateway => None,
-        // Wire-changing: these select their own grammar (distinct endpoint + body).
-        AuthMethod::Antigravity => Some(WireFamilyId::GoogleCodeAssist),
-        AuthMethod::Chatgpt => Some(WireFamilyId::OpenAiResponsesChatgpt),
-    }
-}
-
 /// The env var that overrides the default auth-method config path.
 pub const METHODS_PATH_ENV: &str = "BROCA_AUTH_METHODS_PATH";
 
@@ -230,9 +201,9 @@ pub fn credential_row<'a>(
     }
 }
 
-/// Find the sign-in a paused run can wait for. The normal credential lookup returns only usable
-/// sign-ins, but the vault keeps an expired one under the same id until the person signs in again.
-/// Prefer the requested method, otherwise use the default method order, then the lowest id.
+/// The login that has run out and that `provider` needs again: `credential_row` finds only a usable
+/// one. The vault keeps such a row, and signing in again makes the same row usable. Of several it
+/// is the one whose method would be the default, then the first by id.
 pub fn login_that_ran_out(
     listing: &ScopedList,
     provider: &str,
@@ -489,6 +460,71 @@ mod tests {
     /// The catalog this test pretends to have: anthropic and openai only.
     fn served(provider: &str) -> bool {
         matches!(provider, "anthropic" | "openai")
+    }
+
+    #[test]
+    fn pending_providers_neither_mask_nor_count_as_borrowable_catalog_routes() {
+        use broca_catalog::{CatalogCache, FusiformCatalogResponse};
+        use serde_json::{json, Value};
+        use std::collections::BTreeMap;
+
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../broca-catalog/tests/fixtures/fusiform-served-curated-system-one.json"
+        ))
+        .unwrap();
+        let mut models = BTreeMap::new();
+        for case in fixture.as_object().unwrap().values() {
+            let page: FusiformCatalogResponse =
+                serde_json::from_value(case["response"].clone()).unwrap();
+            models.extend(page.models);
+        }
+        assert_eq!(models.len(), 3, "clef, clairic and jev");
+        models.extend([
+            (
+                "anthropic/claude-sonnet-4-5".into(),
+                BTreeMap::from([
+                    ("existence".into(), json!("present")),
+                    ("limit.context".into(), json!(200000)),
+                    ("capability.attachment".into(), Value::Null),
+                    ("capability.reasoning".into(), json!(true)),
+                    ("capability.tool_call".into(), json!(true)),
+                ]),
+            ),
+            (
+                "anthropic/claude-retired".into(),
+                BTreeMap::from([("existence".into(), json!("retired"))]),
+            ),
+        ]);
+        let cache = CatalogCache::empty();
+        cache
+            .refresh(FusiformCatalogResponse {
+                trust_id: None,
+                source: "models.dev".into(),
+                resolved_at_ms: 100,
+                catalog_version: 9,
+                models,
+                withheld: Vec::new(),
+                uncertain: Vec::new(),
+                wire_corrections: Vec::new(),
+            })
+            .unwrap();
+        let snapshot = cache.snapshot().unwrap();
+        assert!(snapshot.model_batch_row("typesafe/jev-1.13.0").is_some());
+        assert!(snapshot.contains_provider("anthropic"));
+
+        let listing = served_listing(&[
+            ("key:borrow", "active", &["typesafe"], &["anthropic"]),
+            ("key:pending", "active", &["gateway"], &["typesafe"]),
+        ]);
+        let resolve =
+            |provider| catalog_provider(&listing, provider, |id| snapshot.serves_provider(id));
+        assert_eq!(
+            (resolve("typesafe"), resolve("gateway")),
+            (
+                CatalogProvider::Borrowed("anthropic".into()),
+                CatalogProvider::Unresolved(Unresolved::NoServedProvider)
+            )
+        );
     }
 
     /// A provider the catalog carries is its own. One it lacks borrows the single catalog

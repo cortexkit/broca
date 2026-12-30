@@ -25,6 +25,7 @@ async fn ordinary_send_certainty_tracks_the_real_enqueue_boundary() {
             RouteState {
                 handle: route,
                 sem: Arc::new(Semaphore::new(1)),
+                window: 1,
                 stamp: None,
                 last_used: Instant::now(),
             },
@@ -128,6 +129,7 @@ async fn approved_failure_after_real_push_remains_unknown() {
         RouteState {
             handle: route,
             sem: Arc::new(Semaphore::new(1)),
+            window: 1,
             stamp: None,
             last_used: Instant::now(),
         },
@@ -171,6 +173,7 @@ async fn approved_closed_writer_queue_is_not_sent() {
         RouteState {
             handle: route,
             sem: Arc::new(Semaphore::new(1)),
+            window: 1,
             stamp: None,
             last_used: Instant::now(),
         },
@@ -210,6 +213,7 @@ async fn approved_cancel_and_stop_while_writer_queue_is_full_are_not_sent() {
             RouteState {
                 handle: route,
                 sem: Arc::new(Semaphore::new(1)),
+                window: 1,
                 stamp: None,
                 last_used: Instant::now(),
             },
@@ -276,6 +280,7 @@ async fn ordinary_cancel_and_stop_while_writer_queue_is_full_are_not_sent() {
             RouteState {
                 handle: route,
                 sem: Arc::new(Semaphore::new(1)),
+                window: 1,
                 stamp: None,
                 last_used: Instant::now(),
             },

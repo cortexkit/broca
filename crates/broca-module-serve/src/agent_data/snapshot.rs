@@ -12,7 +12,7 @@ use broca_protocol::BindIdentity;
 use broca_session_loop::parts::MemoryParts;
 use broca_session_store::backend::{SessionAddr, SessionBackend};
 use broca_session_store::keys::DeploymentKey;
-use broca_session_store::record::{Input, PartKind, Placement, Record, StepStart};
+use broca_session_store::record::{Input, PartKind, Placement, Record, SetupParts, StepStart};
 use broca_session_store::session::moves::Export;
 use broca_session_store::session::Session;
 use broca_session_store::setup::SetupReader;
@@ -47,14 +47,10 @@ fn sha256_hex(bytes: &[u8]) -> String {
     broca_session_store::codec::hex(&Sha256::digest(bytes))
 }
 
-/// The setup parts `record` names.
-fn named_parts(record: &Record) -> &[broca_session_store::record::PartRef] {
-    match record {
-        Record::RunStart(start) => &start.setup,
-        Record::SetupStub(stub) => &stub.parts,
-        Record::SessionRefresh(refresh) => &refresh.setup,
-        _ => &[],
-    }
+#[cfg(test)]
+thread_local! {
+    /// How many snapshots this thread worked out.
+    pub(super) static TAKEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 async fn read_digest<B: SessionBackend>(
@@ -108,6 +104,8 @@ pub async fn store_snapshot(
     export: &Export,
     deployment: &DeploymentKey,
 ) -> Result<BTreeMap<String, String>, String> {
+    #[cfg(test)]
+    TAKEN.set(TAKEN.get() + 1);
     let triple = &export.header.triple;
     let bind = BindIdentity {
         project_root: triple.project_root.clone().into(),
@@ -128,7 +126,12 @@ pub async fn store_snapshot(
         parts: BTreeMap::new(),
     };
     for (_, record) in &records {
-        for part in named_parts(record) {
+        // The export leaves out what only a queued send names, since none of them can start a run
+        // any more when a session moves.
+        let SetupParts::Kept(named) = record.setup_parts() else {
+            continue;
+        };
+        for part in named.iter() {
             parts.parts.insert(
                 part.digest,
                 setup
@@ -369,7 +372,7 @@ mod tests {
         ))
         .unwrap();
         for record in &mut records {
-            for part in named_parts(record) {
+            for part in record.setup_parts().refs() {
                 setup.put(part.kind, &parts[&part.digest]).await.unwrap();
             }
             if let Record::RunStart(start) = record {

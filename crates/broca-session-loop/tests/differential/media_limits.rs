@@ -206,7 +206,7 @@ async fn run_media_under(
     frozen.media = use_profile.then_some(profile);
     LAYOUT
         .scope(
-            Some(cortexkit_compaction_view::PLAN_VERSION),
+            Some(broca_core::compaction_v2::conditions::RECORDED_PLAN_VERSION),
             DECLARED.scope(
                 declared,
                 COMPACTION.scope(
@@ -520,7 +520,7 @@ async fn frozen_media_step_and_account_limit_replay_use_last_resort_without_a_ri
     };
     LAYOUT
         .scope(
-            Some(cortexkit_compaction_view::PLAN_VERSION),
+            Some(broca_core::compaction_v2::conditions::RECORDED_PLAN_VERSION),
             DECLARED.scope(
                 true,
                 RENDER_MEDIA.scope(true, ACCOUNT.scope(Some(account), Box::pin(replay))),
@@ -557,7 +557,7 @@ async fn live_media_overage_still_rides_with_an_inherited_view() {
     ]);
     let run = LAYOUT
         .scope(
-            Some(cortexkit_compaction_view::PLAN_VERSION),
+            Some(broca_core::compaction_v2::conditions::RECORDED_PLAN_VERSION),
             DECLARED.scope(
                 true,
                 RENDER_MEDIA.scope(
@@ -635,7 +635,7 @@ async fn an_unbounded_media_refusal_does_not_resend_a_larger_body() {
     );
     let run = LAYOUT
         .scope(
-            Some(cortexkit_compaction_view::PLAN_VERSION),
+            Some(broca_core::compaction_v2::conditions::RECORDED_PLAN_VERSION),
             DECLARED.scope(
                 true,
                 RENDER_MEDIA.scope(

@@ -18,7 +18,9 @@ pub mod role;
 mod run_parameters;
 pub use run_parameters::check_run_parameters;
 pub mod session_delete;
+mod session_import;
 pub use role::*;
+pub use session_import::{ImportOriginKind, ImportOriginParams, ImportParams};
 pub mod tag_map;
 pub mod warm;
 pub use warm::*;
@@ -1177,8 +1179,15 @@ pub enum FromWire {
 /// sends with `delivery: "interrupt"`. An interrupt answers `pending`
 /// with the submission its message was queued as, and that message becomes `active` under its
 /// own run when it starts, exactly like a queued send.
+///
+/// A queued send of a session whose stored log was damaged may answer that it isn't known whether
+/// it was delivered. Its words may have run, so nobody sends them again.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
+#[serde(
+    tag = "state",
+    rename_all = "snake_case",
+    try_from = "SendResultMembers"
+)]
 pub enum SendResult {
     Paused {
         run_id: String,
@@ -1196,9 +1205,81 @@ pub enum SendResult {
     Pending {
         submission_id: String,
     },
+    /// `finished` with `delivered: {as: "unknown"}` and no run: nobody can tell whether the send
+    /// was delivered.
+    #[serde(rename = "finished")]
+    DeliveryUnknown {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        submission_id: Option<String>,
+        delivered: cortexkit_role_llm_runner::send::Delivered,
+    },
     /// A newer runner state this client does not interpret; callers keep it non-actionable.
     #[serde(other)]
     Unknown,
+}
+
+/// The members of a [`SendResult`] as a reply spells them: two of its variants are `finished`.
+#[derive(Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+enum SendResultMembers {
+    Paused {
+        run_id: String,
+        pause_reason: broca_protocol::OpenPauseReason,
+    },
+    Active {
+        run_id: String,
+    },
+    Finished {
+        run_id: Option<String>,
+        reason: Option<broca_protocol::OpenRunFinishReason>,
+        submission_id: Option<String>,
+        delivered: Option<serde_json::Value>,
+    },
+    Pending {
+        submission_id: String,
+    },
+    #[serde(other)]
+    Unknown,
+}
+
+impl TryFrom<SendResultMembers> for SendResult {
+    type Error = &'static str;
+
+    fn try_from(members: SendResultMembers) -> Result<Self, Self::Error> {
+        use cortexkit_role_llm_runner::send::{delivered_as, Delivered};
+        Ok(match members {
+            SendResultMembers::Paused {
+                run_id,
+                pause_reason,
+            } => Self::Paused {
+                run_id,
+                pause_reason,
+            },
+            SendResultMembers::Active { run_id } => Self::Active { run_id },
+            SendResultMembers::Finished {
+                run_id,
+                reason,
+                submission_id,
+                delivered,
+            } => match (run_id, reason) {
+                (Some(run_id), Some(reason)) => Self::Finished { run_id, reason },
+                (None, _)
+                    if delivered
+                        .as_ref()
+                        .is_some_and(|delivered| delivered["as"] == delivered_as::UNKNOWN) =>
+                {
+                    Self::DeliveryUnknown {
+                        submission_id,
+                        delivered: Delivered::new(delivered_as::UNKNOWN),
+                    }
+                }
+                (None, _) => return Err("missing field `run_id`"),
+                (Some(_), None) => return Err("missing field `reason`"),
+            },
+            SendResultMembers::Pending { submission_id } => Self::Pending { submission_id },
+            SendResultMembers::Unknown => Self::Unknown,
+        })
+    }
 }
 
 /// Serialize `message` as callers read it through the protocol's borrowed serializer. The default

@@ -26,6 +26,7 @@ use broca_protocol::caller::{PauseReason, RunFinishReason};
 use broca_protocol::content::{FinishReason, Message, ToolResult};
 use broca_protocol::ids::{MessageId, ToolCallId};
 use broca_protocol::request::ModelHandle;
+use broca_protocol::tags::ReplyCleaning;
 use broca_protocol::usage::Usage;
 use serde::{Deserialize, Serialize};
 
@@ -37,6 +38,7 @@ use crate::{message, values};
 
 mod harness_move;
 mod outcome_display;
+mod setup_refs;
 mod tool_removals;
 use broca_protocol::session_change::ToolRemoval;
 pub(crate) use harness_move::validate_held_result;
@@ -45,6 +47,7 @@ pub use harness_move::{
     HarnessExported, HarnessFrozen, HarnessHeldResult, HarnessPackage, HarnessThawed,
     HookedHeldResult,
 };
+pub use setup_refs::{SetupParts, HOOKS_MANIFEST};
 use tool_removals::{moved_subject, validate_refresh_applied};
 pub(crate) use tool_removals::{validate_plan_notes, validate_removals};
 
@@ -497,6 +500,26 @@ message! {
         /// reader that predates the field shows the message without it.
         #[serde(skip_serializing_if = "Option::is_none")]
         30 opt turn_end_word: Interned<str>,
+        /// The rule this reply's readers use to remove copied part numbers. Absent for the
+        /// original rule. Skipping a different rule could change the bytes sent to the model.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        31 opt [must] reply_cleaning: ReplyCleaning,
+    }
+}
+
+impl Value for ReplyCleaning {
+    const WIRE: Wire = Wire::Varint;
+    const NAME: &'static str = "reply_cleaning";
+
+    fn write(&self, out: &mut Vec<u8>) {
+        self.plan_version().write(out);
+    }
+
+    fn read(raw: Raw<'_>) -> Result<Self, DecodeError> {
+        let version = u32::read(raw).map_err(|error| DecodeError::new(Self::NAME, error.kind))?;
+        Self::from_plan_version(version).ok_or_else(|| {
+            DecodeError::new(Self::NAME, DecodeErrorKind::UnknownVariant(version.into()))
+        })
     }
 }
 
@@ -507,6 +530,12 @@ impl EntryFacts {
     /// import wrote messages into the session. A reply that a request replays keeps its numbers.
     pub fn cleans_reply(&self, imported: bool) -> bool {
         self.clean_reply || (imported && !self.native && self.run_id.is_none())
+    }
+
+    /// The rule for the stored text, if the display policy cleans this reply at all.
+    pub fn reply_cleaning(&self, imported: bool) -> Option<ReplyCleaning> {
+        self.cleans_reply(imported)
+            .then(|| self.reply_cleaning.unwrap_or_default())
     }
 
     pub fn reply_method(&self) -> Option<broca_protocol::reply_method::ReplyMethod> {
@@ -648,7 +677,7 @@ impl Unanswered {
 
 values! {
     /// What a setup part holds. Setup parts are content-addressed and shared between sessions.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
     pub enum PartKind {
         /// The tools offered to the model, in the order offered.
         1 Tools,
@@ -798,6 +827,12 @@ impl RunStart {
             .is_some_and(|choices| choices["config"]["routed_limits"] == true)
     }
 
+    /// Routing's own limits, which the start keeps when a caller's limit hid them.
+    pub fn route_limits(&self) -> Option<broca_records::record::RouteLimits> {
+        let config = self.run_choices.as_ref()?.get("config")?;
+        broca_records::record::RouteLimits::deserialize(config.get("route_limits")?).ok()
+    }
+
     /// The context limit that the run's caller asked for. `context_limit` is what the run froze,
     /// which routing or the model list may have decided alone. Earlier versions kept only that.
     pub fn asked_context_limit(&self) -> Option<u64> {
@@ -945,6 +980,18 @@ message! {
         6 opt interrupt_reason: String,
         /// Owned by the provider layer: the typed provider error, when the run failed.
         7 opt error: broca_protocol::json::Json,
+    }
+}
+
+/// Why a repair of a damaged log ended a run, a queued send or a call: some of its records may be
+/// lost (see `session::recover`).
+pub const STORAGE_DAMAGE: &str = "storage_damage";
+
+impl RunEnd {
+    /// Whether the repair of a damaged log wrote this end. The run's own end may be lost, or it
+    /// had none yet.
+    pub fn by_repair(&self) -> bool {
+        self.interrupt_reason.as_deref() == Some(STORAGE_DAMAGE)
     }
 }
 
@@ -1428,7 +1475,7 @@ message! {
         2 req plan_identity: String,
         /// The last committed message when the adoption was accepted, if there was one.
         3 opt last_ordinal: u64,
-        /// Present only on the adoption that establishes the session's owner and initial plan.
+        /// Present only on the adoption that establishes the initial plan.
         4 opt opening: SessionOpening,
         /// The policy the request carried, not the policy retained by an existing session.
         5 opt retention_policy: serde_json::Value,
@@ -1440,7 +1487,7 @@ message! {
 }
 
 message! {
-    /// Scope and setup frozen when an adoption opens a previously unknown session.
+    /// Scope and setup frozen when an adoption opens a new session or admits an import.
     #[derive(Debug, Clone, PartialEq, Serialize)]
     pub struct SessionOpening {
         /// The attested bind principal, in the same form as `RunStart::principal`.
@@ -1450,6 +1497,9 @@ message! {
         3 rep setup: PartRef,
         /// The fetched manifest's members that are not in its setup parts.
         4 req manifest: serde_json::Value,
+        /// The generation of the mapping from original to imported message IDs ties the plan
+        /// to this particular import, even if the session address is reused.
+        5 opt [must] import_generation: crate::codec::Id128,
     }
 }
 
@@ -2257,6 +2307,18 @@ message! {
     }
 }
 
+impl SendEnded {
+    /// Whether the repair of a damaged log wrote this end: nobody knows whether the send was
+    /// delivered.
+    pub fn by_repair(&self) -> bool {
+        self.reason
+            .as_ref()
+            .and_then(|reason| reason.get("cause"))
+            .and_then(serde_json::Value::as_str)
+            == Some(STORAGE_DAMAGE)
+    }
+}
+
 message! {
     /// The ordered delivery list of a queued send, written just before its `QueuedSend`.
     #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -2338,6 +2400,18 @@ message! {
         /// refusal's own rule, and the deadline doesn't end it.
         4 req waiting: bool,
         5 req at_ms: u64,
+    }
+}
+
+message! {
+    /// A restore from a backup's marker. Once the latest run is finished and the queue is empty,
+    /// it clears the operational fold's owed billing and pre-restore cache-send evidence without
+    /// asserting that anything was paid. `at_ms` is when the restore occurred, not when a person
+    /// wrote, so it is not ordinary chat activity. Adds no transcript entry and no checkpoint
+    /// member.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+    pub struct RestoreBoundary {
+        1 req at_ms: u64,
     }
 }
 
@@ -2570,6 +2644,16 @@ macro_rules! records {
                 $(($tnum, stringify!($tvar)),)*
                 $(($lnum, stringify!($lvar)),)*
             ];
+
+            /// Where a value of the type named `wanted` stands in the records: each kind's name,
+            /// and the fields that lead to it.
+            #[cfg(test)]
+            pub(crate) fn places(wanted: &str) -> Vec<String> {
+                let mut found = Vec::new();
+                $( <$tvar as Value>::places(wanted, stringify!($tvar), &mut found); )*
+                $( <$lvar as Value>::places(wanted, stringify!($lvar), &mut found); )*
+                found
+            }
 
             /// The record's kind number, as stored in its frame header.
             pub fn kind(&self) -> u32 {
@@ -2841,6 +2925,7 @@ records! {
         114 HarnessExported,
         115 SendPromoted,
         116 SendWaiting,
+        117 RestoreBoundary,
     }
 }
 
@@ -2872,6 +2957,8 @@ pub fn marks_kept_notice(marks: Option<&serde_json::Value>) -> Option<bool> {
 mod promotion_tests;
 #[cfg(test)]
 mod render_identity_tests;
+#[cfg(test)]
+mod restore_boundary_tests;
 #[cfg(test)]
 mod send_waiting_tests;
 #[cfg(test)]

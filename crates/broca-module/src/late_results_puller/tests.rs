@@ -7,7 +7,7 @@ use broca_session_store::record::{
 };
 use broca_session_store::session::Session;
 use cortexkit_role_tool_provider::late_results::kinds;
-use serde_json::{json, Value};
+use serde_json::json;
 
 /// One scripted feed: each pull answers the next reply and records what was asked.
 #[derive(Default)]
@@ -582,6 +582,7 @@ async fn pending_intent_delivers_only_after_its_held_record_syncs() {
                 "basal",
                 &late,
                 &rig.store.registration_rows().unwrap(),
+                false,
                 &mut HashMap::new()
             )
             .await
@@ -783,10 +784,7 @@ impl crate::held_withdrawals::WithdrawTransport for NoInlineWithdrawal {
         &self,
         _: &LateResultRegistration,
         _: bool,
-    ) -> (
-        cortexkit_role_tool_provider::withdraw::WithdrawVerdict,
-        Value,
-    ) {
+    ) -> crate::held_withdrawals::Withdrawal {
         panic!("an inline call must never be withdrawn")
     }
 }
@@ -1477,6 +1475,7 @@ async fn an_incarnation_change_forgets_the_cursor_and_keeps_the_owed_ack() {
                 provider_incarnation: "inc-1".into(),
                 seq: 9,
             },
+            &[],
         )
         .unwrap();
     rig.store.set_ack_owed("tools", true).unwrap();
@@ -1595,10 +1594,7 @@ impl crate::held_withdrawals::WithdrawTransport for WithdrawalRoute {
         &self,
         call: &LateResultRegistration,
         _: bool,
-    ) -> (
-        cortexkit_role_tool_provider::withdraw::WithdrawVerdict,
-        Value,
-    ) {
+    ) -> crate::held_withdrawals::Withdrawal {
         use cortexkit_role_tool_provider::withdraw::caller_verdict;
         self.seen.lock().unwrap().push(call.call_key.clone());
         if matches!(
@@ -1617,17 +1613,17 @@ impl crate::held_withdrawals::WithdrawTransport for WithdrawalRoute {
             let error =
                 serde_json::from_value(json!({"code": code, "message": "withdraw route refused"}))
                     .unwrap();
-            (
+            Ok((
                 caller_verdict(Err(&error)),
                 serde_json::to_value(error).unwrap(),
-            )
+            ))
         } else {
             let raw = if self.mode == "refused" {
                 json!({"answer": "refused", "reason": "denied"})
             } else {
                 json!({"answer": "withdrawn"})
             };
-            (caller_verdict(Ok(&raw)), raw)
+            Ok((caller_verdict(Ok(&raw)), raw))
         }
     }
 }
@@ -2169,10 +2165,7 @@ impl crate::held_withdrawals::WithdrawTransport for FlakyWithdrawalRoute {
         &self,
         call: &LateResultRegistration,
         session_identity: bool,
-    ) -> (
-        cortexkit_role_tool_provider::withdraw::WithdrawVerdict,
-        Value,
-    ) {
+    ) -> crate::held_withdrawals::Withdrawal {
         use cortexkit_role_tool_provider::withdraw::caller_verdict;
         let mut seen = self.seen.lock().unwrap();
         seen.push((call.call_key.clone(), session_identity));
@@ -2181,13 +2174,13 @@ impl crate::held_withdrawals::WithdrawTransport for FlakyWithdrawalRoute {
                 json!({"code": "target_unavailable", "message": "withdraw route refused"}),
             )
             .unwrap();
-            (
+            Ok((
                 caller_verdict(Err(&error)),
                 serde_json::to_value(error).unwrap(),
-            )
+            ))
         } else {
             let raw = json!({"answer": "withdrawn"});
-            (caller_verdict(Ok(&raw)), raw)
+            Ok((caller_verdict(Ok(&raw)), raw))
         }
     }
 }
@@ -2252,19 +2245,16 @@ impl crate::held_withdrawals::WithdrawTransport for DrainWithdrawalRoute {
         &self,
         _: &LateResultRegistration,
         _: bool,
-    ) -> (
-        cortexkit_role_tool_provider::withdraw::WithdrawVerdict,
-        Value,
-    ) {
+    ) -> crate::held_withdrawals::Withdrawal {
         self.seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.stopping.cancel();
         let error =
             serde_json::from_value(json!({"code": "target_unavailable", "message": "offline"}))
                 .unwrap();
-        (
+        Ok((
             cortexkit_role_tool_provider::withdraw::caller_verdict(Err(&error)),
             serde_json::to_value(error).unwrap(),
-        )
+        ))
     }
 }
 
@@ -2538,31 +2528,56 @@ async fn held_withdrawal_failures_are_bounded_durable_and_do_not_change_cancel()
     }
 }
 
-/// While the store is being rebuilt, no missing registration proves anything: every entry is
-/// Blocked, nothing is delivered and nothing is acked.
+/// While the store is being rebuilt, a missing registration proves nothing: an entry that none
+/// names is held back, and nothing is acked from there on. The entry of a registered call is
+/// delivered as ever, also behind one that is held back, and acked when it comes before the first.
 #[tokio::test]
-async fn while_the_store_is_rebuilding_nothing_is_delivered_or_acked() {
+async fn while_the_store_is_rebuilding_only_an_unknown_calls_entry_is_held_back() {
     let call_key = "lineage:4";
-    let bind = session("held");
-    let rig = Rig::new(
-        "rebuilding",
-        Some((call_key, "tools", bind.clone())),
-        vec![registration(call_key, "tools", &bind)],
-    )
-    .await;
-    rig.intake.set_rebuilding(true);
-    let _puller = rig.puller("tools");
-    rig.feed.replies(vec![reply(
-        vec![
-            entry(kinds::RESULT, call_key, "ev-1"),
-            entry(kinds::RESULT, "lineage:9", "ev-2"),
-        ],
-        2,
-        false,
-    )]);
-    rig.intake.tick("tools").await.unwrap();
-    assert!(rig.delivery.delivered.lock().unwrap().is_empty());
-    assert!(rig.feed.acks().is_empty(), "{:?}", rig.feed.acks());
+    let known = || entry(kinds::RESULT, call_key, "ev-1");
+    let unknown = || entry(kinds::RESULT, "lineage:9", "ev-2");
+    for (name, page, prefix, acked_during, rest) in [
+        (
+            "rebuilding-known-first",
+            vec![known(), unknown()],
+            Some(known()),
+            vec![cursor(1)],
+            vec![unknown()],
+        ),
+        (
+            "rebuilding-unknown-first",
+            vec![unknown(), known()],
+            None,
+            vec![],
+            vec![unknown(), known()],
+        ),
+    ] {
+        let bind = session("held");
+        let rig = Rig::new(
+            name,
+            Some((call_key, "tools", bind.clone())),
+            vec![registration(call_key, "tools", &bind)],
+        )
+        .await;
+        rig.intake.set_rebuilding(true);
+        let _puller = rig.puller("tools");
+        let mut replies = vec![reply(page, 2, false)];
+        // The settled entries before the first pin are read once more for the cursor to ack.
+        replies.extend(prefix.map(|entry| reply(vec![entry], 1, false)));
+        rig.feed.replies(replies);
+        rig.intake.tick("tools").await.unwrap();
+        let delivered = [(call_key.to_owned(), "ev-1".to_owned())];
+        assert_eq!(*rig.delivery.delivered.lock().unwrap(), delivered, "{name}");
+        assert_eq!(rig.feed.acks(), acked_during, "{name}");
+        let unknown_key = unknown().intake_key("tools");
+        assert_eq!(rig.store.receipt(&unknown_key).unwrap(), None, "{name}");
+
+        rig.intake.set_rebuilding(false);
+        rig.feed.replies(vec![reply(rest, 2, false)]);
+        rig.intake.tick("tools").await.unwrap();
+        assert_eq!(*rig.delivery.delivered.lock().unwrap(), delivered, "{name}");
+        assert_eq!(rig.feed.acks().last(), Some(&cursor(2)), "{name}");
+    }
 }
 
 /// An entry whose held call already has its terminal (the entry was delivered and its ack
@@ -2840,6 +2855,45 @@ async fn repeated_delivery_failure_surfaces_health_without_blocking_the_page() {
     );
     *rig.delivery.refuse.lock().unwrap() = None;
     rig.feed.replies(vec![page()]);
+    rig.intake.tick("tools").await.unwrap();
+    assert!(rig.intake.stuck_deliveries().is_empty());
+    assert!(puller.pinned().is_empty());
+    assert_eq!(rig.feed.acks(), [cursor(2)]);
+}
+
+/// The provider drops an entry that broca couldn't deliver, as it does with old ones. It holds up
+/// nothing any more, so health no longer reports it.
+#[tokio::test]
+async fn health_forgets_a_stuck_delivery_once_the_provider_dropped_its_entry() {
+    let bind = session("stuck-dropped");
+    let later = session("later-dropped");
+    let rig = Rig::new(
+        "stuck-dropped",
+        Some(("lineage:4", "tools", bind.clone())),
+        vec![
+            registration("lineage:4", "tools", &bind),
+            registration("later:4", "tools", &later),
+        ],
+    )
+    .await;
+    rig.seed(&later, &held_records("later:4", "tools")).await;
+    let puller = rig.puller("tools");
+    *rig.delivery.refuse.lock().unwrap() = Some("terminal not synced".into());
+    *rig.delivery.refuse_only.lock().unwrap() = Some("lineage:4".into());
+    let kept = || entry(kinds::RESULT, "later:4", "later");
+    for _ in 0..DELIVERY_STUCK_AFTER {
+        let page = vec![entry(kinds::RESULT, "lineage:4", "stuck"), kept()];
+        rig.feed.replies(vec![reply(page, 2, false)]);
+        rig.intake.tick("tools").await.unwrap();
+    }
+    assert_eq!(rig.intake.stuck_deliveries().len(), 1);
+
+    // The second page can't be read, so the entry may still be on it.
+    rig.feed.replies(vec![reply(vec![kept()], 2, true)]);
+    rig.intake.tick("tools").await.unwrap();
+    assert_eq!(rig.intake.stuck_deliveries().len(), 1);
+
+    rig.feed.replies(vec![reply(Vec::new(), 2, false)]);
     rig.intake.tick("tools").await.unwrap();
     assert!(rig.intake.stuck_deliveries().is_empty());
     assert!(puller.pinned().is_empty());
@@ -3361,6 +3415,10 @@ async fn a_puller_round_reads_closed_sessions_once_without_loading_views() {
 mod closed_read_tests;
 #[path = "ended_calls_tests.rs"]
 mod ended_calls_tests;
+#[path = "rebuild_tests.rs"]
+mod rebuild_tests;
+#[path = "withdrawal_tests.rs"]
+mod withdrawal_tests;
 
 /// A provider that answers `withdraw_pending` for each of `pending` attempts, then withdraws the
 /// call, recording when each attempt arrived.
@@ -3376,22 +3434,19 @@ impl crate::held_withdrawals::WithdrawTransport for PendingWithdrawalRoute {
         &self,
         _: &LateResultRegistration,
         _: bool,
-    ) -> (
-        cortexkit_role_tool_provider::withdraw::WithdrawVerdict,
-        Value,
-    ) {
+    ) -> crate::held_withdrawals::Withdrawal {
         use cortexkit_role_tool_provider::withdraw::caller_verdict;
         let mut seen = self.seen.lock().unwrap();
         seen.push(tokio::time::Instant::now());
         if seen.len() <= self.pending {
             let error = cortexkit_role_tool_provider::errors::withdraw_pending(self.hint_ms);
-            (
+            Ok((
                 caller_verdict(Err(&error)),
                 serde_json::to_value(error).unwrap(),
-            )
+            ))
         } else {
             let raw = json!({"answer": "withdrawn"});
-            (caller_verdict(Ok(&raw)), raw)
+            Ok((caller_verdict(Ok(&raw)), raw))
         }
     }
 }
@@ -3615,6 +3670,61 @@ async fn a_rebuild_keeps_the_handed_back_calls_of_recent_finished_runs() {
         .call;
     assert_eq!((call.lineage.as_str(), &call.bind), ("recent", &recent));
     assert!(store.feed("tools").unwrap().unwrap().ack_owed);
+}
+
+/// With many chats at work, some come and some end during every rebuild. It still ends, with the
+/// calls of the chats that were there before it and of those that came while it ran.
+#[tokio::test]
+async fn chats_that_come_and_end_during_a_rebuild_do_not_start_it_again() {
+    let root = rig_root("rebuild-moving-inventory");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let runtime = session_store(&root).await;
+    // The file that makes a session one: a chat arrives with it and ends without it.
+    let seeded_head = async |name: String| {
+        let bind = session(&name);
+        seed_root(&root, &bind, &held_records(&format!("{name}:4"), "tools")).await;
+        broca_records::session_storage::session_storage_head(
+            &root,
+            runtime.class_of(&bind).unwrap().unwrap(),
+            &broca_core::session_addr(&bind),
+        )
+    };
+    seeded_head("waiting".into()).await;
+    let mut ending = Vec::new();
+    for n in 0..3 {
+        ending.push(seeded_head(format!("ending{n}")).await);
+    }
+    let mut arriving = Vec::new();
+    for n in 0..20 {
+        let head = seeded_head(format!("arriving{n:02}")).await;
+        let elsewhere = head.with_extension("elsewhere");
+        std::fs::rename(&head, &elsewhere).unwrap();
+        arriving.push((elsewhere, head));
+    }
+
+    let store = LateResultsStore::open(&root.join("rebuilt.db")).unwrap();
+    let scans = std::cell::Cell::new(0);
+    let mut report = RebuildReport::default();
+    rebuild_store_from_sessions_with_progress(&store, &root, Some(&runtime), &mut report, |_| {
+        let (from, to) = &arriving[scans.replace(scans.get() + 1)];
+        std::fs::rename(from, to).unwrap();
+        for head in &ending {
+            let _ = std::fs::remove_file(head);
+        }
+    })
+    .await
+    .unwrap();
+    assert!(report.unreadable.is_empty(), "{report:?}");
+    let registered: HashSet<String> = store
+        .registrations()
+        .unwrap()
+        .into_iter()
+        .map(|call| call.call_key)
+        .collect();
+    for key in ["waiting:4", "arriving00:4"] {
+        assert!(registered.contains(key), "{key}: {registered:?}");
+    }
 }
 
 /// A held call cancelled with its run is owed a withdrawal until its provider answers one. A

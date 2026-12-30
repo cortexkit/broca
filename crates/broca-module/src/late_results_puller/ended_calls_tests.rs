@@ -12,6 +12,8 @@ struct Provider {
     /// The number of its newest entry, which stays when the entry goes.
     newest: AtomicUsize,
     pulls: AtomicUsize,
+    /// How many of the next reads find it unreachable.
+    unreachable: AtomicUsize,
     /// The entries and bytes it served.
     served: Mutex<(usize, usize)>,
     /// Reads that run now, and the most that ever ran at once.
@@ -63,6 +65,11 @@ impl LateResultsFeed for Provider {
         limit: Option<u32>,
     ) -> Result<FeedReply, FeedError> {
         self.pulls.fetch_add(1, Ordering::SeqCst);
+        let fails = |left: usize| left.checked_sub(1);
+        let order = Ordering::SeqCst;
+        if self.unreachable.try_update(order, order, fails).is_ok() {
+            return Err(FeedError::Retryable("reconnecting".into()));
+        }
         {
             let mut active = self.active.lock().unwrap();
             active.0 += 1;
@@ -181,6 +188,49 @@ async fn the_answers_of_ordinary_calls_are_acknowledged_while_nothing_is_held() 
     ended.intake.read_after_ended_calls();
     ended.quiet().await;
     assert_eq!((ended.provider.left(), ended.provider.pulls()), (0, 4));
+}
+
+/// While a rebuild still misses chats, a feed is read for another reason, and its answers are held
+/// back because no known call has them. No call is held, so nothing goes on reading the feed. Once
+/// the rebuild is over it is read again by itself, and the answers are acknowledged.
+#[tokio::test]
+async fn answers_that_a_rebuild_held_back_are_read_again_once_it_is_over() {
+    let ended = Ended::new("ended-rebuilding", Provider::with(3, 10)).await;
+    ended.intake.set_rebuilding(true);
+    ended.intake.wake_puller("tools");
+    ended.quiet().await;
+    assert_eq!((ended.provider.left(), ended.provider.pulls()), (3, 1));
+
+    ended.intake.read_after_ended_calls();
+    assert!(ended.intake.running().is_empty(), "not before the end");
+    ended.intake.set_rebuilding(false);
+    ended.intake.read_after_ended_calls();
+    ended.quiet().await;
+    assert_eq!((ended.provider.left(), ended.provider.pulls()), (0, 2));
+}
+
+/// The provider can't be reached for the one read. The answers are read a minute later, although no
+/// further call ends, and then nothing asks again.
+#[tokio::test]
+async fn a_failed_read_after_ended_calls_is_made_again_a_minute_later() {
+    let ended = Ended::new("ended-unreachable", Provider::with(3, 10)).await;
+    ended.provider.unreachable.store(1, Ordering::SeqCst);
+    ended.call_ends("tools").await;
+    ended.intake.read_after_ended_calls();
+    ended.quiet().await;
+    assert_eq!((ended.provider.left(), ended.provider.pulls()), (3, 1));
+
+    ended.intake.read_after_ended_calls();
+    assert!(ended.intake.running().is_empty(), "not within the minute");
+    ended.minute().await;
+    ended.intake.read_after_ended_calls();
+    ended.quiet().await;
+    assert_eq!((ended.provider.left(), ended.provider.pulls()), (0, 2));
+
+    ended.minute().await;
+    ended.intake.read_after_ended_calls();
+    assert!(ended.intake.running().is_empty());
+    assert_eq!(ended.provider.pulls(), 2);
 }
 
 /// Neither old entries nor a call that still runs is a reason to read: only a call that ended is.

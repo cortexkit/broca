@@ -83,6 +83,7 @@ pub const FUSIFORM_FACT_PREFIXES: &[&str] = &[
     "capability.mid_conversation_system",
     "capability.effort_change_cache",
     PRESERVED_REASONING_FACT,
+    ADAPTIVE_THINKING_FACT,
     PERSISTENT_REASONING_FACT,
     "capability.reasoning",
     "capability.reasoning_options",
@@ -92,6 +93,7 @@ pub const FUSIFORM_FACT_PREFIXES: &[&str] = &[
     "capability.structured_output",
     "rate.input",
     "rate.output",
+    "rate.reasoning",
     "rate.cache_read",
     "rate.cache_write",
     "wire.npm",
@@ -123,6 +125,8 @@ pub(crate) const MID_CONVERSATION_SYSTEM_FACT: &str = "capability.mid_conversati
 /// provider's cached prefix, when sent in the provider's cache-keeping form (llm-runner §9.3.6).
 pub(crate) const EFFORT_CHANGE_CACHE_FACT: &str = "capability.effort_change_cache";
 const PRESERVED_REASONING_FACT: &str = "capability.preserved_reasoning";
+/// Whether a Claude model takes adaptive thinking. Absent, null or not a boolean is unknown.
+const ADAPTIVE_THINKING_FACT: &str = "capability.adaptive_thinking";
 /// Whether the served model takes OpenAI's persistent reasoning (a time budget in place of an
 /// effort). Absent, null or not a boolean is unknown. Admission takes a `reasoning_mode` only
 /// where it is `true`.
@@ -249,6 +253,7 @@ struct ServingModel {
     display_name: String,
     base_url: Option<String>,
     cost: CostSchedule,
+    reasoning_prices: spend_rates::ReasoningPrices,
     spend_mode_costs: spend_rates::ModeCosts,
     context_limit: Option<u64>,
     /// The model's published maximum output, `None` when fusiform serves null (its spelling of
@@ -288,6 +293,8 @@ struct ServingModel {
     effort_change_cache: Option<bool>,
     /// An absent or unreadable vendor fact is unknown, not false.
     preserved_reasoning: Option<bool>,
+    /// `capability.adaptive_thinking`; absent or unreadable is unknown.
+    adaptive_thinking: Option<bool>,
     /// `capability.persistent_reasoning`; absent or unreadable is unknown.
     persistent_reasoning: Option<bool>,
     canonical_id: Option<String>,
@@ -314,6 +321,7 @@ impl Default for ServingModel {
             display_name: String::new(),
             base_url: None,
             cost: CostSchedule::default(),
+            reasoning_prices: Default::default(),
             spend_mode_costs: Default::default(),
             context_limit: None,
             output_limit: None,
@@ -334,6 +342,7 @@ impl Default for ServingModel {
             mid_conversation_system: None,
             effort_change_cache: None,
             preserved_reasoning: None,
+            adaptive_thinking: None,
             persistent_reasoning: None,
             canonical_id: None,
             priced_modes: Vec::new(),
@@ -365,6 +374,7 @@ impl ServingModel {
             display_name: model.display_name.clone(),
             base_url,
             cost: model.cost.clone(),
+            reasoning_prices: Default::default(),
             spend_mode_costs: Default::default(),
             context_limit: model.limits.context,
             output_limit: model.limits.max_output,
@@ -385,6 +395,7 @@ impl ServingModel {
             mid_conversation_system: model.mid_conversation_system,
             effort_change_cache: model.effort_change_cache,
             preserved_reasoning: None,
+            adaptive_thinking: None,
             persistent_reasoning: model.persistent_reasoning,
             canonical_id: None,
             // The legacy snapshot path carries no fusiform mode rates, so it offers no tier
@@ -888,9 +899,10 @@ impl CatalogSnapshot {
 
     /// The catalog's `capability.preserved_reasoning` for this route: the served model's own
     /// value, or else the value of the model its `canonical_id` names, but only when the route
-    /// renders that model's vendor's own wire family (Anthropic Messages for an `anthropic/`
-    /// model, OpenAI Responses or ChatGPT Responses for an `openai/` one). A reseller that
-    /// renders another family may treat earlier reasoning differently, so it stays unknown.
+    /// renders that model's vendor's own wire family (Anthropic Messages or Bedrock Converse for
+    /// an `anthropic/` model, OpenAI Responses or ChatGPT Responses for an `openai/` one). A
+    /// reseller that renders another family may treat earlier reasoning differently, so it stays
+    /// unknown.
     pub(crate) fn preserved_reasoning(
         &self,
         provider_id: &str,
@@ -898,21 +910,65 @@ impl CatalogSnapshot {
         family: WireFamilyId,
     ) -> Option<bool> {
         let (_, model) = self.0.catalog.provider_and_model(provider_id, model_id)?;
-        model.preserved_reasoning.or_else(|| {
-            let (vendor, canonical_model) = model.canonical_id.as_deref()?.split_once('/')?;
-            match (vendor, family) {
-                ("anthropic", WireFamilyId::AnthropicMessages)
-                | (
-                    "openai",
-                    WireFamilyId::OpenAiResponses | WireFamilyId::OpenAiResponsesChatgpt,
-                ) => {
-                    let (_, canonical) =
-                        self.0.catalog.provider_and_model(vendor, canonical_model)?;
-                    canonical.preserved_reasoning
-                }
-                _ => None,
+        model
+            .preserved_reasoning
+            .or_else(|| self.makers_row(model, family)?.preserved_reasoning)
+    }
+
+    /// The catalog's `capability.adaptive_thinking` for a model served over Anthropic Messages: its
+    /// own row's value, or else that of the Claude model its `canonical_id` names. Only older
+    /// Claude models refuse adaptive thinking, so another maker's model takes it, as OpenCode
+    /// sends it to them too.
+    pub(crate) fn adaptive_thinking(
+        &self,
+        provider_id: &str,
+        model_id: &str,
+        family: WireFamilyId,
+    ) -> Option<bool> {
+        if family != WireFamilyId::AnthropicMessages {
+            return None;
+        }
+        let (_, model) = self.0.catalog.provider_and_model(provider_id, model_id)?;
+        let another_makers = model
+            .canonical_id
+            .as_deref()
+            .and_then(|id| id.split_once('/'))
+            .is_some_and(|(maker, _)| maker != "anthropic");
+        model
+            .adaptive_thinking
+            .or_else(|| self.makers_row(model, family)?.adaptive_thinking)
+            .or(another_makers.then_some(true))
+    }
+
+    /// The default effort of a Claude model served over Anthropic Messages, as its maker's row
+    /// states it. For a route whose own row states none: resellers' rows rarely do. The other
+    /// families take a default from their own row only.
+    pub(crate) fn makers_claude_default_effort(
+        &self,
+        provider_id: &str,
+        model_id: &str,
+        family: WireFamilyId,
+    ) -> Option<&str> {
+        if family != WireFamilyId::AnthropicMessages {
+            return None;
+        }
+        let (_, model) = self.0.catalog.provider_and_model(provider_id, model_id)?;
+        self.makers_row(model, family)?
+            .reasoning_default_effort
+            .as_deref()
+    }
+
+    /// The row of the model that `model` resells, when `family` is its maker's own wire family.
+    fn makers_row(&self, model: &ServingModel, family: WireFamilyId) -> Option<&ServingModel> {
+        let (vendor, canonical_model) = model.canonical_id.as_deref()?.split_once('/')?;
+        match (vendor, family) {
+            ("anthropic", WireFamilyId::AnthropicMessages | WireFamilyId::BedrockConverse)
+            | ("openai", WireFamilyId::OpenAiResponses | WireFamilyId::OpenAiResponsesChatgpt) => {
+                let (_, maker) = self.0.catalog.provider_and_model(vendor, canonical_model)?;
+                Some(maker)
             }
-        })
+            _ => None,
+        }
     }
 
     /// Whether this model's route takes a system-role turn in the middle of the conversation,
@@ -970,6 +1026,22 @@ impl CatalogSnapshot {
             .catalog
             .provider_and_model(provider_id, model_id)
             .map(|(_, model)| model.cost.clone())
+    }
+
+    /// Standard reservation rates. Unlike a cache refresh, a step can have a
+    /// separate reasoning count. Resolve its price at this request's prompt size.
+    pub fn spend_standard_rates(
+        &self,
+        provider_id: &str,
+        model_id: &str,
+        context: u64,
+    ) -> Option<CostSchedule> {
+        let (_, model) = self.0.catalog.provider_and_model(provider_id, model_id)?;
+        let mut rates = model.cost.clone();
+        rates.reasoning = rates
+            .reasoning
+            .or_else(|| model.reasoning_prices.at(context));
+        Some(rates)
     }
 
     /// Rates for a single mode at this prompt size, with no fallback to another mode. Which
@@ -1653,6 +1725,7 @@ impl RuntimeModelOverlay {
         if let Patch::Set(cost) = &self.cost {
             let value = cost.as_ref().map(|cost| serde_json::json!(cost));
             model.cost = crate::map_cost(value.as_ref());
+            model.reasoning_prices = Default::default();
         }
         if let Patch::Set(value) = self.attachment {
             model.attachment = value;
@@ -1792,6 +1865,7 @@ fn serving_model_from_facts(
         display_name: display_name_fact(facts, "model.name").unwrap_or_default(),
         base_url: None,
         cost: warm_cost_fact(facts),
+        reasoning_prices: spend_rates::ReasoningPrices::read(facts, None),
         spend_mode_costs: spend_rates::mode_costs(facts, &priced_modes),
         context_limit: context_fact(identity, facts)?,
         output_limit: output_fact(identity, facts)?,
@@ -1821,6 +1895,7 @@ fn serving_model_from_facts(
             .and_then(Value::as_bool),
         effort_change_cache: facts.get(EFFORT_CHANGE_CACHE_FACT).and_then(Value::as_bool),
         preserved_reasoning: facts.get(PRESERVED_REASONING_FACT).and_then(Value::as_bool),
+        adaptive_thinking: facts.get(ADAPTIVE_THINKING_FACT).and_then(Value::as_bool),
         persistent_reasoning: facts
             .get(PERSISTENT_REASONING_FACT)
             .and_then(Value::as_bool),

@@ -42,10 +42,11 @@ mod stored;
 use stored::StoredLineage;
 pub(crate) use stored::{
     confirmed_held_result, held_call_records_replayed, is_notice_send_id, withdrawal_record,
+    without_output, REBUILD_WINDOW,
 };
 pub use stored::{
     held_call_records, notice_send_id, owes_result, rebuild_store_from_sessions_with_progress,
-    HeldCallRecords, HANDED_BACK_HOLDS_SESSION,
+    rebuild_unread_chats, HeldCallRecords, StoredChat, HANDED_BACK_HOLDS_SESSION,
 };
 
 /// How often a started feed is pulled.
@@ -272,8 +273,9 @@ impl Puller {
                 age.warned = true;
                 tracing::warn!(target: "late_results", module, call_key = key.call_key,
                     event_id = key.event_id, "late-results entry has held the feed's ack for five \
-                    minutes: its call has neither a terminal nor a held record yet (another call \
-                    of its batch may still be running, or its held reply isn't recorded)");
+                    minutes: its call can't take it yet (another call of its batch may still be \
+                    running, its held reply isn't recorded, or its chat is frozen), or no known \
+                    call has it while some chats couldn't be read");
             }
         }
     }
@@ -322,13 +324,26 @@ pub struct LateResultsIntake {
     /// The running pullers, one per provider module. The claim lives only in this process: a
     /// puller never survives its process, so nothing durable may say one is running.
     pullers: Mutex<HashMap<String, Arc<Puller>>>,
-    /// Set while the store is being rebuilt from the session logs. Until the rebuild completes, no
-    /// registration can be trusted to be missing, so every entry is Blocked and nothing is acked.
-    rebuilding: std::sync::atomic::AtomicBool,
+    /// Whose calls the store may lack because it was lost or an older copy of it was put back.
+    /// While there are any, a missing registration proves nothing.
+    unread: Mutex<Unread>,
     sweep_after: tokio::sync::Mutex<Option<(String, String)>>,
     delivery_failures: Mutex<HashMap<IntakeKey, DeliveryFailure>>,
+    /// Entries whose chat refused them with `HELD_UNTIL_THAW`. Their chat isn't asked again while it
+    /// is still frozen, and the wait is logged once.
+    waiting_for_thaw: Mutex<HashSet<IntakeKey>>,
     /// When feeds were last read because calls had ended.
     ended_calls_read: Mutex<Option<tokio::time::Instant>>,
+}
+
+/// The chats whose waiting calls a rebuild of the store hasn't registered yet.
+enum Unread {
+    None,
+    /// The first scan of the chats isn't finished.
+    All,
+    /// It is, and couldn't read the chats at these addresses. The set can be empty: the rebuild
+    /// has to be recorded as finished before it counts as that.
+    Chats(HashSet<String>),
 }
 
 #[derive(Clone)]
@@ -352,9 +367,10 @@ impl LateResultsIntake {
             delivery,
             feed,
             pullers: Mutex::new(HashMap::new()),
-            rebuilding: std::sync::atomic::AtomicBool::new(false),
+            unread: Mutex::new(Unread::None),
             sweep_after: tokio::sync::Mutex::new(None),
             delivery_failures: Mutex::new(HashMap::new()),
+            waiting_for_thaw: Mutex::new(HashSet::new()),
             ended_calls_read: Mutex::new(None),
         })
     }
@@ -380,18 +396,34 @@ impl LateResultsIntake {
 
     /// Mark the store as being rebuilt (or done).
     pub fn set_rebuilding(&self, rebuilding: bool) {
-        self.rebuilding
-            .store(rebuilding, std::sync::atomic::Ordering::SeqCst);
+        *self.unread.lock().expect("unread chats") = if rebuilding {
+            Unread::All
+        } else {
+            Unread::None
+        };
     }
 
+    /// The rebuild has read every chat but these, and goes on until it has read them too.
+    pub fn set_unread(&self, chats: &[StoredChat]) {
+        let addresses = chats.iter().map(|chat| chat.address.0.clone()).collect();
+        *self.unread.lock().expect("unread chats") = Unread::Chats(addresses);
+    }
+
+    /// Whether a call can lack its registration because its chat hasn't been read yet.
     pub fn is_rebuilding(&self) -> bool {
-        self.rebuilding.load(std::sync::atomic::Ordering::SeqCst)
+        !matches!(*self.unread.lock().expect("unread chats"), Unread::None)
     }
 
-    /// The keys of the calls registered for the session `bind`, or `None` while the registrations
-    /// can't be trusted to be complete.
+    /// The keys of the calls registered for the session `bind`, or `None` while the rebuild hasn't
+    /// read that session, so that some may be missing. Another chat's calls say nothing about this
+    /// one.
     fn registered_calls(&self, bind: &BindIdentity) -> Option<Vec<String>> {
-        if self.is_rebuilding() {
+        let unread = match &*self.unread.lock().expect("unread chats") {
+            Unread::None => false,
+            Unread::All => true,
+            Unread::Chats(chats) => chats.contains(&broca_core::session_addr(bind)),
+        };
+        if unread {
             return None;
         }
         let rows = self.store.registration_rows().ok()?;
@@ -440,7 +472,8 @@ impl LateResultsIntake {
             .sum()
     }
 
-    /// Content-free, process-local evidence; a successful retry removes its finding.
+    /// Content-free, process-local evidence. A successful retry removes its finding, and so does a
+    /// whole read of the feed that no longer finds the entry.
     pub fn stuck_deliveries(&self) -> Vec<serde_json::Value> {
         self.delivery_failures
             .lock()
@@ -458,14 +491,16 @@ impl LateResultsIntake {
 
     /// Revisit old rows even for providers with no running feed. Each pass reads at most one
     /// page of registrations' session records; unreadable and unfinished calls remain for the next cycle.
+    /// Each row is judged by its own session, so a rebuild that still lacks other rows doesn't matter.
     pub async fn sweep_registrations(&self) -> Result<usize, String> {
-        if self.is_rebuilding() || !self.store.has_held_history() {
+        if !self.store.has_held_history() {
             return Ok(0);
         }
         let mut after = self.sweep_after.lock().await;
         let rows = self
             .store
             .registration_page(after.as_ref(), REGISTRATION_SWEEP_LIMIT)?;
+        let mut keys = keys_by_session(&rows);
         let mut views = HashMap::new();
         // Calls retired here. Those no withdrawal can be owed for (see
         // `withdrawal_never_owed`) give up their withdrawal watches with their registrations, so
@@ -474,11 +509,10 @@ impl LateResultsIntake {
         let mut spent = Vec::new();
         let mut retired = Vec::new();
         for row in &rows {
-            if !views.contains_key(&row.call.bind) {
-                views.insert(
-                    row.call.bind.clone(),
-                    self.lineage_view(&row.call, &rows).await,
-                );
+            let bind = &row.call.bind;
+            if !views.contains_key(bind) {
+                let keys = keys.remove(bind).unwrap_or_default();
+                views.insert(bind.clone(), self.lineage_view(bind, keys).await);
             }
             let view = views.get(&row.call.bind).expect("lineage view");
             if let Some((reason, withdrawal_never_owed)) =
@@ -511,28 +545,21 @@ impl LateResultsIntake {
         self.pullers.lock().expect("pullers").get(module).cloned()
     }
 
-    /// What the store says of the session `registration` names, read once per round for every
-    /// registration of that session in `rows`.
-    pub(crate) async fn lineage_view(
-        &self,
-        registration: &LateResultRegistration,
-        rows: &[RegistrationRow],
-    ) -> LineageView {
+    /// What the store says of the calls `keys` registered for the session `bind`, read once per
+    /// round for all of them.
+    async fn lineage_view(&self, bind: &BindIdentity, keys: Vec<String>) -> LineageView {
         let runtime = self.session_store.lock().expect("session store").clone();
         let registry = self.registry.lock().expect("registry").clone();
         let source = match runtime {
             // The store isn't installed yet: nothing about the session is known.
             None => Source::Unknown,
             Some(runtime) => {
-                let bind = &registration.bind;
-                let keys: Vec<String> = rows
-                    .iter()
-                    .filter(|row| &row.call.bind == bind)
-                    .map(|row| row.call.call_key.clone())
-                    .collect();
                 let addr =
                     broca_session_store::backend::SessionAddr(broca_core::session_addr(bind));
-                let left = matches!(runtime.left_mark(&addr), Ok(Some(_)));
+                // Left only when that is certain: the registrations of a session that was left go,
+                // and its answers are acknowledged. Until it is, a head that can't be read makes
+                // the session unreadable below, and its entries wait.
+                let left = matches!(runtime.was_left(&addr), Ok(true));
                 match StoredLineage::read(&runtime, registry.as_deref(), bind, keys.clone()).await {
                     Some(stored) if left => Source::Left(stored, SESSION_LEFT),
                     // The records of a session that moved away stay here and still read as before, so
@@ -600,7 +627,9 @@ impl LateResultsIntake {
     /// Reads the feed of every provider whose calls ended since its feed was last read, and
     /// acknowledges what is settled there: while no call is held nothing else reads it, and the
     /// answers of ordinary calls would pile up until the next held call. Does nothing within a
-    /// minute of the last time, when no call ended, or once the process drains or stops.
+    /// minute of the last time, when no call ended, or once the process drains or stops. During a
+    /// rebuild it waits: a call that ended has no registration any more, and then its answer can't
+    /// be told from one for a chat that is still unread. The providers stay named until later.
     pub fn read_after_ended_calls(self: &Arc<Self>) {
         if self.is_rebuilding() || self.closing() {
             return;
@@ -752,8 +781,7 @@ impl LateResultsIntake {
                 // The provider changed incarnation. Its `event_id`s are deterministic across
                 // restarts, so receipts and pin ages still apply on the re-read from the start.
                 let _ = self.store.forget_cursor(module);
-                // This may have been the one read after ended calls, and it read nothing.
-                self.store.note_ended_calls([module]);
+                self.read_again_later(module);
                 puller.reset_interval();
             }
             // Read afresh: a delivery this round may have settled a call since the round read it.
@@ -789,10 +817,18 @@ impl LateResultsIntake {
                     reason = %reason,
                     "late-results pull deferred",
                 );
+                self.read_again_later(module);
                 puller.back_off();
             }
         }
         puller.warn_overdue(module);
+    }
+
+    /// Has [`Self::read_after_ended_calls`] read the feed once more. The read that just failed, or
+    /// that had to leave an entry, may have been its own, and then nothing else would read what is
+    /// left in the feed.
+    fn read_again_later(&self, module: &str) {
+        self.store.note_ended_calls([module]);
     }
 
     /// Whether the module still has a held call or an owed barrier: the condition that outranks
@@ -815,12 +851,12 @@ impl LateResultsIntake {
         let mut spent = Vec::new();
         let mut retired = Vec::new();
         let rows = self.store.registrations_for(module)?;
+        let mut keys = keys_by_session(&rows);
         for row in &rows {
-            if !views.contains_key(&row.call.bind) {
-                views.insert(
-                    row.call.bind.clone(),
-                    self.lineage_view(&row.call, &rows).await,
-                );
+            let bind = &row.call.bind;
+            if !views.contains_key(bind) {
+                let keys = keys.remove(bind).unwrap_or_default();
+                views.insert(bind.clone(), self.lineage_view(bind, keys).await);
             }
             let view = views.get(&row.call.bind).expect("lineage view");
             if let Some((reason, withdrawal_never_owed)) =
@@ -885,7 +921,7 @@ impl LateResultsIntake {
             }
             round_pins.extend(still);
             if !reply.more {
-                puller.finish_pin_round(&round_pins);
+                self.finish_round(module, puller, &round_pins);
                 return Ok(());
             }
         }
@@ -932,11 +968,24 @@ impl LateResultsIntake {
                     .await?;
             }
             if !more {
-                puller.finish_pin_round(&round_pins);
+                self.finish_round(module, puller, &round_pins);
                 return Ok(());
             }
             read_from = next;
         }
+    }
+
+    /// Forgets what an earlier round said of entries this one didn't meet: it read the whole feed,
+    /// so the provider dropped them, and they hold up nothing any more.
+    fn finish_round(&self, module: &str, puller: &Puller, pins: &HashSet<IntakeKey>) {
+        puller.finish_pin_round(pins);
+        let mut failures = self.delivery_failures.lock().expect("delivery failures");
+        let kept = |key: &IntakeKey| {
+            !broca_protocol::same_module(&key.provider, module) || pins.contains(key)
+        };
+        failures.retain(|key, _| kept(key));
+        let mut waiting = self.waiting_for_thaw.lock().expect("waiting for thaw");
+        waiting.retain(kept);
     }
 
     async fn pull(
@@ -957,6 +1006,9 @@ impl LateResultsIntake {
         entries: &[LateEntry],
         views: &mut HashMap<BindIdentity, LineageView>,
     ) -> Result<(usize, Vec<IntakeKey>), FeedError> {
+        // Read before the registrations: a rebuild that ends in between has then registered a call
+        // that `rows` lacks, and its entry must still be held back.
+        let rebuilding = self.is_rebuilding();
         // Only this module's registrations can match its entries, and an empty pull needs none.
         let rows = if entries.is_empty() {
             Vec::new()
@@ -973,7 +1025,7 @@ impl LateResultsIntake {
         for entry in entries {
             let key = entry.intake_key(module);
             let kind = self
-                .classify_one(module, entry, &rows, views)
+                .classify_one(module, entry, &rows, rebuilding, views)
                 .await
                 .map_err(FeedError::Retryable)?;
             if !kind.settles() {
@@ -984,6 +1036,10 @@ impl LateResultsIntake {
                 undelivered.push((key.clone(), entry.kind.clone()));
             }
             if matches!(kind, Classified::Delivered) {
+                if self.still_waits_for_thaw(&key, entry, &rows, views) {
+                    pinned.push(key);
+                    continue;
+                }
                 // A delivery is this module's only settlement that needs the run, so it is
                 // handed over before anything can ack the entry's position. A delivery that
                 // could not be made leaves the entry exactly where it was.
@@ -992,6 +1048,20 @@ impl LateResultsIntake {
                     .await
                 {
                     if reason == crate::held_slots::HELD_UNTIL_RESTART {
+                        pinned.push(key);
+                        continue;
+                    }
+                    if reason == crate::held_slots::HELD_UNTIL_THAW {
+                        tracing::info!(
+                            target: "late_results",
+                            module,
+                            call_key = entry.call_key,
+                            event_id = entry.event_id,
+                            "a late result with files stays with its provider until its chat is \
+                             no longer frozen",
+                        );
+                        let mut waiting = self.waiting_for_thaw.lock().expect("waiting for thaw");
+                        waiting.insert(key.clone());
                         pinned.push(key);
                         continue;
                     }
@@ -1025,6 +1095,10 @@ impl LateResultsIntake {
                 .lock()
                 .expect("delivery failures")
                 .remove(&key);
+            self.waiting_for_thaw
+                .lock()
+                .expect("waiting for thaw")
+                .remove(&key);
             // Delivery may pass a pin, but acknowledgement still covers only a settled prefix.
             if pinned.is_empty() {
                 settled += 1;
@@ -1041,14 +1115,39 @@ impl LateResultsIntake {
         Ok((settled, pinned))
     }
 
+    /// Whether the entry's chat refused it until the thaw and is still frozen.
+    fn still_waits_for_thaw(
+        &self,
+        key: &IntakeKey,
+        entry: &LateEntry,
+        rows: &[RegistrationRow],
+        views: &HashMap<BindIdentity, LineageView>,
+    ) -> bool {
+        let refused = self.waiting_for_thaw.lock().expect("waiting for thaw");
+        refused.contains(key)
+            && rows
+                .iter()
+                .find(|row| {
+                    broca_protocol::same_module(&row.call.module, &key.provider)
+                        && row.call.call_key == entry.call_key
+                })
+                .and_then(|row| views.get(&row.call.bind))
+                .is_some_and(|view| {
+                    matches!(&view.source, Source::Stored(stored) if stored.kept_by_freeze())
+                })
+    }
+
     async fn classify_one(
         &self,
         module: &str,
         entry: &LateEntry,
         rows: &[RegistrationRow],
+        rebuilding: bool,
         views: &mut HashMap<BindIdentity, LineageView>,
     ) -> Result<Classified, String> {
-        let kind = self.classify(module, entry, rows, views).await?;
+        let kind = self
+            .classify(module, entry, rows, rebuilding, views)
+            .await?;
         let session_address = rows
             .iter()
             .find(|row| {
@@ -1057,6 +1156,16 @@ impl LateResultsIntake {
             })
             .map(|row| broca_core::session_addr(&row.call.bind));
         match kind {
+            // Logged at debug: a chat can stay unread for days, and each poll meets the entry.
+            Classified::Blocked(ref reason) if reason == INTAKE_REBUILDING => {
+                tracing::debug!(
+                    target: "late_results",
+                    module,
+                    call_key = entry.call_key,
+                    event_id = entry.event_id,
+                    "late-results entry waits until every chat has been read"
+                )
+            }
             Classified::Blocked(ref reason) => {
                 tracing::info!(
                     target: "late_results",
@@ -1085,17 +1194,15 @@ impl LateResultsIntake {
         Ok(kind)
     }
 
+    /// `rebuilding` says whether `rows` may lack calls ([`Self::is_rebuilding`]).
     async fn classify(
         &self,
         module: &str,
         entry: &LateEntry,
         rows: &[RegistrationRow],
+        rebuilding: bool,
         views: &mut HashMap<BindIdentity, LineageView>,
     ) -> Result<Classified, String> {
-        if self.is_rebuilding() {
-            // A registration missing from a store that is still being rebuilt proves nothing.
-            return Ok(Classified::Blocked("intake_rebuilding".into()));
-        }
         let custodian = self.custodian();
         if entry.custodian != custodian && entry.custodian != self.consumer_module {
             tracing::warn!(
@@ -1110,6 +1217,12 @@ impl LateResultsIntake {
             broca_protocol::same_module(&row.call.module, module)
                 && row.call.call_key == entry.call_key
         }) else {
+            if rebuilding {
+                // It can be the answer to a call of a chat that is still unread. Once no chat is,
+                // the feed is read again, also when nothing else needs it then.
+                self.read_again_later(module);
+                return Ok(Classified::Blocked(INTAKE_REBUILDING.into()));
+            }
             // No registration names this lineage. Every call that can still settle was
             // registered before its key was sent, so this entry can never be delivered.
             return Ok(Classified::NoOp);
@@ -1136,8 +1249,10 @@ impl LateResultsIntake {
             return Ok(Classified::NoOp);
         }
         if !views.contains_key(&row.call.bind) {
-            let view = self.lineage_view(&row.call, rows).await;
-            views.insert(row.call.bind.clone(), view);
+            let bind = &row.call.bind;
+            let registered = rows.iter().filter(|row| &row.call.bind == bind);
+            let keys = registered.map(|row| row.call.call_key.clone()).collect();
+            views.insert(bind.clone(), self.lineage_view(bind, keys).await);
         }
         let view = views.get(&row.call.bind).expect("view was just inserted");
         if let Some(saved) = view.delivered.get(&entry.call_key) {
@@ -1286,6 +1401,10 @@ impl LateResultsIntake {
         // Every entry of the page has a durable disposition. The ack is not a substitute for
         // retaining the result in the chat or proving it needs no delivery.
         self.feed.ack(module, cursor).await?;
+        let keys: Vec<IntakeKey> = entries
+            .iter()
+            .map(|entry| entry.intake_key(module))
+            .collect();
         self.store
             .record_ack(
                 module,
@@ -1293,16 +1412,9 @@ impl LateResultsIntake {
                     provider_incarnation: cursor.provider_incarnation.clone(),
                     seq: cursor.seq,
                 },
+                &keys,
             )
-            .map_err(FeedError::Retryable)?;
-        let keys: Vec<IntakeKey> = entries
-            .iter()
-            .map(|entry| entry.intake_key(module))
-            .collect();
-        self.store
-            .prune_receipts(&keys)
-            .map_err(FeedError::Retryable)?;
-        Ok(())
+            .map_err(FeedError::Retryable)
     }
 
     /// Ack the settled prefix of a page that continues past it. The prefix alone is re-pulled
@@ -1344,10 +1456,8 @@ impl LateResultsIntake {
                     provider_incarnation: reply.cursor.provider_incarnation.clone(),
                     seq: reply.cursor.seq,
                 },
+                &keys,
             )
-            .map_err(FeedError::Retryable)?;
-        self.store
-            .prune_receipts(&keys)
             .map_err(FeedError::Retryable)?;
         Ok(true)
     }
@@ -1377,6 +1487,16 @@ impl LateResultsIntake {
     }
 }
 
+/// The keys of the calls registered in `rows`, by the session that made them.
+fn keys_by_session(rows: &[RegistrationRow]) -> HashMap<&BindIdentity, Vec<String>> {
+    let mut keys: HashMap<_, Vec<String>> = HashMap::new();
+    for row in rows {
+        let session = keys.entry(&row.call.bind).or_default();
+        session.push(row.call.call_key.clone());
+    }
+    keys
+}
+
 /// One registered session's durable records, as the intake reads them.
 pub(crate) struct LineageView {
     source: Source,
@@ -1384,6 +1504,8 @@ pub(crate) struct LineageView {
     delivered: HashMap<String, Option<String>>,
 }
 
+/// Why an entry that no registration names is held back while the store is rebuilt.
+const INTAKE_REBUILDING: &str = "intake_rebuilding";
 /// The session moved to another computer or into an archive.
 const SESSION_MOVED: &str = "session_moved";
 /// The chat went on in another session of this computer.
@@ -1474,17 +1596,35 @@ pub struct RebuildReport {
     pub sessions: usize,
     /// Registrations written.
     pub registered: usize,
-    /// WALs or session heads that could not be read or registered; any one keeps the fence tripped.
+    /// The heads of the chats that couldn't be read or registered so far; any one keeps the fence
+    /// tripped.
     pub unreadable: Vec<std::path::PathBuf>,
     /// The state root's log feature floor shows no provider-held frame was ever written here,
     /// so no log was looked at.
     pub skipped_by_floor: bool,
 }
 
+impl RebuildReport {
+    /// Takes over how far the scan has come that `report` tells of, and this report did before. Only
+    /// the paths that are new are copied: while the storage keys still load, every one of thousands
+    /// of chats counts as unread, and the scan tells of each.
+    pub fn follow(&mut self, report: &Self) {
+        let known = self.unreadable.len();
+        self.unreadable
+            .extend_from_slice(report.unreadable.get(known..).unwrap_or_default());
+        self.files = report.files;
+        self.decoded = report.decoded;
+        self.sessions = report.sessions;
+        self.registered = report.registered;
+        self.skipped_by_floor = report.skipped_by_floor;
+    }
+}
+
 /// The watched `keys` of `bind`'s session whose calls are settled for good: answered inline,
-/// answered after a hold with their batch committed, or left behind when their run ended. No
-/// withdrawal can ever be owed for them, so withdrawal recovery retires their watches. `None`
-/// when the store can't read the session, so nothing is retired on a guess.
+/// answered after a hold with their batch committed, or left behind when their run ended. A run
+/// can end with a withdrawal still owed, so withdrawal recovery retires the watch of a call
+/// without [`SettledWatch::never_owed`] only once it has read that none is. `None` when the store
+/// can't read the session, so nothing is retired on a guess.
 pub(crate) async fn settled_watches(
     runtime: &crate::store_open::StoreRuntime,
     bind: &BindIdentity,
@@ -1500,18 +1640,21 @@ pub(crate) async fn settled_watches(
             .map(|key| SettledWatch {
                 call_key: key.clone(),
                 inline: lineage.answered_inline(key),
+                never_owed: lineage.withdrawal_never_owed(key),
             })
             .collect(),
     )
 }
 
-/// A watched call that needs no withdrawal.
+/// A watched call that takes no result any more.
 pub(crate) struct SettledWatch {
     pub call_key: String,
     /// Answered without a hold, so no late result can ever come for it: its registration is
     /// spent too. A held call keeps its registration, since its provider may still send the
     /// result, which intake settles.
     pub inline: bool,
+    /// What became of the call already shows that no withdrawal can be owed for it.
+    pub never_owed: bool,
 }
 
 #[cfg(test)]

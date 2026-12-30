@@ -17,6 +17,7 @@ fn preserved_reasoning_decodes_the_served_vendor_facts() {
         assert_eq!(model.preserved_reasoning, expected, "{identity}");
     }
     assert!(FUSIFORM_FACT_PREFIXES.contains(&"capability.preserved_reasoning"));
+    assert!(FUSIFORM_FACT_PREFIXES.contains(&"capability.adaptive_thinking"));
     assert!(FUSIFORM_FACT_PREFIXES.contains(&"model.canonical_id"));
 }
 
@@ -2093,35 +2094,6 @@ fn unknown_provider_fact_is_ignored_without_excluding_a_served_row() {
     );
 }
 
-#[test]
-fn pending_providers_neither_mask_nor_count_as_borrowable_catalog_routes() {
-    use broca_module_serve::auth_routing::{catalog_provider, CatalogProvider, Unresolved};
-
-    let mut page = response(100);
-    page.models.extend(curated_rows());
-    let cache = CatalogCache::empty();
-    cache.refresh(page).unwrap();
-    let snapshot = cache.snapshot().unwrap();
-    assert!(snapshot.model_batch_row("typesafe/jev-1.13.0").is_some());
-    assert!(snapshot.contains_provider("anthropic"));
-    let listing = serde_json::from_value(serde_json::json!({
-        "credentials": [
-            { "id": "key:borrow", "type": "apikey", "categories": ["llm"], "state": "active", "record_version": 1, "operations": ["read"], "auth_method": "apikey", "provider_ids": ["typesafe"], "serves": ["anthropic"] },
-            { "id": "key:pending", "type": "apikey", "categories": ["llm"], "state": "active", "record_version": 1, "operations": ["read"], "auth_method": "apikey", "provider_ids": ["gateway"], "serves": ["typesafe"] }
-        ],
-        "grants": 1, "grant_tuples": [], "view": "synthetic"
-    })).unwrap();
-    let resolve =
-        |provider| catalog_provider(&listing, provider, |id| snapshot.serves_provider(id));
-    assert_eq!(
-        (resolve("typesafe"), resolve("gateway")),
-        (
-            CatalogProvider::Borrowed("anthropic".into()),
-            CatalogProvider::Unresolved(Unresolved::NoServedProvider)
-        )
-    );
-}
-
 /// fusiform's served pages for its curated System One rows, vendored byte-for-byte from
 /// fusiform 69a15bb `crates/fusiform-module/fixtures/served-payloads.json` (cases "a curated
 /// decision model", "a curated extraction model" and "a provider served only through
@@ -2432,6 +2404,94 @@ fn an_equal_version_poll_that_newly_carries_model_kinds_rebuilds_the_index() {
 
 fn priced_rate(units: u64) -> Value {
     serde_json::json!({"currency": "USD", "exponent": 9, "state": "priced", "units": units})
+}
+
+#[test]
+fn reasoning_price_follows_the_selected_output_only_on_an_explicit_link() {
+    assert!(FUSIFORM_FACT_PREFIXES.contains(&"rate.reasoning"));
+    let cache = CatalogCache::empty();
+    let read = |extra: &[(&str, Value)]| {
+        let mut row = response(100);
+        let facts = row.models.get_mut("anthropic/claude-sonnet-4-5").unwrap();
+        facts.retain(|key, _| !key.starts_with("rate."));
+        for (key, units) in [
+            ("rate.input", 1),
+            ("rate.output", 2),
+            ("rate.input.mode.fast", 3),
+            ("rate.output.mode.fast", 4),
+            ("rate.output.above_context.10", 5),
+        ] {
+            facts.insert(key.into(), priced_rate(units * 1_000_000_000));
+        }
+        for (key, value) in extra {
+            facts.insert((*key).into(), value.clone());
+        }
+        cache.refresh(row).unwrap();
+        let catalog = cache.snapshot().unwrap();
+        let (vendor, model) = ("anthropic", "claude-sonnet-4-5");
+        [
+            catalog
+                .spend_standard_rates(vendor, model, 10)
+                .unwrap()
+                .reasoning,
+            catalog
+                .spend_standard_rates(vendor, model, 11)
+                .unwrap()
+                .reasoning,
+            catalog
+                .spend_mode_rates(vendor, model, "fast", 10)
+                .unwrap()
+                .reasoning,
+            catalog
+                .spend_mode_rates(vendor, model, "fast", 11)
+                .unwrap()
+                .reasoning,
+        ]
+    };
+    let link = (
+        "rate.reasoning",
+        serde_json::json!({"state":"billed_as", "key":"rate.output"}),
+    );
+    let joint = (
+        "rate.output.mode.fast.above_context.10",
+        priced_rate(6_000_000_000),
+    );
+    assert_eq!(
+        read(std::slice::from_ref(&link)),
+        [Some(2.), Some(5.), Some(4.), None]
+    );
+    assert_eq!(
+        read(&[link.clone(), joint.clone()]),
+        [Some(2.), Some(5.), Some(4.), Some(6.)]
+    );
+    let separate = (
+        "rate.reasoning.above_context.10",
+        priced_rate(7_000_000_000),
+    );
+    let fast = ("rate.reasoning.mode.fast", priced_rate(8_000_000_000));
+    assert_eq!(
+        read(&[separate.clone(), fast.clone()]),
+        [None, Some(7.), Some(8.), None]
+    );
+    assert_eq!(
+        read(&[link.clone(), joint.clone(), separate, fast]),
+        [Some(2.), Some(7.), Some(8.), Some(6.)]
+    );
+    for (state, expected) in [
+        ("stated_zero", Some(0.)),
+        ("unpriced", None),
+        ("unknown", None),
+    ] {
+        let exact = (
+            "rate.reasoning.above_context.10.mode.fast",
+            serde_json::json!({"state": state}),
+        );
+        assert_eq!(
+            read(&[link.clone(), joint.clone(), exact]),
+            [Some(2.), Some(5.), Some(4.), expected]
+        );
+    }
+    assert_eq!(read(&[]), [None; 4]);
 }
 
 /// A mode is priced only when BOTH of its own rates are. The base rate never fills a missing

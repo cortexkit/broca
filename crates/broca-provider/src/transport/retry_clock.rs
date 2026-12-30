@@ -4,7 +4,9 @@ use super::*;
 
 /// Where the attempt loop waits between sends and reads how long it has been retrying.
 ///
-/// In production this is plain tokio time. Tests can switch one provider to virtual waits, which
+/// A wait counts the time that the computer sleeps, because the provider or the network was given
+/// that time too. How long a step has been retrying is measured without it: the limits on that are
+/// for a computer that tries. Tests can switch one provider to virtual waits, which
 /// return at once and are counted as elapsed retry time, so a schedule worth minutes of waiting
 /// runs in milliseconds against a real HTTP server. (Tokio's paused clock cannot do this: while an
 /// attempt waits on socket IO the runtime looks idle and jumps straight to the header timeout.)
@@ -98,6 +100,6 @@ impl RetryClock {
             tokio::task::yield_now().await;
             return;
         }
-        tokio::time::sleep(delay).await;
+        broca_core::clock::sleep(delay).await;
     }
 }

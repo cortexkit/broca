@@ -231,6 +231,92 @@ async fn sealed_compaction_entries_match_stored_reply_bytes() {
     }
 }
 
+/// A provider sends a count limit and a byte cap with every page. The page is cut by whichever is
+/// reached first, and is the one that reading every entry up to the count limit and cutting it to
+/// the cap afterwards makes: the same entries with the same token counts, the first one even when
+/// it alone is too large, and the same place to go on from. The open session's actor and a read
+/// of the session as stored serve the same page.
+#[tokio::test]
+async fn pages_with_both_limits_are_cut_as_the_whole_count_would_be() {
+    let side = sealed_session().await;
+    let method = "session.entries";
+    let runtime = side.registry.store_runtime().unwrap();
+    let class = runtime.class_of(&side.key).unwrap().unwrap();
+    let view = runtime.current_view(&side.key).await.unwrap().unwrap();
+    let start = view.operations.run.as_ref().unwrap().start.as_ref();
+    let admission = broca_session_loop::run::admission_of_start(
+        start.unwrap(),
+        runtime.parts_for(class, view.head().cipher()),
+    )
+    .unwrap();
+    let mut counts = broca_core::compaction_v2::tokens::Counts::default();
+    counts.configure(
+        &broca_session_loop::compaction::frozen(&admission),
+        admission.manifest.as_deref(),
+    );
+    // Both starts lie before the seal, and the second page crosses it and reaches the newest entry.
+    for after_ordinal in [2, 70] {
+        for detail in [Detail::Full, Detail::Compact] {
+            for limit in [1, 33, 127] {
+                let select = Select::After {
+                    after_ordinal: Some(after_ordinal),
+                    limit: Some(limit),
+                };
+                let counted = ReadRequest::new(select.clone(), Detail::Full);
+                let whole = crate::store_entries::entries_page(&view, &counted)
+                    .await
+                    .unwrap();
+                let uncut = counts.finish_page(whole.clone(), &ReadRequest::new(select, detail));
+                assert!(!uncut.entries.is_empty());
+                let some = &uncut.entries[..uncut.entries.len().min(3)];
+                let some = serde_json::to_vec(some).unwrap().len() as u64;
+                for max_bytes in [1, some - 1, some, some + 1, 12_000, 1 << 20] {
+                    let mut request = counted.clone();
+                    request.detail = detail;
+                    request.max_bytes = Some(max_bytes);
+                    let expected = counts.finish_page(whole.clone(), &request);
+                    let expected = serde_json::to_value(expected).unwrap();
+                    let params = serde_json::to_value(&request).unwrap();
+                    let actor = actor_reply(&side, method, &params).await;
+                    let stored = stored_reply(&side, method, &params).await;
+                    assert_eq!(actor.get(), stored.get(), "{params}");
+                    let served: Value = serde_json::from_str(actor.get()).unwrap();
+                    assert_eq!(served, expected, "{params}");
+                }
+            }
+        }
+    }
+}
+
+/// A page with both limits stops growing once its bytes are full: neither the open session's
+/// actor nor a read of the session as stored projects every entry up to the count limit.
+#[tokio::test]
+async fn a_full_page_with_a_count_limit_projects_about_what_it_holds() {
+    let side = sealed_session().await;
+    let limit = COMPACTION_PAGE_ENTRIES_IN_MEMORY - 1;
+    let params = json!({
+        "select": {"by": "after", "after_ordinal": 2, "limit": limit},
+        "detail": "full",
+        "max_bytes": 4000,
+    });
+    let projected = || crate::store_entries::PROJECTED.with(|count| count.replace(0));
+    projected();
+    let actor = actor_reply(&side, "session.entries", &params).await;
+    let by_actor = projected();
+    let stored = stored_reply(&side, "session.entries", &params).await;
+    let from_store = projected();
+    let page: ReadPage = serde_json::from_str(actor.get()).unwrap();
+    assert_eq!(actor.get(), stored.get());
+    assert!((1..limit / 4).contains(&page.entries.len()), "{page:?}");
+    for projected in [by_actor, from_store] {
+        assert!(
+            (1..limit / 2).contains(&projected),
+            "projected {by_actor} and {from_store} entries for a page of {}",
+            page.entries.len()
+        );
+    }
+}
+
 async fn applied_session() -> Side {
     let side = contract_sessions_with(
         false,

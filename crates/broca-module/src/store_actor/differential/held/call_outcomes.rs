@@ -34,6 +34,7 @@ mod outcomes;
 mod refused;
 mod repeated_ids;
 mod replays;
+mod scope_end;
 mod unchanged;
 
 /// The script's clock starts far past the wall clock, so no time an actor stamps itself can be
@@ -64,6 +65,8 @@ pub(super) enum Answer {
     Around(&'static str, &'static str),
     /// Held until its late result arrives.
     Held,
+    /// Not sent: the scope of its run ended and didn't come back.
+    ScopeGone,
 }
 
 /// The scripted provider, approval policy, hooks and clock of one run. A call is scripted by its
@@ -274,6 +277,10 @@ impl Script {
                 let parts = vec![text(before), ToolOutputPart::Media { media }, text(after)];
                 DispatchResult::Completed(done(ToolOutput::Parts { parts }).into())
             }
+            Answer::ScopeGone => DispatchResult::ScopeDrained {
+                reason: "scope_not_live".into(),
+                sent: false,
+            },
             Answer::Held => return None,
         })
     }
@@ -552,23 +559,30 @@ impl Side {
     ) {
         let mut request = planned_request(json!([{"type": "step_count", "n": 9}]));
         request.principal = principal;
+        self.send_with_plan(request, sequential).await;
+    }
+
+    async fn send_with_plan(&self, request: SubmissionRequest, sequential: bool) {
         let sent = self
             .registry
-            .route_submission_with_order(
+            .route_submission(
                 &self.key,
-                RunId("r1".into()),
-                request,
-                RunKind::FreshOrResume,
-                SendKey::Minted,
-                false,
-                broca_protocol::Delivery::Queue,
-                Some(plan(sequential)),
-                None,
-                None,
-                None,
-                None,
-                false,
-                None,
+                crate::session_cmd::ActorSend {
+                    list_wait: Default::default(),
+                    session_class: None,
+                    retention: None,
+                    stop_sequences_named: false,
+                    conversation_key: None,
+                    title: None,
+                    run_id: Some(RunId("r1".into())),
+                    request: Box::new(request),
+                    kind: RunKind::FreshOrResume,
+                    key: SendKey::Minted,
+                    skip_materialization: false,
+                    delivery: broca_protocol::Delivery::Queue,
+                    plan: Some(Box::new(plan(sequential))),
+                    order: None,
+                },
             )
             .await
             .unwrap();

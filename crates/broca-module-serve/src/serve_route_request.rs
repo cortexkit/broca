@@ -398,7 +398,7 @@ where
             let describe = broca_wire::broca_role_describe_with_writers(
                 env!("CARGO_PKG_VERSION"),
                 handler.compaction_supported(),
-                crate::RETENTION_WRITER_ENABLED,
+                true,
                 handler.hook_plane_available(),
             )
             .role;
@@ -1694,6 +1694,7 @@ where
                 max_bytes: params.max_bytes,
                 media,
                 tool_media: params.tool_media.is_some(),
+                page_from: None,
             };
             match handler.read(read_req).await {
                 Ok(resp) => send_json_response(writer, ver, channel, epoch, corr, &resp).await,
@@ -1956,18 +1957,6 @@ where
                         .await;
                 }
             };
-            if request.expect.is_some() && !crate::RETENTION_WRITER_ENABLED {
-                return send_invalid_params(
-                    writer,
-                    ver,
-                    channel,
-                    epoch,
-                    corr,
-                    Some("expect".into()),
-                    "conditional release is not enabled",
-                )
-                .await;
-            }
             match handler
                 .session_release(
                     session,

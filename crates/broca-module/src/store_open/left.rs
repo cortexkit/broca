@@ -106,6 +106,17 @@ impl StoreRuntime {
         })
     }
 
+    /// Whether the session at `addr` was left, for a caller that gives up what the session waits
+    /// for if it was. Unlike [`Self::left_mark`], this errs also when only the session's head
+    /// can't be read: the mark may be about an earlier session at the address.
+    pub(crate) fn was_left(&self, addr: &SessionAddr) -> Result<bool, String> {
+        let mark = left::read_left(&self.state_root, &addr.0).map_err(|error| error.to_string())?;
+        let Some(mark) = mark else {
+            return Ok(false);
+        };
+        Ok(self.stored_incarnation(addr)? == Some(mark.incarnation))
+    }
+
     /// Whether the session `key` is a part of a chat here: it was left, and holds messages that
     /// the chat still names.
     pub fn is_part(&self, key: &BindIdentity) -> Result<bool, OpenError> {
@@ -134,32 +145,32 @@ impl StoreRuntime {
         }
     }
 
-    /// Refuses to write the session `key` while a move is bringing it here, as a chat that goes
-    /// on or as a part of one, whether or not anything of it is here yet. A move that stopped
+    /// Refuses to write the session `key` while a move is putting it in place here, as a chat that
+    /// goes on or as a part of one, whether or not anything of it is here yet. A move that stopped
     /// before the session's head was in place is finished later: a session that began here
     /// meanwhile would be replaced then, and one that was left would run before the mark says so.
     pub(crate) fn check_arrives(&self, key: &BindIdentity) -> Result<(), OpenError> {
-        let root = key.project_root.to_string_lossy();
-        let addr = SessionAddr(broca_core::session_addr(key));
-        let named = [
-            broca_wire::agent_data::session_ref(&key.harness, &root, &key.session),
-            // A mover that registered the session long ago names it by its old ref.
-            broca_core::session_refs::legacy_session_ref(&key.harness, &root, &key.session),
-            broca_session_store::session::PartSession::locator(&addr, &triple(key)),
-        ];
-        for reference in &named {
-            match broca_records::move_fence::cut_fence(&self.state_root, reference) {
-                Ok(Some(cut_id)) => return Err(OpenError::SessionMoving { cut_id }),
-                Ok(None) => {}
-                Err(error) => {
-                    tracing::warn!(session = %addr.0, %error, "look for a move that brings a session here");
-                    return Err(OpenError::Open(
-                        "broca could not check whether this session has moved. Try again.".into(),
-                    ));
-                }
+        for reference in names_in_moves(key) {
+            let cut = broca_records::move_fence::cut_fence(&self.state_root, &reference)
+                .map_err(|error| arrival_unread(key, &error))?;
+            if let Some(cut_id) = cut {
+                return Err(OpenError::SessionMoving { cut_id });
             }
         }
         Ok(())
+    }
+
+    /// Refuses to write the session `key` while a move that brings it here waits for its
+    /// activation, which would replace what was written or refuse to go on because of it.
+    pub(crate) fn check_waits(&self, key: &BindIdentity) -> Result<(), OpenError> {
+        let names = names_in_moves(key);
+        let names = names.each_ref().map(String::as_str);
+        let cuts = broca_records::move_fence::waiting_imports(&self.state_root, &names)
+            .map_err(|error| arrival_unread(key, &error))?;
+        match cuts.into_iter().next() {
+            Some(cut_id) => Err(OpenError::SessionMoving { cut_id }),
+            None => Ok(()),
+        }
     }
 
     /// The incarnation of the session at `addr` in lowercase hex, or `None` when no root holds
@@ -394,20 +405,16 @@ impl StoreRuntime {
         key: &BindIdentity,
         view: &crate::store_read::StoredView<LocalBackend>,
     ) -> Result<crate::store_head::StoreHead, OpenError> {
-        use crate::store_reads::{StoreReadReply, StoreReadRequest};
+        use crate::store_reads::query::{self, Query as _};
         let class = self
             .class_of(key)?
             .ok_or_else(|| view_error(key, SessionError::Missing))?;
-        match self
-            .read_stored(key, class, view, None, &StoreReadRequest::Head, 0)
-            .await
-        {
-            StoreReadReply::Head(Ok(head)) => Ok(*head),
-            StoreReadReply::Head(Err(error)) => Err(crate::store_reads::open_error(error)),
-            _ => Err(crate::store_reads::open_error(
-                crate::store_reads::mismatched(),
-            )),
-        }
+        let request = query::Head.into_request();
+        let reply = self.read_stored(key, class, view, None, &request, 0).await;
+        query::Head::check_reply(reply)
+            .map_err(crate::store_reads::open_error)?
+            .map(|head| *head)
+            .map_err(crate::store_reads::open_error)
     }
 
     /// Refuses the session `key` for a copy of the chat on another computer or in an archive, when
@@ -443,6 +450,32 @@ impl StoreRuntime {
     pub(crate) async fn part_names_exclusively(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
         self.part_names.write().await
     }
+
+    /// Retention already holds a session lease; it must not wait on a move holding the names.
+    pub(crate) fn try_part_names_exclusively(
+        &self,
+    ) -> Option<tokio::sync::RwLockWriteGuard<'_, ()>> {
+        self.part_names.try_write().ok()
+    }
+}
+
+/// The names under which a move can bring the session `key` here.
+fn names_in_moves(key: &BindIdentity) -> [String; 3] {
+    let root = key.project_root.to_string_lossy();
+    let addr = SessionAddr(broca_core::session_addr(key));
+    [
+        broca_wire::agent_data::session_ref(&key.harness, &root, &key.session),
+        // A mover that registered the session long ago names it by its old ref.
+        broca_core::session_refs::legacy_session_ref(&key.harness, &root, &key.session),
+        broca_session_store::session::PartSession::locator(&addr, &triple(key)),
+    ]
+}
+
+/// The refusal while the moves that may bring the session `key` here can't be read.
+fn arrival_unread(key: &BindIdentity, error: &std::io::Error) -> OpenError {
+    let session = broca_core::session_addr(key);
+    tracing::warn!(%session, %error, "look for a move that brings a session here");
+    OpenError::Open("broca could not check whether this session has moved. Try again.".into())
 }
 
 /// Whether `head` lists the part in this store's session at `part`. A reference that can't be read

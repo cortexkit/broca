@@ -11,6 +11,9 @@
 # it runs without the first-party mark.
 set -euo pipefail
 umask 077
+# The verification helpers import one another. Keep the release checkout clean
+# for publication, even when deploy runs outside the script test suite.
+export PYTHONDONTWRITEBYTECODE=1
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 MARKER="" CONTROL="" FEATURES=""

@@ -10,6 +10,7 @@ use broca_protocol::ids::ToolCallId;
 use broca_records::floor::SEALED_IMPORT_FEATURE;
 use futures::executor::block_on;
 
+use super::imports::{result, start};
 use super::{
     addr, assistant, call, deployment, input, load, pin, reply, text, triple, try_create, START,
 };
@@ -17,8 +18,8 @@ use crate::backend::{MemoryBackend, SessionBackend as _};
 use crate::fold::conversation::{Conversation, EntryState};
 use crate::keys::Cipher;
 use crate::record::{
-    CallFacts, ChangeKind, EntryFacts, ImportReceipt, Input, Placement, Record, RunEnd, RunStart,
-    Stream, TurnFacts, Unanswered,
+    CallFacts, ChangeKind, EntryFacts, ImportReceipt, Input, Placement, Record, RunEnd, Stream,
+    TurnFacts, Unanswered,
 };
 use crate::segment::Segment;
 use crate::session::read::served_window;
@@ -53,14 +54,6 @@ fn row(role: Role, content: Vec<ContentBlock>) -> Row {
 fn wide(role: Role, mut content: Vec<ContentBlock>) -> Row {
     content.insert(0, text(&"wide ".repeat(4_000)));
     row(role, content)
-}
-
-fn result(id: &str, output: &str) -> ContentBlock {
-    serde_json::from_value(serde_json::json!({
-        "type": "tool_result", "tool_call_id": id,
-        "output": {"kind": "text", "text": output}, "is_error": false
-    }))
-    .unwrap()
 }
 
 fn call_facts(id: &str, key: &str, unanswered: Option<Unanswered>) -> CallFacts {
@@ -173,45 +166,6 @@ fn separate_results() -> (Vec<Row>, Vec<u64>, Vec<u64>) {
     (rows, vec![901, 902, 905, 906], vec![902, 906])
 }
 
-fn run_start(run: &str) -> Record {
-    Record::RunStart(Box::new(RunStart {
-        named_speaker: None,
-        kept_notice: None,
-        run_id: run.into(),
-        model: serde_json::from_value(
-            serde_json::json!({"provider_module_id": "import", "model_id": "import"}),
-        )
-        .unwrap(),
-        setup: Vec::new(),
-        renderer_version: 0,
-        submission_id: None,
-        send_id: None,
-        request_identity_digest: None,
-        ts_ms: None,
-        written_at_ms: None,
-        session_class: None,
-        retention_secs: None,
-        title: None,
-        context_limit: None,
-        service_tier: None,
-        route_decision_id: None,
-        compaction_plan_version: Some(5),
-        auth_selection: None,
-        run_choices: None,
-        origin: None,
-        principal: None,
-        scope: None,
-        hooks: None,
-        keep_warm: None,
-        on_restart: None,
-        seeded: Some(true),
-        refusal_schedule: None,
-        imported_ids: None,
-        render_identity: None,
-        message_marks: None,
-    }))
-}
-
 /// An imported group, and what every read must answer for its rows. Both come from the source
 /// rows, never from a store read.
 struct Group {
@@ -223,7 +177,7 @@ struct Group {
 /// `rows` as one imported group whose first row takes `first`. `joined` names the rows whose
 /// `next` is the row after them.
 fn group(first: u64, rows: Vec<Row>, joined: &[u64]) -> Group {
-    let mut records = vec![run_start("import")];
+    let mut records = vec![start("import")];
     let mut ids = Vec::new();
     let mut expected: Vec<StoredEntry> = Vec::new();
     for (row, ordinal) in rows.into_iter().zip(first..) {

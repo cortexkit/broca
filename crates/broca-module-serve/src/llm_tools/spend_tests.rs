@@ -191,9 +191,10 @@ fn item_errors_keep_their_mark_and_unmarked_ones_keep_their_bytes() {
 /// spend: the file, a piece of the line, how many lines carry it, and the spend it states.
 /// Refusals built as a `Refusal` cannot reach a caller unmarked: the route's `error` takes the
 /// spend, and `SystemOne::execute_tool` marks every refusal it returns by whether a provider
-/// request was sent. Refusals of the provider's own operations (`tool.catalog`, `late_results`
-/// and `late_results.ack`) answer no model call and are listed as carrying no member. The
-/// permissions route is an operator-only operation, not a model tool, so it is not listed.
+/// request was sent. Refusals of the provider's own operations (`tool.catalog`, `late_results`,
+/// `late_results.ack` and `tool.withdraw`) answer no model call and are listed as carrying no
+/// member. The permissions route is an operator-only operation, not a model tool, so it is not
+/// listed.
 const SITES: &[(&str, &str, usize, &str)] = &[
     (
         "route.rs",
@@ -305,6 +306,12 @@ const SITES: &[(&str, &str, usize, &str)] = &[
         "no member: a late_results store failure answers no model call",
     ),
     (
+        "withdraw.rs",
+        "to_vec(&error).expect(\"a withdrawal refusal encodes\")",
+        1,
+        "no member: a tool.withdraw refusal answers no model call",
+    ),
+    (
         "private_content.rs",
         "to_vec(&super::spend::Spend::Nothing.mark(refusal))",
         2,
@@ -386,6 +393,7 @@ fn every_refusal_construction_site_is_listed_with_its_spend() {
         ("route.rs", include_str!("route.rs")),
         ("held.rs", include_str!("held.rs")),
         ("held_images.rs", include_str!("held_images.rs")),
+        ("withdraw.rs", include_str!("withdraw.rs")),
         ("private_content.rs", include_str!("private_content.rs")),
         ("admission.rs", include_str!("admission.rs")),
         ("consent.rs", include_str!("consent.rs")),

@@ -111,8 +111,8 @@ async fn harness_freeze_keeps_ttl_due_sessions_without_taking_deletion_leases() 
 }
 
 /// A chat that moved as a whole copy leaves its old session frozen, and its owner then releases
-/// that session. It comes due as any released session does, also when a note that only rode along
-/// with other runs still waits in it: no run comes any more.
+/// that session. It comes due as any released session does. A note that only rides along with other
+/// runs holds neither back, because no run comes any more; a message that starts its own run does.
 #[tokio::test]
 async fn harness_freeze_lets_a_released_session_come_due_like_any_other() {
     let rig = Rig::new("freeze-released", Duration::from_secs(600)).await;
@@ -137,6 +137,8 @@ async fn harness_freeze_lets_a_released_session_come_due_like_any_other() {
             Record::QueuedSend(queued)
         },
     ];
+    // The same message without an order to ride along with another run.
+    let message = note[1..].to_vec();
     let mut due = Vec::new();
     for (name, middle, goes) in [
         ("plain", vec![], true),
@@ -146,7 +148,8 @@ async fn harness_freeze_lets_a_released_session_come_due_like_any_other() {
             [note.to_vec(), vec![freeze()]].concat(),
             true,
         ),
-        ("with-note", note.to_vec(), false),
+        ("with-note", note.to_vec(), true),
+        ("with-message", message, false),
     ] {
         let key = rig.key(name);
         let mut records = finished.clone();

@@ -513,6 +513,80 @@ fn an_account_limit_pause_clears_when_the_run_continues() {
     assert!(resumed.provider_call_started);
 }
 
+/// A start that only sends a held request again keeps the waiting messages. The newest pause alone
+/// decides whether the next start is one: any other pause after a limit's ends the replay.
+#[test]
+fn only_the_newest_pause_keeps_messages_waiting_through_a_start() {
+    use crate::record::{SpendLimitPause, SpendLimitQuestion};
+    use broca_protocol::spend_budget::{Period, Scope, SpendLimit};
+    let pause = |reason: PauseReason| {
+        let account = (reason == PauseReason::AccountLimit)
+            .then(|| serde_json::json!({"resume_not_before_ms": 5}).into());
+        let spending = (reason == PauseReason::SpendLimit).then(|| {
+            let limit = SpendLimit::new(Scope::Overall, Period::Day, 20, 21, 5);
+            Box::new(SpendLimitPause {
+                detail: broca_protocol::SpendLimitReached::new(limit),
+                request_id: "r:step-1".into(),
+                question: SpendLimitQuestion::BudgetOwner,
+            })
+        });
+        Record::Pause(Pause {
+            run_id: "r".into(),
+            reason,
+            ts_ms: None,
+            error: None,
+            account_limit: account,
+            spend_limit: spending,
+            routing_admission: None,
+        })
+    };
+    let steer = Record::Steer(Steer {
+        named_speaker: None,
+        kept_notice: None,
+        media: Vec::new(),
+        input: vec![Message::new(
+            broca_protocol::content::Role::User,
+            Vec::new(),
+        )],
+        written_at_ms: None,
+        tags_v1: None,
+        receipt: None,
+        message_marks: None,
+    });
+    let spending = || pause(PauseReason::SpendLimit);
+    let account = || pause(PauseReason::AccountLimit);
+    let restart = || pause(PauseReason::Restart);
+    let sign_in = || pause(PauseReason::AuthRequired);
+    for (since_first_start, keeps) in [
+        (vec![], false),
+        (vec![spending()], true),
+        (vec![account()], true),
+        (vec![spending(), step_start()], false),
+        (vec![spending(), restart()], false),
+        (vec![account(), restart()], false),
+        (vec![spending(), step_start(), restart()], false),
+        (vec![spending(), step_start(), sign_in()], false),
+        (vec![spending(), restart(), spending()], true),
+        (vec![account(), spending()], true),
+    ] {
+        let mut records = vec![start(), step_start()];
+        records.extend(since_first_start);
+        records.push(steer.clone());
+        let waiting = fold(&records).unwrap().run.unwrap();
+        assert_eq!(waiting.next_start_keeps_waiting(), keeps, "{records:?}");
+        records.push(step_start());
+        let started = fold(&records).unwrap().run.unwrap();
+        assert_eq!(
+            started.pending_messages(),
+            usize::from(keeps),
+            "{records:?}"
+        );
+    }
+    // A run paused at its start sent nothing yet, so its first step is an ordinary one.
+    let unstarted = fold(&[start(), spending(), steer, step_start()]).unwrap();
+    assert_eq!(unstarted.run.unwrap().pending_messages(), 0);
+}
+
 fn queued(id: &str, delivery: Option<&str>) -> Record {
     Record::QueuedSend(crate::record::QueuedSend {
         named_speaker: None,
@@ -854,7 +928,7 @@ fn the_owed_set_is_declared_as_open_work() {
         .find(|field| field.name == "billing_owed")
         .expect("the owed set is declared");
     assert!(matches!(field.bound, crate::fold::Bound::OpenWork(_)));
-    assert_eq!(field.reset, "billed");
+    assert_eq!(field.reset, "billed or restore_boundary");
 }
 
 /// The session's title is the newest one a send carried, on a run start or in a queued send's
@@ -1164,24 +1238,52 @@ fn only_a_client_step_counts_its_source_warms() {
     }
 }
 
-/// A runner-owned sleep whose intent recorded when it wakes is a pure wait: a resume finishes it
-/// rather than settling the run as interrupted by a call that may have run.
-#[test]
-fn a_sleep_with_its_wake_time_resumes_instead_of_interrupting() {
-    let sleeping = Record::ToolIntent(match intent("a") {
+/// The intent of a runner-owned sleep, which records when it wakes.
+fn sleeping(id: &str) -> Record {
+    Record::ToolIntent(match intent(id) {
         Record::ToolIntent(intent) => ToolIntent {
             dispatched_at_ms: Some(1_000),
             wake_at_ms: Some(6_000),
             ..intent
         },
         _ => unreachable!(),
-    });
+    })
+}
+
+/// The runner finishes a batch by itself while its own sleep and the calls behind it are what is
+/// left. A call that was sent and has no result bars that, and so does a batch in which nothing
+/// says yet why its calls are unanswered.
+#[test]
+fn a_started_sleep_leaves_a_batch_to_the_runner_unless_a_sent_call_is_unanswered() {
+    for (records, expected) in [
+        (vec![sleeping("a")], true),
+        (vec![intent("b")], false),
+        (vec![sleeping("a"), intent("b")], false),
+        (Vec::new(), false),
+    ] {
+        let mut history = vec![
+            start(),
+            step_start(),
+            step_end(1, false),
+            batch(&["a", "b"]),
+        ];
+        history.extend(records.clone());
+        let operations = fold(&history).unwrap();
+        let batch = operations.run.as_ref().unwrap().open_batch.as_ref();
+        assert_eq!(batch.unwrap().runner_can_finish(), expected, "{records:?}");
+    }
+}
+
+/// A runner-owned sleep whose intent recorded when it wakes is a pure wait: a resume finishes it
+/// rather than settling the run as interrupted by a call that may have run.
+#[test]
+fn a_sleep_with_its_wake_time_resumes_instead_of_interrupting() {
     let records = [
         start(),
         step_start(),
         step_end(1, false),
         batch(&["a"]),
-        sleeping,
+        sleeping("a"),
     ];
     assert_eq!(resolution(&records), Resolution::Resume);
     let operations = fold(&records).unwrap();
@@ -1194,4 +1296,82 @@ fn a_sleep_with_its_wake_time_resumes_instead_of_interrupting() {
         .unwrap();
     assert_eq!(batch.state(0), super::CallState::Sleeping);
     assert_eq!(batch.sleep(0), Some((1_000, 6_000)));
+}
+
+/// A run under a scope.
+fn scoped_start() -> Record {
+    Record::RunStart(match start() {
+        Record::RunStart(start) => Box::new(RunStart {
+            scope: Some(serde_json::json!({"ref": "chat"})),
+            ..*start
+        }),
+        _ => unreachable!(),
+    })
+}
+
+/// A call that ended without being sent for `reason`.
+fn unsent(reason: &str, detail: Option<serde_json::Value>) -> Record {
+    Record::ToolOutcome(match outcome("a", CallOutcome::Completed) {
+        Record::ToolOutcome(outcome) => ToolOutcome {
+            reason: Some(reason.into()),
+            detail: detail.map(Into::into),
+            ..outcome
+        },
+        _ => unreachable!(),
+    })
+}
+
+/// A run gave up its scope once a call wasn't sent for it, until another step starts or the run
+/// ends. A refusal by the call's provider, another reason, and a run without a scope say nothing.
+#[test]
+fn a_call_that_was_not_sent_for_a_lost_scope_says_the_run_gave_it_up() {
+    let given_up = |start: Record, rest: &[Record]| {
+        let mut records = vec![start, step_start(), step_end(2, false), batch(&["a", "b"])];
+        records.extend_from_slice(rest);
+        fold(&records).unwrap().run.unwrap().scope_given_up
+    };
+    let lost = || unsent("scope_not_live", None);
+    assert!(given_up(scoped_start(), &[lost()]));
+    assert!(given_up(
+        scoped_start(),
+        &[lost(), outcome("b", CallOutcome::Unknown)]
+    ));
+    assert!(!given_up(start(), &[lost()]));
+    assert!(!given_up(
+        scoped_start(),
+        &[unsent("outcome_unknown", None)]
+    ));
+    let refused = unsent(
+        "scope_not_live",
+        Some(serde_json::json!({"provider": "tools"})),
+    );
+    assert!(!given_up(scoped_start(), &[refused]));
+    assert!(!given_up(scoped_start(), &[lost(), step_start()]));
+    assert!(!given_up(scoped_start(), &[lost(), ended("r")]));
+}
+
+/// A step that met a stop condition keeps its run from going on only while it asked for calls: a
+/// step without any ends the run by itself, or goes on for a message that was steered in.
+#[test]
+fn a_met_stop_condition_is_remembered_for_a_step_with_calls() {
+    let stop_met = |rest: &[Record]| {
+        let mut records = vec![start(), step_start()];
+        records.extend_from_slice(rest);
+        fold(&records).unwrap().run.unwrap().stop_met
+    };
+    assert!(stop_met(&[step_end(1, true)]));
+    let cut = [
+        step_end(1, true),
+        batch(&["a"]),
+        outcome("a", CallOutcome::NotDispatched),
+        Record::BatchEnd(BatchEnd {
+            run_id: "r".into(),
+            batch_id: "b".into(),
+        }),
+    ];
+    assert!(stop_met(&cut));
+    assert!(!stop_met(&[step_end(1, false)]));
+    assert!(!stop_met(&[step_end(0, true)]));
+    assert!(!stop_met(&[step_end(1, true), step_start()]));
+    assert!(!stop_met(&[step_end(1, true), ended("r")]));
 }

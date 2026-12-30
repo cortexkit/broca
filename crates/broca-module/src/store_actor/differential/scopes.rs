@@ -302,21 +302,24 @@ async fn send_unpinned(module: &Module, run_id: &str, request: SubmissionRequest
     let shaped = module.caller.shape(run_id, &SendKey::Minted, request);
     let answer = module
         .registry
-        .route_submission_with_order(
+        .route_submission(
             &module.key,
-            RunId(run_id.into()),
-            shaped,
-            RunKind::FreshOrResume,
-            SendKey::Minted,
-            false,
-            Delivery::Queue,
-            None,
-            None,
-            None,
-            None,
-            None,
-            false,
-            None,
+            crate::session_cmd::ActorSend {
+                list_wait: Default::default(),
+                session_class: None,
+                retention: None,
+                stop_sequences_named: false,
+                conversation_key: None,
+                title: None,
+                run_id: Some(RunId(run_id.into())),
+                request: Box::new(shaped),
+                kind: RunKind::FreshOrResume,
+                key: SendKey::Minted,
+                skip_materialization: false,
+                delivery: Delivery::Queue,
+                plan: None,
+                order: None,
+            },
         )
         .await
         .expect("the session opens");
@@ -382,21 +385,24 @@ async fn sends_alike(
         answers.push(
             module
                 .registry
-                .route_submission_with_order(
+                .route_submission(
                     &module.key,
-                    RunId(run_id.into()),
-                    shaped,
-                    RunKind::FreshOrResume,
-                    SendKey::Minted,
-                    false,
-                    Delivery::Queue,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    false,
-                    order.clone(),
+                    crate::session_cmd::ActorSend {
+                        list_wait: Default::default(),
+                        session_class: None,
+                        retention: None,
+                        stop_sequences_named: false,
+                        conversation_key: None,
+                        title: None,
+                        run_id: Some(RunId(run_id.into())),
+                        request: Box::new(shaped),
+                        kind: RunKind::FreshOrResume,
+                        key: SendKey::Minted,
+                        skip_materialization: false,
+                        delivery: Delivery::Queue,
+                        plan: None,
+                        order: order.clone().map(Box::new),
+                    },
                 )
                 .await
                 .expect("the session opens"),

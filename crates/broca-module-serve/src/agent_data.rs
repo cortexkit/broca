@@ -241,25 +241,7 @@ impl AgentDataService {
         index: Arc<broca_store::SqliteStore>,
         door: Arc<dyn SessionDoor>,
     ) -> Self {
-        let driver = Arc::new(Driver {
-            registry: registry.clone(),
-            root: root.clone(),
-            index: index.clone(),
-            door,
-            streams: Default::default(),
-        });
-        let inventory_readiness = registry.set_session_inventory_readiness(Arc::new(
-            crate::session_inventory::SessionInventory::new(root.clone(), index.clone()),
-        ));
-        Self {
-            cuts: CutStore::new(&root),
-            artifacts: FileCutArtifacts::new(root.clone(), registry, index, driver.clone()),
-            driver,
-            used_streams: Default::default(),
-            root,
-            inventory_readiness,
-            op_counts: std::array::from_fn(|_| AtomicU64::new(0)),
-        }
+        Self::with_ports(root, registry, index, door)
     }
 
     pub async fn reconcile_boot(&self) -> Result<(), ErrorBody> {
@@ -543,15 +525,21 @@ impl Driver {
     /// The sessions `refs` name, looked up in the session-ref index. Every session is in it:
     /// binding a new identity writes its row in the same transaction that mints the identity
     /// (`session_address`), and a moved-in session's row is written before broca replies to
-    /// the mover's `activate`. So a ref the index lacks is not on this machine, and the stored
-    /// sessions are never searched: a ref is a one-way hash, so a search must read every stored
-    /// head, and on a machine with about 190,000 sessions that took 37 s, past a mover's 30 s
-    /// deadline.
-    fn local_sessions(&self, refs: &Refs) -> SessionInventory {
-        match self
-            .index
-            .resolve_refs(&refs.iter().map(|r| r.r#ref.as_str()).collect::<Vec<_>>())
-        {
+    /// the mover's `import`, or to its `activate` when it moves in as a part of a chat. So a ref
+    /// the index lacks is not on this machine, and the stored sessions are never searched: a ref
+    /// is a one-way hash, so a search must read every stored head, and on a machine with about
+    /// 190,000 sessions that took 37 s, past a mover's 30 s deadline.
+    async fn local_sessions(&self, refs: &Refs) -> SessionInventory {
+        let index = Arc::clone(&self.index);
+        let refs: Vec<String> = refs.iter().map(|r| r.r#ref.clone()).collect();
+        // The index waits for a connection that its writers hold while they wait for the drive.
+        let found =
+            broca_diagnostics::spawn_blocking(broca_diagnostics::JobKind::StoreRead, move || {
+                index.resolve_refs(&refs.iter().map(String::as_str).collect::<Vec<_>>())
+            })
+            .await
+            .unwrap_or_else(|error| Err(format!("the session-ref lookup failed: {error}")));
+        match found {
             Ok(found) => SessionInventory {
                 sessions: found
                     .sessions
@@ -677,7 +665,7 @@ impl MoveDriver for Driver {
                 unreadable: Vec::new(),
             }
         } else if matches!(op, Op::Busy | Op::Diverged | Op::Prepare | Op::Import) {
-            self.local_sessions(refs)
+            self.local_sessions(refs).await
         } else {
             SessionInventory::default()
         };
@@ -1227,10 +1215,10 @@ mod operational_port_tests {
                     door: Arc::new(NoDoor),
                     streams: Default::default(),
                 };
-                assert!(!driver.local_sessions(&refs).unreadable.is_empty());
+                assert!(!driver.local_sessions(&refs).await.unreadable.is_empty());
                 index.rebuild_inventory(&root).unwrap();
                 service.reconcile_boot().await.unwrap();
-                let found = driver.local_sessions(&refs);
+                let found = driver.local_sessions(&refs).await;
                 assert!(found.unreadable.is_empty());
                 assert_eq!(found.sessions.len(), 1);
                 drop(service);

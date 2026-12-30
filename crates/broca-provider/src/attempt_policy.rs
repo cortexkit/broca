@@ -50,6 +50,8 @@ pub(crate) struct AttemptState {
     decode_retries: usize,
     escape_used: bool,
     retry_wait_spent: Duration,
+    /// An attempt got no byte for longer than the whole [`RETRY_WALL_BUDGET`].
+    long_silence: bool,
     codex: Option<CodexRetryState>,
 }
 
@@ -134,6 +136,25 @@ pub(crate) enum EndReason {
     ConnectionAttemptLimit,
 }
 
+impl EndReason {
+    /// The decision and the reason that the log line about the last attempt names.
+    pub(crate) fn log_words(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Authentication => ("not_retryable", "authentication"),
+            Self::AccountChanged => ("not_retryable", "account_changed"),
+            Self::CredentialHostNotAllowed => ("not_retryable", "credential_host_not_allowed"),
+            Self::UnchangedCredential => ("not_retryable", "unchanged_credential"),
+            Self::RetryVeto => ("not_retryable", "retry_veto"),
+            Self::AttemptLimit => ("attempts_exhausted", "attempt_limit"),
+            Self::WaitingBudget => ("wall_exhausted", "waiting_budget"),
+            Self::RetryAfterExceedsDeadline => ("not_retryable", "retry_after_exceeds_deadline"),
+            Self::CodexTerminal => ("not_retryable", "codex_terminal"),
+            Self::NoServerRetryTime => ("not_retryable", "no_server_retry_time"),
+            Self::ConnectionAttemptLimit => ("attempts_exhausted", "connection_attempt_limit"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AttemptDecision {
     RefreshAndResend,
@@ -161,6 +182,20 @@ pub(crate) struct PendingHttpsSwitch {
     server_advised: bool,
 }
 
+/// Whether a failed attempt means the provider rejected the token itself, so that a fresh one is
+/// asked for: an Auth-class HTTP 401, including a ChatGPT socket upgrade refused with 401, or
+/// Anthropic's 403 that says the sign-in was revoked. That 403 is the only Auth-class one that
+/// carries `permission_error`: every other `permission_error` is Permanent (see
+/// `anthropic_sign_in_revoked`). No other 403 is about the token. ChatGPT's demand for a stronger
+/// sign-in is Auth-class too, but a fresh token for the same sign-in doesn't meet it. A ChatGPT
+/// backend 401 about its own upstream API key is Transient, so it isn't one either.
+pub(crate) fn is_rejected_token(error: &ProviderError) -> bool {
+    error.class == ErrorClass::Auth
+        && (error.status == Some(401)
+            || (error.status == Some(403)
+                && error.provider_code.as_deref() == Some("permission_error")))
+}
+
 pub(crate) fn decide_attempt<J, D>(
     state: &mut AttemptState,
     facts: &AttemptFacts<'_>,
@@ -172,11 +207,18 @@ where
 {
     let original = *state;
     if !facts.got_response_bytes {
-        state.retry_wait_spent += facts.attempt_elapsed;
+        // The time a silent provider gets (300 s) is longer than the whole budget, so charging it
+        // would leave no second try. The first such silence is free. The second one ends the
+        // step, because the provider may bill every request it took.
+        if facts.attempt_elapsed > RETRY_WALL_BUDGET && !state.long_silence {
+            state.long_silence = true;
+        } else {
+            state.retry_wait_spent += facts.attempt_elapsed;
+        }
     }
 
     // Token recovery precedes even an explicit retry veto in the driver.
-    if facts.error.class == ErrorClass::Auth && facts.error.status == Some(401) {
+    if is_rejected_token(facts.error) {
         if !facts.can_refresh || state.rejection_recovered {
             let mut end = state.end(EndReason::Authentication);
             if let AttemptDecision::EndStep {
@@ -343,6 +385,18 @@ pub(crate) fn resolve_https_switch(
 /// attempt_elapsed, so it is charged only if that attempt fails without response bytes.
 pub(crate) fn note_refresh_elapsed(state: &mut AttemptState, elapsed: Duration) {
     state.retry_wait_spent += elapsed;
+}
+
+/// Sends once more what [`decide_attempt`] ended with [`EndReason::WaitingBudget`], after a wait for
+/// this computer's network: without one, the attempt's silence wasn't the provider's.
+pub(crate) fn resend_after_outage(
+    state: &mut AttemptState,
+    facts: &AttemptFacts<'_>,
+) -> AttemptDecision {
+    if !facts.got_response_bytes {
+        state.retry_wait_spent = state.retry_wait_spent.saturating_sub(facts.attempt_elapsed);
+    }
+    state.resend(facts, Duration::ZERO, false, false, "transient_failure")
 }
 
 pub(crate) fn note_waited(state: &mut AttemptState, slept: Duration) {

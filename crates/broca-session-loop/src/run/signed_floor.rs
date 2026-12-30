@@ -189,7 +189,7 @@ pub(super) async fn render_history<W: Writer>(
             history
                 .episodes
                 .last()
-                .map(|episode| &episode.frozen_config)
+                .map(|episode| &*episode.frozen_config)
         })
         .unwrap_or(&Value::Null);
     if !drops_reasoning(config) {
@@ -809,37 +809,26 @@ pub(super) fn before_start(error: LoopError) -> LoopError {
     }
 }
 
+/// The runs' list like [`render_episodes`], from the store itself: each distinct config is read
+/// there once per call, whether or not a decoded copy is held, because a held copy doesn't show
+/// that a restarted broca could still read the part.
 pub(super) fn render_episodes_checked<W: Writer>(
     writer: &W,
     parts: &dyn Parts,
 ) -> Result<Vec<EpisodeRenderInput>, LoopError> {
-    starts(writer.conversation())
-        .map(|episode| {
-            let Some(part) = &episode.render_config else {
-                return Ok(EpisodeRenderInput {
-                    prompt_start: (episode.start - 1) as usize,
-                    first_user: episode.first_user.map(|ordinal| (ordinal - 1) as usize),
-                    frozen_config: Value::Null,
-                });
-            };
-            let frozen_config = match parts.get_checked(part) {
-                Err(PartReadError::Transient(_)) => parts.get_checked(part),
-                result => result,
-            }
-            .map_err(|error| match error {
-                PartReadError::Transient(detail) => LoopError::FloorRead(detail),
-                PartReadError::Damaged(detail) => LoopError::Parts(format!(
-                    "run {}'s historical render config: {detail}",
-                    episode.run_id
-                )),
-            })?;
-            Ok(EpisodeRenderInput {
-                prompt_start: (episode.start - 1) as usize,
-                first_user: episode.first_user.map(|ordinal| (ordinal - 1) as usize),
-                frozen_config,
-            })
+    episodes::listed(writer, |episode, part| {
+        match crate::parts::checked_value(parts, part) {
+            Err(PartReadError::Transient(_)) => crate::parts::checked_value(parts, part),
+            result => result,
+        }
+        .map_err(|error| match error {
+            PartReadError::Transient(detail) => LoopError::FloorRead(detail),
+            PartReadError::Damaged(detail) => LoopError::Parts(format!(
+                "run {}'s historical render config: {detail}",
+                episode.run_id
+            )),
         })
-        .collect()
+    })
 }
 
 /// Initial preparation and re-render after a seal have the same terminal errors.

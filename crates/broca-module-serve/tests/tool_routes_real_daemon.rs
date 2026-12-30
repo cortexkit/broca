@@ -133,19 +133,24 @@ impl Fixture {
             "input": [json!({"role":"user", "content":[{"type":"text", "text":"finish"}]})], "tools": []
         })).unwrap();
         self.registry
-            .route_submission_with_retention(
+            .route_submission(
                 bind,
-                RunId("worker".into()),
-                request,
-                RunKind::FreshOrResume,
-                broca_module::actor::SendKey::Minted,
-                false,
-                broca_protocol::Delivery::Queue,
-                None,
-                None,
-                None,
-                retention,
-                false,
+                broca_module::session_cmd::ActorSend {
+                    list_wait: Default::default(),
+                    session_class: None,
+                    retention,
+                    stop_sequences_named: false,
+                    conversation_key: None,
+                    title: None,
+                    run_id: Some(RunId("worker".into())),
+                    request: Box::new(request),
+                    kind: RunKind::FreshOrResume,
+                    key: broca_module::actor::SendKey::Minted,
+                    skip_materialization: false,
+                    delivery: broca_protocol::Delivery::Queue,
+                    plan: None,
+                    order: None,
+                },
             )
             .await
             .unwrap();

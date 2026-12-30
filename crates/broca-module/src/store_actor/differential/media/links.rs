@@ -488,6 +488,7 @@ async fn upload_links_reauthorize_after_replacement(cipher: Cipher) {
                             runs: vec!["seed".into()],
                             history_version: None,
                             policy_deleted,
+                            released_at_ms: None,
                         },
                         cipher,
                         runtime.deployment(),
@@ -914,24 +915,28 @@ async fn route_fixture_send(
 ) -> Result<SendOutcome, crate::registry::OpenError> {
     let run = "refused-link";
     let send_key = SendKey::SendId("link-must-not-be-accepted".into());
+    let request = store
+        .caller
+        .shape(run, &send_key, photo("must not send", &[id]));
     registry
-        .route_submission_with_order(
+        .route_submission(
             key,
-            RunId(run.into()),
-            store
-                .caller
-                .shape(run, &send_key, photo("must not send", &[id])),
-            RunKind::FreshOrResume,
-            send_key,
-            false,
-            broca_protocol::Delivery::Queue,
-            None,
-            None,
-            None,
-            None,
-            None,
-            false,
-            None,
+            crate::session_cmd::ActorSend {
+                list_wait: Default::default(),
+                session_class: None,
+                retention: None,
+                stop_sequences_named: false,
+                conversation_key: None,
+                title: None,
+                run_id: Some(RunId(run.into())),
+                request: Box::new(request),
+                kind: RunKind::FreshOrResume,
+                key: send_key,
+                skip_materialization: false,
+                delivery: broca_protocol::Delivery::Queue,
+                plan: None,
+                order: None,
+            },
         )
         .await
 }
@@ -1297,7 +1302,7 @@ cipher_tests!(upload_links_add_only_index_reads_on_a_cold_miss);
 
 #[cfg(feature = "test-clock")]
 async fn upload_links_add_only_index_reads_on_a_cold_miss(cipher: Cipher) {
-    use crate::store_reads::StoreReadRequest;
+    use crate::store_reads::query;
     use std::sync::atomic::Ordering::Relaxed;
 
     let store = side(Vec::new(), cipher).await;
@@ -1339,11 +1344,7 @@ async fn upload_links_add_only_index_reads_on_a_cold_miss(cipher: Cipher) {
         "unknown_upload",
     );
     baseline_store
-        .read(
-            &baseline,
-            &store.key,
-            StoreReadRequest::DurableView("upload_link"),
-        )
+        .read(&baseline, &store.key, query::DurableView("upload_link"))
         .await
         .unwrap()
         .expect("the baseline loaded the view");

@@ -24,24 +24,22 @@ mod sign_in;
 
 #[tokio::test]
 async fn run_awaits_held_call_is_active_on_all_surfaces() {
-    for store in [true] {
-        let side = Side::new(
-            store,
-            Cipher::None,
-            vec![super::super::tests::read_step("m1")],
-        )
-        .await;
-        side.send().await;
-        side.idle().await;
-        crate::store_actor::awaits_tests::prove(
-            &side.registry,
-            &side.key,
-            if store { "held.after" } else { "held.before" },
-            store.then_some(("active", "runner", Some("tool_held"))),
-        )
-        .await;
-        assert!(side.registry.stop_and_seal().await);
-    }
+    let side = Side::new(
+        true,
+        Cipher::None,
+        vec![super::super::tests::read_step("m1")],
+    )
+    .await;
+    side.send().await;
+    side.idle().await;
+    crate::store_actor::awaits_tests::prove(
+        &side.registry,
+        &side.key,
+        "held.after",
+        Some(("active", "runner", Some("tool_held"))),
+    )
+    .await;
+    assert!(side.registry.stop_and_seal().await);
 }
 
 #[tokio::test]
@@ -54,64 +52,54 @@ async fn run_awaits_terminal_errors_match_status_head_result_and_both_controls()
         ("message-runner", "transient", "response_deadline", "the ChatGPT backend ended the response at its 900 s limit; send a smaller turn or lower reasoning effort", None, "nobody"),
         ("message-withheld", "permanent", "request_invalid", "websocket error: response body omitted", Some(400), "nobody"),
     ] {
-        for store in [true] {
-            let error = serde_json::from_value(json!({"class":class, "provider_code":code, "message":message, "status":status})).unwrap();
-            let side = Side::new(store, Cipher::None, vec![vec![NormalizedEvent::Control(
-                broca_protocol::provider::ProviderControl::Error { error, retries_used: 0 }
-            )]]).await;
-            side.send().await;
-            side.idle().await;
-            let body = crate::store_actor::awaits_tests::prove(&side.registry, &side.key,
-                &format!("{name}.{}", if store { "after" } else { "before" }),
-                store.then_some(("error", party, None))).await;
-            if store {
-                match name {
-                    "terminal-final" => assert_eq!(body["awaits"]["message"]["from"], "provider"),
-                    "message-runner" => assert_eq!(body["awaits"]["message"]["from"], "runner"),
-                    "message-withheld" => assert!(body["awaits"].get("message").is_none()),
-                    _ => {}
-                }
-            }
-            assert!(side.registry.stop_and_seal().await);
+        let error = serde_json::from_value(json!({"class":class, "provider_code":code, "message":message, "status":status})).unwrap();
+        let side = Side::new(true, Cipher::None, vec![vec![NormalizedEvent::Control(
+            broca_protocol::provider::ProviderControl::Error { error, retries_used: 0 }
+        )]]).await;
+        side.send().await;
+        side.idle().await;
+        let body = crate::store_actor::awaits_tests::prove(&side.registry, &side.key,
+            &format!("{name}.after"),
+            Some(("error", party, None))).await;
+        match name {
+            "terminal-final" => assert_eq!(body["awaits"]["message"]["from"], "provider"),
+            "message-runner" => assert_eq!(body["awaits"]["message"]["from"], "runner"),
+            "message-withheld" => assert!(body["awaits"].get("message").is_none()),
+            _ => {}
         }
+        assert!(side.registry.stop_and_seal().await);
     }
 }
 
 #[tokio::test]
 async fn run_awaits_unknown_error_code_keeps_every_surface_readable() {
-    for store in [true] {
-        let error = serde_json::from_value(json!({"class":"permanent", "message":"synthetic error without a provider code", "status":400})).unwrap();
-        let side = Side::new(
-            store,
-            Cipher::None,
-            vec![vec![NormalizedEvent::Control(
-                broca_protocol::provider::ProviderControl::Error {
-                    error,
-                    retries_used: 0,
-                },
-            )]],
-        )
-        .await;
-        side.send().await;
-        side.idle().await;
-        let body = crate::store_actor::awaits_tests::prove(
-            &side.registry,
-            &side.key,
-            if store {
-                "terminal-unknown-code.after"
-            } else {
-                "terminal-unknown-code.before"
+    let error = serde_json::from_value(json!({"class":"permanent", "message":"synthetic error without a provider code", "status":400})).unwrap();
+    let side = Side::new(
+        true,
+        Cipher::None,
+        vec![vec![NormalizedEvent::Control(
+            broca_protocol::provider::ProviderControl::Error {
+                error,
+                retries_used: 0,
             },
-            store.then_some(("error", "nobody", None)),
-        )
-        .await;
-        assert_eq!(body["state"], "error");
-        assert_eq!(
-            body["error"],
-            json!({"class":"permanent", "message":"synthetic error without a provider code", "status":400, "provider_code":"provider_error"})
-        );
-        assert!(side.registry.stop_and_seal().await);
-    }
+        )]],
+    )
+    .await;
+    side.send().await;
+    side.idle().await;
+    let body = crate::store_actor::awaits_tests::prove(
+        &side.registry,
+        &side.key,
+        "terminal-unknown-code.after",
+        Some(("error", "nobody", None)),
+    )
+    .await;
+    assert_eq!(body["state"], "error");
+    assert_eq!(
+        body["error"],
+        json!({"class":"permanent", "message":"synthetic error without a provider code", "status":400, "provider_code":"provider_error"})
+    );
+    assert!(side.registry.stop_and_seal().await);
 }
 
 /// Holds every call it dispatches. `.1` holds a call only once the runner stops; `.2` answers
@@ -257,7 +245,7 @@ struct HeldExecutor {
     tools: Arc<HoldingTools>,
     slots: Arc<HeldSlots>,
     // Replace a scripted auth pause with another pause reason, without involving timers or
-    // a process restart, so cancellation exercises the same paused actor on both storages.
+    // a process restart, so cancellation exercises the paused actor.
     pause_as: std::sync::Mutex<Option<broca_protocol::PauseReason>>,
     /// How long ago a restart pause written through `pause_as` says it was written. The run
     /// loop records the time of a restart pause, so the fixture does too; `0` is now.
@@ -267,6 +255,8 @@ struct HeldExecutor {
     restart_unavailable: AtomicUsize,
     saved_resume_attempts: AtomicUsize,
     saved_resume_refusal: std::sync::Mutex<Option<RunError>>,
+    /// Refuses the next resume of a run, before anything of it is done.
+    resume_refusal: std::sync::Mutex<Option<RunError>>,
     before_resume: std::sync::Mutex<Option<RunCut>>,
     after_held_pause: std::sync::Mutex<Option<RunCut>>,
     hooks: std::sync::OnceLock<Arc<dyn broca_core::hooks::HookPlane>>,
@@ -318,6 +308,7 @@ impl HeldExecutor {
             restart_unavailable: AtomicUsize::new(0),
             saved_resume_attempts: AtomicUsize::new(0),
             saved_resume_refusal: Default::default(),
+            resume_refusal: Default::default(),
             before_resume: Default::default(),
             after_held_pause: Default::default(),
             hooks: Default::default(),
@@ -389,6 +380,14 @@ impl RunExecutor for HeldExecutor {
             self.saved_resume_attempts.fetch_add(1, Ordering::SeqCst);
             let refusal = self.saved_resume_refusal.lock().unwrap().take();
             if let Some(error) = refusal {
+                return StoreRunEnd {
+                    parts,
+                    result: Err(StoreRunError::Admission(error)),
+                };
+            }
+        }
+        if mode == StoreRunMode::Resume {
+            if let Some(error) = self.resume_refusal.lock().unwrap().take() {
                 return StoreRunEnd {
                     parts,
                     result: Err(StoreRunError::Admission(error)),
@@ -632,21 +631,24 @@ impl Side {
         }
         assert!(matches!(
             self.registry
-                .route_submission_with_order(
+                .route_submission(
                     key,
-                    RunId(run_id.into()),
-                    request,
-                    RunKind::FreshOrResume,
-                    SendKey::Minted,
-                    false,
-                    broca_protocol::Delivery::Queue,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    false,
-                    None,
+                    crate::session_cmd::ActorSend {
+                        list_wait: Default::default(),
+                        session_class: None,
+                        retention: None,
+                        stop_sequences_named: false,
+                        conversation_key: None,
+                        title: None,
+                        run_id: Some(RunId(run_id.into())),
+                        request: Box::new(request),
+                        kind: RunKind::FreshOrResume,
+                        key: SendKey::Minted,
+                        skip_materialization: false,
+                        delivery: broca_protocol::Delivery::Queue,
+                        plan: None,
+                        order: None,
+                    },
                 )
                 .await
                 .unwrap(),
@@ -831,43 +833,33 @@ cipher_tests!(
 /// A crash after an interrupt is queued but before it ends a held run leaves both parked on
 /// open. Today's held-call recovery returns before its ordinary paused-run interrupt drain.
 async fn a_held_pause_keeps_a_queued_interrupt_parked_after_restart(cipher: Cipher) {
-    let mut initial = Vec::new();
-    let mut restarted = Vec::new();
-    let mut statuses = Vec::new();
-    let mut results = Vec::new();
-    let mut queues = Vec::new();
-    for store in [true] {
-        let side = Side::new(store, cipher, vec![super::super::tests::read_step("m1")]).await;
-        side.send().await;
-        side.idle().await;
-        let recovered = side.restarted().await;
-        recovered.seed_queued_interrupt().await;
-        // The first command opens the actor and waits for its startup recovery to finish.
-        assert!(matches!(
-            recovered
-                .registry
-                .route_status(&recovered.key)
-                .await
-                .unwrap(),
-            LineageStatus::Idle
-        ));
-        let status = recovered.status().await;
-        assert_eq!(status["state"], "active");
-        assert_eq!(status["held_calls"].as_array().unwrap().len(), 1);
-        statuses.push(comparable(status));
-        results.push(comparable(recovered.result().await));
-        let queue = recovered.pending().await;
-        assert_eq!(queue, ["sub-i1"]);
-        queues.push(queue);
-        assert_eq!(recovered.executor.tools.0.load(Ordering::SeqCst), 1);
-        assert!(recovered.executor.provider.inner.calls().is_empty());
-        initial.push(side);
-        restarted.push(recovered);
-    }
-    broca_test_support::pin!("alike", statuses[0]);
-    broca_test_support::pin!("alike", results[0]);
-    broca_test_support::pin!("alike", queues[0]);
-    for side in initial.iter().chain(&restarted) {
+    let side = Side::new(true, cipher, vec![super::super::tests::read_step("m1")]).await;
+    side.send().await;
+    side.idle().await;
+    let recovered = side.restarted().await;
+    recovered.seed_queued_interrupt().await;
+    // The first command opens the actor and waits for its startup recovery to finish.
+    assert!(matches!(
+        recovered
+            .registry
+            .route_status(&recovered.key)
+            .await
+            .unwrap(),
+        LineageStatus::Idle
+    ));
+    let status = recovered.status().await;
+    assert_eq!(status["state"], "active");
+    assert_eq!(status["held_calls"].as_array().unwrap().len(), 1);
+    let status = comparable(status);
+    let result = comparable(recovered.result().await);
+    let queue = recovered.pending().await;
+    assert_eq!(queue, ["sub-i1"]);
+    assert_eq!(recovered.executor.tools.0.load(Ordering::SeqCst), 1);
+    assert!(recovered.executor.provider.inner.calls().is_empty());
+    broca_test_support::pin!("alike", status);
+    broca_test_support::pin!("alike", result);
+    broca_test_support::pin!("alike", queue);
+    for side in [&side, &recovered] {
         assert!(side.registry.stop_and_seal().await);
     }
 }
@@ -881,170 +873,148 @@ async fn a_stop_yielded_hold_survives_the_seal_and_restart(cipher: Cipher) {
 }
 
 async fn held_restart(cipher: Cipher, yield_at_stop: bool) {
-    let mut initial = Vec::new();
-    for store in [true] {
-        let side = Side::new(store, cipher, vec![super::super::tests::read_step("m1")]).await;
-        side.executor.tools.1.store(yield_at_stop, Ordering::SeqCst);
-        side.send().await;
-        if yield_at_stop {
-            broca_test_support::wait_until("tool waiting for stop", || async {
-                if side.executor.tools.0.load(Ordering::SeqCst) == 1 {
-                    Ok(())
-                } else {
-                    Err("not dispatched".into())
-                }
-            })
-            .await;
-            side.registry.begin_stop();
-        }
-        side.idle().await;
-        initial.push(side);
+    let side = Side::new(true, cipher, vec![super::super::tests::read_step("m1")]).await;
+    side.executor.tools.1.store(yield_at_stop, Ordering::SeqCst);
+    side.send().await;
+    if yield_at_stop {
+        broca_test_support::wait_until("tool waiting for stop", || async {
+            if side.executor.tools.0.load(Ordering::SeqCst) == 1 {
+                Ok(())
+            } else {
+                Err("not dispatched".into())
+            }
+        })
+        .await;
+        side.registry.begin_stop();
     }
-    let before = initial[0].status().await;
+    side.idle().await;
+    let before = side.status().await;
     broca_test_support::pin!("alike", comparable(before.clone()));
     assert_eq!(before["state"], "active");
     assert_eq!(before["held_calls"].as_array().unwrap().len(), 1);
-    broca_test_support::pin!("alike", comparable(initial[0].result().await));
-    let mut restarted = Vec::new();
-    for side in &initial {
-        if yield_at_stop {
-            assert!(side.registry.stop_and_seal().await);
-            if side.store {
-                let runtime = side.registry.store_runtime().unwrap();
-                let class = runtime.class_of(&side.key).unwrap().unwrap();
-                let session = Session::load(
-                    broca_session_store::backend::LocalBackend::new(class.store_root(&side.dir)),
-                    broca_session_store::backend::SessionAddr(broca_core::session_addr(&side.key)),
-                    &crate::store_open::triple(&side.key),
-                    runtime.deployment(),
-                )
-                .await
-                .unwrap();
-                let run = session.operations.run.as_ref().unwrap();
-                assert!(run.finished.is_none(), "shutdown must not end the held run");
-                assert_eq!(run.paused, Some(broca_protocol::PauseReason::ToolHeld));
-            }
-        }
-        restarted.push(side.restarted().await);
-    }
-    for side in &restarted {
-        let sweep = side.registry.recover_store_crash_orphans().await.unwrap();
-        assert!(sweep.failed.is_empty(), "{sweep:?}");
-        side.registry.route_status(&side.key).await.unwrap();
-        side.idle().await;
-        assert_eq!(
-            side.executor.tools.0.load(Ordering::SeqCst),
-            1,
-            "opening must not redispatch"
-        );
-    }
-    broca_test_support::pin!("alike", comparable(restarted[0].status().await));
-    for side in &restarted {
-        let status = side.status().await;
-        let key = status["held_calls"][0]["call_key"].as_str().unwrap();
-        let synced = side.executor.slots.deposit(
-            &side.key,
-            &ToolCallId("c1".into()),
-            key,
-            ToolResult {
-                tool_call_id: ToolCallId("c1".into()),
-                output: ToolOutput::Text {
-                    text: "late answer".into(),
-                },
-                cut: None,
-                provider_error_code: None,
-                refused: false,
-                is_error: false,
-            },
-        );
-        side.registry
-            .resume_for_late_result(&side.key)
-            .await
-            .unwrap();
-        broca_test_support::wait_for("held result durable", synced, || {
-            "late result not synced".into()
-        })
+    broca_test_support::pin!("alike", comparable(side.result().await));
+    if yield_at_stop {
+        assert!(side.registry.stop_and_seal().await);
+        let runtime = side.registry.store_runtime().unwrap();
+        let class = runtime.class_of(&side.key).unwrap().unwrap();
+        let session = Session::load(
+            broca_session_store::backend::LocalBackend::new(class.store_root(&side.dir)),
+            broca_session_store::backend::SessionAddr(broca_core::session_addr(&side.key)),
+            &crate::store_open::triple(&side.key),
+            runtime.deployment(),
+        )
         .await
         .unwrap();
-        side.idle().await;
-        assert_eq!(side.executor.tools.0.load(Ordering::SeqCst), 1);
-        assert_eq!(side.executor.provider.inner.calls().len(), 1);
+        let run = session.operations.run.as_ref().unwrap();
+        assert!(run.finished.is_none(), "shutdown must not end the held run");
+        assert_eq!(run.paused, Some(broca_protocol::PauseReason::ToolHeld));
     }
-    broca_test_support::pin!("alike", restarted[0].status().await);
-    let mut results = [restarted[0].result().await];
-    for result in &mut results {
-        result["final_message"]
-            .as_object_mut()
-            .unwrap()
-            .remove("mid");
-    }
-    broca_test_support::pin!("alike", results[0]);
-    assert_eq!(results[0]["state"], "completed");
-    for side in initial.iter().chain(&restarted) {
-        assert!(side.registry.stop_and_seal().await);
-    }
-}
-
-async fn boot_sweep_recovers_store_orphans_without_a_run_index(cipher: Cipher) {
-    let mut restarted = Vec::new();
-    let mut originals = Vec::new();
-    for store in [true] {
-        let dir = scratch_dir();
-        let key = BindIdentity::new(dir.join("project"), "orphan-comparison", "s1");
-        let original = Side::at(
-            dir,
-            key,
-            store,
-            cipher,
-            vec![super::super::tests::text_step("m1", "never sent")],
-            Arc::default(),
-            Some(Arc::default()),
-        )
-        .await;
-        original.send().await;
-        let side = original.restarted().await;
-        if store {
-            // Neither side has a run index. Discovery must come from the session store's heads.
-            // The orphan was cut mid model step: its seal pauses it, and with restart resumes
-            // enabled, as a starting process enables them, it continues.
-            side.registry.enable_restart_resumes();
-            let sweep = side.registry.recover_store_crash_orphans().await.unwrap();
-            assert_eq!(sweep.inspected, 1, "{sweep:?}");
-            assert_eq!(sweep.recovered, 1, "{sweep:?}");
-            assert!(sweep.failed.is_empty(), "{sweep:?}");
-            broca_test_support::wait_until("the continued orphan completes", || async {
-                match side.status().await["state"].as_str() {
-                    Some("completed") => Ok(()),
-                    other => Err(format!("{other:?}")),
-                }
-            })
-            .await;
-            side.idle().await;
-            let again = side.registry.recover_store_crash_orphans().await.unwrap();
-            assert_eq!(
-                again.recovered, 0,
-                "finished runs must stay closed: {again:?}"
-            );
-        }
-        assert_eq!(
-            side.executor.provider.inner.calls().len(),
-            1,
-            "the cut step is sent once more"
-        );
-        assert_eq!(side.executor.tools.0.load(Ordering::SeqCst), 0);
-        restarted.push(side);
-        originals.push(original);
-    }
-    broca_test_support::pin!("alike", restarted[0].status().await);
-    // The message id is minted from the writer's generation, which each run draws anew.
-    let mut result = restarted[0].result().await;
+    let original = side;
+    let side = original.restarted().await;
+    let sweep = side.registry.recover_store_crash_orphans().await.unwrap();
+    assert!(sweep.failed.is_empty(), "{sweep:?}");
+    side.registry.route_status(&side.key).await.unwrap();
+    side.idle().await;
+    assert_eq!(
+        side.executor.tools.0.load(Ordering::SeqCst),
+        1,
+        "opening must not redispatch"
+    );
+    broca_test_support::pin!("alike", comparable(side.status().await));
+    let status = side.status().await;
+    let key = status["held_calls"][0]["call_key"].as_str().unwrap();
+    let synced = side.executor.slots.deposit(
+        &side.key,
+        &ToolCallId("c1".into()),
+        key,
+        ToolResult {
+            tool_call_id: ToolCallId("c1".into()),
+            output: ToolOutput::Text {
+                text: "late answer".into(),
+            },
+            cut: None,
+            provider_error_code: None,
+            refused: false,
+            is_error: false,
+        },
+    );
+    side.registry
+        .resume_for_late_result(&side.key)
+        .await
+        .unwrap();
+    broca_test_support::wait_for("held result durable", synced, || {
+        "late result not synced".into()
+    })
+    .await
+    .unwrap();
+    side.idle().await;
+    assert_eq!(side.executor.tools.0.load(Ordering::SeqCst), 1);
+    assert_eq!(side.executor.provider.inner.calls().len(), 1);
+    broca_test_support::pin!("alike", side.status().await);
+    let mut result = side.result().await;
     result["final_message"]
         .as_object_mut()
         .unwrap()
         .remove("mid");
     broca_test_support::pin!("alike", result);
-    assert_eq!(restarted[0].status().await["state"], "completed");
-    for side in originals.iter().chain(&restarted) {
+    assert_eq!(result["state"], "completed");
+    for side in [&original, &side] {
+        assert!(side.registry.stop_and_seal().await);
+    }
+}
+
+async fn boot_sweep_recovers_store_orphans_without_a_run_index(cipher: Cipher) {
+    let dir = scratch_dir();
+    let key = BindIdentity::new(dir.join("project"), "orphan-comparison", "s1");
+    let original = Side::at(
+        dir,
+        key,
+        true,
+        cipher,
+        vec![super::super::tests::text_step("m1", "never sent")],
+        Arc::default(),
+        Some(Arc::default()),
+    )
+    .await;
+    original.send().await;
+    let side = original.restarted().await;
+    // There is no run index. Discovery must come from the session store's heads.
+    // The orphan was cut mid model step: its seal pauses it, and with restart resumes
+    // enabled, as a starting process enables them, it continues.
+    side.registry.enable_restart_resumes();
+    let sweep = side.registry.recover_store_crash_orphans().await.unwrap();
+    assert_eq!(sweep.inspected, 1, "{sweep:?}");
+    assert_eq!(sweep.recovered, 1, "{sweep:?}");
+    assert!(sweep.failed.is_empty(), "{sweep:?}");
+    broca_test_support::wait_until("the continued orphan completes", || async {
+        match side.status().await["state"].as_str() {
+            Some("completed") => Ok(()),
+            other => Err(format!("{other:?}")),
+        }
+    })
+    .await;
+    side.idle().await;
+    let again = side.registry.recover_store_crash_orphans().await.unwrap();
+    assert_eq!(
+        again.recovered, 0,
+        "finished runs must stay closed: {again:?}"
+    );
+    assert_eq!(
+        side.executor.provider.inner.calls().len(),
+        1,
+        "the cut step is sent once more"
+    );
+    assert_eq!(side.executor.tools.0.load(Ordering::SeqCst), 0);
+    broca_test_support::pin!("alike", side.status().await);
+    // The message id is minted from the writer's generation, which each run draws anew.
+    let mut result = side.result().await;
+    result["final_message"]
+        .as_object_mut()
+        .unwrap()
+        .remove("mid");
+    broca_test_support::pin!("alike", result);
+    assert_eq!(side.status().await["state"], "completed");
+    for side in [&original, &side] {
         assert!(side.registry.stop_and_seal().await);
     }
 }
@@ -1053,6 +1023,7 @@ async fn boot_sweep_recovers_store_orphans_without_a_run_index(cipher: Cipher) {
 async fn startup_read_is_served_while_background_recovery_is_pending() {
     use broca_records::session_storage::StorageClass;
     use broca_session_store::backend::{LocalBackend, SessionAddr};
+    use broca_session_store::record::{Record, SessionAdopted};
 
     let dir = scratch_dir();
     let key = BindIdentity::new(dir.join("project"), "startup-recovery", "orphan");
@@ -1080,25 +1051,38 @@ async fn startup_read_is_served_while_background_recovery_is_pending() {
     let restarted = original.restarted().await;
     let deployment = DeploymentKey::new(1, &[7; 32]).creating(Cipher::None);
     let root = StorageClass::Ordinary.store_root(&restarted.dir);
-    let mut idle = None;
+    let mut idle = Vec::new();
     for n in 0..8 {
         let key = BindIdentity::new(
             restarted.dir.join("project"),
             "startup-recovery",
             format!("idle-{n}"),
         );
-        drop(
-            Session::create(
-                LocalBackend::new(&root),
-                SessionAddr(broca_core::session_addr(&key)),
-                crate::store_open::triple(&key),
-                &deployment,
-                false,
-            )
-            .await
-            .unwrap(),
-        );
-        idle = Some(key);
+        let mut session = Session::create(
+            LocalBackend::for_state_root(&root, &restarted.dir),
+            SessionAddr(broca_core::session_addr(&key)),
+            crate::store_open::triple(&key),
+            &deployment,
+            false,
+        )
+        .await
+        .unwrap();
+        // Opening a writer is not activity. Keep one empty chat as a control: its
+        // head answers with an error, not proof another chat can be read.
+        if n != 0 {
+            let adopted = Record::SessionAdopted(Box::new(SessionAdopted {
+                send_id: "adopt".into(),
+                plan_identity: "test-plan".into(),
+                last_ordinal: None,
+                opening: None,
+                retention_policy: None,
+                at_ms: Some(n),
+                request_plan_digest: None,
+            }));
+            session.append(&[adopted], true).await.unwrap();
+        }
+        session.close().await.unwrap();
+        idle.push(key);
     }
     let started = std::time::Instant::now();
     let mut sweep = Box::pin(restarted.registry.recover_store_crash_orphans());
@@ -1107,18 +1091,28 @@ async fn startup_read_is_served_while_background_recovery_is_pending() {
         "the background pass yields to requests"
     );
     let runtime = restarted.registry.store_runtime().unwrap();
-    assert!(
-        runtime
-            .read(
-                &restarted.registry,
-                &idle.unwrap(),
-                crate::store_reads::StoreReadRequest::Head
-            )
-            .await
-            .unwrap()
-            .is_some(),
-        "another session is readable while recovery is pending"
-    );
+    let empty = runtime
+        .read(
+            &restarted.registry,
+            &idle[0],
+            crate::store_reads::query::Head,
+        )
+        .await
+        .unwrap()
+        .expect("the empty session exists");
+    assert!(matches!(empty, Err(crate::serve::ServeError::Open(text, _))
+        if text.contains("session_time_unknown")));
+    let head = runtime
+        .read(
+            &restarted.registry,
+            &idle[7],
+            crate::store_reads::query::Head,
+        )
+        .await
+        .unwrap()
+        .expect("the idle session exists")
+        .expect("another session is readable while recovery is pending");
+    assert_eq!(head.reply.updated_at, Some(7));
     let sweep = sweep.await.unwrap();
     eprintln!(
         "synthetic startup: idle_sessions=8 inspected={} recovered={} recovery_ms={}",
@@ -1305,11 +1299,12 @@ async fn startup_read_recovers_its_own_orphan_without_global_sweep() {
         .read(
             &reboot.registry,
             &reboot.key,
-            crate::store_reads::StoreReadRequest::Head,
+            crate::store_reads::query::Head,
         )
         .await
         .unwrap()
-        .unwrap();
+        .expect("the orphaned chat still exists")
+        .expect("the first read after a restart returned the chat head");
     let view = runtime.current_view(&reboot.key).await.unwrap().unwrap();
     // The orphan was cut mid model step, so its seal paused it for the restart; it continues
     // once restart resumes are enabled, which this module never does.
@@ -1354,7 +1349,7 @@ async fn a_parked_held_run_reads_without_opening_an_actor() {
 
 #[tokio::test]
 async fn heads_after_a_held_actor_closes_load_no_view_and_match_fresh_bytes() {
-    use crate::store_reads::{StoreReadReply, StoreReadRequest};
+    use crate::store_reads::query;
     let side = Side::new(
         true,
         Cipher::None,
@@ -1387,8 +1382,8 @@ async fn heads_after_a_held_actor_closes_load_no_view_and_match_fresh_bytes() {
     }
     assert_eq!(loads(), before, "polling a held run loaded the whole view");
     assert!(side.registry.slot_state(&side.key).is_none());
-    let Some(StoreReadReply::Head(Ok(fresh))) = runtime
-        .read(&side.registry, &side.key, StoreReadRequest::Head)
+    let Some(Ok(fresh)) = runtime
+        .read(&side.registry, &side.key, query::Head)
         .await
         .unwrap()
     else {
@@ -1528,6 +1523,7 @@ async fn held_record_boundary_cuts_rejoin_without_redispatch(cipher: Cipher) {
             restart_unavailable: AtomicUsize::new(0),
             saved_resume_attempts: Default::default(),
             saved_resume_refusal: Default::default(),
+            resume_refusal: Default::default(),
             before_resume: Default::default(),
             after_held_pause: Default::default(),
             hooks: Default::default(),

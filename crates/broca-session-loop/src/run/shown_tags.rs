@@ -64,12 +64,12 @@ pub(super) async fn shown_high<W: Writer>(
     let mut placing = (false, false);
     let mut next_run = runs.iter().peekable();
     for (index, message) in conversation.messages.iter().enumerate() {
-        if let Some(base) = conversation
+        let facts = conversation
             .entries
             .get(index)
             .and_then(|entry| entry.facts.as_ref())
-            .and_then(|facts| facts.runner_tag_base)
-        {
+            .map(AsRef::as_ref);
+        if let Some(base) = facts.and_then(|facts| facts.runner_tag_base) {
             high = high.max(base);
         }
         let index = index + (start - 1) as usize;
@@ -77,8 +77,16 @@ pub(super) async fn shown_high<W: Writer>(
             placing = (*render, *clean);
         }
         let (render, clean) = placing;
-        high = crate::window_shape::runner_high(message, ComputedRules { render, clean }, high)
-            .map_err(|_| LoopError::Unsupported("part numbers past the numbering limit"))?;
+        let cleaning = facts
+            .and_then(|facts| facts.reply_cleaning)
+            .unwrap_or_default();
+        high = crate::window_shape::runner_high(
+            message,
+            ComputedRules { render, clean },
+            cleaning,
+            high,
+        )
+        .map_err(|_| LoopError::Unsupported("part numbers past the numbering limit"))?;
     }
     if conversation.session.archive {
         // An imported message can list its numbers, or name a base its import's run counts no

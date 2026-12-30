@@ -398,22 +398,31 @@ build_release() {
         bash "${build[@]}"
         return
     fi
-    # The server sends back only files inside the checkout. `target` is one that git ignores.
-    local pack=target/mac-release.tar.xz
+    local pack
     mkdir -p target "$release_dir"
     # Nothing of an earlier build may be taken for this one.
-    rm -rf "$pack" "$release_dir/ck-broca" "$release_dir/ck-broca.dSYM" "$release_dir/broca-session"
+    rm -rf "$release_dir/ck-broca" "$release_dir/ck-broca.dSYM" "$release_dir/broca-session"
     if [[ -n $FROM_GITHUB ]]; then
         # A release run builds without extra features. Which commit it built is checked below, in the
         # program itself.
         [[ -z $FEATURES ]] || { echo "error: --from-github can't be combined with --features" >&2; return 2; }
+        pack=target/mac-release.tar.xz
+        rm -f "$pack"
         gh run download "$FROM_GITHUB" --repo cortexkit/broca --name mac-release-pack --dir target || return
     else
+        # Remote Builds will not write through a link. The local target directory can be a
+        # link to another disk, so receive a fresh file beside it, not inside it.
+        pack="${BUILD_LOG##*/}.tar.xz"
+        [[ ! -e $pack && ! -L $pack ]] || { echo "error: $pack already exists" >&2; return 1; }
         "${CK_BIN:-$HOME/.local/bin/ck}" motor run --platform macos --timeout 7200 \
             --return-path "$ROOT/$pack" --return-max-bytes 134217728 \
             -- bash "${build[@]}" --pack "$pack" || return
+        if [[ ! -s $pack || -L $pack ]]; then
+            echo 'error: the Mac build server did not return the build archive' >&2
+            return 1
+        fi
     fi
-    tar -C "$release_dir" -xJf "$pack" || return
+    tar -C "$release_dir" -xJf "$pack" || { rm -f "$pack"; return 1; }
     rm -f "$pack"
 }
 

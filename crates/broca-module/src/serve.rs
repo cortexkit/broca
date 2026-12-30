@@ -62,6 +62,10 @@ pub struct SessionReadRequest {
     pub media: cortexkit_role_llm_runner::read::MediaMode,
     /// `tool_media: "refs"` on a `media_refs` read: tool results with media keep their parts.
     pub tool_media: bool,
+    /// The read is one step of a longer page that starts at this message at the earliest. The reader
+    /// cuts that page itself, so the step serves every message asked for, however large, and says of
+    /// each what the whole page would.
+    pub page_from: Option<u64>,
 }
 
 impl SessionReadRequest {
@@ -85,6 +89,7 @@ impl SessionReadRequest {
             max_bytes: None,
             media: cortexkit_role_llm_runner::read::MediaMode::Inline,
             tool_media: false,
+            page_from: None,
         }
     }
 }
@@ -324,8 +329,27 @@ pub enum SessionChangeError {
     Transient(String),
     /// The session was left, and a chat may still need its messages.
     SealedPartInUse,
+    /// A move is taking the session away or bringing it here.
+    SessionMoving { cut_id: String },
+    /// The session is held on another computer, named by its box id when that is known.
+    SessionMoved { holder: Option<String> },
+    /// The session is held in an archive.
+    SessionArchived { archive: String },
     /// The op is not served (no session-change state, or the handler cannot tell).
     Unsupported(String),
+}
+
+/// Why the session couldn't be opened for a release. What says where the session is keeps its own
+/// refusal; anything else may pass.
+impl From<OpenError> for SessionChangeError {
+    fn from(error: OpenError) -> Self {
+        match error {
+            OpenError::SessionMoving { cut_id } => Self::SessionMoving { cut_id },
+            OpenError::SessionMoved { holder } => Self::SessionMoved { holder },
+            OpenError::SessionArchived { archive } => Self::SessionArchived { archive },
+            error => Self::Transient(error.to_string()),
+        }
+    }
 }
 
 impl SessionChangeError {
@@ -349,6 +373,10 @@ impl SessionChangeError {
             Self::CompactionNotAddable(_) => cortexkit_role_llm_runner::errors::INVALID_PARAMS,
             Self::Transient(_) => cortexkit_role_llm_runner::errors::TRANSIENT,
             Self::SealedPartInUse => cortexkit_role_llm_runner::errors::SEALED_PART_IN_USE,
+            Self::SessionMoving { .. } => "session_moving",
+            Self::SessionMoved { .. } | Self::SessionArchived { .. } => {
+                cortexkit_role_llm_runner::errors::SESSION_HELD_ELSEWHERE
+            }
             Self::Unsupported(_) => "open_failed",
         }
     }
@@ -880,16 +908,15 @@ pub fn scope_plan_opener(scope: &broca_protocol::SessionScope) -> Option<String>
 pub use crate::notice_yield::check_urgent_yield;
 
 /// A run's final message's text, as `run.result` serves it: its text parts joined in order with
-/// nothing inserted, its reasoning parts left out. `clean` says whether the run that wrote it
-/// cleans the model's text of tag notation on every exposure.
-pub(crate) fn joined_text(message: &broca_protocol::Message, clean: bool) -> String {
+/// nothing inserted, its reasoning parts left out. Its text was already prepared for display.
+pub(crate) fn joined_text(message: &broca_protocol::Message) -> String {
     message
         .content
         .iter()
         .filter_map(|block| match block {
             broca_protocol::content::ContentBlock::Text { text }
             | broca_protocol::content::ContentBlock::TextWithState { text, .. } => {
-                Some(broca_protocol::tags::exposed_model_text(clean, text))
+                Some(text.as_str())
             }
             _ => None,
         })
@@ -1260,6 +1287,7 @@ pub enum ServeError {
     SessionHeld(String),
     /// Opening or admission failed. The optional class is set only from a known cause.
     Open(String, Option<broca_protocol::ErrorClass>),
+    SessionAddress(broca_store::session_address::SessionAddressError),
     /// broca refused this request because it is stopping. This request did nothing; repeat it
     /// after the restart. It says nothing about whether an earlier request with the same send
     /// id was admitted: a keyed resend is answered from the record once broca serves again.
@@ -1272,7 +1300,8 @@ pub enum ServeError {
     },
     /// The queued send named by a deterministic send identity ended undelivered: `outcome` is
     /// `superseded` (a newer send from the same sender replaced it under its dedupe key),
-    /// `expired`, or `not_delivered`, which alone carries a `reason`.
+    /// `expired`, `not_delivered`, which alone carries a `reason`, or `finished` for a send of
+    /// which a damaged log leaves unknown whether it was delivered.
     SendEnded {
         submission_id: String,
         outcome: &'static str,
@@ -1390,6 +1419,16 @@ pub enum ServeError {
 }
 
 impl ServeError {
+    /// Whether this answers a keyed send of which nobody can tell whether it was delivered. Its
+    /// words may have run, so they must never be sent again.
+    pub fn delivery_unknown(&self) -> bool {
+        matches!(
+            self,
+            Self::SendEnded { outcome, .. }
+                if *outcome == cortexkit_role_llm_runner::send::states::FINISHED
+        )
+    }
+
     /// The answer to a keyed send that ended undelivered for `reason`.
     /// The queued send `submission_id` waits in a session whose chat went on in another one, so
     /// it is never delivered. The same words may be sent again, to that other session.
@@ -1411,10 +1450,17 @@ impl ServeError {
             submission_id: submission_id.0,
             outcome: reason.as_str(),
             reason: match reason {
-                SendEndReason::Superseded { .. } | SendEndReason::Expired => None,
+                SendEndReason::Superseded { .. }
+                | SendEndReason::Expired
+                | SendEndReason::DeliveryUnknown => None,
                 SendEndReason::CatalogWithdrawn => {
                     Some(cortexkit_role_llm_runner::send::REASON_CATALOG_WITHDRAWN)
                 }
+                SendEndReason::RoutingRefused => {
+                    Some(cortexkit_role_llm_runner::send::REASON_ROUTING_REFUSED)
+                }
+                SendEndReason::StartRefused => Some("start_refused"),
+                SendEndReason::SpendLimitReached => Some("spend_limit_reached"),
                 SendEndReason::CredentialVaultUnavailable => {
                     Some(cortexkit_role_llm_runner::send::REASON_CREDENTIAL_VAULT_UNAVAILABLE)
                 }
@@ -1436,6 +1482,7 @@ impl From<OpenError> for ServeError {
                 field: "session_class".into(),
                 message,
             },
+            OpenError::SessionAddress(error) => ServeError::SessionAddress(error),
             OpenError::LeaseHeld(s) => ServeError::SessionHeld(s),
             // Legacy open errors erased the cause; do not infer retryability from text.
             OpenError::HistoryChanged => ServeError::HistoryChanged,
@@ -1458,6 +1505,9 @@ impl From<OpenError> for ServeError {
 impl std::fmt::Display for ServeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            ServeError::SessionAddress(broca_store::session_address::SessionAddressError::Ambiguous) =>
+                f.write_str("this route's session name is reserved at a different address; bind it again"),
+            ServeError::SessionAddress(error) => write!(f, "cannot confirm the session's address: {error}"),
             ServeError::CredentialsUnavailable => write!(f, "the vault credential listing has not loaded yet"),
             ServeError::CredentialAmbiguous { credential, candidate_ids } => write!(f, "credential {credential} is ambiguous: {}", candidate_ids.join(", ")),
             Self::Upload(error) => f.write_str(&admission_refusal::upload_message(error)),
@@ -1491,6 +1541,11 @@ impl std::fmt::Display for ServeError {
             ServeError::SendRetracted { submission_id } => {
                 write!(f, "submission '{submission_id}' was retracted")
             }
+            ServeError::SendEnded { submission_id, .. } if self.delivery_unknown() => write!(
+                f,
+                "the session's storage was damaged, so it isn't known whether submission \
+                 '{submission_id}' was delivered"
+            ),
             ServeError::SendEnded {
                 submission_id,
                 outcome,
@@ -2540,33 +2595,216 @@ impl crate::LineageRegistry {
         send_id: Option<&str>,
         wal_error: fn(String) -> String,
     ) -> Result<ChangeRead, SessionChangeError> {
-        use crate::store_reads::{StoreReadReply, StoreReadRequest};
+        use crate::store_reads::query;
         // A session kept in the session store is read from its fold and its id index.
         if let Some(store) = self
             .store_holding(session)
             .map_err(|error| SessionChangeError::Transient(wal_error(format!("{error:?}"))))?
         {
-            let request = StoreReadRequest::PlanChange {
-                generation,
-                send_id: send_id.map(str::to_owned),
-            };
-            return match store.read(self, session, request).await {
-                Ok(Some(StoreReadReply::PlanChange(Ok(read)))) => Ok(read.0),
-                Ok(Some(StoreReadReply::PlanChange(Err(error)))) => {
-                    Err(SessionChangeError::Transient(wal_error(error)))
-                }
-                // The session's creation never committed, so it has no run to change.
-                Ok(None) => Ok(ChangeRead::default()),
-                Ok(Some(_)) => Err(SessionChangeError::Transient(
-                    "a store read was answered with another read's reply".into(),
-                )),
-                Err(error) => Err(SessionChangeError::Transient(wal_error(format!(
-                    "{error:?}"
-                )))),
-            };
+            let checked = store
+                .read_checked(
+                    self,
+                    session,
+                    query::PlanChange {
+                        generation,
+                        send_id: send_id.map(str::to_owned),
+                    },
+                )
+                .await;
+            return change_read_from_checked(checked, wal_error);
         }
         // A session that doesn't exist has no run to change.
         Ok(ChangeRead::default())
+    }
+}
+
+/// Words `read_checked`'s layers for a plan-change preflight: a reply mismatch (the middle
+/// `Err`, which only `Query::check_reply` produces) is `Transient` with its bare message, while
+/// an ordinary outer refusal or the read's inner `String` error is `Transient` worded by
+/// `wal_error`, even when an outer error's text happens to repeat the mismatch's words. A missing
+/// session is `ChangeRead::default()`.
+fn change_read_from_checked(
+    checked: crate::store_open::CheckedRead<Result<crate::store_reads::PlanChangeRead, String>>,
+    wal_error: fn(String) -> String,
+) -> Result<ChangeRead, SessionChangeError> {
+    match checked {
+        Ok(Some(Ok(Ok(read)))) => Ok(read.0),
+        Ok(Some(Ok(Err(error)))) => Err(SessionChangeError::Transient(wal_error(error))),
+        // The session's creation never committed, so it has no run to change.
+        Ok(None) => Ok(ChangeRead::default()),
+        Ok(Some(Err(mismatch))) => {
+            let message = match mismatch {
+                ServeError::Open(message, _) => message,
+                other => format!("{other:?}"),
+            };
+            Err(SessionChangeError::Transient(message))
+        }
+        Err(error) => Err(SessionChangeError::Transient(wal_error(format!(
+            "{error:?}"
+        )))),
+    }
+}
+
+/// Maps `read_checked`'s layers for reader admission, returning `None` only when the session is
+/// absent so the caller falls back to its non-store authorization. An ordinary outer refusal and
+/// the matching reply's own inner error go through `after_retention`; a reply mismatch (the
+/// middle `Err` from `Query::check_reply`) is returned unchanged, never reclassified by
+/// `after_retention` into `UnknownSession` when the session is removed meanwhile.
+fn authorization_read_checked<F>(
+    checked: crate::store_open::CheckedRead<Result<(), ServeError>>,
+    after_retention: F,
+) -> Option<Result<(), ServeError>>
+where
+    F: Fn(ServeError) -> ServeError,
+{
+    match checked {
+        Ok(Some(Ok(result))) => Some(result.map_err(after_retention)),
+        Ok(Some(Err(mismatch))) => Some(Err(mismatch)),
+        Err(error) => Some(Err(after_retention(error))),
+        Ok(None) => None,
+    }
+}
+
+/// What the caller of a send is answered for `outcome`. A queued send that ends before its run
+/// starts keeps the same refusal (see [`admission_refusal::queued_outcome_error`]).
+fn send_response(outcome: crate::actor::SendOutcome) -> Result<SendResponse, ServeError> {
+    use crate::actor::SendOutcome;
+    match outcome {
+        SendOutcome::RetentionInvalid(detail) => Err(ServeError::RetentionInvalid(detail)),
+        SendOutcome::RetentionRefused(refusal) => Err(ServeError::RetentionRefused(refusal)),
+        SendOutcome::SessionClassInvalid(message) => Err(ServeError::InvalidParams {
+            field: "session_class".into(),
+            message,
+        }),
+        SendOutcome::InputTokenBudgetInvalid(message) => Err(ServeError::InvalidParams {
+            field: "budget.max_input_tokens".into(),
+            message,
+        }),
+        SendOutcome::ContextCeiling(detail) => Err(ServeError::ContextCeiling(detail)),
+        SendOutcome::StructuredOutputInvalid { field } => Err(ServeError::InvalidParams {
+            message: format!("{field} is not admissible for this send"),
+            field,
+        }),
+        SendOutcome::Finished {
+            run_id,
+            reason,
+            delivered,
+        } => Ok(SendResponse::Finished {
+            run_id: run_id.0,
+            reason,
+            delivered,
+        }),
+        SendOutcome::Paused {
+            run_id,
+            reason,
+            delivered,
+        } => Ok(SendResponse::Paused {
+            run_id: run_id.0,
+            pause_reason: reason,
+            delivered,
+        }),
+        SendOutcome::HarnessFrozen => Err(ServeError::HarnessFrozen),
+        SendOutcome::SessionMoving { cut_id } => Err(ServeError::SessionMoving { cut_id }),
+        SendOutcome::SessionMoved { holder } => Err(ServeError::SessionMoved { holder }),
+        SendOutcome::SessionArchived { archive } => Err(ServeError::SessionArchived { archive }),
+        SendOutcome::Active { run_id, delivered } => Ok(SendResponse::Active {
+            run_id: run_id.0,
+            delivered,
+        }),
+        SendOutcome::Pending {
+            submission_id,
+            send_awaits,
+        } => Ok(SendResponse::Pending {
+            submission_id: submission_id.0,
+            send_awaits: send_awaits.map(|wait| *wait),
+        }),
+        // The registry's retry loop consumes these two; Error surfaces as Open.
+        SendOutcome::Reopen | SendOutcome::WaitsForList => {
+            unreachable!("the registry sends it to the actor again")
+        }
+        SendOutcome::Retracted { submission_id } => Err(ServeError::SendRetracted {
+            submission_id: submission_id.0,
+        }),
+        SendOutcome::SendEnded {
+            submission_id,
+            reason,
+        } => Err(ServeError::send_ended(submission_id, &reason)),
+        SendOutcome::DeliveryRefused {
+            code: "invalid_params",
+            field,
+            message,
+        } => Err(ServeError::InvalidParams {
+            field: field.into(),
+            message,
+        }),
+        SendOutcome::DeliveryRefused { code, message, .. } => {
+            Err(ServeError::DeliveryRefused { code, message })
+        }
+        SendOutcome::TemplatePartGone { slot } => Err(ServeError::TemplatePartGone { slot }),
+        SendOutcome::SendIdReuse { differing } => Err(ServeError::SendIdReuse {
+            differing: differing.to_owned(),
+        }),
+        SendOutcome::SteerSettingsConflict { field } => Err(ServeError::InvalidParams {
+            field: field.to_owned(),
+            message: format!("joining steer cannot change the active run's frozen {field}"),
+        }),
+        SendOutcome::VariantUnsupported(e) => Err(ServeError::VariantUnsupported(e)),
+        SendOutcome::ReasoningModeRefused(e) => Err(ServeError::ReasoningModeRefused(e)),
+        SendOutcome::ProviderUrlUnresolved(e) => Err(ServeError::ProviderUrlUnresolved(e)),
+        SendOutcome::ProviderNotSignedIn(e) => Err(ServeError::ProviderNotSignedIn(e)),
+        SendOutcome::ModelUnknown(e) => Err(ServeError::ModelUnknown(e)),
+        SendOutcome::RouteDecisionFixed => Err(ServeError::InvalidParams {
+            field: "route_decision_id".into(),
+            message: "route_decision_id is fixed for the active run".into(),
+        }),
+        SendOutcome::AccountRouteFixed => Err(ServeError::InvalidParams {
+            field: "account_route".into(),
+            message: "account_route is fixed for the active run".into(),
+        }),
+        SendOutcome::ServiceTierInvalid { reason, message } => {
+            Err(ServeError::ServiceTierInvalid { reason, message })
+        }
+        SendOutcome::Upload(error) => Err(ServeError::Upload(error)),
+        SendOutcome::MediaTooLarge(detail) => Err(ServeError::MediaTooLarge(detail)),
+        // Actor errors can combine replay, storage and lifecycle failures after type erasure.
+        SendOutcome::Error(e) => Err(ServeError::Open(e, None)),
+        SendOutcome::ClassifiedError { reason, class } => {
+            Err(ServeError::Open(reason, Some(class)))
+        }
+        SendOutcome::ModuleStopping(at) => Err(ServeError::ModuleStopping(at)),
+        SendOutcome::NotServedOnNewStorage { feature } => {
+            Err(ServeError::NotServedOnNewStorage { feature })
+        }
+        SendOutcome::Transient(e) => Err(ServeError::Transient(e)),
+        SendOutcome::CatalogWithdrawn(refusal) => Err(ServeError::CatalogWithdrawn(refusal)),
+        SendOutcome::CredentialsUnavailable => Err(ServeError::CredentialsUnavailable),
+        SendOutcome::CredentialAmbiguous {
+            credential,
+            candidate_ids,
+        } => Err(ServeError::CredentialAmbiguous {
+            credential,
+            candidate_ids,
+        }),
+        SendOutcome::AccountSelectionRefused(refusal) => {
+            Err(ServeError::AccountSelectionRefused(refusal))
+        }
+        SendOutcome::RoutingUnavailable(unavailable) => {
+            Err(ServeError::RoutingUnavailable(unavailable))
+        }
+        SendOutcome::ScopeRefused(refusal) => Err(ServeError::ScopeRefused(refusal)),
+        SendOutcome::ScopeFreezeBusy { reason, run_id } => Err(ServeError::ScopeFreezeBusy {
+            reason,
+            run_id: run_id.map(|run_id| run_id.0),
+        }),
+        SendOutcome::RunPaused { run_id, reason } => Err(ServeError::RunPaused(RunPausedRefusal {
+            run_id: run_id.0,
+            reason,
+        })),
+        SendOutcome::PlanRefused(refusal) => Err(ServeError::PlanRefused(refusal)),
+        SendOutcome::MoveModelMismatch(detail) => Err(ServeError::MoveModelMismatch(detail)),
+        SendOutcome::PreUserUnavailable { provider } => {
+            Err(ServeError::PreUserUnavailable { provider })
+        }
     }
 }
 
@@ -2609,24 +2847,16 @@ impl ServeHandler for crate::LineageRegistry {
         session: &LineageKey,
         access: &crate::reader_admission::ReadAccess,
     ) -> Result<(), ServeError> {
-        use crate::store_reads::{StoreReadReply, StoreReadRequest};
+        use crate::store_reads::query;
         let admission = async {
             if let Some(store) = self.read_store_holding(session)? {
-                match store
-                    .read(
-                        self,
-                        session,
-                        StoreReadRequest::AuthorizationRead(access.clone()),
-                    )
-                    .await
-                    .map_err(|error| self.read_error_after_retention(session, error))?
-                {
-                    Some(StoreReadReply::AuthorizationRead(result)) => {
-                        return result
-                            .map_err(|error| self.read_error_after_retention(session, error));
-                    }
-                    Some(_) => return Err(crate::store_reads::mismatched()),
-                    None => {}
+                let checked = store
+                    .read_checked(self, session, query::AuthorizationRead(access.clone()))
+                    .await;
+                if let Some(admitted) = authorization_read_checked(checked, |error| {
+                    self.read_error_after_retention(session, error)
+                }) {
+                    return admitted;
                 }
             }
             self.authorize_session(session, access.principal.as_ref())
@@ -2768,14 +2998,7 @@ impl ServeHandler for crate::LineageRegistry {
         Some(crate::LineageRegistry::history_stores(self))
     }
     async fn check_release_migration(&self, session: &LineageKey) -> Result<(), ServeError> {
-        match self.check_move(session, true) {
-            // A directory pending deletion can fail a head lookup instead of appearing absent.
-            // Let release answer only if retention can establish that no live head remains.
-            Err(OpenError::Open(_)) if self.policy_deleted_without_head(session) => Ok(()),
-            // The release itself decides whether a session that was left may go.
-            Err(OpenError::SessionLeft) => Ok(()),
-            result => result.map_err(ServeError::from),
-        }
+        self.check_release(session).map_err(ServeError::from)
     }
     fn compaction_supported(&self) -> bool {
         crate::LineageRegistry::compaction_supported(self)
@@ -2819,18 +3042,14 @@ impl ServeHandler for crate::LineageRegistry {
         session: &LineageKey,
         incarnation: &str,
     ) -> Result<String, ServeError> {
-        use crate::store_reads::{StoreReadReply, StoreReadRequest};
+        use crate::store_reads::query;
         let Some(store) = self.store_holding(session)? else {
             return Ok(incarnation.to_owned());
         };
-        match store
-            .read(self, session, StoreReadRequest::OutputRefNamespace)
-            .await?
-        {
-            Some(StoreReadReply::OutputRefNamespace(namespace)) => Ok(namespace),
-            Some(_) => Err(crate::store_reads::mismatched()),
-            None => Ok(incarnation.to_owned()),
-        }
+        store
+            .read(self, session, query::OutputRefNamespace)
+            .await
+            .map(|namespace| namespace.unwrap_or_else(|| incarnation.to_owned()))
     }
 
     async fn request_showed(
@@ -2848,15 +3067,14 @@ impl ServeHandler for crate::LineageRegistry {
         ordinal: u64,
     ) -> Result<Option<Option<broca_core::compaction_provider::view::CompactionView>>, ServeError>
     {
-        use crate::store_reads::{StoreReadReply, StoreReadRequest};
+        use crate::store_reads::query;
         match self.store_holding(session)? {
             Some(store) => {
                 match store
-                    .read(self, session, StoreReadRequest::WritingView { ordinal })
+                    .read(self, session, query::WritingView { ordinal })
                     .await?
                 {
-                    Some(StoreReadReply::WritingView(view)) => view.map(Some),
-                    Some(_) => Err(crate::store_reads::mismatched()),
+                    Some(view) => view.map(Some),
                     None => Ok(Some(None)),
                 }
             }
@@ -2869,14 +3087,16 @@ impl ServeHandler for crate::LineageRegistry {
         session: &LineageKey,
         run_id: &str,
     ) -> Result<Option<std::sync::Arc<broca_records::record::PlanManifest>>, ServeError> {
-        use crate::store_reads::{StoreReadReply, StoreReadRequest};
+        use crate::store_reads::query;
         if let Some(store) = self.store_holding(session)? {
-            let request = StoreReadRequest::RunManifest(broca_protocol::RunId(run_id.into()));
-            return match store.read(self, session, request).await? {
-                Some(StoreReadReply::RunManifest(manifest)) => manifest,
-                Some(_) => Err(crate::store_reads::mismatched()),
-                None => Ok(None),
-            };
+            return store
+                .read(
+                    self,
+                    session,
+                    query::RunManifest(broca_protocol::RunId(run_id.into())),
+                )
+                .await?
+                .unwrap_or(Ok(None));
         }
         // No stored session existed at the lookup. Re-reading ownership could find a newly
         // created session whose first episode is not the requested run.
@@ -2988,7 +3208,6 @@ impl ServeHandler for crate::LineageRegistry {
     }
 
     async fn send(&self, mut req: SendRequest) -> Result<SendResponse, ServeError> {
-        use crate::actor::SendOutcome;
         // broca keeps no input-token budget and doesn't declare `input_token_cap`, so a send
         // naming one is refused before anything is staged or opened, rather than admitted and
         // then failed when its run starts.
@@ -3107,169 +3326,31 @@ impl ServeHandler for crate::LineageRegistry {
         crate::send_list::check_before_creating(self, &req.session, &req.list_wait).await?;
         let uploads = crate::uploads::NamedUploads::of(self, &req);
         let outcome = self
-            .route_waiting_submission(
-                req.list_wait,
+            .route_submission(
                 &req.session,
-                req.run_id,
-                *req.request,
-                req.kind,
-                match req.send_id {
-                    Some(send_id) => crate::actor::SendKey::SendId(send_id),
-                    None => crate::actor::SendKey::Minted,
+                crate::session_cmd::ActorSend {
+                    list_wait: req.list_wait,
+                    session_class: req.session_class,
+                    retention: req.retention,
+                    stop_sequences_named: req.stop_sequences_named,
+                    conversation_key: req.conversation_key,
+                    title: req.title,
+                    run_id: req.run_id,
+                    request: req.request,
+                    kind: req.kind,
+                    key: match req.send_id {
+                        Some(send_id) => crate::actor::SendKey::SendId(send_id),
+                        None => crate::actor::SendKey::Minted,
+                    },
+                    skip_materialization: req.skip_materialization,
+                    delivery: req.delivery,
+                    plan: req.plan.map(Box::new),
+                    order: req.order.map(Box::new),
                 },
-                req.skip_materialization,
-                req.delivery,
-                req.plan,
-                req.conversation_key,
-                req.title,
-                req.retention,
-                req.session_class,
-                req.stop_sequences_named,
-                req.order,
             )
             .await?;
         uploads.note(&outcome).await;
-        match outcome {
-            SendOutcome::RetentionInvalid(detail) => Err(ServeError::RetentionInvalid(detail)),
-            SendOutcome::RetentionRefused(refusal) => Err(ServeError::RetentionRefused(refusal)),
-            SendOutcome::SessionClassInvalid(message) => Err(ServeError::InvalidParams {
-                field: "session_class".into(),
-                message,
-            }),
-            SendOutcome::InputTokenBudgetInvalid(message) => Err(ServeError::InvalidParams {
-                field: "budget.max_input_tokens".into(),
-                message,
-            }),
-            SendOutcome::ContextCeiling(detail) => Err(ServeError::ContextCeiling(detail)),
-            SendOutcome::StructuredOutputInvalid { field } => Err(ServeError::InvalidParams {
-                message: format!("{field} is not admissible for this send"),
-                field,
-            }),
-            SendOutcome::Finished {
-                run_id,
-                reason,
-                delivered,
-            } => Ok(SendResponse::Finished {
-                run_id: run_id.0,
-                reason,
-                delivered,
-            }),
-            SendOutcome::Paused {
-                run_id,
-                reason,
-                delivered,
-            } => Ok(SendResponse::Paused {
-                run_id: run_id.0,
-                pause_reason: reason,
-                delivered,
-            }),
-            SendOutcome::HarnessFrozen => Err(ServeError::HarnessFrozen),
-            SendOutcome::SessionMoving { cut_id } => Err(ServeError::SessionMoving { cut_id }),
-            SendOutcome::SessionMoved { holder } => Err(ServeError::SessionMoved { holder }),
-            SendOutcome::SessionArchived { archive } => {
-                Err(ServeError::SessionArchived { archive })
-            }
-            SendOutcome::Active { run_id, delivered } => Ok(SendResponse::Active {
-                run_id: run_id.0,
-                delivered,
-            }),
-            SendOutcome::Pending {
-                submission_id,
-                send_awaits,
-            } => Ok(SendResponse::Pending {
-                submission_id: submission_id.0,
-                send_awaits: send_awaits.map(|wait| *wait),
-            }),
-            // The registry's retry loop consumes these two; Error surfaces as Open.
-            SendOutcome::Reopen | SendOutcome::WaitsForList => {
-                unreachable!("the registry sends it to the actor again")
-            }
-            SendOutcome::Retracted { submission_id } => Err(ServeError::SendRetracted {
-                submission_id: submission_id.0,
-            }),
-            SendOutcome::SendEnded {
-                submission_id,
-                reason,
-            } => Err(ServeError::send_ended(submission_id, &reason)),
-            SendOutcome::DeliveryRefused {
-                code: "invalid_params",
-                field,
-                message,
-            } => Err(ServeError::InvalidParams {
-                field: field.into(),
-                message,
-            }),
-            SendOutcome::DeliveryRefused { code, message, .. } => {
-                Err(ServeError::DeliveryRefused { code, message })
-            }
-            SendOutcome::TemplatePartGone { slot } => Err(ServeError::TemplatePartGone { slot }),
-            SendOutcome::SendIdReuse { differing } => Err(ServeError::SendIdReuse {
-                differing: differing.to_owned(),
-            }),
-            SendOutcome::SteerSettingsConflict { field } => Err(ServeError::InvalidParams {
-                field: field.to_owned(),
-                message: format!("joining steer cannot change the active run's frozen {field}"),
-            }),
-            SendOutcome::VariantUnsupported(e) => Err(ServeError::VariantUnsupported(e)),
-            SendOutcome::ReasoningModeRefused(e) => Err(ServeError::ReasoningModeRefused(e)),
-            SendOutcome::ProviderUrlUnresolved(e) => Err(ServeError::ProviderUrlUnresolved(e)),
-            SendOutcome::ProviderNotSignedIn(e) => Err(ServeError::ProviderNotSignedIn(e)),
-            SendOutcome::ModelUnknown(e) => Err(ServeError::ModelUnknown(e)),
-            SendOutcome::RouteDecisionFixed => Err(ServeError::InvalidParams {
-                field: "route_decision_id".into(),
-                message: "route_decision_id is fixed for the active run".into(),
-            }),
-            SendOutcome::AccountRouteFixed => Err(ServeError::InvalidParams {
-                field: "account_route".into(),
-                message: "account_route is fixed for the active run".into(),
-            }),
-            SendOutcome::ServiceTierInvalid { reason, message } => {
-                Err(ServeError::ServiceTierInvalid { reason, message })
-            }
-            SendOutcome::Upload(error) => Err(ServeError::Upload(error)),
-            SendOutcome::MediaTooLarge(detail) => Err(ServeError::MediaTooLarge(detail)),
-            // Actor errors can combine replay, storage and lifecycle failures after type erasure.
-            SendOutcome::Error(e) => Err(ServeError::Open(e, None)),
-            SendOutcome::ClassifiedError { reason, class } => {
-                Err(ServeError::Open(reason, Some(class)))
-            }
-            SendOutcome::ModuleStopping(at) => Err(ServeError::ModuleStopping(at)),
-            SendOutcome::NotServedOnNewStorage { feature } => {
-                Err(ServeError::NotServedOnNewStorage { feature })
-            }
-            SendOutcome::Transient(e) => Err(ServeError::Transient(e)),
-            SendOutcome::CatalogWithdrawn(refusal) => Err(ServeError::CatalogWithdrawn(refusal)),
-            SendOutcome::CredentialsUnavailable => Err(ServeError::CredentialsUnavailable),
-            SendOutcome::CredentialAmbiguous {
-                credential,
-                candidate_ids,
-            } => Err(ServeError::CredentialAmbiguous {
-                credential,
-                candidate_ids,
-            }),
-            SendOutcome::AccountSelectionRefused(refusal) => {
-                Err(ServeError::AccountSelectionRefused(refusal))
-            }
-            SendOutcome::RoutingUnavailable(unavailable) => {
-                Err(ServeError::RoutingUnavailable(unavailable))
-            }
-            SendOutcome::ScopeRefused(refusal) => Err(ServeError::ScopeRefused(refusal)),
-            SendOutcome::ScopeFreezeBusy { reason, run_id } => Err(ServeError::ScopeFreezeBusy {
-                reason,
-                run_id: run_id.map(|run_id| run_id.0),
-            }),
-            SendOutcome::RunPaused { run_id, reason } => {
-                Err(ServeError::RunPaused(RunPausedRefusal {
-                    run_id: run_id.0,
-                    reason,
-                }))
-            }
-            SendOutcome::PlanRefused(refusal) => Err(ServeError::PlanRefused(refusal)),
-            SendOutcome::MoveModelMismatch(detail) => Err(ServeError::MoveModelMismatch(detail)),
-            SendOutcome::PreUserUnavailable { provider } => {
-                Err(ServeError::PreUserUnavailable { provider })
-            }
-        }
+        send_response(outcome)
     }
 
     async fn send_status(
@@ -3289,6 +3370,7 @@ impl ServeHandler for crate::LineageRegistry {
                 .map_err(|error| self.read_error_after_retention(session, error))?;
             return crate::registry::leaving::send_status_when_left(reply, left);
         }
+        self.check_move_for_fate(session)?;
         Err(ServeError::UnknownSend)
     }
 
@@ -3868,14 +3950,10 @@ impl ServeHandler for crate::LineageRegistry {
         &self,
         session: &LineageKey,
     ) -> Option<(Option<String>, Option<String>)> {
-        use crate::store_reads::{StoreReadReply, StoreReadRequest};
+        use crate::store_reads::query;
         if let Some(store) = self.store_holding(session).ok()? {
-            return match store
-                .read(self, session, StoreReadRequest::PlanIdentities)
-                .await
-                .ok()??
-            {
-                StoreReadReply::PlanIdentities(identities) => identities.ok()?,
+            return match store.read(self, session, query::PlanIdentities).await {
+                Ok(Some(identities)) => identities.ok()?,
                 _ => None,
             };
         }
@@ -4221,7 +4299,7 @@ impl ServeHandler for crate::LineageRegistry {
                 "the session actor is closing; retry the release".into(),
             )),
             Ok(ReleaseOutcome::Error(error)) => Err(SessionChangeError::Transient(error)),
-            Err(error) => Err(SessionChangeError::Transient(error.to_string())),
+            Err(error) => Err(error.into()),
         }
     }
 
@@ -4673,4 +4751,112 @@ fn vault_reload_refusal_matches_transient_for_media_preflight() {
     let reload = media_preflight_error(RunError::VaultReloadRefused(text.into()));
     assert!(matches!(&reload, ServeError::Transient(message) if message == text));
     assert_eq!(reload.to_string(), transient.to_string());
+}
+
+#[cfg(test)]
+mod typed_store_read_tests {
+    use super::{
+        authorization_read_checked, change_read_from_checked, ChangeRead, ServeError,
+        SessionChangeError,
+    };
+    use crate::store_reads::{query, query::Query, PlanChangeRead, StoreReadReply};
+
+    fn check_reply_mismatch() -> ServeError {
+        query::HeldCalls::check_reply(StoreReadReply::Baseline(Ok(None)))
+            .expect_err("a Baseline reply does not answer a HeldCalls question")
+    }
+
+    fn word_wal(message: String) -> String {
+        format!("cannot read the session's log: {message}")
+    }
+
+    fn assert_transient(got: Result<ChangeRead, SessionChangeError>, expected: String) {
+        match got {
+            Err(SessionChangeError::Transient(message)) => assert_eq!(message, expected),
+            other => panic!("expected Transient({expected:?}), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn plan_change_checked_layers_separate_mismatch_from_same_words_outer_error() {
+        let mismatch = check_reply_mismatch();
+        let ServeError::Open(bare, _) = &mismatch else {
+            panic!("check_reply mismatch is ServeError::Open, got {mismatch:?}");
+        };
+        let bare = bare.clone();
+        assert_ne!(word_wal(format!("{mismatch:?}")), bare);
+
+        assert_transient(
+            change_read_from_checked(Ok(Some(Err(mismatch.clone()))), word_wal),
+            bare,
+        );
+        // The identical error in the outer slot is an ordinary read refusal, not a mismatch.
+        assert_transient(
+            change_read_from_checked(Err(mismatch.clone()), word_wal),
+            word_wal(format!("{mismatch:?}")),
+        );
+        assert_transient(
+            change_read_from_checked(Ok(Some(Ok(Err("fold broke".into())))), word_wal),
+            word_wal("fold broke".into()),
+        );
+        let Ok(default_read) = change_read_from_checked(Ok(None), word_wal) else {
+            panic!("a missing session is ChangeRead::default()");
+        };
+        assert!(default_read.first_run.is_none() && default_read.opener.is_none());
+        let Ok(read) = change_read_from_checked(
+            Ok(Some(Ok(Ok(PlanChangeRead(ChangeRead {
+                opener: Some("op".into()),
+                ..ChangeRead::default()
+            }))))),
+            word_wal,
+        ) else {
+            panic!("a matching Ok reply is Ok");
+        };
+        assert_eq!(read.opener.as_deref(), Some("op"));
+    }
+
+    #[test]
+    fn authorization_read_checked_layers_reword_only_non_mismatch_errors() {
+        // Models read_error_after_retention once the session has been removed meanwhile.
+        let removed = |error: ServeError| match error {
+            ServeError::Open(..) => ServeError::UnknownSession,
+            other => other,
+        };
+        let mismatch = check_reply_mismatch();
+        let ServeError::Open(expected_message, expected_class) = &mismatch else {
+            panic!("check_reply mismatch is ServeError::Open, got {mismatch:?}");
+        };
+
+        match authorization_read_checked(Ok(Some(Err(mismatch.clone()))), removed) {
+            Some(Err(ServeError::Open(message, class))) => {
+                assert_eq!(&message, expected_message);
+                assert_eq!(&class, expected_class);
+            }
+            other => panic!("a mismatch must not be reclassified by retention, got {other:?}"),
+        }
+        assert!(matches!(
+            authorization_read_checked(Err(mismatch.clone()), removed),
+            Some(Err(ServeError::UnknownSession))
+        ));
+        assert!(matches!(
+            authorization_read_checked(Ok(Some(Ok(Err(mismatch)))), removed),
+            Some(Err(ServeError::UnknownSession))
+        ));
+        assert!(matches!(
+            authorization_read_checked(
+                Err(ServeError::Expired {
+                    expired_at_ms: 1234
+                }),
+                removed
+            ),
+            Some(Err(ServeError::Expired {
+                expired_at_ms: 1234
+            }))
+        ));
+        assert!(authorization_read_checked(Ok(None), removed).is_none());
+        assert!(matches!(
+            authorization_read_checked(Ok(Some(Ok(Ok(())))), removed),
+            Some(Ok(()))
+        ));
+    }
 }

@@ -21,6 +21,13 @@ pub trait Parts: Send + Sync {
     /// Stores `value` as a part of `kind` and names it.
     fn put(&mut self, kind: PartKind, value: &Value) -> Result<PartRef, String>;
 
+    /// [`Self::put`], whose error says whether the same can succeed later: it looks first whether the
+    /// part is stored already, and that read can fail for a moment. Implementations with only an
+    /// opaque error fail transiently.
+    fn put_checked(&mut self, kind: PartKind, value: &Value) -> Result<PartRef, PartReadError> {
+        self.put(kind, value).map_err(PartReadError::Transient)
+    }
+
     /// The value a part holds.
     fn get(&self, part: &PartRef) -> Result<Value, String>;
 
@@ -53,7 +60,7 @@ pub trait Parts: Send + Sync {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum PartReadError {
     Damaged(String),
     Transient(String),
@@ -69,6 +76,210 @@ impl PartReadError {
             }
             _ => Self::Damaged(text),
         }
+    }
+
+    /// Why a session's records can't be read.
+    pub fn session(error: &broca_session_store::session::SessionError) -> Self {
+        use broca_session_store::{
+            backend::BackendError, directory::DirectoryError, head::HeadError, idindex::IndexError,
+            keys::UnwrapError, log::LogError, session::SessionError,
+        };
+        match error {
+            SessionError::Backend(BackendError::Io(_) | BackendError::Fenced)
+            | SessionError::Index(IndexError::Backend(BackendError::Io(_)))
+            | SessionError::Directory(DirectoryError::Backend(BackendError::Io(_)))
+            | SessionError::Log(LogError::Io(_))
+            | SessionError::Index(IndexError::Backend(BackendError::Fenced))
+            | SessionError::Directory(DirectoryError::Backend(BackendError::Fenced))
+            | SessionError::Head(
+                HeadError::NotLoaded | HeadError::NoKey | HeadError::Unwrap(UnwrapError::NotLoaded),
+            )
+            | SessionError::Moved
+            | SessionError::SessionMoving { .. }
+            | SessionError::SessionMoved { .. }
+            | SessionError::SessionArchived { .. }
+            | SessionError::OwnerGone
+            | SessionError::StartedTooLate
+            | SessionError::Poisoned
+            | SessionError::ChangeOpen
+            | SessionError::RestoreBoundaryRefused(_)
+            | SessionError::NeedsRecovery => Self::Transient(format!("{error:?}")),
+            SessionError::Missing
+            | SessionError::Damaged(_)
+            | SessionError::Corrupt { .. }
+            | SessionError::CheckpointLost
+            | SessionError::Checkpoint(_)
+            | SessionError::Fold(_)
+            | SessionError::ImportedIdsDamaged(_)
+            | SessionError::EnrollmentDamaged(_)
+            | SessionError::Backend(BackendError::NoSuchLog | BackendError::Corrupt(_))
+            | SessionError::Index(
+                IndexError::Missing(_)
+                | IndexError::Corrupt(_)
+                | IndexError::Backend(BackendError::NoSuchLog | BackendError::Corrupt(_)),
+            )
+            | SessionError::Directory(
+                DirectoryError::Missing(_)
+                | DirectoryError::Corrupt(_)
+                | DirectoryError::OutOfOrder
+                | DirectoryError::Backend(BackendError::NoSuchLog | BackendError::Corrupt(_)),
+            )
+            | SessionError::Segment(_)
+            | SessionError::Head(
+                HeadError::Malformed
+                | HeadError::Decode(_)
+                | HeadError::Authentication
+                | HeadError::Unwrap(UnwrapError::Malformed | UnwrapError::Authentication),
+            )
+            | SessionError::Log(
+                LogError::Frame(_)
+                | LogError::CopiedSeqs
+                | LogError::Undecodable { .. }
+                | LogError::CheckpointNotFirst
+                | LogError::Checkpoint(_),
+            ) => Self::Damaged(format!("{error:?}")),
+            SessionError::Head(HeadError::Format(_) | HeadError::UnsupportedFeature(_))
+            | SessionError::Log(LogError::BatchTooLarge(_))
+            | SessionError::TripleMismatch
+            | SessionError::InvalidToolRemovalFacts(_)
+            | SessionError::InvalidRoutingAdmission(_)
+            | SessionError::UnsupportedImportedDisplay
+            | SessionError::BadCut(_)
+            | SessionError::ViewNotCarried
+            | SessionError::EnrollmentNotCarried
+            | SessionError::RevertRefused(_)
+            | SessionError::CutRefused(_)
+            | SessionError::Media(_)
+            | SessionError::NotInMemory
+            | SessionError::NotHeld(_) => Self::Damaged(format!("{error:?}")),
+        }
+    }
+}
+
+impl std::fmt::Display for PartReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Damaged(text) | Self::Transient(text) => f.write_str(text),
+        }
+    }
+}
+
+/// For a reader whose own answer doesn't tell the two failures apart.
+impl From<PartReadError> for String {
+    fn from(error: PartReadError) -> Self {
+        match error {
+            PartReadError::Damaged(text) | PartReadError::Transient(text) => text,
+        }
+    }
+}
+
+/// What `read` makes of the parts it reads through the store it is given, a view of `parts`. When
+/// it fails, the error says whether the same read can succeed later: it can when the part it
+/// stopped at only couldn't be read just now, and can't when that part is damaged or missing, or
+/// when every part was read and their contents were no use.
+pub fn read_checked<T, E: std::fmt::Display>(
+    parts: &dyn Parts,
+    read: impl FnOnce(&dyn Parts) -> Result<T, E>,
+) -> Result<T, PartReadError> {
+    let noting = NotingFailure::new(parts);
+    let done = read(&noting);
+    done.map_err(|error| {
+        if noting.passes() {
+            PartReadError::Transient(error.to_string())
+        } else {
+            PartReadError::Damaged(error.to_string())
+        }
+    })
+}
+
+/// The parts of another store, and why the last one that couldn't be read or stored couldn't.
+pub(crate) struct NotingFailure<P> {
+    parts: P,
+    failed: Mutex<Option<PartReadError>>,
+}
+
+impl<P> NotingFailure<P> {
+    pub(crate) fn new(parts: P) -> Self {
+        Self {
+            parts,
+            failed: Mutex::new(None),
+        }
+    }
+
+    /// Whether the last part that failed can be read or stored later.
+    pub(crate) fn passes(&self) -> bool {
+        matches!(*self.failed(), Some(PartReadError::Transient(_)))
+    }
+
+    fn failed(&self) -> MutexGuard<'_, Option<PartReadError>> {
+        self.failed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn note(&self, failure: &PartReadError) {
+        *self.failed() = Some(failure.clone());
+    }
+
+    fn read(&self, parts: &dyn Parts, part: &PartRef) -> Result<Value, String> {
+        parts
+            .get(part)
+            .or_else(|error| self.read_checked(parts, part).map_err(|_| error))
+    }
+
+    fn read_checked(&self, parts: &dyn Parts, part: &PartRef) -> Result<Value, PartReadError> {
+        parts
+            .get_checked(part)
+            .inspect_err(|failure| self.note(failure))
+    }
+}
+
+impl Parts for NotingFailure<&(dyn Parts + '_)> {
+    fn put(&mut self, _: PartKind, _: &Value) -> Result<PartRef, String> {
+        Err("a setup read cannot write parts".into())
+    }
+
+    fn get(&self, part: &PartRef) -> Result<Value, String> {
+        self.read(self.parts, part)
+    }
+
+    fn get_checked(&self, part: &PartRef) -> Result<Value, PartReadError> {
+        self.read_checked(self.parts, part)
+    }
+
+    fn decoded(&self) -> Option<DecodedParts> {
+        self.parts.decoded()
+    }
+}
+
+impl Parts for NotingFailure<&mut (dyn Parts + '_)> {
+    fn put(&mut self, kind: PartKind, value: &Value) -> Result<PartRef, String> {
+        self.put_checked(kind, value).map_err(String::from)
+    }
+
+    fn put_checked(&mut self, kind: PartKind, value: &Value) -> Result<PartRef, PartReadError> {
+        let put = self.parts.put_checked(kind, value);
+        put.inspect_err(|failure| self.note(failure))
+    }
+
+    fn get(&self, part: &PartRef) -> Result<Value, String> {
+        self.read(&*self.parts, part)
+    }
+
+    fn get_checked(&self, part: &PartRef) -> Result<Value, PartReadError> {
+        self.read_checked(&*self.parts, part)
+    }
+
+    fn unstored(&self) -> Vec<(PartRef, Vec<u8>)> {
+        self.parts.unstored()
+    }
+
+    fn mark_stored(&mut self, parts: &[PartRef]) {
+        self.parts.mark_stored(parts);
+    }
+
+    fn decoded(&self) -> Option<DecodedParts> {
+        self.parts.decoded()
     }
 }
 
@@ -328,6 +539,22 @@ pub fn shared_value<P: Parts + ?Sized>(parts: &P, part: &PartRef) -> Result<Arc<
     }
 }
 
+/// `part`'s value as the store itself gives it now ([`Parts::get_checked`]), shared with the other
+/// holders of the part. The store is read on every call: a decoded value another holder keeps is
+/// handed out only once that read succeeded.
+pub fn checked_value<P: Parts + ?Sized>(
+    parts: &P,
+    part: &PartRef,
+) -> Result<Arc<Value>, PartReadError> {
+    let value = parts.get_checked(part)?;
+    match parts.decoded() {
+        Some(decoded) => decoded
+            .get_or_decode(part.digest, || Ok(value))
+            .map_err(PartReadError::Transient),
+        None => Ok(Arc::new(value)),
+    }
+}
+
 /// The key a value derived from other decoded values is shared under: `what` names the
 /// derivation, `from` the digests it is derived from, `rest` any other input, so no two
 /// derivations and no part share a key.
@@ -416,6 +643,12 @@ impl SharedParts {
 impl Parts for SharedParts {
     fn put(&mut self, kind: PartKind, value: &Value) -> Result<PartRef, String> {
         self.lock()?.put(kind, value)
+    }
+
+    fn put_checked(&mut self, kind: PartKind, value: &Value) -> Result<PartRef, PartReadError> {
+        self.lock()
+            .map_err(PartReadError::Transient)?
+            .put_checked(kind, value)
     }
 
     fn get(&self, part: &PartRef) -> Result<Value, String> {
@@ -681,10 +914,24 @@ impl DeploymentParts {
 
 impl Parts for DeploymentParts {
     fn put(&mut self, kind: PartKind, value: &Value) -> Result<PartRef, String> {
-        let (bytes, digest) = canonical(value)?;
+        self.put_checked(kind, value).map_err(String::from)
+    }
+
+    fn put_checked(&mut self, kind: PartKind, value: &Value) -> Result<PartRef, PartReadError> {
+        let (bytes, digest) = canonical(value).map_err(PartReadError::Damaged)?;
         let part = PartRef { kind, digest };
-        if self.bytes(&digest)?.is_none() {
-            self.lock()?.unstored.insert(digest, (kind, bytes.into()));
+        // A failed read is asked for its kind by reading the same part once more.
+        let stored = self
+            .bytes(&digest)
+            .or_else(|error| match self.stored.as_ref() {
+                Some(stored) => stored.read_checked(&digest),
+                None => Err(PartReadError::Transient(error)),
+            })?;
+        if stored.is_none() {
+            self.lock()
+                .map_err(PartReadError::Transient)?
+                .unstored
+                .insert(digest, (kind, bytes.into()));
         }
         Ok(part)
     }

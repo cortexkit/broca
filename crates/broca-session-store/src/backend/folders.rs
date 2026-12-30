@@ -130,5 +130,17 @@ pub(super) fn create_durably(root: &Path, dirs: &[&Path]) -> io::Result<()> {
 /// of it, so nothing in it counts as durable from here on.
 pub(super) fn remove(dir: &Path) -> io::Result<()> {
     durable().retain(|path, _| !path.starts_with(dir));
-    step(Step::Remove, || std::fs::remove_dir_all(dir))
+    step(Step::Remove, || {
+        #[cfg(all(test, feature = "fs-override"))]
+        BEFORE_REMOVE.with(|hook| hook.borrow().as_ref().map_or(Ok(()), |hook| hook(dir)))?;
+        std::fs::remove_dir_all(dir)
+    })
+}
+
+#[cfg(all(test, feature = "fs-override"))]
+type RemoveHook = Box<dyn Fn(&Path) -> io::Result<()>>;
+
+#[cfg(all(test, feature = "fs-override"))]
+thread_local! {
+    pub(super) static BEFORE_REMOVE: std::cell::RefCell<Option<RemoveHook>> = const { std::cell::RefCell::new(None) };
 }

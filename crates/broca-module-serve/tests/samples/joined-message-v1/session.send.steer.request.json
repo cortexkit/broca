@@ -1,0 +1,1 @@
+{"method":"session.send","params":{"client_message_id":"chat-message-2","delivery":"steer","prompt":"Just give me the count, please.","send_id":"give-only-the-count"}}

@@ -50,7 +50,7 @@ impl Fixture {
         let index = Arc::new(broca_store::SqliteStore::open(root.join("run-index.db")).unwrap());
         let registry = LineageRegistry::new(Arc::new(NeverOpen));
         registry.set_session_address_inventory(index.clone());
-        let inventory = SessionInventory::new(root.clone(), index.clone());
+        let inventory = SessionInventory::with_inventory(root.clone(), index.clone());
         registry.set_session_inventory_readiness(Arc::new(inventory.clone()));
         Self {
             root,
@@ -219,6 +219,211 @@ async fn a_mid_run_gap_marker_is_repaired_by_the_next_new_pair_bind() {
             .complete
     );
     assert_eq!(fixture.inventory.inner.attempts.load(Ordering::SeqCst), 1);
+}
+
+/// Once the index lost a row, every chat is listed and checked again. An address where nothing
+/// is stored any more, or a damaged chat the index already names, doesn't keep the index
+/// incomplete, so new chats start again.
+#[tokio::test]
+async fn a_repair_past_a_missing_folder_and_a_damaged_known_chat_admits_new_chats() {
+    let fixture = Fixture::new();
+    let heads = broca_records::session_storage::StorageClass::Durable
+        .store_root(&fixture.root)
+        .join("heads");
+    // A chat whose first record isn't written yet: a folder without a head.
+    let unfinished = heads.join(broca_core::session_addr(&fixture.bind("unfinished")));
+    std::fs::create_dir_all(&unfinished).unwrap();
+    assert_eq!(
+        fixture.resolve("known").await.unwrap().unwrap(),
+        new_unscoped("known")
+    );
+    std::fs::remove_dir(&unfinished).unwrap();
+    let damaged = heads.join(broca_core::session_addr(&new_unscoped("known")));
+    std::fs::create_dir(&damaged).unwrap();
+    std::fs::write(damaged.join("head"), b"damaged head").unwrap();
+    let marker = fixture
+        .root
+        .join(broca_core::session_refs::SESSION_PROJECTION_INCOMPLETE);
+    std::fs::write(&marker, b"").unwrap();
+
+    assert_eq!(
+        fixture.resolve("after-repair").await.unwrap().unwrap(),
+        new_unscoped("after-repair")
+    );
+    assert!(!marker.exists());
+}
+
+impl Fixture {
+    /// Stores a chat, only as far as its index row and its head: a folder with `head`.
+    fn stored_head(&self, chat: &BindIdentity, head: &[u8]) -> PathBuf {
+        let folder = broca_records::session_storage::StorageClass::Durable
+            .store_root(&self.root)
+            .join("heads")
+            .join(broca_core::session_addr(chat));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("head"), head).unwrap();
+        folder.join("head")
+    }
+
+    fn refs(&self) -> broca_core::SessionRefs {
+        self.index.session_refs(std::iter::empty()).unwrap()
+    }
+}
+
+/// After the index was lost, a chat whose head is damaged for good can't get its row back. Moves
+/// go on finding the index incomplete, but new chats start, also after a restart.
+#[tokio::test]
+async fn a_damaged_chat_the_index_lost_stops_no_new_chat() {
+    let mut fixture = Fixture::new();
+    fixture.stored_head(&fixture.bind("damaged"), b"damaged head");
+    assert_eq!(
+        fixture.resolve("new").await.unwrap().unwrap(),
+        new_unscoped("new")
+    );
+    let refs = fixture.refs();
+    assert!(!refs.complete, "a move must not take the chat for absent");
+    assert!(refs.only_damaged);
+    assert_eq!(refs.unreadable, 1);
+
+    // A start checks the chats again, and binds don't wait for it.
+    let index =
+        Arc::new(broca_store::SqliteStore::open(fixture.root.join("run-index.db")).unwrap());
+    let inventory = SessionInventory::with_inventory(fixture.root.clone(), index.clone());
+    let registry = LineageRegistry::new(Arc::new(NeverOpen));
+    registry.set_session_address_inventory(index.clone());
+    registry.set_session_inventory_readiness(Arc::new(inventory.clone()));
+    (fixture.index, fixture.registry, fixture.inventory) = (index, registry, inventory);
+    assert_eq!(
+        fixture.resolve("before the check").await.unwrap().unwrap(),
+        new_unscoped("before the check")
+    );
+    assert_eq!(fixture.inventory.inner.attempts.load(Ordering::SeqCst), 0);
+    fixture.inventory.wait().await.unwrap();
+    assert_eq!(
+        fixture.resolve("after the check").await.unwrap().unwrap(),
+        new_unscoped("after the check")
+    );
+    assert!(!fixture.refs().complete);
+}
+
+/// The marker of a failed index write says that some chat may be missing. A check that listed
+/// every chat and lacks only damaged ones has made up for that write, so it removes the marker.
+/// Moves still find the index incomplete.
+#[tokio::test]
+async fn a_check_that_lacks_only_a_damaged_chat_removes_the_gap_marker() {
+    let fixture = Fixture::new();
+    fixture.stored_head(&fixture.bind("damaged"), b"damaged head");
+    let marker = fixture
+        .root
+        .join(broca_core::session_refs::SESSION_PROJECTION_INCOMPLETE);
+    std::fs::write(&marker, b"").unwrap();
+    assert_eq!(
+        fixture.resolve("new").await.unwrap().unwrap(),
+        new_unscoped("new")
+    );
+    assert!(!marker.exists());
+    assert_eq!(fixture.inventory.inner.attempts.load(Ordering::SeqCst), 1);
+    let refs = fixture.refs();
+    assert!(!refs.complete, "a move must not take the chat for absent");
+    assert!(refs.only_damaged);
+}
+
+/// A check that couldn't list every chat, or couldn't read one that may be whole, leaves the
+/// marker of a failed index write, also beside a damaged chat, and new chats stay refused.
+#[tokio::test]
+async fn a_check_that_missed_a_chat_leaves_the_gap_marker_beside_a_damaged_one() {
+    let fixture = Fixture::new();
+    fixture.stored_head(&fixture.bind("damaged"), b"damaged head");
+    // An earlier check found the damaged chat, and then an index write failed.
+    assert!(fixture.resolve("earlier").await.unwrap().is_ok());
+    let marker = fixture
+        .root
+        .join(broca_core::session_refs::SESSION_PROJECTION_INCOMPLETE);
+    std::fs::write(&marker, b"").unwrap();
+    let ordinary = broca_records::session_storage::StorageClass::Ordinary
+        .store_root(&fixture.root)
+        .join("heads");
+    std::fs::create_dir_all(ordinary.parent().unwrap()).unwrap();
+    std::fs::write(&ordinary, b"not a folder").unwrap();
+    assert!(fixture.resolve("unlisted").await.unwrap().is_err());
+    assert!(marker.exists());
+
+    std::fs::remove_file(&ordinary).unwrap();
+    let head = fixture.stored_head(&fixture.bind("unread"), b"");
+    std::fs::remove_file(&head).unwrap();
+    std::fs::create_dir(&head).unwrap();
+    assert_eq!(
+        fixture.resolve("unread by now").await.unwrap(),
+        Err(SessionAddressError::Unavailable(
+            InventoryUnavailable::GapMarker
+        ))
+    );
+    assert!(marker.exists());
+}
+
+/// A head that can't be read at the moment may belong to a whole chat, so it refuses new chats
+/// until it can be read. Here it is a folder, which no platform reads as a file.
+#[tokio::test]
+async fn a_head_that_fails_to_be_read_still_refuses_new_chats() {
+    let fixture = Fixture::new();
+    let head = fixture.stored_head(&fixture.bind("unread"), b"");
+    std::fs::remove_file(&head).unwrap();
+    std::fs::create_dir(&head).unwrap();
+    assert!(matches!(
+        fixture.resolve("new").await.unwrap(),
+        Err(SessionAddressError::Unavailable(
+            InventoryUnavailable::MigrationFailed(_)
+        ))
+    ));
+    assert!(!fixture.refs().only_damaged);
+
+    // Damaged for certain, it stops nobody. Failing again later, it does.
+    std::fs::remove_dir(&head).unwrap();
+    std::fs::write(&head, b"damaged head").unwrap();
+    assert!(fixture.resolve("new").await.unwrap().is_ok());
+    std::fs::remove_file(&head).unwrap();
+    std::fs::create_dir(&head).unwrap();
+    assert!(fixture.resolve("newer").await.unwrap().is_err());
+}
+
+/// An app opens the chat it has with the same bind as a new one. When that chat is the damaged
+/// one, the bind gets it, under the root another chat of the index shares, not a new root where
+/// an empty chat would start.
+#[tokio::test]
+async fn an_app_that_opens_its_damaged_chat_gets_that_chat_and_no_empty_one() {
+    let fixture = Fixture::new();
+    let moved_here = |name: &str| BindIdentity::new("/another/computer/project", "runner", name);
+    let neighbour = moved_here("neighbour");
+    fixture
+        .index
+        .record_session(&broca_core::session_addr(&neighbour), &neighbour)
+        .unwrap();
+    let own = moved_here("own");
+    let head = fixture.stored_head(&own, b"damaged head");
+    assert_eq!(fixture.resolve("own").await.unwrap().unwrap(), own);
+    // Its damaged head refuses whatever would start there.
+    use broca_session_store::backend::{BackendError, LocalBackend, SessionAddr, SessionBackend};
+    let store = LocalBackend::new(
+        broca_records::session_storage::StorageClass::Durable.store_root(&fixture.root),
+    );
+    let address = SessionAddr(broca_core::session_addr(&own));
+    assert!(matches!(
+        store.write_head(&address, b"empty chat", None, 1).await,
+        Err(BackendError::Corrupt(_) | BackendError::Fenced)
+    ));
+    assert_eq!(std::fs::read(&head).unwrap(), b"damaged head");
+    // It has its row now, as a damaged chat the index never lost.
+    assert_eq!(
+        fixture
+            .index
+            .session_refs_named("own", 2)
+            .unwrap()
+            .sessions
+            .len(),
+        1
+    );
+    fixture.inventory.wait().await.unwrap();
+    assert!(fixture.refs().complete);
 }
 
 fn new_unscoped(name: &str) -> BindIdentity {

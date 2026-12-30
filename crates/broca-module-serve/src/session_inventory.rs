@@ -34,10 +34,6 @@ pub(crate) struct SessionInventory {
 }
 
 impl SessionInventory {
-    pub(crate) fn new(root: PathBuf, index: Arc<broca_store::SqliteStore>) -> Self {
-        Self::with_inventory(root, index)
-    }
-
     pub(crate) fn with_inventory(
         root: PathBuf,
         index: Arc<dyn broca_core::SessionInventory>,
@@ -67,12 +63,12 @@ impl SessionInventory {
                     return Ok(Some(receiver.clone()));
                 }
             }
-            if inner
+            let found = inner
                 .index
                 .resolve_refs(&[])
-                .map_err(InventoryUnavailable::MigrationFailed)?
-                .complete
-            {
+                .map_err(InventoryUnavailable::MigrationFailed)?;
+            if found.complete {
+                crate::session_address_health::record_unreadable_chats(0);
                 return Ok(None);
             }
             let (sender, receiver) = watch::channel(None);
@@ -114,18 +110,23 @@ fn repair(inner: &Inner) -> Result<(), InventoryUnavailable> {
         .index
         .rebuild_inventory(&inner.root)
         .map_err(InventoryUnavailable::MigrationFailed)?;
-    if inner
+    let found = inner
         .index
         .resolve_refs(&[])
-        .map_err(InventoryUnavailable::MigrationFailed)?
-        .complete
-    {
+        .map_err(InventoryUnavailable::MigrationFailed)?;
+    crate::session_address_health::record_unreadable_chats(found.unreadable);
+    if found.complete {
         return Ok(());
     }
     if broca_core::session_projection_incomplete(&inner.root)
         .map_err(|error| InventoryUnavailable::MigrationFailed(error.to_string()))?
     {
         return Err(InventoryUnavailable::GapMarker);
+    }
+    // A damaged chat can't be repaired here. New chats don't wait for it; moves still find the
+    // index incomplete.
+    if found.only_damaged {
+        return Ok(());
     }
     Err(InventoryUnavailable::MigrationFailed(
         "discovery left the inventory incomplete".into(),

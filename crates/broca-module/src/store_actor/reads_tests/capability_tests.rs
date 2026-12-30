@@ -109,25 +109,28 @@ async fn marked_session(catalog: Result<Vec<String>, ()>) -> (Module, Arc<Catalo
         .clone();
     active(
         m.registry
-            .route_submission_with_order(
+            .route_submission(
                 &m.key,
-                RunId("r1".into()),
-                m.caller.shape("r1", &SendKey::Minted, req),
-                RunKind::FreshOrResume,
-                SendKey::Minted,
-                false,
-                broca_protocol::Delivery::Queue,
-                Some(crate::actor::SendPlan {
-                    identity: "plan".into(),
-                    manifest: Some(Arc::new(manifest)),
-                    model_check: None,
-                }),
-                None,
-                None,
-                None,
-                None,
-                false,
-                None,
+                crate::session_cmd::ActorSend {
+                    list_wait: Default::default(),
+                    session_class: None,
+                    retention: None,
+                    stop_sequences_named: false,
+                    conversation_key: None,
+                    title: None,
+                    run_id: Some(RunId("r1".into())),
+                    request: Box::new(m.caller.shape("r1", &SendKey::Minted, req)),
+                    kind: RunKind::FreshOrResume,
+                    key: SendKey::Minted,
+                    skip_materialization: false,
+                    delivery: broca_protocol::Delivery::Queue,
+                    plan: Some(Box::new(crate::actor::SendPlan {
+                        identity: "plan".into(),
+                        manifest: Some(Arc::new(manifest)),
+                        model_check: None,
+                    })),
+                    order: None,
+                },
             )
             .await
             .unwrap(),

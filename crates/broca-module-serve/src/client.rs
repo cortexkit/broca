@@ -97,6 +97,11 @@ pub enum SendOutcome {
     Pending {
         submission_id: String,
     },
+    /// The session's storage was damaged while the message waited, so nobody can tell whether it
+    /// was delivered. It may have run, so it isn't sent again.
+    DeliveryUnknown {
+        submission_id: Option<String>,
+    },
 }
 
 #[derive(serde::Serialize)]
@@ -153,6 +158,9 @@ fn send_outcome(result: SendResult) -> Result<SendOutcome, ConnError> {
         }),
         SendResult::Active { run_id } => Ok(SendOutcome::Active { run_id }),
         SendResult::Pending { submission_id } => Ok(SendOutcome::Pending { submission_id }),
+        SendResult::DeliveryUnknown { submission_id, .. } => {
+            Ok(SendOutcome::DeliveryUnknown { submission_id })
+        }
         SendResult::Unknown => Err(ConnError::Protocol(
             "session.send returned an unrecognized runner state".into(),
         )),
@@ -688,6 +696,24 @@ mod tests {
                 assert!(message.contains("unrecognized runner state"));
             }
             other => panic!("unknown send state must remain non-actionable: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_send_of_unknown_delivery_reaches_the_caller_without_a_run() {
+        for submission_id in [None, Some("sub-r1".to_owned())] {
+            let mut reply = serde_json::json!({
+                "result": {"state": "finished", "delivered": {"as": "unknown"}}
+            });
+            if let Some(submission_id) = &submission_id {
+                reply["result"]["submission_id"] = submission_id.as_str().into();
+            }
+            let body = serde_json::to_vec(&reply).unwrap();
+            let result: SendResult = decode_result_envelope(&body, "decode send result").unwrap();
+            assert_eq!(
+                send_outcome(result).unwrap(),
+                SendOutcome::DeliveryUnknown { submission_id }
+            );
         }
     }
 

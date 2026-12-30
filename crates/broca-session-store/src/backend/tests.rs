@@ -19,6 +19,48 @@ fn addr() -> SessionAddr {
     SessionAddr("0123456789abcdef".into())
 }
 
+#[cfg(feature = "fs-override")]
+#[test]
+fn a_partial_recursive_removal_leaves_the_deleting_head_for_the_next_pass() {
+    use std::io;
+    let root = root();
+    let address = addr();
+    let backend = LocalBackend::new(&root);
+    let heads = root.join("heads").join(&address.0);
+    let deleting = heads.join("head.deleting");
+    let versions = heads.join("v");
+    std::fs::create_dir_all(&versions).unwrap();
+    std::fs::write(&deleting, b"deletion witness").unwrap();
+    std::fs::write(versions.join("lost"), b"prior version").unwrap();
+    std::fs::write(versions.join("saved"), b"other prior version").unwrap();
+    super::folders::BEFORE_REMOVE.with(|hook| {
+        let (heads, deleting, versions) = (heads.clone(), deleting.clone(), versions.clone());
+        *hook.borrow_mut() = Some(Box::new(move |path| {
+            let first = if path == heads {
+                // A recursive delete is allowed to visit the witness before its siblings.
+                deleting.clone()
+            } else if path == versions {
+                versions.join("lost")
+            } else {
+                return Ok(());
+            };
+            std::fs::remove_file(first)?;
+            Err(io::Error::other("interrupted recursive removal"))
+        }));
+    });
+    let result = backend.finish_deletion(&address);
+    super::folders::BEFORE_REMOVE.with(|hook| hook.borrow_mut().take());
+    assert!(
+        matches!(result, Err(BackendError::Io(error)) if error.to_string() == "interrupted recursive removal")
+    );
+    assert_eq!(std::fs::read(&deleting).unwrap(), b"deletion witness");
+    assert!(!versions.join("lost").exists());
+    assert!(versions.join("saved").exists());
+    assert!(backend.finish_deletion(&address).unwrap());
+    assert!(!heads.exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn cold_log_reads_need_no_write_access_and_do_not_block_later_writes() {
     use std::io::Write;
@@ -99,8 +141,89 @@ fn a_backend_busy_with_one_chat_does_not_hold_up_another_backend_of_the_root() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+thread_local! {
+    static SECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Every change that waits for the disk runs in one section of the host's, however many files and
+/// folders it flushes. A read and an append without a barrier enter none.
+#[test]
+fn a_change_that_waits_for_the_disk_is_one_blocking_section() {
+    use crate::codec::Id128;
+
+    fn counted(work: &mut dyn FnMut()) {
+        SECTIONS.set(SECTIONS.get() + 1);
+        work();
+    }
+    let root = root();
+    let backend = LocalBackend::new(&root).with_blocking_section(counted);
+    let (s, log, change) = (addr(), Id128([1; 16]), Id128([7; 16]));
+    let object = format!("{}/pages/00", hex(&change.0));
+    SECTIONS.set(0);
+    block_on(async {
+        backend.write_head(&s, b"head", None, 1).await.unwrap();
+        assert_eq!(SECTIONS.take(), 1, "a head commit");
+        backend.create_log(&s, &log, 1).await.unwrap();
+        assert_eq!(SECTIONS.take(), 1, "a new log");
+        let end = backend.append_log(&s, &log, b"abc", 0, 1, true).await;
+        assert_eq!(end.unwrap(), 3);
+        assert_eq!(SECTIONS.take(), 1, "an append with a barrier");
+        let end = backend.append_log(&s, &log, b"def", 3, 1, false).await;
+        assert_eq!(end.unwrap(), 6);
+        assert_eq!(SECTIONS.take(), 0, "an append without a barrier");
+        assert!(backend.read_head(&s).await.unwrap().is_some());
+        assert_eq!(backend.read_log(&s, &log, 0..6).await.unwrap(), b"abcdef");
+        assert_eq!(SECTIONS.take(), 0, "reads of the head and the log");
+        backend.truncate_log(&s, &log, 3, 6, 1).await.unwrap();
+        assert_eq!(SECTIONS.take(), 1, "a cut of the log");
+        backend.put_object(&s, &object, b"page", 1).await.unwrap();
+        assert_eq!(SECTIONS.take(), 1, "an object");
+        backend.sync_objects(&s, &change, 1).await.unwrap();
+        assert_eq!(SECTIONS.take(), 1, "the names of a change's objects");
+        backend.delete_object(&s, &object, 1).await.unwrap();
+        assert_eq!(SECTIONS.take(), 1, "the deletion of an object");
+        backend.delete_change(&s, &change, 1).await.unwrap();
+        assert_eq!(SECTIONS.take(), 1, "the deletion of a change's objects");
+        backend.delete_log(&s, &log, 1).await.unwrap();
+        assert_eq!(SECTIONS.take(), 1, "the deletion of a log");
+        backend.put_setup("aa", b"part").await.unwrap();
+        assert_eq!(SECTIONS.take(), 1, "a setup part");
+        assert!(backend.get_setup("aa").await.unwrap().is_some());
+        assert_eq!(SECTIONS.take(), 0, "a read of a setup part");
+        // Refused inside its section, a change reports the refusal as it does without one.
+        assert!(matches!(
+            backend.write_head(&s, b"late", Some(4), 5).await,
+            Err(BackendError::Fenced)
+        ));
+        assert_eq!(SECTIONS.take(), 1, "a refused head commit");
+        backend.delete_session(&s, 1).await.unwrap();
+        assert_eq!(SECTIONS.take(), 1, "the deletion of a session");
+    });
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 fn versions_dir(root: &std::path::Path) -> PathBuf {
     root.join("heads").join(&addr().0).join("v")
+}
+
+#[test]
+fn finishing_a_deletion_never_treats_an_unreadable_head_as_absent() {
+    let root = root();
+    let backend = LocalBackend::new(&root);
+    let address = addr();
+    block_on(backend.write_head(&address, b"old head", None, 1)).unwrap();
+    let heads = backend.head_dir(&address);
+    let head = heads.join("head");
+    let witness = heads.join(super::DELETING);
+    std::fs::rename(&head, &witness).unwrap();
+    std::fs::create_dir(&head).unwrap();
+    assert!(!backend.finish_deletion(&address).unwrap());
+    assert!(versions_dir(&root).join("1").exists());
+    assert!(witness.exists());
+    std::fs::remove_dir(head).unwrap();
+    assert!(backend.finish_deletion(&address).unwrap());
+    assert!(!heads.exists());
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// Sets the time version `version`'s file was written to `age` before now.
@@ -360,6 +483,69 @@ mod namespace_barriers {
         }));
         operation();
         DIR_SYNCS.take().unwrap().calls
+    }
+
+    #[cfg(feature = "fs-override")]
+    #[test]
+    fn older_head_versions_are_gone_and_synced_before_the_deleting_head_is_unlinked() {
+        use std::io;
+        for unlink_witness in [false, true] {
+            let root = root();
+            let address = addr();
+            let backend = LocalBackend::new(&root);
+            block_on(backend.write_head(&address, b"older head", None, 1)).unwrap();
+            block_on(backend.write_head(&address, b"current head", Some(1), 2)).unwrap();
+            let heads = root.join("heads").join(&address.0);
+            let versions = heads.join("v");
+            assert!(versions.join("1").is_file());
+
+            super::super::folders::BEFORE_REMOVE.with(|hook| {
+                let heads = heads.clone();
+                *hook.borrow_mut() = Some(Box::new(move |path| {
+                    if path != heads {
+                        return Ok(());
+                    }
+                    if unlink_witness {
+                        // The recursive removal can unlink the deleting head and then fail.
+                        std::fs::remove_file(heads.join("head.deleting"))?;
+                    }
+                    Err(io::Error::other("interrupted at the deleting head"))
+                }));
+            });
+            let syncs = trace_dir_syncs(versions.clone(), || {
+                let result = block_on(backend.delete_session(&address, 2));
+                assert!(
+                    matches!(result, Err(BackendError::Io(error)) if error.to_string() == "interrupted at the deleting head")
+                );
+            });
+            super::super::folders::BEFORE_REMOVE.with(|hook| hook.borrow_mut().take());
+            drop(backend);
+
+            let reopened = LocalBackend::new(&root);
+            let (live, interrupted) = reopened.stored_sessions_and_deletions().unwrap();
+            assert!(live.is_empty());
+            if unlink_witness {
+                assert!(interrupted.is_empty());
+                assert!(!reopened.finish_deletion(&address).unwrap());
+            } else {
+                assert_eq!(interrupted.as_slice(), std::slice::from_ref(&address));
+                assert!(reopened.finish_deletion(&interrupted[0]).unwrap());
+                assert!(!heads.exists());
+            }
+            assert!(
+                !versions.exists(),
+                "no previous version can be left without a deleting head"
+            );
+            assert!(
+                syncs.contains(&(heads, false)),
+                "the head directory was not synced after removing the old versions"
+            );
+            assert_eq!(
+                reopened.stored_sessions_and_deletions().unwrap(),
+                (vec![], vec![])
+            );
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[test]

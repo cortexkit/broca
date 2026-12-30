@@ -63,6 +63,8 @@ pub enum FoldError {
     InvalidHarnessMove(crate::codec::DecodeError),
     /// A saved late result could not be attached to its held call or kept until its terminal.
     HarnessHeldResult(&'static str),
+    /// A restore boundary arrived while the latest run was unfinished or sends were queued.
+    RestoreBoundary(&'static str),
 }
 
 /// The ledger events that change a run's state but aren't folded yet.
@@ -304,6 +306,20 @@ impl OpenBatch {
     pub fn sleep(&self, position: usize) -> Option<(u64, u64)> {
         let call = &self.calls[position];
         Some((call.slept_from_ms?, call.wake_at_ms?))
+    }
+
+    /// Whether nothing outside the runner still owes this batch a result, so that a resume can
+    /// finish it without sending any of its calls a second time: every call has its outcome, or
+    /// the runner's own sleeps are what is left. The runner starts a sleep only once every call it
+    /// sent has a result, so beside a started sleep a call without an outcome is another clock
+    /// call, or a refusal that is still to be written; neither ever left the runner.
+    pub fn runner_can_finish(&self) -> bool {
+        let sleep_started = self.calls.iter().any(|call| call.wake_at_ms.is_some());
+        (0..self.calls.len()).all(|position| match self.state(position) {
+            CallState::Terminated => true,
+            CallState::Sleeping | CallState::NotSent => sleep_started,
+            CallState::ProviderHeld | CallState::HeldSuccessor | CallState::Dispatched => false,
+        })
     }
 
     /// Calls that may have run without a recorded result.
@@ -645,6 +661,24 @@ state! {
             reset: "run_start or refresh_applied",
             bound: Bound::PerRun("tools removed by plan applies"),
         },
+    }
+    runtime {
+        /// The run's last step asked for calls and met a stop condition: none of the calls is
+        /// sent, and the run ends there. The results of its calls and the run's end are written
+        /// before the log can be sealed, so a checkpoint never has to carry this.
+        pub stop_met: bool => {
+            owner: "run loop",
+            reset: "the next step's start or the run's end",
+            bound: Bound::Fixed,
+        },
+        /// The run gave up its scope in its last tool batch, as the outcome of a call that was not
+        /// sent for it says. The run then only ends. A log isn't sealed while a batch is open, so a
+        /// checkpoint never has to carry this.
+        pub scope_given_up: bool => {
+            owner: "tool router",
+            reset: "the next step's start or end, or the run's end",
+            bound: Bound::Fixed,
+        },
     } => validate_run
 }
 
@@ -767,6 +801,8 @@ impl Run {
             keep_warm: start.keep_warm.clone(),
             on_restart: start.on_restart.clone(),
             start: Some(start.clone()),
+            stop_met: false,
+            scope_given_up: false,
         }
     }
 
@@ -783,7 +819,6 @@ impl Run {
         calls
     }
 
-    /// What a resume must do. The order matters: the first rule that applies decides.
     /// How many steered or delivered messages wait for the next step boundary.
     pub fn pending_messages(&self) -> usize {
         self.pending_steers
@@ -792,6 +827,17 @@ impl Run {
             .sum()
     }
 
+    /// Whether the messages in `pending_steers` stay there when the next `StepStart` is applied.
+    /// They do while the newest pause is for an account limit, or for a spending limit after a
+    /// step of the run started. Every other start clears them, so whoever writes it has to place
+    /// them in the same batch, or they are lost; and whoever writes a start that keeps them must
+    /// not place them, or they are placed twice.
+    pub fn next_start_keeps_waiting(&self) -> bool {
+        self.account_limit_pause.is_some()
+            || (self.paused == Some(PauseReason::SpendLimit) && self.provider_call_started)
+    }
+
+    /// What a resume must do. The order matters: the first rule that applies decides.
     pub fn resolution(&self) -> Resolution {
         let indeterminate = self.indeterminate();
         let open = self.finished.is_none();
@@ -1080,17 +1126,17 @@ state! {
         },
         /// The run of the newest request the provider accepted: a step's end, or an attempt
         /// that reached the cache. A compaction ride compares that run's model, tier, account
-        /// and surface with the current run's.
+        /// and surface with the current run's. Cleared by a restore boundary.
         13 opt pub last_send_run: String => {
             owner: "compaction",
-            reset: "never",
+            reset: "restore_boundary",
             bound: Bound::Fixed,
         },
         /// The newest request that reached the provider's cache, by when it was sent: the cache's
-        /// lifetime counts from it.
+        /// lifetime counts from it. Cleared by a restore boundary.
         14 opt pub last_cache_send: CacheSend => {
             owner: "compaction",
-            reset: "never",
+            reset: "restore_boundary",
             bound: Bound::Fixed,
         },
         /// The ledger holds a record of the first compaction protocol: its notices, waits and
@@ -1119,10 +1165,10 @@ state! {
         },
         /// The request digest of the newest attempt that reached the cache. A warm of the
         /// source model's cache counts as reaching the cache only when it refreshed that
-        /// request.
+        /// request. Cleared by a restore boundary.
         18 opt pub last_cache_attempt_digest: crate::codec::Digest => {
             owner: "compaction",
-            reset: "never",
+            reset: "restore_boundary",
             bound: Bound::Fixed,
         },
         /// Who drove the session's runs, which decides who may act on it as its owner.
@@ -1139,10 +1185,11 @@ state! {
         },
         /// The runs whose spend facts are owed to the usage export: a run's end adds it, unless
         /// the run was seeded from an import or fork and so never called a provider, and its
-        /// `Billed` record removes it. The store actor bills every run listed here.
+        /// `Billed` record removes it. The store actor bills every run listed here. A restore
+        /// boundary also clears it without claiming any of it was billed.
         21 rep pub billing_owed: String => {
             owner: "billing",
-            reset: "billed",
+            reset: "billed or restore_boundary",
             bound: Bound::OpenWork("runs that ended and aren't billed yet"),
         },
         /// Where an import's id map is stored, from the seeded run start that names it. Reads
@@ -1508,6 +1555,20 @@ impl ManifestRef {
         })
     }
 
+    /// The manifest that a record keeps in JSON as `kept`: its setup parts by kind and digest, and
+    /// the rest of its members. A queued send's receipt and a run's choices can hold one.
+    pub fn of_kept(kept: &serde_json::Value) -> Result<Self, String> {
+        let parts = kept.get("parts").and_then(serde_json::Value::as_array);
+        let parts = parts.ok_or("a kept plan manifest names no parts")?;
+        Ok(Self {
+            parts: parts
+                .iter()
+                .map(crate::record::PartRef::from_json)
+                .collect::<Result<_, _>>()?,
+            rest: kept.get("rest").filter(|rest| !rest.is_null()).cloned(),
+        })
+    }
+
     /// The manifest `refresh` fetched.
     pub fn of_refresh(refresh: &crate::record::SessionRefresh) -> Self {
         Self {
@@ -1704,7 +1765,9 @@ pub fn latest_plan_notes(
         .rev()
 }
 
+mod last_step;
 mod note_copies;
+pub use last_step::scope_has_ended;
 
 /// Name retained by the first compaction protocol's applied view for a generic ledger event.
 /// The fold counts it as a prefix rebuild, as it does the current contract's applied event.
@@ -1908,11 +1971,16 @@ state! {
 }
 
 impl Owner {
-    /// File import records ownership and history, but only a real owner send applies a plan.
-    pub fn awaiting_import_admission(&self) -> bool {
+    /// The import seed carries retention and ownership but isn't a real model run. Keep it
+    /// until the first such run replaces it, even if an adoption supplied the plan first.
+    pub fn has_import_seed(&self) -> bool {
         self.first_start
             .as_ref()
             .is_some_and(|start| start.seeded == Some(true) && start.imported_ids.is_some())
+    }
+
+    pub fn awaiting_import_admission(&self) -> bool {
+        self.opened_plan.is_none() && self.has_import_seed()
     }
 
     /// Whether the next send freezes the session's first applied manifest.
@@ -1924,7 +1992,9 @@ impl Owner {
         let Some(opening) = &adopted.opening else {
             return Ok(());
         };
-        if self.episodes != 0 || self.opened_plan.is_some() || adopted.last_ordinal.is_some() {
+        if opening.import_generation.is_none()
+            && (self.episodes != 0 || self.opened_plan.is_some() || adopted.last_ordinal.is_some())
+        {
             return Err(FoldError::SessionOpening(
                 "the session was already recorded",
             ));
@@ -1951,8 +2021,30 @@ impl Owner {
                 "the opening does not name its applied plan",
             ));
         }
-        self.first_principal = Some(opening.principal.clone());
-        self.principals.push(opening.principal.clone());
+        if opening.import_generation.is_some() {
+            let original = self.first_principal.as_ref().and_then(|value| {
+                serde_json::from_value::<broca_protocol::BindPrincipal>(value.clone()).ok()
+            });
+            if original.as_ref() != Some(&principal) {
+                return Err(FoldError::SessionOpening(
+                    "the import belongs to another owner",
+                ));
+            }
+            if let Some(value) = &self.scope {
+                let mut frozen: broca_protocol::SessionScope =
+                    serde_json::from_value(value.clone())
+                        .map_err(|_| FoldError::SessionOpening("invalid import scope"))?;
+                frozen.scope_epoch = frozen.scope_epoch.max(scope.scope_epoch);
+                if frozen != scope {
+                    return Err(FoldError::SessionOpening(
+                        "the import belongs to another scope",
+                    ));
+                }
+            }
+        } else {
+            self.first_principal = Some(opening.principal.clone());
+            self.principals.push(opening.principal.clone());
+        }
         self.scope = Some(opening.scope.clone());
         self.opened_plan = Some(manifest);
         Ok(())
@@ -1969,7 +2061,7 @@ impl Owner {
                 self.first_principal = principal.cloned();
             }
             self.first_start = Some(start.clone());
-        } else if self.awaiting_import_admission() && start.seeded != Some(true) {
+        } else if self.has_import_seed() && start.seeded != Some(true) {
             // Keep the import's owner and scope, but future plan/baseline reads must use the
             // first admitted run rather than the seed's placeholder model and empty setup.
             self.first_start = Some(start.clone());
@@ -2094,6 +2186,21 @@ fn active_refusal_round(schedule: &serde_json::Value) -> bool {
 }
 
 impl Operations {
+    /// Installing the compaction provider's summaries can create plan bookkeeping without a manifest.
+    /// Only the completed import may exist: no later run has started and no plan is on record.
+    pub fn pending_import_generation(&self) -> Option<crate::codec::Id128> {
+        if !self.owner.awaiting_import_admission()
+            || self.owner.episodes != 1
+            || self.run.as_ref()?.finished.is_none()
+            || self.plan.as_ref().is_some_and(|plan| {
+                plan.current.is_some() || plan.accepted.is_some() || plan.pending.is_some()
+            })
+        {
+            return None;
+        }
+        Some(self.imported_ids.as_ref()?.generation)
+    }
+
     /// A queued send joins the queue; a run that consumes it, a retraction, an ended send or a
     /// delivery into a running run removes it.
     fn apply_queue(&mut self, record: &Record) {
@@ -2240,6 +2347,19 @@ impl Operations {
         self.apply_at(None, record)
     }
 
+    /// A `RestoreBoundary` may land only once the latest run, if any, is finished and no send
+    /// waits in the queue. Shared by the fold and the append's early check so both refuse the
+    /// same states.
+    pub(crate) fn check_restore_boundary(&self) -> Result<(), FoldError> {
+        if self.run.as_ref().is_some_and(|run| run.finished.is_none()) {
+            return Err(FoldError::RestoreBoundary("the latest run is unfinished"));
+        }
+        if !self.queue.is_empty() {
+            return Err(FoldError::RestoreBoundary("sends are still queued"));
+        }
+        Ok(())
+    }
+
     /// The newest message placed before the session enrolled in the current compaction
     /// contract, if it enrolled.
     pub fn enrolled_through(&self) -> Option<u64> {
@@ -2260,8 +2380,8 @@ impl Operations {
     }
 
     /// A run's end makes its billing owed, unless the latest run it ends was seeded and never
-    /// called a provider; `Billed` settles it. Applied before the run fold, which reads the
-    /// same end.
+    /// called a provider; `Billed` settles it. A restore boundary drops what is still owed without
+    /// asserting that any of it was paid. Applied before the run fold, which reads the same end.
     fn apply_billing(&mut self, record: &Record) {
         match record {
             Record::RunEnd(end) => {
@@ -2274,14 +2394,21 @@ impl Operations {
                 }
             }
             Record::Billed(billed) => self.billing_owed.retain(|owed| *owed != billed.run_id),
+            Record::RestoreBoundary(_) => self.billing_owed.clear(),
             _ => {}
         }
     }
 
     /// The session's latest sends: a run's start names the current model, an attempt its
-    /// request's size and whether it reached the cache, and a step's end the newest step.
+    /// request's size and whether it reached the cache, and a step's end the newest step. A restore
+    /// boundary clears the pre-restore cache and send evidence so nothing refreshes or rides it.
     fn apply_sends(&mut self, record: &Record) {
         match record {
+            Record::RestoreBoundary(_) => {
+                self.last_cache_send = None;
+                self.last_cache_attempt_digest = None;
+                self.last_send_run = None;
+            }
             Record::RunStart(start) => {
                 self.estimate
                     .get_or_insert_with(Estimate::default)
@@ -2429,6 +2556,10 @@ impl Operations {
         if record.stream() != Stream::Ledger {
             return Err(FoldError::TranscriptRecord(record.name()));
         }
+        // Checked before any state changes so a refused boundary leaves the fold untouched.
+        if matches!(record, Record::RestoreBoundary(_)) {
+            self.check_restore_boundary()?;
+        }
         // A delivery takes its send out of the queue; the messages it delivers keep who sent it,
         // and the send's marks.
         let delivered_send = match record {
@@ -2463,10 +2594,16 @@ impl Operations {
         }
         match record {
             Record::SessionAdopted(adopted) => {
-                if adopted.opening.is_some() && (self.plan.is_some() || !self.queue.is_empty()) {
-                    return Err(FoldError::SessionOpening(
-                        "the session was already recorded",
-                    ));
+                if let Some(opening) = &adopted.opening {
+                    let eligible = match opening.import_generation {
+                        Some(id) => self.pending_import_generation() == Some(id),
+                        None => self.plan.is_none(),
+                    };
+                    if !eligible || !self.queue.is_empty() {
+                        return Err(FoldError::SessionOpening(
+                            "the session was already recorded",
+                        ));
+                    }
                 }
                 self.owner.fold_opening(adopted)?;
                 if let Some(opening) = &adopted.opening {
@@ -2669,6 +2806,7 @@ impl Operations {
         let Some(run) = self.run.as_mut() else {
             return Ok(());
         };
+        run.fold_last_step(record);
         if let Record::RefreshApplied(applied) = record {
             run.removals.clone_from(&applied.removals);
         }
@@ -2737,8 +2875,7 @@ impl Operations {
                 }
             }
             Record::StepStart(start) => {
-                let replaying_spend =
-                    run.paused == Some(PauseReason::SpendLimit) && run.provider_call_started;
+                let keeps_waiting = run.next_start_keeps_waiting();
                 run.step_request = None;
                 run.step_attempt = None;
                 run.step_mid = start.mid.clone();
@@ -2747,7 +2884,7 @@ impl Operations {
                 run.provider_call_started = true;
                 // A quota replay restarts the attempt but leaves pending input for the next new
                 // step. Older readers clear that input on every start, even this replay's.
-                if run.account_limit_pause.is_none() && !replaying_spend {
+                if !keeps_waiting {
                     run.pending_steers.clear();
                 }
                 run.account_limit_pause = None;

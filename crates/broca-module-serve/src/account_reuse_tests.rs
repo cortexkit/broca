@@ -86,6 +86,8 @@ struct ReuseRig {
     session:
         broca_session_store::session::Session<&'static broca_session_store::backend::MemoryBackend>,
     parts: broca_session_loop::parts::SharedParts,
+    /// The context and output limit the caller gives with each send.
+    caller: (Option<u64>, Option<u64>),
 }
 
 impl ReuseRig {
@@ -132,6 +134,7 @@ impl ReuseRig {
             parts: broca_session_loop::parts::SharedParts::new(Box::new(
                 broca_session_loop::parts::MemoryParts::default(),
             )),
+            caller: (None, None),
         }
     }
 
@@ -175,6 +178,7 @@ impl ReuseRig {
         let mut req = drift_request(&self.root);
         req.model = broca_protocol::request::ModelHandle::new(provider, "alias-model");
         req.run_id = broca_protocol::RunId(run.into());
+        (req.context_limit, req.generation.max_output_tokens) = self.caller;
         req.input = vec![broca_protocol::Message::new(
             broca_protocol::Role::User,
             vec![broca_protocol::ContentBlock::Text { text: run.into() }],
@@ -205,16 +209,23 @@ impl ReuseRig {
         .await
     }
 
+    fn start(&self) -> &broca_session_store::record::RunStart {
+        let run = self.session.operations.run.as_ref().unwrap();
+        run.start.as_ref().unwrap()
+    }
+
+    /// The context limit and the output cap the session's last run froze.
+    fn frozen_limits(&self) -> (Option<u64>, Option<u64>) {
+        let config =
+            broca_session_loop::run::run_config_of_start(self.start(), &self.parts).unwrap();
+        (
+            config.context_limit,
+            config.frozen_render_config["max_output_tokens"].as_u64(),
+        )
+    }
+
     fn frozen(&self) -> broca_core::AuthSelection {
-        let start = self
-            .session
-            .operations
-            .run
-            .as_ref()
-            .unwrap()
-            .start
-            .as_ref()
-            .unwrap();
+        let start = self.start();
         serde_json::from_value(start.auth_selection.clone().unwrap()).unwrap()
     }
 
@@ -228,6 +239,53 @@ impl ReuseRig {
         let frozen = self.frozen();
         assert_eq!(frozen.credential_id, PREVIOUS);
         assert_eq!(frozen.account_decision.unwrap().path, "routed");
+    }
+
+    /// Fold a run like the last one that began on the other listed account and was moved to the
+    /// last one's account before it ended. `lowered` are the context and output limit that the
+    /// move froze, if the new account's were lower than the run's.
+    async fn moved_run(&mut self, lowered: Option<(u64, u64)>) {
+        let mut start = self.start().clone();
+        let config = broca_session_loop::run::run_config_of_start(&start, &self.parts).unwrap();
+        start.run_id = "moved-run".into();
+        let moved_to = start.auth_selection.clone().unwrap();
+        let mut started_on = moved_to.clone();
+        started_on["credential_id"] = json!(OTHER);
+        started_on["resolved_credential_id"] = json!(OTHER);
+        started_on["account_ref"] = json!("personal-account");
+        start.auth_selection = Some(started_on);
+        let run_id = start.run_id.clone();
+        let mut records = vec![Record::RunStart(Box::new(start))];
+        if let Some((context, output)) = lowered {
+            let mut render_config = config.frozen_render_config;
+            render_config["max_output_tokens"] = json!(output);
+            records.push(Record::ConfigRefrozen(
+                broca_session_store::record::ConfigRefrozen {
+                    run_id: run_id.clone(),
+                    ts_ms: None,
+                    renderer_version: config.renderer_version,
+                    render_config,
+                    context_limit: Some(context),
+                },
+            ));
+        }
+        records.push(Record::AuthRefrozen(
+            broca_session_store::record::AuthRefrozen {
+                run_id: run_id.clone(),
+                ts_ms: None,
+                auth_selection: moved_to,
+            },
+        ));
+        records.push(Record::RunEnd(RunEnd {
+            run_id,
+            reason: RunFinishReason::Completed,
+            usage: None,
+            ts_ms: None,
+            retries_used: 0,
+            interrupt_reason: None,
+            error: None,
+        }));
+        self.session.append(&records, true).await.unwrap();
     }
 
     async fn reused(&mut self, run: &str, queued: bool) {
@@ -294,6 +352,117 @@ async fn routing_outage_reuses_the_same_models_frozen_limits() {
         let body: Value = serde_json::from_slice(&request.body).unwrap();
         assert_eq!(body["max_tokens"], 703);
     }
+}
+
+/// A caller's limits count for its own message. While routing gives no answer, the next message
+/// has the limits routing set for the account, lowered by what its own caller asks for.
+#[tokio::test]
+async fn routing_outage_never_passes_one_callers_limits_to_the_next_message() {
+    let mut rig = ReuseRig::new("reuse-caller-limits", true).await;
+    *rig.router.limits.lock().unwrap() = Some(json!({
+        "context_tokens": 9_000, "output_tokens": 703,
+        "source": {"context_tokens": {"from":"rule"}, "output_tokens": {"from":"rule"}}
+    }));
+    let routings = (Some(9_000), Some(703));
+    let kept = broca_records::record::RouteLimits {
+        context_tokens: routings.0,
+        output_tokens: routings.1,
+    };
+    rig.caller = (Some(8_000), Some(500));
+    rig.first_run().await;
+    assert_eq!(rig.frozen_limits(), (Some(8_000), Some(500)));
+    assert_eq!(rig.start().route_limits(), Some(kept));
+
+    rig.router.answer(RoutingAnswer::Unreachable);
+    rig.caller = (None, None);
+    rig.reused("no-limits", false).await;
+    assert_eq!(rig.frozen_limits(), routings);
+    assert_eq!(rig.start().route_limits(), None, "nothing was hidden");
+
+    rig.caller = (Some(8_500), Some(600));
+    rig.reused("other-limits", false).await;
+    assert_eq!(rig.frozen_limits(), (Some(8_500), Some(600)));
+
+    rig.caller = (None, None);
+    rig.reused("no-limits-again", false).await;
+    assert_eq!(rig.frozen_limits(), routings);
+
+    let requests = rig.provider.requests.lock().unwrap();
+    let caps: Vec<_> = requests
+        .iter()
+        .map(|request| {
+            serde_json::from_slice::<Value>(&request.body).unwrap()["max_tokens"].clone()
+        })
+        .collect();
+    assert_eq!(caps, [500, 703, 600, 703]);
+}
+
+/// The last message was moved to another account, whose limits were not recorded because the
+/// message's own were lower. While routing gives no answer, the next message on that account must
+/// not get the limits of the account before it, nor the model's: only what is known to be allowed.
+#[tokio::test]
+async fn routing_outage_never_passes_the_first_accounts_limits_to_the_one_a_run_was_moved_to() {
+    let both = json!({
+        "context_tokens": 9_000, "output_tokens": 703,
+        "source": {"context_tokens": {"from":"rule"}, "output_tokens": {"from":"rule"}}
+    });
+    let only_context = json!({
+        "context_tokens": 9_000, "source": {"context_tokens": {"from":"rule"}}
+    });
+    for (name, limits, caller, lowered, kept) in [
+        ("both", &both, (Some(8_000), Some(500)), None, (8_000, 500)),
+        (
+            "context",
+            &only_context,
+            (None, Some(500)),
+            None,
+            (9_000, 500),
+        ),
+        (
+            "lowered",
+            &both,
+            (Some(8_000), Some(500)),
+            Some((7_000, 400)),
+            (7_000, 400),
+        ),
+    ] {
+        let mut rig = ReuseRig::new(&format!("reuse-moved-limits-{name}"), true).await;
+        *rig.router.limits.lock().unwrap() = Some(limits.clone());
+        rig.caller = caller;
+        rig.first_run().await;
+        rig.moved_run(lowered).await;
+        rig.router.answer(RoutingAnswer::Unreachable);
+        rig.caller = (None, None);
+        rig.reused("after-the-move", false).await;
+        assert_eq!(rig.frozen_limits(), (Some(kept.0), Some(kept.1)), "{name}");
+        let requests = rig.provider.requests.lock().unwrap();
+        let sent: Value = serde_json::from_slice(&requests.last().unwrap().body).unwrap();
+        assert_eq!(sent["max_tokens"], kept.1, "{name}");
+    }
+}
+
+/// Where routing set no limits, the model's own apply to a message whose caller gives none.
+#[tokio::test]
+async fn routing_outage_keeps_the_models_limits_where_routing_set_none() {
+    let mut rig = ReuseRig::new("reuse-model-limits", true).await;
+    rig.first_run().await;
+    let models = rig.frozen_limits();
+    let limited = (Some(50_000), Some(500));
+    assert_ne!(models, limited);
+    rig.caller = limited;
+    rig.send("limited", "deepseek", false, None)
+        .await
+        .result
+        .unwrap();
+    assert_eq!(rig.frozen_limits(), limited);
+
+    rig.router.answer(RoutingAnswer::Unreachable);
+    rig.caller = (None, None);
+    rig.reused("no-limits", false).await;
+    assert_eq!(rig.frozen_limits(), models);
+    rig.caller = limited;
+    rig.reused("limited-again", false).await;
+    assert_eq!(rig.frozen_limits(), limited);
 }
 
 #[tokio::test]
@@ -363,41 +532,7 @@ async fn routing_silence_reuses_the_only_listed_account() {
 async fn routing_silence_reuses_the_account_the_previous_run_was_moved_to() {
     let mut rig = ReuseRig::new("reuse-after-a-move", true).await;
     rig.first_run().await;
-    // Fold a run that began on the other listed account and moved to this one mid-run.
-    let start = rig.session.operations.run.as_ref().unwrap().start.clone();
-    let mut start = start.unwrap();
-    start.run_id = "moved-run".into();
-    let moved_to = start.auth_selection.clone().unwrap();
-    let mut started_on = moved_to.clone();
-    started_on["credential_id"] = json!(OTHER);
-    started_on["resolved_credential_id"] = json!(OTHER);
-    started_on["account_ref"] = json!("personal-account");
-    start.auth_selection = Some(started_on);
-    let moved = broca_session_store::record::AuthRefrozen {
-        run_id: start.run_id.clone(),
-        ts_ms: None,
-        auth_selection: moved_to,
-    };
-    let end = RunEnd {
-        run_id: start.run_id.clone(),
-        reason: RunFinishReason::Completed,
-        usage: None,
-        ts_ms: None,
-        retries_used: 0,
-        interrupt_reason: None,
-        error: None,
-    };
-    rig.session
-        .append(
-            &[
-                Record::RunStart(Box::new(start)),
-                Record::AuthRefrozen(moved),
-                Record::RunEnd(end),
-            ],
-            true,
-        )
-        .await
-        .unwrap();
+    rig.moved_run(None).await;
     rig.router.answer(RoutingAnswer::Silent);
     rig.reused("after-the-move", false).await;
 }

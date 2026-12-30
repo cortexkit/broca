@@ -9,7 +9,7 @@ use crate::{
     backend::{BackendError, LocalBackend, SessionAddr, SessionBackend, Version},
     codec::{hex, Id128, Message as _},
     head::{self, Head, MoveResidence, Residence, SessionTriple},
-    keys::{Cipher, DeploymentKey},
+    keys::{Cipher, DataKey, DeploymentKey},
 };
 
 pub const FORMAT: &str = "broca-store-export/1";
@@ -223,14 +223,24 @@ impl Export {
         addr: &SessionAddr,
         deployment: &DeploymentKey,
     ) -> Result<(Head, Version), Error> {
+        let (head, _, version) = self.open_head(addr, deployment)?;
+        Ok((head, version))
+    }
+
+    /// [`Export::head`], with the session's data key.
+    fn open_head(
+        &self,
+        addr: &SessionAddr,
+        deployment: &DeploymentKey,
+    ) -> Result<(Head, DataKey, Version), Error> {
         let stored = self
             .files
             .get(&format!("heads/{}/head", addr.0))
             .ok_or_else(|| invalid("missing export head"))?;
         let mut bytes = stored.as_slice();
         let version = u64::from_le_bytes(take(&mut bytes, 8)?.try_into().unwrap());
-        let (head, _) = head::open(bytes, deployment).map_err(invalid)?;
-        Ok((head, version))
+        let (head, key) = head::open(bytes, deployment).map_err(invalid)?;
+        Ok((head, key, version))
     }
 
     fn check(&self, addr: &SessionAddr, deployment: &DeploymentKey) -> Result<(), Error> {

@@ -236,3 +236,27 @@ impl Drop for RouteCloser {
         self.shutdown.cancel();
     }
 }
+
+/// A route opened for one question. It closes when this is dropped, after the answer or when the
+/// caller stops waiting for one: the connection it is on lives as long as Model Runner does, so a
+/// route left open would stay.
+pub(crate) struct OwnRoute {
+    pub(crate) handle: RouteHandle,
+    closer: Arc<RouteCloser>,
+}
+
+impl OwnRoute {
+    pub(crate) fn new(handle: RouteHandle, closer: Arc<RouteCloser>) -> Self {
+        Self { handle, closer }
+    }
+}
+
+impl Drop for OwnRoute {
+    fn drop(&mut self) {
+        // Without a runtime the connection is gone too, and its routes with it.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let (handle, closer) = (self.handle, Arc::clone(&self.closer));
+            runtime.spawn(async move { closer.close(handle).await });
+        }
+    }
+}

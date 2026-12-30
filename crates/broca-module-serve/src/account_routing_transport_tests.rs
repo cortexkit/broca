@@ -131,9 +131,18 @@ impl RoutingDaemon {
                                 write_frame(&mut stream, &response).await.unwrap();
                                 continue;
                             }
-                            let ClientControlRequest::RouteOpen { target, .. } = request else {
+                            let ClientControlRequest::RouteOpen {
+                                target,
+                                consumer_capabilities,
+                                ..
+                            } = request
+                            else {
                                 panic!("expected catalog.list or route.open");
                             };
+                            assert_eq!(
+                                consumer_capabilities,
+                                Some(vec!["open-spend-limit/v1".into()])
+                            );
                             let subc_protocol::RouteTarget::ManagementSurface { module_id } =
                                 target
                             else {
@@ -396,6 +405,28 @@ async fn routing_capabilities_age_bound_recovers_an_unknown_provider() {
         Declared
     );
     assert_eq!(daemon.catalog_reads.load(Ordering::SeqCst), 2);
+}
+
+/// Routing changed what it supports, and came back at all, while the computer slept. The first send
+/// after the wake asks it again.
+#[cfg(feature = "test-clock")]
+#[tokio::test]
+async fn routing_capabilities_are_read_again_after_a_sleep() {
+    use crate::routing_capabilities::CapabilitySupport::*;
+    let night = Duration::from_secs(8 * 60 * 60);
+    let daemon = RoutingDaemon::start(capability_reply(true), false).await;
+    let listed = std::mem::take(&mut *daemon.catalog.lock().unwrap());
+    let client = daemon.client();
+    assert_eq!(client.capability("account_continue").await, Unknown);
+    *daemon.catalog.lock().unwrap() = listed;
+    broca_core::clock::pretend_sleep(night);
+    assert_eq!(client.capability("account_continue").await, Declared);
+    *daemon.reply.lock().unwrap() = capability_reply(false);
+    assert_eq!(client.capability("account_continue").await, Declared);
+    assert_eq!(daemon.request_bodies().len(), 1);
+    broca_core::clock::pretend_sleep(night);
+    assert_eq!(client.capability("account_continue").await, NotDeclared);
+    assert_eq!(daemon.request_bodies().len(), 2);
 }
 
 #[tokio::test]

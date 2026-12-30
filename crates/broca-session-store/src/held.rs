@@ -85,6 +85,7 @@ no_heap!(
     broca_protocol::content::FinishReason,
     broca_protocol::caller::RunFinishReason,
     broca_protocol::caller::PauseReason,
+    broca_protocol::tags::ReplyCleaning,
 );
 
 impl HeldBytes for String {

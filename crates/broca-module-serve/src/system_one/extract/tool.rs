@@ -84,6 +84,11 @@ impl Extractor {
         {
             Ok(None) => Ok(self.clairic.clone()),
             Ok(Some(source)) => Ok(Arc::new(self.clairic.with_source(source))),
+            Err(ToolSignIn::Missing(reason)) => Err(cortexkit_llm_tools::errors::refusal(
+                COST_UNPRICEABLE,
+                reason,
+            )
+            .expect("the contract classifies cost_unpriceable")),
             Err(ToolSignIn::Ineligible(reason)) => Err(unbillable(&reason)),
             Err(ToolSignIn::Unavailable(reason)) => Err(cortexkit_llm_tools::errors::refusal(
                 "provider_error",

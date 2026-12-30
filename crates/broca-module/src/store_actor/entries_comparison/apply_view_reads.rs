@@ -116,6 +116,7 @@ async fn history(
                 reply_method: None,
                 imported_display: None,
                 changed_by: Vec::new(),
+                reply_cleaning: None,
                 turn_end_word: None,
                 runner_tag_base: None,
                 legacy_view_seq: None,

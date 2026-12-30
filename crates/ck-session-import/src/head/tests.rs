@@ -647,6 +647,46 @@ fn side_file_facts_land_on_the_messages_they_name() {
     assert_eq!(ride.send_id, "send-3");
 }
 
+/// A name that the history holds twice means its first holder, whichever sends the file lists
+/// before, and the notes of one call keep the file's order.
+#[test]
+fn side_file_facts_land_on_the_first_message_or_call_of_a_name() {
+    let read = || opencode2::read(&fixture("opencode2/export.json"), &mut accept).unwrap();
+    let ride = |id: &str| {
+        json!({"call_key": "msg_a1/call_2", "send_id": id, "sender": "occi",
+               "delivered_as": "tool_result", "text": id})
+    };
+    let send = json!({"mid": "msg_u1", "send_id": "said", "sender": "core",
+                      "delivered_as": "steer"});
+    let rows = |rows: Value| read_sends(&serde_json::to_vec(&rows).unwrap()).unwrap();
+    let mut once = read();
+    apply_sends(&mut once, rows(json!([ride("one"), send, ride("two")]))).unwrap();
+    let rides = once.messages[2].rides.iter();
+    assert_eq!(
+        rides.map(|ride| ride.send_id.as_str()).collect::<Vec<_>>(),
+        ["one", "two"]
+    );
+
+    let mut twice = read();
+    let (messages, sources) = (twice.messages.len(), twice.rows.len());
+    twice.messages.extend(read().messages);
+    let again = read().rows.into_iter().map(|source| SourceRow {
+        message: source.message.map(|at| messages + at),
+        ..source
+    });
+    twice.rows.extend(again);
+    apply_sends(&mut twice, rows(json!([ride("one"), send, ride("two")]))).unwrap();
+    assert_eq!(twice.messages[..messages], once.messages);
+    assert_eq!(twice.messages[messages..], read().messages);
+    assert_eq!(twice.rows[..sources], once.rows);
+
+    let error = apply_sends(&mut once, rows(json!([send]))).unwrap_err();
+    assert_eq!(
+        error,
+        HeadError::Sends("send said names message msg_u1, which another send already names".into())
+    );
+}
+
 #[test]
 fn side_file_rows_the_import_cannot_map_refuse_it() {
     let refused = |rows: Value| {

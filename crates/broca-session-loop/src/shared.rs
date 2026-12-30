@@ -519,9 +519,7 @@ impl Writer for ActorWriter {
     }
 
     async fn append(&mut self, records: &[Record], barrier: bool) -> Result<u64, SessionError> {
-        // A batch that ends or pauses the run is a barrier whatever the caller asked, as in
-        // `append_with`: only then is it durable when the run reports it.
-        let barrier = barrier || crate::writer::ends_run(records);
+        let barrier = barrier || crate::writer::must_be_durable(records);
         let (missed, first) = self
             .ask(|reply| Request::Append {
                 records: records.to_vec(),
@@ -562,7 +560,7 @@ impl Writer for ActorWriter {
         let HoldReply { missed, batch } = self.ask(|reply| Request::Hold { reply }).await?;
         self.catch_up(missed)?;
         let records = build(&self.conversation, &self.operations, self.next_seq);
-        let barrier = barrier || crate::writer::ends_run(&records);
+        let barrier = barrier || crate::writer::must_be_durable(&records);
         let (reply, receive) = oneshot::channel();
         batch
             .send(HeldBatch {

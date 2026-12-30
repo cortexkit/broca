@@ -17,17 +17,19 @@ use std::sync::Arc;
 
 use broca_session_loop::parts::{MemoryParts, SharedParts};
 use broca_session_store::backend::{MemoryBackend, SessionAddr};
+use broca_session_store::record::Record;
 use broca_session_store::session::Session;
-use broca_session_store::synthetic::{window_bytes, write, Shape};
+use broca_session_store::synthetic::{window_bytes, write, Runs, Shape};
 use broca_test_support::alloc::{installed, thousandths, Budget, Counts, Group};
 use tokio::sync::{mpsc, Notify};
 
 use super::tests::{
-    bind, deployment, executor, idle, plan_manifest, send_planned, send_with, text_step, triple,
-    untooled, Commands, Hold, ADDR,
+    bind, deployment, executor, idle, plan_manifest, read_step, request, send_planned, send_with,
+    text_step, triple, untooled, Commands, Hold, LoopExecutor, ADDR,
 };
 use super::StoreActor;
 use crate::actor::{LineageCmd, SendKey, SendOutcome, SubscribeOutcome};
+use crate::executor::{RunExecutor, StoreRunEnd, StoreRunJob};
 use crate::fanout::FromCursor;
 use crate::memory_report::MemoryAnswer;
 
@@ -285,6 +287,438 @@ fn an_actor_inside_a_provider_call_holds_no_more_than_its_budget() {
     drop(commands);
     drop(deliveries);
     runtime.block_on(async { drop(served.await) });
+}
+
+/// A compaction provider that is always ready and never hands over a view.
+struct Quiet;
+
+#[async_trait::async_trait]
+impl broca_core::CompactionPlane for Quiet {
+    async fn setup(
+        &self,
+        _: &str,
+        _: &broca_protocol::BindIdentity,
+        _: Option<&broca_protocol::SessionScope>,
+        _: broca_core::compaction_provider::setup::SetupRequest,
+    ) -> Result<
+        broca_core::compaction_provider::setup::SetupAnswer,
+        broca_core::CompactionUnavailable,
+    > {
+        panic!("a session on the current compaction contract never calls the first protocol")
+    }
+
+    async fn call_v2(
+        &self,
+        _: &str,
+        _: &broca_protocol::BindIdentity,
+        _: Option<&broca_protocol::SessionScope>,
+        method: &str,
+        _: serde_json::Value,
+        _: u64,
+    ) -> Result<Box<serde_json::value::RawValue>, broca_core::compaction_v2::runtime::CallError>
+    {
+        let answer = match method {
+            "compaction.setup" => serde_json::json!({"answer": "ready"}),
+            "compaction.notice" => serde_json::json!({"answer": "received"}),
+            "compaction.ride" => serde_json::json!({"answer": "nothing"}),
+            other => panic!("unexpected compaction method {other}"),
+        };
+        Ok(serde_json::value::to_raw_value(&answer).unwrap())
+    }
+}
+
+/// The actor tests' executor, which shows a test the seal its latest run was given. With a
+/// compaction plane, its runs start on the current compaction contract.
+struct Watched {
+    inner: LoopExecutor,
+    seal: std::sync::Mutex<Option<broca_core::ShutdownSeal>>,
+}
+
+#[async_trait::async_trait]
+impl RunExecutor for Watched {
+    fn compaction_plane(&self) -> Option<Arc<dyn broca_core::CompactionPlane>> {
+        self.inner.compaction_plane()
+    }
+
+    async fn execute_on_store(
+        &self,
+        mut job: StoreRunJob,
+        out: mpsc::Sender<broca_core::OutputEvent>,
+    ) -> StoreRunEnd {
+        self.seal
+            .lock()
+            .unwrap()
+            .clone_from(&job.control.shutdown_seal);
+        if self.compaction_plane().is_some() {
+            job.control.new_log_compaction_plan_version =
+                Some(broca_core::compaction_v2::conditions::RECORDED_PLAN_VERSION);
+            job.control.admitted_context_limit = Some(200_000);
+        }
+        self.inner.execute_on_store(job, out).await
+    }
+}
+
+/// An executor whose runs call the `read` tool, wait for it, then answer. The provider notes each
+/// request it sends on the seal its run gives it, as a transport does.
+struct ToolWaiter {
+    executor: Arc<Watched>,
+    hold: Arc<Hold>,
+    /// Signalled when the tool call is out, and what answers it.
+    tool: (Arc<Notify>, Arc<Notify>),
+}
+
+impl ToolWaiter {
+    fn new(compacted: bool) -> Self {
+        let hold = Arc::new(Hold::default());
+        let tool = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let mut inner = executor(vec![read_step("a1"), text_step("a2", "done")], None);
+        inner.provider.hold = Some(Arc::clone(&hold));
+        inner.provider.notes_sends = true;
+        inner.provider.render_config = Some(settings());
+        inner.planes.tool_gate = Some(tool.clone());
+        inner.planes.compaction =
+            compacted.then(|| Arc::new(Quiet) as Arc<dyn broca_core::CompactionPlane>);
+        Self {
+            executor: Arc::new(Watched {
+                inner,
+                seal: Default::default(),
+            }),
+            hold,
+            tool,
+        }
+    }
+
+    /// Waits until the run's tool call is out and everything the run started before it is done.
+    async fn waits(&self) {
+        tokio::time::timeout(broca_test_support::EVENT_HANG_GUARD, self.tool.0.notified())
+            .await
+            .expect("the run calls its tool");
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// The body of the last request the run's seal keeps, if any.
+    fn kept_body(&self) -> Option<usize> {
+        let seal = self.executor.seal.lock().unwrap().clone();
+        let sent = seal.expect("the run has a seal").last_sent();
+        sent.map(|sent| sent.bytes().len())
+    }
+
+    /// Whether anything still holds the options the last request was rendered from.
+    fn holds_options(&self) -> bool {
+        let options = self.hold.options.lock().unwrap().clone();
+        options.expect("the run sent a request").upgrade().is_some()
+    }
+}
+
+/// Render settings of about 24 KB decoded, as a chat freezes them for a model with many options.
+fn settings() -> serde_json::Value {
+    let frozen = broca_provider::families::openai_chat_frozen_config("m");
+    let mut settings = serde_json::to_value(frozen).unwrap();
+    settings["static_options"] = (0..240)
+        .map(|n| {
+            (
+                format!("option_{n:03}"),
+                serde_json::json!(format!("value {n}")),
+            )
+        })
+        .collect::<serde_json::Map<_, _>>()
+        .into();
+    settings
+}
+
+/// What a turn that waits for its tool holds, and what it could hold too much of.
+struct ToolWait {
+    /// Bytes above the idle actor's.
+    held: u64,
+    /// The size of its last request.
+    request: usize,
+    /// One decoded copy of the settings every turn froze.
+    settings: usize,
+    /// The request body the run's seal keeps, if it keeps one.
+    kept_body: Option<usize>,
+    /// Whether anything still holds the options its last request was rendered from.
+    holds_options: bool,
+}
+
+/// A chat of `earlier` finished turns under the same settings, then one more turn, measured while
+/// it waits for a tool.
+fn tool_wait(earlier: usize, compacted: bool) -> ToolWait {
+    use broca_test_support::alloc::measure;
+
+    let plan = if compacted {
+        serde_json::json!({"compaction_item": {"provider": "ck-mc", "preset": "default"}})
+    } else {
+        serde_json::json!({})
+    };
+    let backend: &'static MemoryBackend = Box::leak(Box::default());
+    let parts = SharedParts::new(Box::new(MemoryParts::default()));
+    let (copy, one) = measure(settings);
+    drop(copy);
+
+    // The first turn runs through an actor. The others copy its start, so they froze the same.
+    let seeding = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    seeding.block_on(async {
+        let session = Session::create(
+            backend,
+            SessionAddr(ADDR.into()),
+            triple(),
+            &deployment(),
+            false,
+        )
+        .await
+        .unwrap();
+        let first = ToolWaiter::new(compacted);
+        let actor = StoreActor::new(
+            bind(),
+            session,
+            Arc::clone(&first.executor) as Arc<dyn RunExecutor>,
+            Box::new(parts.clone()),
+        )
+        .with_readers(Arc::new(move || backend));
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let commands = Commands::over(sender, backend);
+        let served = tokio::spawn(actor.serve(receiver));
+        let manifest = plan_manifest("plan-1", plan);
+        let sent = send_planned(
+            &commands,
+            "first",
+            untooled("start"),
+            "plan-1",
+            Some(manifest),
+        )
+        .await;
+        assert!(matches!(sent, SendOutcome::Active { .. }), "{sent:?}");
+        first.waits().await;
+        first.tool.1.notify_one();
+        idle(&commands).await;
+        drop(commands);
+        let mut session = served.await.unwrap();
+        let start = session.operations.run.as_ref().unwrap().start.clone();
+        let start = start.expect("the first turn's start");
+        let shape = Shape {
+            assistant_text_bytes: 100,
+            input_text_bytes: 200,
+            ..Shape::production(2)
+        };
+        let mut runs = Runs::new(&shape, session.conversation.placed);
+        for turn in 1..earlier {
+            let run_id = format!("earlier-{turn}");
+            let mut batches = runs.start(&run_id);
+            batches.extend(runs.finish(&run_id, 1));
+            for mut batch in batches {
+                for record in &mut batch {
+                    if let Record::RunStart(written) = record {
+                        **written = start.clone();
+                        written.run_id.clone_from(&run_id);
+                    }
+                }
+                session.append(&batch, false).await.unwrap();
+            }
+        }
+        session.sync().await.unwrap();
+    });
+    drop(seeding);
+
+    let waiter = ToolWaiter::new(compacted);
+    let group = Group::new();
+    let runtime = counted_runtime(group);
+    let counting = group.start();
+    let (commands, served, idle_held) = runtime.block_on(async {
+        let session = Session::load(backend, SessionAddr(ADDR.into()), &triple(), &deployment())
+            .await
+            .unwrap();
+        assert_eq!(session.conversation.episodes.len(), earlier);
+        let actor = StoreActor::new(
+            bind(),
+            session,
+            Arc::clone(&waiter.executor) as Arc<dyn RunExecutor>,
+            Box::new(parts),
+        )
+        .with_readers(Arc::new(move || backend));
+        broca_test_support::wait_until("the live projection is seeded", || {
+            let seeded = actor.fanout.as_ref().unwrap().head().is_some();
+            async move {
+                if seeded {
+                    Ok(())
+                } else {
+                    Err("not seeded yet".into())
+                }
+            }
+        })
+        .await;
+        let idle_held = counting.read().held;
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let served = tokio::spawn(actor.serve(receiver));
+        (Commands::over(sender, backend), served, idle_held)
+    });
+    let (held, memory) = runtime.block_on(async {
+        let sent = send_planned(&commands, "waits", untooled("read it"), "plan-1", None).await;
+        assert!(matches!(sent, SendOutcome::Active { .. }), "{sent:?}");
+        waiter.waits().await;
+        (counting.read().held, report(&commands).await)
+    });
+    assert!(memory.run_in_progress);
+    // The scripted provider keeps a copy of each request's options for the tests that read them,
+    // which no real provider does.
+    let (calls, recorded) = measure(|| waiter.executor.inner.provider.inner.calls());
+    drop(calls);
+    let wait = ToolWait {
+        held: (held - idle_held - recorded.held).max(0) as u64,
+        request: waiter
+            .hold
+            .body_len
+            .load(std::sync::atomic::Ordering::SeqCst),
+        settings: one.held.max(0) as usize,
+        kept_body: waiter.kept_body(),
+        holds_options: waiter.holds_options(),
+    };
+    eprintln!(
+        "{earlier} earlier turns, {}: {} bytes held while waiting for a tool (last request {} \
+         bytes, one copy of the settings {} bytes)\n  estimated by holder: {:?}",
+        if compacted {
+            "compacted"
+        } else {
+            "not compacted"
+        },
+        wait.held,
+        wait.request,
+        wait.settings,
+        memory.holders
+    );
+    runtime.block_on(async {
+        waiter.tool.1.notify_one();
+        idle(&commands).await;
+        drop(commands);
+        drop(served.await);
+    });
+    wait
+}
+
+/// A turn that nothing keeps warm holds nothing of its last request while it waits for a tool,
+/// and the settings its earlier turns share once: on the compaction contract or off it, it holds
+/// less than that request and one copy of the settings for each earlier turn would take. Printed
+/// for a turn with one and with 250 turns before it.
+#[test]
+fn a_turn_waiting_for_a_tool_holds_no_request_and_shares_its_settings() {
+    assert!(
+        installed(),
+        "the crate's tests count with the counting allocator"
+    );
+    let waits = [(1, false), (250, false), (1, true), (250, true)]
+        .map(|(earlier, compacted)| (earlier, compacted, tool_wait(earlier, compacted)));
+    for (earlier, compacted, wait) in &waits {
+        let turn = format!("a turn after {earlier} others, compacted: {compacted}");
+        assert_eq!(wait.kept_body, None, "{turn}: its seal keeps the request");
+        assert!(
+            !wait.holds_options,
+            "{turn}: the request's options are held"
+        );
+        if *earlier > 1 {
+            let limit = (wait.request + earlier * wait.settings) as u64;
+            assert!(
+                wait.held < limit,
+                "{turn}: {} bytes held, not under {limit}",
+                wait.held
+            );
+        }
+    }
+}
+
+/// The report counts what a turn waiting for a tool keeps: the settings its turns froze and,
+/// only when the turn is kept warm, the body of its last request, which it names too.
+#[tokio::test]
+async fn the_report_counts_a_waiting_turns_settings_and_the_request_it_keeps() {
+    use broca_test_support::alloc::measure;
+
+    let (copy, one) = measure(settings);
+    drop(copy);
+    for warmed in [false, true] {
+        let dir = broca_test_support::scratch_root()
+            .join(format!("store-turn-memory-{}-{warmed}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let waiter = ToolWaiter::new(false);
+        let executor = Arc::clone(&waiter.executor) as Arc<dyn RunExecutor>;
+        // The session stays open for both reports.
+        let idle_ttl = std::time::Duration::from_secs(3_600);
+        let runtime = crate::store_open::StoreRuntime::open(
+            &dir,
+            deployment(),
+            Arc::clone(&executor),
+            idle_ttl,
+        )
+        .await
+        .unwrap();
+        let opener = crate::opener::DefaultOpener::new(
+            Arc::new(broca_core::FileLeaseStore::new(dir.join("leases"))),
+            executor,
+            Arc::new(crate::store_open::StoreSlot::loaded(Arc::new(runtime))),
+        )
+        .with_idle_ttl(idle_ttl);
+        let registry = crate::registry::LineageRegistry::new(Arc::new(opener));
+        let key = broca_protocol::BindIdentity::new(dir.join("project"), "store-actor", "s1");
+        let mut send = request(&"a long message ".repeat(8_000));
+        if warmed {
+            let cache = serde_json::json!({"keep_warm": "auto"});
+            send.cache = Some(serde_json::from_value(cache).unwrap());
+        }
+        let sent = registry
+            .route_submission(
+                &key,
+                crate::session_cmd::ActorSend {
+                    list_wait: Default::default(),
+                    session_class: None,
+                    retention: None,
+                    stop_sequences_named: false,
+                    conversation_key: None,
+                    title: None,
+                    run_id: Some(broca_protocol::RunId("r1".into())),
+                    request: Box::new(send),
+                    kind: crate::executor::RunKind::FreshOrResume,
+                    key: SendKey::Minted,
+                    skip_materialization: false,
+                    delivery: broca_protocol::Delivery::Queue,
+                    plan: None,
+                    order: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(sent, SendOutcome::Active { .. }), "{sent:?}");
+        waiter.waits().await;
+        let waiting = registry.memory_report().await.sessions.remove(0);
+        let kept = waiter.kept_body();
+        assert_eq!(kept.is_some(), warmed, "only a warm sends a request again");
+        assert_eq!(waiting.request_body_bytes, kept.map(|bytes| bytes as u64));
+        assert_eq!(waiting.request_body_untracked, None);
+        assert_eq!(waiting.holders.summed(), waiting.holders);
+
+        waiter.tool.1.notify_one();
+        broca_test_support::wait_until("the session is idle", || async {
+            match registry.route_status(&key).await {
+                Ok(crate::actor::LineageStatus::Idle) => Ok(()),
+                other => Err(format!("{other:?}")),
+            }
+        })
+        .await;
+        let idle = registry.memory_report().await.sessions.remove(0);
+        assert_eq!(idle.request_body_bytes, None);
+        let grown = waiting.holders.rest.saturating_sub(idle.holders.rest);
+        let turn = kept.unwrap_or(0) as u64 + one.held.max(0) as u64;
+        // Half of it: what the actor itself holds also moves a little while the run ends.
+        assert!(
+            2 * grown >= turn,
+            "kept warm: {warmed}: the report counts {grown} bytes for a turn that keeps {turn}: \
+             {:?}",
+            waiting.holders
+        );
+        drop(registry);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[tokio::test]

@@ -4007,17 +4007,6 @@ async fn sleep_until_or_never(at: Option<time::Instant>) {
     }
 }
 
-/// The protocol owns whether an individual route open may retry its refusal.
-pub(crate) fn route_open_is_retryable(code: &str) -> bool {
-    // Model a future root-local retryable code without changing the pinned protocol.
-    // The stand-in is unreachable in shipping builds and has no effect on real codes.
-    #[cfg(all(test, feature = "test-clock"))]
-    if code == "test_root_busy" {
-        return true;
-    }
-    subc_protocol::error_codes::is_retryable_route_open(code)
-}
-
 /// These refusals describe the route or its authority, not the target's harness parser.
 /// The wire has no refusal-origin marker, so an unknown non-retryable code is treated as
 /// the target's. Retrying that refused bind with runner is safe: it is the ordinary tool
@@ -4159,7 +4148,7 @@ where
         match outcome {
             Ok(handle) => return Ok(handle),
             Err(ConnError::Rejected(message))
-                if route_open_is_retryable(message.code())
+                if route_open_may_clear(&message)
                     && !crate::daemon_upgrade::is_switch_refusal(&message) =>
             {
                 let code = message.code();
@@ -4224,20 +4213,6 @@ async fn cancelled_or_never(cancel: Option<&CancellationToken>) {
         Some(token) => token.cancelled().await,
         None => std::future::pending().await,
     }
-}
-
-/// Whether a route.open refusal describes the whole module, so one caller's refusal is
-/// news for every caller sharing its gate. This list is deliberately narrower than the
-/// protocol's retryable codes: a busy root or unavailable session address only makes its
-/// own route wait, and must not pace other roots or sessions behind a module-wide outage.
-pub(crate) fn is_module_availability_refusal(code: &str) -> bool {
-    use subc_protocol::error_codes::{
-        MODULE_RELOADING, MODULE_TIMEOUT, MODULE_WARMING, TARGET_UNAVAILABLE,
-    };
-    matches!(
-        code,
-        TARGET_UNAVAILABLE | MODULE_WARMING | MODULE_RELOADING | MODULE_TIMEOUT
-    )
 }
 
 /// What one open's outcome says about its target module.
@@ -4455,8 +4430,9 @@ impl ModuleGate {
 
     /// Wait for permission to make one open to this module. Open gate: at once. Closed gate:
     /// when this caller gets the next probe turn, when the gate opens, or, at `wait_until`
-    /// (`None` meaning do not wait at all), with the module's latest refusal instead. A gate
-    /// whose generation has ended answers [`GateAdmission::Retired`] at once, even mid-wait.
+    /// (`None` meaning do not wait at all), with the module's latest refusal instead. That refusal
+    /// also ends the wait at once when it says that the module won't come back. A gate whose
+    /// generation has ended answers [`GateAdmission::Retired`] at once, even mid-wait.
     pub(crate) async fn admit(
         self: &Arc<Self>,
         wait_until: Option<time::Instant>,
@@ -4528,6 +4504,9 @@ impl ModuleGate {
                 }
                 Step::Wait(next_probe_at, refusal) => {
                     let until = match wait_until {
+                        // Nothing is bringing the module back, so there is nothing to wait for.
+                        // Whoever comes when a probe is due still finds out if it was started.
+                        _ if not_coming_back(&refusal) => return GateAdmission::Refused(refusal),
                         Some(until) if until > now => until,
                         _ => return GateAdmission::Refused(refusal),
                     };
@@ -4713,22 +4692,6 @@ impl ModuleGates {
 /// Whether the structured code names a freed route. This does not establish who sent it.
 pub fn rejection_is_unknown_channel(rejection: &RejectedMessage) -> bool {
     rejection.code.as_deref() == Some("unknown_channel")
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ToolRouteRefusal {
-    Reopen,
-    OutcomeUnknown,
-    Other,
-}
-
-pub(crate) fn classify_tool_route_code(code: &str) -> ToolRouteRefusal {
-    match code {
-        "unknown_channel" => ToolRouteRefusal::Reopen,
-        "stale_route_epoch" | "route_not_bound" | "route_reclaimed" => ToolRouteRefusal::Reopen,
-        "outcome_unknown_root_reclaimed" => ToolRouteRefusal::OutcomeUnknown,
-        _ => ToolRouteRefusal::Other,
-    }
 }
 
 /// Whether a route failure proves the daemon has already released that route generation.
@@ -4924,6 +4887,7 @@ mod catalog_watch;
 mod daemon_upgrade;
 mod late_open;
 mod probe;
+mod refusals;
 mod renamed;
 mod subscribe_terminal;
 mod tool_call_body;
@@ -4936,6 +4900,10 @@ pub use catalog_history::catalog_entry_is_present;
 pub(crate) use catalog_watch::CatalogGeneration;
 use late_open::{retry_late_goodbye, OpenReply};
 use probe::{channel_zero_probe_blocker, request_liveness_probe};
+pub(crate) use refusals::{
+    classify_tool_route_code, is_module_availability_refusal, never_delivered, not_coming_back,
+    refused_before_delivery, route_open_is_retryable, route_open_may_clear, ToolRouteRefusal,
+};
 use renamed::{renamed_target, Renamed};
 pub use subscribe_terminal::SubscribeEvent;
 use tool_call_body::decode_tool_result;

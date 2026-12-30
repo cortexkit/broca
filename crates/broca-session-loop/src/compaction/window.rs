@@ -35,6 +35,7 @@ use std::sync::{Arc, Mutex};
 
 use broca_core::compaction_v2::entries::RideEnvelopes;
 use broca_protocol::content::{ContentBlock, Message, Role, ToolOutput};
+use broca_protocol::request::{EpisodeRenderInput, RenderHistory};
 use broca_protocol::text::Text;
 use broca_session_store::fold::conversation::{
     BlockRef, ChangeMark, Conversation, Delivered, EntryState, WindowMessage,
@@ -314,17 +315,50 @@ thread_local! {
     pub(super) static CHECKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// A handle on a run's kept transcript that doesn't keep it: the session's owner sizes it for a
-/// memory report while the run holds it, and finds nothing once the run has dropped it.
+/// A handle on what a run keeps between its steps that doesn't keep it: a compacted run's
+/// transcript, and the list of the window's runs with the settings they froze, which each request
+/// of the run shares. The session's owner sizes them for a memory report while the run holds them,
+/// and finds nothing once the run has dropped them.
 #[derive(Clone, Default)]
-pub struct WeakWindow(std::sync::Weak<Mutex<Kept>>);
+pub struct WeakWindow {
+    transcript: std::sync::Weak<Mutex<Kept>>,
+    runs: std::sync::Weak<RenderHistory>,
+}
 
 impl WeakWindow {
+    /// A handle on a run's list of runs, `runs`, and on `transcript`, which a compacted run keeps.
+    pub(crate) fn of(transcript: Option<&WindowTranscript>, runs: &Arc<RenderHistory>) -> Self {
+        Self {
+            runs: Arc::downgrade(runs),
+            ..transcript
+                .map(WindowTranscript::downgrade)
+                .unwrap_or_default()
+        }
+    }
+
+    /// What the run's list of runs holds, each decoded value of their settings counted once.
+    /// Another session's run may share such a value and count it too.
+    pub fn settings_bytes(&self) -> usize {
+        let Some(runs) = self.runs.upgrade() else {
+            return 0;
+        };
+        let mut counted = HashSet::new();
+        let settings: usize = runs
+            .iter()
+            .map(|run| &run.frozen_config)
+            .filter(|config| counted.insert(Arc::as_ptr(config)))
+            .map(HeldBytes::heap_bytes)
+            .sum();
+        std::mem::size_of::<RenderHistory>()
+            + runs.episodes.capacity() * std::mem::size_of::<EpisodeRenderInput>()
+            + settings
+    }
+
     /// What the run's kept transcript holds (see `broca_session_store::held`), or `None` once
     /// the run has dropped it. Holds it, and the lock each of the run's reads takes, only for
     /// the length of the walk. `conversation` is the actor's window, already counted separately.
     pub fn held_bytes(&self, conversation: &Conversation) -> Option<usize> {
-        let kept = self.0.upgrade()?;
+        let kept = self.transcript.upgrade()?;
         let held = kept.lock().ok().map(|kept| kept.held_bytes(conversation));
         held
     }
@@ -455,7 +489,10 @@ fn part_projection_heap(part: &Part, native_outputs: &HashSet<*const u8>) -> usi
 impl WindowTranscript {
     /// A handle on what this transcript keeps that doesn't keep it (see [`WeakWindow`]).
     pub fn downgrade(&self) -> WeakWindow {
-        WeakWindow(Arc::downgrade(&self.0))
+        WeakWindow {
+            transcript: Arc::downgrade(&self.0),
+            ..WeakWindow::default()
+        }
     }
 
     /// The first window ordinal [`WindowTranscript::update`] would project, when brought up to

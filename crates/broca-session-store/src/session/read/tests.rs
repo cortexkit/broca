@@ -42,6 +42,7 @@ fn sealed_block_scan_stays_out_of_the_entries_future() {
 }
 
 cipher_tests!(
+    reply_cleaning_is_fenced_before_append_and_survives_sealing,
     every_message_reads_back_by_ordinal_after_two_cuts,
     message_ids_resolve_in_the_window_and_sealed_history,
     an_id_a_steps_start_announced_resolves_in_the_window_and_sealed_history,
@@ -147,6 +148,7 @@ fn facts(ordinal: u64) -> Record {
         turn_end_word: None,
         imported_display: None,
         changed_by: Vec::new(),
+        reply_cleaning: None,
         runner_tag_base: Some(ordinal),
         legacy_view_seq: None,
         ordinal,
@@ -184,6 +186,71 @@ fn round(n: usize) -> Vec<Vec<Record>> {
             facts(first + 3),
         ],
     ]
+}
+
+fn reply_cleaning_is_fenced_before_append_and_survives_sealing(cipher: Cipher) {
+    use broca_protocol::tags::{exposed_model_text, ReplyCleaning};
+    use broca_records::floor::REPLY_CLEANING_FEATURE;
+
+    let backend = MemoryBackend::default();
+    block_on(async {
+        let key = deployment(cipher);
+        let mut session = Session::create(&backend, addr(), triple(), &key, false)
+            .await
+            .unwrap();
+        let append_reply = |ordinal, cleaning| {
+            let Record::EntryFacts(mut facts) = facts(ordinal) else {
+                unreachable!()
+            };
+            let placed = std::sync::Arc::make_mut(&mut facts);
+            placed.clean_reply = true;
+            placed.reply_cleaning = cleaning;
+            let reply = assistant(vec![ContentBlock::Text {
+                text: "§ 433 BGB".into(),
+            }]);
+            [reply, Record::EntryFacts(facts)]
+        };
+        session.append(&append_reply(1, None), true).await.unwrap();
+        assert!(!session.head().names(REPLY_CLEANING_FEATURE));
+
+        let marked = append_reply(2, Some(ReplyCleaning::SECTION_SIGNS));
+        let before = session.next_seq();
+        backend.refuse_features(true);
+        let refused = session.append(&marked, true).await.unwrap_err();
+        assert!(format!("{refused:?}").contains("features refused"));
+        assert_eq!(session.next_seq(), before);
+        assert_eq!(session.conversation.placed, 1);
+        assert!(!session.head().names(REPLY_CLEANING_FEATURE));
+        backend.refuse_features(false);
+
+        session.append(&marked, true).await.unwrap();
+        assert!(session.head().names(REPLY_CLEANING_FEATURE));
+        let cut = session
+            .append(&[input("next".into()), facts(3)], true)
+            .await
+            .unwrap();
+        session.seal(Some(cut), 0).await.unwrap();
+        assert_eq!(session.conversation.window_start(), 3);
+        session.close().await.unwrap();
+
+        let reopened = Session::load(&backend, addr(), &triple(), &key)
+            .await
+            .unwrap();
+        assert!(reopened.head().names(REPLY_CLEANING_FEATURE));
+        let entries = reopened.entries(1, 2).await.unwrap();
+        for (row, (rule, text)) in entries.iter().zip([
+            (None, "433 BGB"),
+            (Some(ReplyCleaning::SECTION_SIGNS), "§ 433 BGB"),
+        ]) {
+            let facts = row.state.facts.as_ref().unwrap();
+            let ContentBlock::Text { text: raw } = &row.message.content[0] else {
+                panic!("expected a text reply");
+            };
+            assert_eq!(facts.reply_cleaning, rule);
+            assert_eq!(exposed_model_text(facts.reply_cleaning(false), raw), text);
+        }
+        assert_eq!(entries.len(), 2);
+    });
 }
 
 /// Every message reads back by its ordinal from wherever it lives: the window, or a sealed

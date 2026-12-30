@@ -30,7 +30,7 @@ fn request(configs: &[FrozenRenderConfig]) -> CallOptions {
         .map(|(config, position)| EpisodeRenderInput {
             prompt_start: position,
             first_user: Some(position),
-            frozen_config: serde_json::to_value(config).unwrap(),
+            frozen_config: serde_json::to_value(config).unwrap().into(),
         })
         .collect::<Vec<_>>();
     opts.render_episodes = std::sync::Arc::new(episodes.into());
@@ -115,7 +115,7 @@ fn first_plan_note_keeps_adaptive_effort_before_the_reply_signed_after_it() {
             EpisodeRenderInput {
                 prompt_start: ordinal,
                 first_user: Some(ordinal),
-                frozen_config: serde_json::to_value(config).unwrap(),
+                frozen_config: serde_json::to_value(config).unwrap().into(),
             }
         });
     prefix.render_episodes = std::sync::Arc::new(episodes[..3].to_vec().into());

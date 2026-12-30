@@ -16,9 +16,10 @@ use rusqlite::{config::DbConfig, Connection, OpenFlags};
 /// `ck` copies the database before an upgrade that changes it.
 pub const STORE_SCHEMA_VERSION: i64 = 1;
 /// The [`schema_digest`] of the schema numbered [`STORE_SCHEMA_VERSION`].
+/// A v2 address index is a query optimization; an older writer can still use the same schema.
 #[cfg(test)]
 const STORE_SCHEMA_DIGEST: &str =
-    "26a9622c6b0614f99fa6dd31ed7a1b52e76cc4d73c9507103cf3f4993eb419c3";
+    "1cebd58686af7e1ca3844ab6c828929559e86a8e11804ef135aa228ab5e53b94";
 /// The size run-index.db's WAL file is cut back to after a checkpoint resets it.
 const WAL_SIZE_LIMIT_BYTES: i64 = 64 * 1024 * 1024;
 
@@ -30,6 +31,7 @@ pub mod export_index;
 pub mod findings_events;
 mod keeper_connection;
 pub mod legacy_inventory;
+pub mod older_copy;
 pub(crate) use export_index::ExportStore;
 pub(crate) use keeper_connection::KeeperOpenError;
 pub mod grants;
@@ -63,6 +65,21 @@ pub trait SessionAddressResolver: Send + Sync {
         &self,
         session: &BindIdentity,
     ) -> Result<Option<session_address::ScopeReservation>, session_address::SessionAddressError>;
+
+    /// Keep a previously resolved bind's address when it creates a chat under the lease. A
+    /// fresh bind may have reserved a different address since the last chat was forgotten.
+    fn reserve_for_creation(
+        &self,
+        bind: &BindIdentity,
+        reservation: Option<&session_address::ScopeReservation>,
+    ) -> Result<(), session_address::SessionAddressError> {
+        let current = self.resolve_session_address(bind, Some(&bind.project_root), reservation)?;
+        if current == *bind {
+            Ok(())
+        } else {
+            Err(session_address::SessionAddressError::Ambiguous)
+        }
+    }
 }
 
 impl SessionAddressResolver for SqliteStore {
@@ -81,6 +98,14 @@ impl SessionAddressResolver for SqliteStore {
     ) -> Result<Option<session_address::ScopeReservation>, session_address::SessionAddressError>
     {
         SqliteStore::scope_reservation(self, session)
+    }
+
+    fn reserve_for_creation(
+        &self,
+        bind: &BindIdentity,
+        reservation: Option<&session_address::ScopeReservation>,
+    ) -> Result<(), session_address::SessionAddressError> {
+        SessionInventory::shared(&self.conn).reserve_for_creation(bind, reservation)
     }
 }
 
@@ -347,6 +372,29 @@ impl SqliteStore {
         })
     }
 
+    /// Checks, once at each start, whether this database, opened from `path`, is an older copy
+    /// ([`older_copy`]), and gives it a new number. Returns whether it was one.
+    ///
+    /// An older copy lacks the chats made since it was copied and still says that it lists every
+    /// chat, so it is told that it doesn't: the next census lists them. It also lacks the usage
+    /// facts written since, which readers have read past already. A new fact with one of their
+    /// numbers would never be read, so the numbers go on behind them.
+    pub fn check_copy(&self, path: &Path) -> Result<bool, String> {
+        let number = older_copy::CopyNumber::of(path);
+        let conn = lock_connection(&self.conn).map_err(|error| error.to_string())?;
+        let older = number
+            .is_older_copy(&conn)
+            .map_err(|error| error.to_string())?;
+        if older {
+            session_refs::begin_again(&conn).map_err(|error| error.to_string())?;
+            let now_ms = broca_core::clock::epoch_millis().unwrap_or_default();
+            export_index::skip_lost_facts(&conn, now_ms.try_into().unwrap_or(i64::MAX))
+                .map_err(|error| error.to_string())?;
+        }
+        number.renew(&conn)?;
+        Ok(older)
+    }
+
     /// An in-memory store (tests).
     pub fn open_in_memory() -> Result<Self, StoreError> {
         let mut conn = Connection::open_in_memory()?;
@@ -416,6 +464,76 @@ mod sqlite_writer_sites_tests;
 
 #[cfg(test)]
 mod tests {
+    /// A reader keeps the number of the last usage fact it has read. After an older copy was put
+    /// back, the facts written next still come behind that number, although the copy never saw the
+    /// facts that the reader has. The same holds when that copy is put back once more.
+    #[test]
+    fn facts_after_an_older_copy_come_behind_every_readers_cursor() {
+        for copied_facts in [0, 2] {
+            let root = broca_test_support::scratch_root().join(format!(
+                "facts-after-copy-{copied_facts}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            broca_owner_only::create_dir_all(&root).unwrap();
+            let path = root.join("run-index.db");
+            let backup = root.join("backup");
+            std::fs::create_dir(&backup).unwrap();
+            // A closed index keeps its newest changes in the `-wal` file, so a copy needs both.
+            let copy = |from: &std::path::Path, to: &std::path::Path| {
+                for name in ["run-index.db", "run-index.db-wal"] {
+                    std::fs::copy(from.join(name), to.join(name)).unwrap();
+                }
+            };
+            let write = |store: &super::SqliteStore, count: i64, name: &str| {
+                let conn = store.conn.lock().unwrap();
+                for n in 0..count {
+                    conn.execute(
+                        "INSERT INTO export_facts (fact_id, run_id, segment_json)
+                         VALUES (?1, 'r1', '{}')",
+                        [format!("{name}-{n}")],
+                    )
+                    .unwrap();
+                }
+                conn.last_insert_rowid()
+            };
+            let start = || {
+                let store = super::SqliteStore::open(&path).unwrap();
+                (store.check_copy(&path).unwrap(), store)
+            };
+            let (older, store) = start();
+            assert!(!older);
+            write(&store, copied_facts, "copied");
+            drop(store);
+            copy(&root, &backup);
+            let (older, store) = start();
+            assert!(!older);
+            let mut cursor = write(&store, 5, "lost");
+            drop(store);
+
+            for back in ["once", "twice"] {
+                let _ = std::fs::remove_file(root.join("run-index.db-shm"));
+                copy(&backup, &root);
+                // Real facts take longer than the milliseconds that their numbers follow.
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                let (older, store) = start();
+                assert!(older);
+                let kept: i64 = store
+                    .conn
+                    .lock()
+                    .unwrap()
+                    .query_row("SELECT count(*) FROM export_facts", [], |row| row.get(0))
+                    .unwrap();
+                assert_eq!(kept, copied_facts, "{back} put back");
+                let next = write(&store, 1, back);
+                assert!(next > cursor, "{copied_facts} copied, {back} put back");
+                cursor = write(&store, 5, "lost again");
+                drop(store);
+            }
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
     #[test]
     fn the_run_index_schema_matches_its_number() {
         let store = super::SqliteStore::open_in_memory().unwrap();

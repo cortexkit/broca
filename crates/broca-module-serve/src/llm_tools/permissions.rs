@@ -4,7 +4,8 @@
 use std::sync::Arc;
 
 use broca_protocol::{BindPrincipal, SessionScope};
-use broca_store::grants::{Grant, GrantKind, GrantsStore};
+use broca_store::grants::{Grant, GrantKind, GrantsStore, ScopeIdentity};
+use futures::StreamExt;
 use serde::Deserialize;
 use serde_json::{json, value::RawValue, Value};
 use subc_protocol::tool_call::ToolCallRequest;
@@ -12,6 +13,9 @@ use subc_protocol::tool_call::ToolCallRequest;
 use super::consent::{ConsentIo, RunLiveness};
 
 type Answer = Result<Box<RawValue>, Vec<u8>>;
+
+/// How many runs one list asks about at the same time. Each question goes to the daemon.
+const RUNS_ASKED_AT_ONCE: usize = 4;
 
 pub struct Permissions {
     store: Arc<GrantsStore>,
@@ -74,7 +78,6 @@ impl Permissions {
     }
 
     async fn answer_parsed(&self, name: &str, params: Value) -> Answer {
-        let now = super::held::epoch_ms();
         match name {
             "permissions.list" => {
                 #[derive(Deserialize)]
@@ -88,17 +91,29 @@ impl Permissions {
                         format!("invalid permissions.list arguments: {e}"),
                     )
                 })?;
+                let mut grants = self.store.grants().map_err(store_error)?;
+                if let Some(agent) = &params.agent_id {
+                    grants.retain(|grant| &grant.holder == agent);
+                }
+                let ended = self.ended_runs(&grants).await;
+                // The questions can take long, so the time is read after them.
+                let now = super::held::epoch_ms();
                 let mut rows = Vec::new();
-                for grant in self.store.grants().map_err(store_error)? {
-                    if params
-                        .agent_id
-                        .as_ref()
-                        .is_some_and(|id| id != &grant.holder)
-                        || !self.visible(&grant, now).await
-                    {
-                        continue;
+                for grant in &grants {
+                    if is_for_ended_run(grant, &ended) {
+                        // Every later list would ask about this run again. A grant that couldn't be
+                        // removed is left for the next list.
+                        if let Err(error) = self.store.forget_ended_run(&grant.id) {
+                            tracing::warn!(
+                                target: "llm_tools.consent",
+                                grant_id = %grant.id,
+                                %error,
+                                "a permission for an ended run could not be removed"
+                            );
+                        }
+                    } else if visible(grant, now) {
+                        rows.push(row(grant));
                     }
-                    rows.push(row(&grant));
                 }
                 reply(json!({"grants":rows}))
             }
@@ -121,7 +136,7 @@ impl Permissions {
                     .into_iter()
                     .find(|g| g.id == params.id);
                 let live = match grant {
-                    Some(grant) => grant.kind == GrantKind::Run || self.visible(&grant, now).await,
+                    Some(grant) => visible(&grant, super::held::epoch_ms()),
                     None => false,
                 };
                 let revoked = live && self.store.revoke(&params.id).map_err(store_error)?;
@@ -131,37 +146,70 @@ impl Permissions {
         }
     }
 
-    async fn visible(&self, grant: &Grant, now: i64) -> bool {
-        match grant.kind {
-            GrantKind::Always => grant.project.is_some(),
-            GrantKind::Hours24 => grant.expires_at_ms.is_some_and(|expiry| now < expiry),
-            GrantKind::Run => {
-                // An unavailable liveness check must not hide authority the operator can revoke.
-                // Authorization still requires a positive live answer in the consent coordinator.
-                let (Some(scope), Some(io)) = (&grant.scope, &self.io) else {
-                    return true;
-                };
-                let owner = match scope.owner.as_str() {
-                    "direct" => BindPrincipal::Direct,
-                    owner if owner.starts_with("reserved:") => BindPrincipal::Reserved {
-                        module_id: owner["reserved:".len()..].into(),
-                    },
-                    _ => return true,
-                };
-                io.run_live(&SessionScope {
-                    owner,
-                    agent_id_frozen: false,
-                    scope_ref: scope.scope_ref.clone(),
-                    scope_epoch: scope.scope_epoch,
-                    agent_id: Some(grant.holder.clone()),
-                    run_id: None,
-                    flow_id: None,
-                    sender: None,
-                })
-                .await
-                    != RunLiveness::Ended
+    /// The runs with a grant in `grants` that have provably ended. Each run is asked about once.
+    async fn ended_runs(&self, grants: &[Grant]) -> Vec<ScopeIdentity> {
+        let Some(io) = &self.io else {
+            return Vec::new();
+        };
+        let mut runs: Vec<(ScopeIdentity, SessionScope)> = Vec::new();
+        for grant in grants {
+            let Some(run) = grant
+                .scope
+                .as_ref()
+                .filter(|_| grant.kind == GrantKind::Run)
+            else {
+                continue;
+            };
+            if runs.iter().any(|(asked, _)| asked == run) {
+                continue;
             }
+            let owner = match BindPrincipal::from_owner_string(&run.owner) {
+                owner @ (BindPrincipal::Direct | BindPrincipal::Reserved { .. }) => owner,
+                _ => continue,
+            };
+            let session = SessionScope {
+                owner,
+                agent_id_frozen: false,
+                scope_ref: run.scope_ref.clone(),
+                scope_epoch: run.scope_epoch,
+                agent_id: Some(grant.holder.clone()),
+                run_id: None,
+                flow_id: None,
+                sender: None,
+            };
+            runs.push((run.clone(), session));
         }
+        let questions: Vec<_> = runs
+            .into_iter()
+            .map(|(run, session)| {
+                let io = io.clone();
+                async move { (io.run_live(&session).await == RunLiveness::Ended).then_some(run) }
+            })
+            .collect();
+        futures::stream::iter(questions)
+            .buffered(RUNS_ASKED_AT_ONCE)
+            .filter_map(std::future::ready)
+            .collect()
+            .await
+    }
+}
+
+fn is_for_ended_run(grant: &Grant, ended: &[ScopeIdentity]) -> bool {
+    grant.kind == GrantKind::Run
+        && grant
+            .scope
+            .as_ref()
+            .is_some_and(|scope| ended.contains(scope))
+}
+
+/// Whether `grant` is still authority that the operator can revoke. A run grant is, unless its run
+/// is known to have ended: a failed question about the run must not hide it. Authorization still
+/// requires a positive live answer in the consent coordinator.
+fn visible(grant: &Grant, now: i64) -> bool {
+    match grant.kind {
+        GrantKind::Always => grant.project.is_some(),
+        GrantKind::Hours24 => grant.expires_at_ms.is_some_and(|expiry| now < expiry),
+        GrantKind::Run => true,
     }
 }
 

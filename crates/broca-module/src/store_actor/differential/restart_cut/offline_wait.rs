@@ -142,21 +142,24 @@ async fn a_one_shot_run_keeps_the_plain_time_limit() {
         let rig = Rig::new(Cutting::new(0, Vec::new(), whole_answer())).await;
         let outcome = rig
             .registry
-            .route_submission_with_order(
+            .route_submission(
                 &rig.key,
-                RunId("r1".into()),
-                request("hello"),
-                RunKind::FreshOrResume,
-                SendKey::SendId("k1".into()),
-                one_shot,
-                broca_protocol::Delivery::Queue,
-                None,
-                None,
-                None,
-                None,
-                None,
-                false,
-                None,
+                crate::session_cmd::ActorSend {
+                    list_wait: Default::default(),
+                    session_class: None,
+                    retention: None,
+                    stop_sequences_named: false,
+                    conversation_key: None,
+                    title: None,
+                    run_id: Some(RunId("r1".into())),
+                    request: Box::new(request("hello")),
+                    kind: RunKind::FreshOrResume,
+                    key: SendKey::SendId("k1".into()),
+                    skip_materialization: one_shot,
+                    delivery: broca_protocol::Delivery::Queue,
+                    plan: None,
+                    order: None,
+                },
             )
             .await
             .unwrap();

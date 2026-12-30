@@ -73,7 +73,7 @@ fn measure(messages: usize, text: &str, repeats: usize, images: usize) -> (usize
             .collect(),
     );
     let mut frozen = frozen_config_for_family(family, "measurement-model");
-    let renderer = wire_family(family).unwrap();
+    let renderer = wire_family(family);
     let mut prepared = None;
     let mut image_base64 = None;
     if images != 0 {

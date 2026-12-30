@@ -74,6 +74,13 @@ exception is a schedule member that can only end a round early (`round_account`,
 the table lists it as skippable, it takes no floor name, and a reader that drops it keeps the
 round going, as builds before it did.
 
+`EntryFacts.reply_cleaning` (field 31) requires the reader feature `record-fields/v38`. A reply without the field
+keeps the original rule (plan version 3). The field is must-understand: an older reader might
+show, number or resend different text. New runs still record plan version 5. Only a run already
+recorded at plan version 6 can write this field, and only for a reply whose cleaned text differs.
+The store adds that name to the state root's required reader features before appending the reply,
+so an older build refuses the state root rather than exposing different text.
+
 The repetition checkpoint's optional cycle window takes no floor name. A reader that drops it
 loses only the cycle count from before the cut and starts a fresh window. In contrast, the frozen
 render config value `repetition_rules = 3` takes `record-fields/v7`: an older reader cannot
@@ -170,6 +177,19 @@ does: one `Retraction` holds its run's error and why it ended undelivered (`ende
 `transient`, because the stored classes are a closed list, and is served with the class
 `credential_vault_unavailable`, as the runner contract names it.
 
+Model Runner 0.4.292 reads two more session formats. It does not write either one.
+
+- `record-fields/v22` (format 27): `RestoreBoundary` (ledger kind 117) separates a backup's
+  history from new work. It clears pending usage exports and cache refresh state without marking
+  work as billed. It preserves the messages, runs and usage. Its `at_ms` is the restore time, not
+  session activity. The store accepts the boundary only after the last run has ended and the queue
+  is empty. It checks this before raising the format floor, including for a batch that ends the run
+  and records the boundary together. A raised floor alone is not evidence that a restore completed.
+- `record-fields/v23` (format 28): `SessionOpening.import_generation` (field 5) identifies the
+  import that a `SessionAdopted` record gives its first plan. The generation must match the pending
+  import. The plan does not add a message or start a run. Until the first model turn, the import
+  still supplies ownership and retention.
+
 A message that joins a running turn has the message it became stored with its delivery, and its
 receipt names that message. For a queued send that is `Delivery.message`:
 the message's id and, for text that rode on a tool result, the call's key. For a steer it is
@@ -204,7 +224,8 @@ and the run's own, never from a further mark. An unfinished run goes on by itsel
 restart, unless it needs a person: a sign-in, a spending limit, or an open tool call whose
 `ToolHeld` names a reason that is a person's wait (`consent`, `login_handoff`, `login_capture`; the
 tool-provider contract's `is_person_wait`). Such a run stays where it is, and `HarnessHeldResult`
-keeps a late result for it until the thaw. A late result for any other held call is taken as
+keeps a late result for it until the thaw. That record has no place for a picture or another file, so
+a late result that brings one stays with its provider until then. A late result for any other held call is taken as
 without a freeze and leaves no such record. The session is idle once the log holds no unfinished
 run and no queued send that starts one. A frozen session takes neither, so nothing starts after
 that, and a process that opens it later finds the same.

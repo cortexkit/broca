@@ -289,10 +289,10 @@ async fn run_child_case(case: &str) {
             let pools = build_provider_http_client();
             let escape = pools.http1_escape();
             assert!(!cortexkit_tls::used_computer_list());
-            expect_http_status_ok(pools.for_host(false), &server.url()).await;
-            expect_http_status_ok(pools.for_host(true), &server.url()).await;
-            expect_http_status_ok(pools.without_response_decoding(), &server.url()).await;
-            expect_http_status_ok(escape.for_host(false), &server.url()).await;
+            expect_http_status_ok(&pools.for_host(false), &server.url()).await;
+            expect_http_status_ok(&pools.for_host(true), &server.url()).await;
+            expect_http_status_ok(&pools.without_response_decoding(), &server.url()).await;
+            expect_http_status_ok(&escape.for_host(false), &server.url()).await;
             assert!(cortexkit_tls::used_computer_list());
             let observed = server.expect_observations(4);
             for entry in &observed {
@@ -314,7 +314,7 @@ async fn run_child_case(case: &str) {
                 ServeMode::Http,
                 true,
             );
-            expect_http_status_ok(pools.for_host(false), &tls12.url()).await;
+            expect_http_status_ok(&pools.for_host(false), &tls12.url()).await;
             assert_eq!(tls12.expect_observations(1).len(), 1);
         }
         "http_refused_untrusted" => {
@@ -326,10 +326,10 @@ async fn run_child_case(case: &str) {
                 false,
             );
             let pools = build_provider_http_client();
-            let error = http_get_error(pools.for_host(false), &server.url()).await;
+            let error = http_get_error(&pools.for_host(false), &server.url()).await;
             refused_code(&error, "tls_untrusted");
             let escape = pools.http1_escape();
-            let error = http_get_error(escape.for_host(false), &server.url()).await;
+            let error = http_get_error(&escape.for_host(false), &server.url()).await;
             refused_code(&error, "tls_untrusted");
             assert!(!cortexkit_tls::used_computer_list());
         }
@@ -342,7 +342,7 @@ async fn run_child_case(case: &str) {
                 false,
             );
             let pools = build_provider_http_client();
-            let error = http_get_error(pools.for_host(false), &expired.url()).await;
+            let error = http_get_error(&pools.for_host(false), &expired.url()).await;
             refused_code(&error, "tls_expired");
 
             let wrong_host = start_tls_server(
@@ -352,7 +352,7 @@ async fn run_child_case(case: &str) {
                 ServeMode::Http,
                 false,
             );
-            let error = http_get_error(pools.for_host(false), &wrong_host.url()).await;
+            let error = http_get_error(&pools.for_host(false), &wrong_host.url()).await;
             refused_code(&error, "tls_wrong_host");
             assert!(!cortexkit_tls::used_computer_list());
         }
@@ -423,7 +423,7 @@ async fn run_child_case(case: &str) {
 
             // Ordinary plain HTTP request to a local server makes no certificate check.
             let plain = format!("http://127.0.0.1:{}", plain_http_port());
-            expect_http_status_ok(pools.for_host(false), &plain).await;
+            expect_http_status_ok(&pools.for_host(false), &plain).await;
             assert!(!cortexkit_tls::used_computer_list());
 
             // A refusal never counts as using the computer's list: this leaf's CA is on
@@ -435,7 +435,7 @@ async fn run_child_case(case: &str) {
                 ServeMode::Http,
                 false,
             );
-            let error = http_get_error(pools.for_host(false), &unknown.url()).await;
+            let error = http_get_error(&pools.for_host(false), &unknown.url()).await;
             refused_code(&error, "tls_untrusted");
             assert!(!cortexkit_tls::used_computer_list());
 
@@ -448,7 +448,7 @@ async fn run_child_case(case: &str) {
                 ServeMode::Http,
                 false,
             );
-            expect_http_status_ok(pools.for_host(false), &trusted.url()).await;
+            expect_http_status_ok(&pools.for_host(false), &trusted.url()).await;
             assert!(cortexkit_tls::used_computer_list());
         }
         "unreadable_computer_list" => {
@@ -462,7 +462,7 @@ async fn run_child_case(case: &str) {
                 ServeMode::Http,
                 false,
             );
-            let error = http_get_error(pools.for_host(false), &server.url()).await;
+            let error = http_get_error(&pools.for_host(false), &server.url()).await;
             refused_code(&error, "tls_untrusted");
             assert!(!cortexkit_tls::used_computer_list());
         }
@@ -477,8 +477,8 @@ async fn run_child_case(case: &str) {
             );
             let first_pool = build_provider_http_client();
             let second_pool = build_provider_http_client();
-            expect_http_status_ok(first_pool.for_host(false), &http.url()).await;
-            expect_http_status_ok(second_pool.for_host(false), &http.url()).await;
+            expect_http_status_ok(&first_pool.for_host(false), &http.url()).await;
+            expect_http_status_ok(&second_pool.for_host(false), &http.url()).await;
             let observed = http.expect_observations(2);
             assert_eq!(observed[0].handshake_kind, Some(HandshakeKind::Full));
             assert_eq!(observed[1].handshake_kind, Some(HandshakeKind::Resumed));

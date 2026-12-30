@@ -152,7 +152,7 @@ async fn live(args: Args, out: &Path) -> Result<(), &'static str> {
     let credential =
         CredentialId::parse(args.route.credential).ok_or("named credential is invalid")?;
     let mut frozen = frozen(&args.route, &args.model);
-    let family = wire_family(args.route.family).ok_or("wire family is unavailable")?;
+    let family = wire_family(args.route.family);
     let secret =
         devtools::credential_with_metadata(&credential, &connection::subc_path(), &identity)
             .await
@@ -196,7 +196,7 @@ fn run() -> Result<(), &'static str> {
     match &args.mode {
         Mode::DryRun => {
             let config = frozen(&args.route, &args.model);
-            let family = wire_family(args.route.family).ok_or("wire family is unavailable")?;
+            let family = wire_family(args.route.family);
             let (_, stats) = render(&*family, &config, args.case)?;
             println!(
                 "{}",

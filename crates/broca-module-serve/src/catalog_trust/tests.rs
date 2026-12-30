@@ -197,36 +197,51 @@ fn error_envelopes_and_non_status_bodies_are_not_legacy() {
     }
 }
 
+/// Runs `check` until it says that the file was read in time. The reads happen on a thread of
+/// their own and against the real clock, so on a busy computer one of them can outlast
+/// [`FILE_BUDGET`]. Such a run says nothing about the rule, and the check runs again.
+async fn until_read_in_time<Fut: Future<Output = bool>>(mut check: impl FnMut() -> Fut) {
+    tokio::time::timeout(EVENT_HANG_GUARD, async { while !check().await {} })
+        .await
+        .expect("no run read the file in time");
+}
+
 #[tokio::test]
 async fn file_missing_at_first_is_retried_and_used_as_soon_as_it_is_readable() {
     let path = temp_path("becomes-readable");
-    let reads = Arc::new(AtomicUsize::new(0));
-    let source = source(
-        Some(path.clone()),
-        {
-            let reads = reads.clone();
-            move |path| {
-                let first = reads.fetch_add(1, Ordering::SeqCst) == 0;
-                let result = read_catalog_trust(path);
-                if first {
-                    assert_eq!(result.as_ref().unwrap_err().kind(), io::ErrorKind::NotFound);
-                    std::fs::write(path, VERIFIED_FILE).unwrap();
+    until_read_in_time(|| async {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let source = source(
+            Some(path.clone()),
+            {
+                let reads = reads.clone();
+                move |path| {
+                    let first = reads.fetch_add(1, Ordering::SeqCst) == 0;
+                    let result = read_catalog_trust(path);
+                    if first {
+                        assert_eq!(result.as_ref().unwrap_err().kind(), io::ErrorKind::NotFound);
+                        std::fs::write(path, VERIFIED_FILE).unwrap();
+                    }
+                    result
                 }
-                result
-            }
-        },
-        |_| async { panic!("a readable file must bypass status") },
-    );
-    let started = Instant::now();
-    let observed = source.observe(started).await;
-    let elapsed = started.elapsed();
-    std::fs::remove_file(path).unwrap();
-    assert_eq!(observed, TrustObservation::Record(verified()));
-    assert_eq!(reads.load(Ordering::SeqCst), 2);
-    assert!(
-        elapsed < FILE_BUDGET,
-        "waited out the file window: {elapsed:?}"
-    );
+            },
+            |_| std::future::ready(Some(legacy_status())),
+        );
+        let started = Instant::now();
+        let observed = source.observe(started).await;
+        let in_time = started.elapsed() < FILE_BUDGET;
+        // A read that was given up on may still be writing the file.
+        while source.file_slot.available_permits() == 0 {
+            sleep(Duration::from_millis(1)).await;
+        }
+        std::fs::remove_file(&path).unwrap();
+        if in_time {
+            assert_eq!(observed, TrustObservation::Record(verified()));
+            assert_eq!(reads.load(Ordering::SeqCst), 2);
+        }
+        in_time
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -252,43 +267,51 @@ async fn published_file_limit_and_unknown_tags_fall_back_to_one_status() {
     ];
     for (bytes, valid) in cases {
         std::fs::write(&path, bytes).unwrap();
-        let reads = Arc::new(AtomicUsize::new(0));
-        let calls = Arc::new(AtomicUsize::new(0));
-        let source = source(
-            Some(path.clone()),
-            {
-                let reads = reads.clone();
-                move |path| {
-                    reads.fetch_add(1, Ordering::SeqCst);
-                    read_catalog_trust(path)
+        until_read_in_time(|| async {
+            let reads = Arc::new(AtomicUsize::new(0));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let source = source(
+                Some(path.clone()),
+                {
+                    let reads = reads.clone();
+                    move |path| {
+                        reads.fetch_add(1, Ordering::SeqCst);
+                        read_catalog_trust(path)
+                    }
+                },
+                {
+                    let calls = calls.clone();
+                    move |_| {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        std::future::ready(Some(legacy_status()))
+                    }
+                },
+            );
+            let started = Instant::now();
+            let result = source.observe(started).await;
+            let elapsed = started.elapsed();
+            let (reads, calls) = (reads.load(Ordering::SeqCst), calls.load(Ordering::SeqCst));
+            if valid {
+                if elapsed >= FILE_BUDGET {
+                    return false;
                 }
-            },
-            {
-                let calls = calls.clone();
-                move |_| {
-                    calls.fetch_add(1, Ordering::SeqCst);
-                    std::future::ready(Some(legacy_status()))
-                }
-            },
-        );
-        let started = Instant::now();
-        let result = source.observe(started).await;
-        if valid {
-            assert_eq!(result, TrustObservation::Record(verified()));
-            assert_eq!(reads.load(Ordering::SeqCst), 1);
-            assert_eq!(calls.load(Ordering::SeqCst), 0);
-        } else {
+                assert_eq!(result, TrustObservation::Record(verified()));
+                assert_eq!((reads, calls), (1, 0));
+                return true;
+            }
+            if elapsed >= CHECK_WINDOW {
+                return false;
+            }
             assert_eq!(result, TrustObservation::Legacy);
             assert!(
-                reads.load(Ordering::SeqCst) > 1,
-                "unreadable file was not retried"
-            );
-            assert!(
-                started.elapsed() >= FILE_BUDGET,
+                elapsed >= FILE_BUDGET,
                 "status was called before the file window ended"
             );
-            assert_eq!(calls.load(Ordering::SeqCst), 1);
-        }
+            assert_eq!(calls, 1);
+            // An unreadable file is read again within its time.
+            reads > 1
+        })
+        .await;
     }
     std::fs::remove_file(path).unwrap();
 }

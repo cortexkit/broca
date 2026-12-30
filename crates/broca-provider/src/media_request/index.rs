@@ -133,7 +133,7 @@ impl MediaIndex {
         source: Option<&dyn broca_core::media_store::MediaBytes>,
     ) -> Result<Vec<u8>, Box<ProviderError>> {
         let frozen = frozen(config)?;
-        let family = family(&frozen)?;
+        let family = crate::registry::wire_family(frozen.family_id);
         if super::references(&opts.prompt).is_empty() {
             let body = family.render_with_provenance(&frozen, opts, provenance);
             return super::check_body_without_media(&frozen, &opts.media_fit, body)
@@ -195,7 +195,7 @@ pub fn render_without_index(
     reason: &str,
 ) -> Result<Vec<u8>, Box<ProviderError>> {
     let frozen = frozen(config)?;
-    let family = family(&frozen)?;
+    let family = crate::registry::wire_family(frozen.family_id);
     if super::references(&opts.prompt).is_empty() {
         let body = family.render_with_provenance(&frozen, opts, provenance);
         return super::check_body_without_media(&frozen, &opts.media_fit, body)
@@ -207,13 +207,6 @@ pub fn render_without_index(
 fn frozen(config: &serde_json::Value) -> Result<FrozenRenderConfig, Box<ProviderError>> {
     serde_json::from_value(config.clone())
         .map_err(|error| refusal("media_config", error.to_string()))
-}
-
-fn family(
-    frozen: &FrozenRenderConfig,
-) -> Result<Box<dyn crate::wire::WireFamily>, Box<ProviderError>> {
-    crate::registry::wire_family(frozen.family_id)
-        .ok_or_else(|| refusal("media_config", "unknown media wire family".into()))
 }
 
 /// The prompt with its tags rendered or cleaned, as the run chose.

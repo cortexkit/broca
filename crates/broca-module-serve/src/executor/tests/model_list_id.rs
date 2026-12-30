@@ -456,28 +456,30 @@ async fn a_keyed_retry_after_the_list_changed_is_the_same_send() {
             let (reply, answer) = tokio::sync::oneshot::channel();
             commands
                 .send(LineageCmd::Send {
-                    list_wait: Default::default(),
-                    session_class: None,
-                    retention: None,
-                    stop_sequences_named: false,
-                    conversation_key: None,
-                    title: None,
-                    run_id: Some(broca_protocol::RunId("keyed".into())),
-                    request: Box::new(
-                        serde_json::from_value(json!({
-                            "model": {"provider_module_id": "deepseek", "model_id": "listed"},
-                            "input": [{"role": "user",
-                                "content": [{"type": "text", "text": "hello"}]}],
-                            "tools": [], "auth": {"method": "apikey"},
-                        }))
-                        .unwrap(),
-                    ),
-                    kind: broca_module::executor::RunKind::FreshOrResume,
-                    key: SendKey::SendId("key".into()),
-                    skip_materialization: false,
-                    delivery: broca_protocol::Delivery::Queue,
-                    plan: None,
-                    order: None,
+                    send: broca_module::session_cmd::ActorSend {
+                        list_wait: Default::default(),
+                        session_class: None,
+                        retention: None,
+                        stop_sequences_named: false,
+                        conversation_key: None,
+                        title: None,
+                        run_id: Some(broca_protocol::RunId("keyed".into())),
+                        request: Box::new(
+                            serde_json::from_value(json!({
+                                "model": {"provider_module_id": "deepseek", "model_id": "listed"},
+                                "input": [{"role": "user",
+                                    "content": [{"type": "text", "text": "hello"}]}],
+                                "tools": [], "auth": {"method": "apikey"},
+                            }))
+                            .unwrap(),
+                        ),
+                        kind: broca_module::executor::RunKind::FreshOrResume,
+                        key: SendKey::SendId("key".into()),
+                        skip_materialization: false,
+                        delivery: broca_protocol::Delivery::Queue,
+                        plan: None,
+                        order: None,
+                    },
                     reply,
                 })
                 .unwrap();

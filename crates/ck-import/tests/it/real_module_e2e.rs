@@ -24,6 +24,13 @@ fn target_bin(name: &str, env_name: &str) -> PathBuf {
     if let Some(path) = std::env::var_os(env_name) {
         return PathBuf::from(path);
     }
+    // Cargo puts the finished programs into one folder. It can keep the test executables in
+    // another one (`build.build-dir`), so only a program tells for sure where the others are.
+    let beside_import = Path::new(env!("CARGO_BIN_EXE_ck-import"))
+        .with_file_name(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    if beside_import.is_file() {
+        return beside_import;
+    }
     target_bin_from_exe(
         name,
         &std::env::current_exe().expect("the test binary knows its own path"),
@@ -395,6 +402,9 @@ async fn imports_reads_and_continues_on_real_module_rig() {
         }
         SendOutcome::Pending { submission_id } => {
             panic!("idle imported lineage unexpectedly queued {submission_id}")
+        }
+        unknown @ SendOutcome::DeliveryUnknown { .. } => {
+            panic!("new send of an undamaged lineage: {unknown:?}")
         }
     };
     broca_test_support::wait_until("imported session continuation completes", || async {

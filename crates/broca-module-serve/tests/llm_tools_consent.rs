@@ -113,6 +113,33 @@ struct FakeIo {
     live_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     checking_live: tokio::sync::Notify,
     live_checks: AtomicUsize,
+    /// The questions about a run, counted from 0, that get no answer.
+    lost_checks: Mutex<Vec<usize>>,
+    /// Moves the clock while the second question about a run is open.
+    clock_after_live: Mutex<Option<(Arc<AtomicI64>, i64)>>,
+    /// The scope of the program that asked opens no route any more.
+    scope_over: AtomicBool,
+    /// Neither does a route without a scope.
+    unscoped_refused: AtomicBool,
+    /// The card that can't be read, and the refusal's code.
+    unreadable: Mutex<Option<(&'static str, &'static str)>>,
+}
+
+impl FakeIo {
+    fn open(&self, scope: Option<&SessionScope>) -> Result<(), ConsentError> {
+        let (refused, code) = match scope {
+            Some(_) => (&self.scope_over, "scope_not_live"),
+            None => (&self.unscoped_refused, "scope_required"),
+        };
+        if refused.load(Ordering::SeqCst) {
+            return Err(ConsentError::Refused {
+                code: code.into(),
+                message: "no route".into(),
+                detail: None,
+            });
+        }
+        Ok(())
+    }
 }
 
 #[async_trait::async_trait]
@@ -134,7 +161,12 @@ impl ConsentIo for FakeIo {
             .pop_front()
             .unwrap_or_else(|| Ok(format!("card-{index}")))
     }
-    async fn answers(&self, _: &SessionScope, _: u64) -> Result<AnswersPage, ConsentError> {
+    async fn answers(
+        &self,
+        scope: Option<&SessionScope>,
+        _: u64,
+    ) -> Result<AnswersPage, ConsentError> {
+        self.open(scope)?;
         let call = self.feeds.fetch_add(1, Ordering::SeqCst) + 1;
         if self.fail_feed_at.load(Ordering::SeqCst) == call {
             return Err(ConsentError::Transport("answer feed disconnected".into()));
@@ -150,13 +182,26 @@ impl ConsentIo for FakeIo {
                 continuation: None,
             }))
     }
-    async fn wait(&self, _: &SessionScope, _: &str) -> Result<ConsentRecord, ConsentError> {
+    async fn wait(
+        &self,
+        scope: Option<&SessionScope>,
+        id: &str,
+    ) -> Result<ConsentRecord, ConsentError> {
+        self.open(scope)?;
         self.awaits.fetch_add(1, Ordering::SeqCst);
         if let Some((clock, at)) = self.clock_after_wait.lock().unwrap().take() {
             clock.store(at, Ordering::SeqCst);
         }
         loop {
             let notified = self.answered.notified();
+            let unreadable = *self.unreadable.lock().unwrap();
+            if let Some((_, code)) = unreadable.filter(|(card, _)| *card == id) {
+                return Err(ConsentError::Refused {
+                    code: code.into(),
+                    message: "no such card".into(),
+                    detail: None,
+                });
+            }
             let record = self.answers.lock().unwrap().pop_front();
             if let Some(record) = record {
                 let gate = self.wait_gate.lock().unwrap().take();
@@ -169,14 +214,24 @@ impl ConsentIo for FakeIo {
             notified.await;
         }
     }
-    async fn withdraw(&self, _: &SessionScope, id: &str) {
+    async fn withdraw(&self, scope: Option<&SessionScope>, id: &str) -> Result<bool, ConsentError> {
+        self.open(scope)?;
         self.withdrawn.lock().unwrap().push(id.into());
+        Ok(true)
     }
     async fn run_live(
         &self,
         _: &SessionScope,
     ) -> broca_module_serve::llm_tools::consent::RunLiveness {
-        self.live_checks.fetch_add(1, Ordering::SeqCst);
+        let check = self.live_checks.fetch_add(1, Ordering::SeqCst);
+        if self.lost_checks.lock().unwrap().contains(&check) {
+            return broca_module_serve::llm_tools::consent::RunLiveness::Unknown;
+        }
+        if check > 0 {
+            if let Some((clock, at)) = self.clock_after_live.lock().unwrap().take() {
+                clock.store(at, Ordering::SeqCst);
+            }
+        }
         let gate = self.live_gate.lock().unwrap().take();
         if let Some(gate) = gate {
             self.checking_live.notify_one();
@@ -252,6 +307,7 @@ fn dedup_key_uses_full_scope_provider_and_revocation_generation() {
                 card_id: "granted-card".into(),
                 decision: Decision::Allow24h,
                 run_live: true,
+                answered_at_ms: None,
             },
             1000,
         )
@@ -518,6 +574,56 @@ async fn recovery_reads_all_pages_before_refiling_and_adopts_a_settled_card() {
         store.answer_cursor(&identity()).unwrap().as_deref(),
         Some("6")
     );
+}
+
+/// The answer feed brings "allow for this run" while nobody can say whether the run goes on. The
+/// answer isn't taken, the feed's cursor stays before it, and no second card is filed. The next
+/// reading of the same feed releases the call.
+#[tokio::test]
+async fn recovery_reads_a_run_answer_again_until_the_runs_state_is_known() {
+    let store = Arc::new(GrantsStore::open_in_memory().unwrap());
+    let io = Arc::new(FakeIo::default());
+    io.replies
+        .lock()
+        .unwrap()
+        .push_back(Err(ConsentError::Transport("lost reply".into())));
+    io.live.store(true, Ordering::SeqCst);
+    *io.lost_checks.lock().unwrap() = vec![0];
+    let consent = coordinator(store.clone(), io.clone(), Arc::new(AtomicI64::new(1000)));
+    let key = "f".repeat(64);
+    consent
+        .file(hold("call", &key, "Jev", 1000), body(&key, "Jev"), 1000)
+        .await
+        .unwrap();
+    let page = || AnswersPage {
+        records: vec![serde_json::to_value(record("card-1", &key, "allow_run")).unwrap()],
+        cursor: 6,
+        continuation: None,
+    };
+    io.pages.lock().unwrap().push_back(page());
+    consent.recover(&key, 1000).await.unwrap();
+    assert_eq!(
+        store.lookup("call", 1000).unwrap().unwrap().state,
+        HeldState::Filing
+    );
+    assert_eq!(
+        store.card(&key).unwrap().unwrap().state,
+        CardState::Filing,
+        "the card still waits for its answer"
+    );
+    assert_eq!(store.answer_cursor(&identity()).unwrap(), None);
+
+    io.pages.lock().unwrap().push_back(page());
+    consent.recover(&key, 1000).await.unwrap();
+    assert_eq!(
+        store.lookup("call", 1000).unwrap().unwrap().state,
+        HeldState::Authorized
+    );
+    assert_eq!(
+        store.answer_cursor(&identity()).unwrap().as_deref(),
+        Some("6")
+    );
+    assert_eq!(io.requests.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -816,6 +922,41 @@ async fn late_answers_keep_24h_grants_but_ended_run_allow_records_nothing() {
     }
 }
 
+/// The day that a person allows begins with their answer, also when the program reads it hours
+/// later because it was stopped. A time ahead of this computer's clock doesn't make it longer.
+#[tokio::test]
+async fn an_allowed_day_begins_when_the_person_answered() {
+    let read_at = 9_000_000;
+    for (answered_at, begins) in [
+        (Some(400_000), 400_000),
+        (Some(9_999_999), read_at),
+        (None, read_at),
+    ] {
+        let store = Arc::new(GrantsStore::open_in_memory().unwrap());
+        let io = Arc::new(FakeIo::default());
+        let clock = Arc::new(AtomicI64::new(1000));
+        let consent = coordinator(store.clone(), io.clone(), clock.clone());
+        let key = "a".repeat(64);
+        consent
+            .file(
+                hold("read-late", &key, "Jev", 1000),
+                body(&key, "Jev"),
+                1000,
+            )
+            .await
+            .unwrap();
+        clock.store(read_at, Ordering::SeqCst);
+        let mut answer = record("card-1", &key, "allow_24h");
+        if let Some(at) = answered_at {
+            answer.fields.insert("answered_at_ms".into(), json!(at));
+        }
+        io.answers.lock().unwrap().push_back(answer);
+        consent.wait_once(&key, read_at).await.unwrap();
+        let grants = store.grants().unwrap();
+        assert_eq!(grants[0].expires_at_ms, Some(begins + 86_400_000));
+    }
+}
+
 #[tokio::test]
 async fn await_reply_after_deadline_cannot_authorize_with_wait_start_time() {
     let store = Arc::new(GrantsStore::open_in_memory().unwrap());
@@ -938,6 +1079,7 @@ async fn a_new_24h_grant_releases_a_different_runs_waiting_call_without_refiling
                 card_id: "24h-source".into(),
                 decision: Decision::Allow24h,
                 run_live: false,
+                answered_at_ms: None,
             },
             1000,
         )
@@ -1113,6 +1255,38 @@ impl ProjectRig {
     }
 }
 
+/// A person allows a call for its run, and several questions whether that run goes on get no
+/// answer: the one before the answer is taken, and two before the call is released. The call still
+/// starts, once, without another card, and the run's next call needs none either.
+#[tokio::test]
+async fn allow_for_this_run_survives_questions_about_the_run_that_get_no_answer() {
+    let rig = ProjectRig::new();
+    rig.io.live.store(true, Ordering::SeqCst);
+    *rig.io.lost_checks.lock().unwrap() = vec![0, 2, 3];
+    assert_eq!(
+        rig.call("run", None, "first").await["held"]["reason"],
+        "consent"
+    );
+    let card = rig.io.requests.lock().unwrap()[0].clone();
+    let key = card["dedup_key"].as_str().unwrap();
+    // An answered card gives its answer to every wait.
+    rig.io.answers.lock().unwrap().extend([
+        record("card-1", key, "allow_run"),
+        record("card-1", key, "allow_run"),
+    ]);
+    rig.io.answered.notify_one();
+    broca_test_support::wait_until("the allowed call has run", || async {
+        (rig.provider.0.load(Ordering::SeqCst) == 1)
+            .then_some(())
+            .ok_or_else(|| format!("{} questions", rig.io.live_checks.load(Ordering::SeqCst)))
+    })
+    .await;
+    assert_eq!(rig.io.awaits.load(Ordering::SeqCst), 2);
+    assert!(rig.call("run", None, "second").await.get("held").is_none());
+    assert_eq!(rig.provider.0.load(Ordering::SeqCst), 2);
+    assert_eq!(rig.io.requests.lock().unwrap().len(), 1);
+}
+
 impl Drop for ProjectRig {
     fn drop(&mut self) {
         self.stop.cancel();
@@ -1188,13 +1362,53 @@ async fn revoke_start_gate_reads_grants_again_after_the_drain() {
             .is_err()
     );
     assert_eq!(
-        rig.store.apply_revoke("timed-allow", 1000, 1000).unwrap(),
+        rig.store.apply_revoke("timed-allow", 1000).unwrap(),
         broca_store::grants::RevokeOutcome::Revoked
     );
     drain.complete_for_test();
     assert_eq!(call.await["held"]["reason"], "consent");
     assert_eq!(rig.provider.0.load(Ordering::SeqCst), 0);
     assert_eq!(rig.io.requests.lock().unwrap().len(), 1);
+}
+
+/// The person's 24-hour grant ends while a call it covers waits for the first reading of revokes.
+/// The call asks again with a new card, and its ten minutes begin when that card is chosen.
+#[cfg(feature = "test-clock")]
+#[tokio::test(start_paused = true)]
+async fn a_24h_grant_that_ends_during_the_revoke_start_gate_files_a_new_card() {
+    let drain = Arc::new(broca_module_serve::grant_revokes::InitialDrain::default());
+    let rig = ProjectRig::with_revoke_drain(Some(drain.clone()));
+    let first = rig.call("run", None, "first").await;
+    assert_eq!(first["held"]["detail"]["ask_id"], "card-1", "{first}");
+    let card = rig.store.pending_cards().unwrap().pop().unwrap();
+    let answer = CardAnswer {
+        dedup_key: card.dedup_key,
+        card_id: "card-1".into(),
+        decision: Decision::Allow24h,
+        run_live: true,
+        answered_at_ms: None,
+    };
+    rig.store.apply_answer(&card.scope, answer, 1000).unwrap();
+    let ends = 1000 + 86_400_000;
+    rig.clock.store(ends - 1, Ordering::SeqCst);
+    let mut call = std::pin::pin!(rig.call("run", None, "next"));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(10), &mut call)
+            .await
+            .is_err(),
+        "a call the grant covers waits for the revokes"
+    );
+    rig.clock.store(ends, Ordering::SeqCst);
+    drain.complete_for_test();
+    let next = call.await;
+    assert_eq!(
+        next["held"]["detail"]["ask_id"], "card-2",
+        "the call must be asked about again: {next}"
+    );
+    let card = rig.store.pending_cards().unwrap().pop().unwrap();
+    let row = rig.store.card_calls(&card.dedup_key, ends).unwrap().pop();
+    assert_eq!(row.unwrap().admitted_at_ms, ends);
+    assert_eq!(rig.provider.0.load(Ordering::SeqCst), 0);
 }
 
 #[cfg(feature = "test-clock")]
@@ -1403,6 +1617,7 @@ async fn recovered_held_calls_match_always_grants_only_against_their_frozen_proj
                 card_id: "card-1".into(),
                 decision: Decision::AllowAlways,
                 run_live: false,
+                answered_at_ms: None,
             },
             1001,
         )
@@ -1824,6 +2039,7 @@ async fn startup_resumes_a_held_call_whose_card_and_grant_committed_before_autho
                 card_id: "approved-source".into(),
                 decision: Decision::AllowRun,
                 run_live: true,
+                answered_at_ms: None,
             },
             1000,
         )
@@ -1948,6 +2164,7 @@ fn decide(store: &GrantsStore, scope_ref: &str, card_id: &str, decision: Decisio
                 card_id: card_id.into(),
                 decision,
                 run_live: false,
+                answered_at_ms: None,
             },
             1000,
         )
@@ -2333,6 +2550,7 @@ async fn a_revoke_during_the_liveness_wait_keeps_the_held_call_waiting() {
                 card_id: "run-source".into(),
                 decision: Decision::AllowRun,
                 run_live: true,
+                answered_at_ms: None,
             },
             1000,
         )
@@ -2404,6 +2622,7 @@ async fn an_expired_24h_grant_files_a_new_card_for_the_next_call() {
                 card_id: "card-1".into(),
                 decision: Decision::Allow24h,
                 run_live: false,
+                answered_at_ms: None,
             },
             1000,
         )
@@ -2416,6 +2635,88 @@ async fn an_expired_24h_grant_files_a_new_card_for_the_next_call() {
     );
     assert_eq!(io.requests.lock().unwrap().len(), 2);
     stop.cancel();
+}
+
+/// A 24-hour grant that ends while the question about another grant's run is open doesn't release
+/// the call: the time counts when the grant is looked at, not when the search began.
+#[tokio::test]
+async fn a_24h_grant_that_ends_during_the_liveness_wait_releases_nothing() {
+    let store = Arc::new(GrantsStore::open_in_memory().unwrap());
+    let io = Arc::new(FakeIo::default());
+    let clock = Arc::new(AtomicI64::new(1000));
+    let consent = coordinator(store.clone(), io.clone(), clock.clone());
+    // Grants are read in the order of their cards' ids, the run's first.
+    let run_card = Card {
+        project_id: None,
+        dedup_key: "run-key".into(),
+        scope: identity(),
+        agent_id: scope().agent_id.unwrap(),
+        provider: "typesafe".into(),
+        content: "decided elsewhere".into(),
+        card_id: Some("grant-a".into()),
+        state: CardState::Pending,
+    };
+    store.put_card(&run_card).unwrap();
+    let answer = CardAnswer {
+        dedup_key: run_card.dedup_key,
+        card_id: "grant-a".into(),
+        decision: Decision::AllowRun,
+        run_live: true,
+        answered_at_ms: None,
+    };
+    store.apply_answer(&identity(), answer, 1000).unwrap();
+    decide(&store, "another-run", "grant-b", Decision::Allow24h);
+    let granted = consent.granted(&scope(), "typesafe", 1000).await.unwrap();
+    assert!(granted, "the 24-hour grant covers the call while it lasts");
+
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *io.live_gate.lock().unwrap() = Some(gate.clone());
+    let asking = tokio::spawn({
+        let consent = consent.clone();
+        async move { consent.granted(&scope(), "typesafe", 1000).await.unwrap() }
+    });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        io.checking_live.notified(),
+    )
+    .await
+    .unwrap();
+    clock.store(1000 + 86_400_000, Ordering::SeqCst);
+    gate.add_permits(1);
+    assert!(!asking.await.unwrap(), "the grant has ended by now");
+}
+
+/// A waiting call whose deadline passes while its card's run is asked about isn't authorized.
+#[tokio::test]
+async fn a_call_whose_deadline_passes_during_the_liveness_wait_is_not_authorized() {
+    let store = Arc::new(GrantsStore::open_in_memory().unwrap());
+    let io = Arc::new(FakeIo::default());
+    io.live.store(true, Ordering::SeqCst);
+    let clock = Arc::new(AtomicI64::new(1000));
+    let consent = coordinator(store.clone(), io.clone(), clock.clone());
+    let key = "6".repeat(64);
+    let row = consent
+        .file(hold("waiting", &key, "Jev", 1000), body(&key, "Jev"), 1000)
+        .await
+        .unwrap();
+    let card_id = row.card_id.unwrap();
+    // The answer's own check of the run passes, and the one before the call's release waits.
+    let waiting = {
+        let (consent, key) = (consent.clone(), key.clone());
+        io.answers
+            .lock()
+            .unwrap()
+            .push_back(record(&card_id, &key, "allow_run"));
+        let clock = clock.clone();
+        let deadline = row.deadline_at_ms;
+        *io.clock_after_live.lock().unwrap() = Some((clock, deadline));
+        tokio::spawn(async move { consent.wait_once(&key, 1000).await.unwrap() })
+    };
+    waiting.await.unwrap();
+    assert_ne!(
+        store.lookup("waiting", 1000).unwrap().unwrap().state,
+        HeldState::Authorized
+    );
 }
 
 /// Matching a scope's grants reads only that agent's grants for the provider: another
@@ -2466,6 +2767,7 @@ async fn card_watchers_share_one_reconciliation_pass() {
                 card_id: "run-source".into(),
                 decision: Decision::AllowRun,
                 run_live: true,
+                answered_at_ms: None,
             },
             1000,
         )
@@ -2526,3 +2828,15 @@ async fn card_watchers_share_one_reconciliation_pass() {
     assert_eq!(io.live_checks.load(Ordering::SeqCst), 2 * CARDS);
     stop.cancel();
 }
+
+#[path = "llm_tools_consent/first_answer.rs"]
+mod first_answer;
+
+#[path = "llm_tools_consent/after_the_run.rs"]
+mod after_the_run;
+
+#[path = "llm_tools_consent/taken_back.rs"]
+mod taken_back;
+
+#[path = "llm_tools_consent/unknown_card.rs"]
+mod unknown_card;

@@ -194,6 +194,7 @@ async fn every_provider_outcome_states_its_spend() {
             status,
             code,
             retry_after_ms: None,
+            reported: None,
         }
     };
     let cases: Vec<Case> = vec![

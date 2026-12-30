@@ -190,7 +190,7 @@ fn view_cut(records: &[Record], ordinal: u64) -> Record {
 #[tokio::test]
 async fn post_seal_historical_config_damage_ends_with_the_same_named_error() {
     let modern = route(OPUS, 4);
-    LAYOUT.scope(Some(cortexkit_compaction_view::PLAN_VERSION), COMPACTION.scope(Some(Arc::new(CompactionScript { context_limit: 100_000, rides: vec![] })), Box::pin(async {
+    LAYOUT.scope(Some(broca_core::compaction_v2::conditions::RECORDED_PLAN_VERSION), COMPACTION.scope(Some(Arc::new(CompactionScript { context_limit: 100_000, rides: vec![] })), Box::pin(async {
         let first = compacted_scenario(vec![signed("first", false)]);
         let first = ROUTE.scope(modern.clone(), Box::pin(new_source(&first, None, first.steps.clone()))).await;
         let digest = first.records.iter().find_map(|record| match record { Record::RunStart(start) => start.setup.iter().find(|part| part.kind == PartKind::RenderConfig).map(|part| part.digest), _ => None }).unwrap();
@@ -206,7 +206,7 @@ async fn post_seal_historical_config_damage_ends_with_the_same_named_error() {
 
 #[tokio::test]
 async fn coalesced_runs_do_not_extend_the_ledger_walk_past_the_latest_attempt() {
-    LAYOUT.scope(Some(cortexkit_compaction_view::PLAN_VERSION), COMPACTION.scope(Some(Arc::new(CompactionScript { context_limit: 100_000, rides: vec![] })), Box::pin(async {
+    LAYOUT.scope(Some(broca_core::compaction_v2::conditions::RECORDED_PLAN_VERSION), COMPACTION.scope(Some(Arc::new(CompactionScript { context_limit: 100_000, rides: vec![] })), Box::pin(async {
         let modern = route(OPUS, 4);
         let script = compacted_scenario(vec![signed("first", false)]);
         let a = ROUTE.scope(modern.clone(), Box::pin(new_source(&script, None, script.steps.clone()))).await;
@@ -257,7 +257,7 @@ async fn compaction_notice_names_the_new_input_without_retaining_earlier_thinkin
     let modern = route(OPUS, 4);
     LAYOUT
         .scope(
-            Some(cortexkit_compaction_view::PLAN_VERSION),
+            Some(broca_core::compaction_v2::conditions::RECORDED_PLAN_VERSION),
             COMPACTION.scope(
                 Some(Arc::new(CompactionScript {
                     context_limit: 100_000,

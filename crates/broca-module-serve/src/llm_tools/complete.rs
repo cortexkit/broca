@@ -17,14 +17,16 @@
 //! or couldn't read its run's end) joins the run that admission started: the repeat's send names
 //! the same send id in the same session, which answers the existing run instead of starting one.
 //!
-//! The call runs in a session of its own, `llm-complete:<key>:<admitted_at_ms>:<attempt>`, and
+//! The call runs in a session of its own, `llm-complete:<key>:<admitted_at_ms>:<turn>`, and
 //! its run's end is recorded as the key's outcome. Every recorded outcome is final, a transient
 //! refusal too: a repeat of the key answers it with the same spend mark (`cost_usd`,
 //! `cost_unmeasured`, `cost_unknown` or `no_spend`) and runs nothing, as the
 //! cortexkit-llm-tools contract requires. A caller that wants another try sends a new `call_key`.
 //! A send the session runtime could not take just then (the store's key not loaded, broca
 //! stopping, routing unreachable) is no outcome: an earlier try under the key may have started a
-//! run, so the refusal is not recorded, and a repeat gets that run's answer or starts it.
+//! run, so the refusal is not recorded, and a repeat gets that run's answer or starts it. Neither
+//! is a send that broca took back because a restart kept it from starting: a repeat makes the call
+//! again in its next session, `<turn>` one higher, since a withdrawn send id never runs.
 //! The record is kept seven days from the call's admission; the admission time in the session
 //! name keeps a key used again after that from reaching the old call's session.
 
@@ -34,7 +36,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use broca_module::{LineageKey, RetractResponse, SendRequest, SendResponse, ServeError};
-use broca_protocol::{BindIdentity, BindPrincipal, RunId, SendScope, SubmissionId};
+use broca_protocol::{BindPrincipal, RunId, SendScope, SubmissionId};
 use broca_store::system_one::{
     BatchClaim, BatchScope, Claimed, FrozenChoice, Outcome, StoredOutcome, SystemOneStore,
 };
@@ -69,9 +71,6 @@ pub const STORE_ROLE: &str = "llm.complete";
 
 /// The routing consumer every caller's name hangs under.
 pub(crate) const CONSUMER_ROOT: &str = "broca.complete";
-
-/// The harness of a completion's session. The session name carries the call's key.
-const SESSION_HARNESS: &str = "broca";
 
 /// The send id of an attempt's one send. A repeat of the send after a restart finds the run the
 /// first one started instead of starting another.
@@ -178,9 +177,10 @@ pub struct ConsentCall<'a> {
 /// a caller that reads held replies and named a `call_key`.
 #[async_trait]
 pub trait Consent: Send + Sync {
-    /// The held call's answer when the call waits under `batch_id` (held, or settled while
-    /// held), so a repeat of its key answers that instead of running.
-    fn held(&self, batch_id: &str) -> Option<Answer>;
+    /// The held call's answer when a call waits under `batch_id` (held, or settled while
+    /// held), so a repeat of its key answers that instead of running. A repeat whose arguments
+    /// or scope are not the held call's is refused as a reused key.
+    fn held(&self, batch_id: &str, batch_scope: &BatchScope, args_digest: &str) -> Option<Answer>;
     /// What becomes of `call`, which the gate refused with `refused` under `scope`.
     async fn consent(
         &self,
@@ -223,10 +223,19 @@ pub trait Sessions: Send + Sync {
         send_id: &str,
         principal: Option<&BindPrincipal>,
     ) -> Result<broca_wire::SendResult, ServeError>;
+    /// Whether this process is about to end, so that a run paused for the restart goes on only in
+    /// the next one.
+    fn restarting(&self) -> bool {
+        false
+    }
 }
 
 #[async_trait]
 impl Sessions for broca_module::LineageRegistry {
+    fn restarting(&self) -> bool {
+        self.leaves_paused_runs_to_the_next_process()
+    }
+
     async fn send(&self, request: SendRequest) -> Result<SendResponse, ServeError> {
         broca_module::ServeHandler::send(self, request).await
     }
@@ -301,6 +310,9 @@ struct Admitted {
     /// The record key, derived from the caller, its scope and the `call_key`; random for a call
     /// without a key, which is never replayed.
     key: String,
+    /// The key an earlier version recorded this call under; see
+    /// [`CallId::earlier`](super::admission::CallId::earlier).
+    earlier_key: Option<String>,
     keyed: bool,
     scope: BatchScope,
     /// `broca.complete.<caller>.<run|flow>`.
@@ -318,7 +330,7 @@ struct Admission<'a> {
 }
 
 pub struct Complete {
-    store: Arc<SystemOneStore>,
+    store: Option<Arc<SystemOneStore>>,
     /// This process's name on a record it holds.
     owner: String,
     select: Arc<dyn Select>,
@@ -362,14 +374,14 @@ impl Drop for Landing<'_> {
 
 impl Complete {
     pub fn new(
-        store: Arc<SystemOneStore>,
+        store: impl Into<Option<Arc<SystemOneStore>>>,
         owner: impl Into<String>,
         select: Arc<dyn Select>,
         sessions: Arc<dyn Sessions>,
         runner: impl Into<String>,
     ) -> Self {
         Self {
-            store,
+            store: store.into(),
             owner: owner.into(),
             select,
             sessions,
@@ -380,6 +392,12 @@ impl Complete {
             stop_wait: STOP_WAIT,
             flights: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn store(&self) -> &Arc<SystemOneStore> {
+        self.store
+            .as_ref()
+            .expect("completion requires the batch store")
     }
 
     pub fn with_clock(mut self, clock: Arc<dyn Fn() -> i64 + Send + Sync>) -> Self {
@@ -423,13 +441,24 @@ impl Complete {
         gate: &dyn Gate,
         consent: Option<&dyn Consent>,
     ) -> Answer {
-        let call = admit(principal, scope, arguments, call_key).map_err(unspent)?;
+        if self.store.is_none() {
+            return Err(super::route::store_damaged_body());
+        }
+        let mut call = admit(principal, scope, arguments, call_key).map_err(unspent)?;
+        if let Some(earlier) = call.earlier_key.take() {
+            let now = (self.clock)();
+            let stored = self.stored(&earlier, now).await?;
+            // Also one without an answer: its run may still be going on, or have answered.
+            if stored.is_some_and(|stored| !expired(stored.admitted_at_ms, now)) {
+                call.key = earlier;
+            }
+        }
         // A call held for the person's consent answers as held, or with the answer it settled
         // with, until its record has an outcome: nothing runs it but the approval.
         if call.keyed {
-            if let Some(answer) =
-                consent.and_then(|consent| consent.held(&held_batch_id(&call.key)))
-            {
+            if let Some(answer) = consent.and_then(|consent| {
+                consent.held(&held_batch_id(&call.key), &call.scope, &call.digest)
+            }) {
                 return answer;
             }
         }
@@ -439,7 +468,7 @@ impl Complete {
                 // The key alone doesn't name the call: a repeat with other arguments is refused
                 // as a repeat after the call ended would be, rather than given this call's answer.
                 Some(running) if running.digest != call.digest || running.scope != call.scope => {
-                    return Err(unspent(key_reused()));
+                    return Err(key_reused());
                 }
                 Some(running) => Err(running.answer.clone()),
                 None => {
@@ -481,11 +510,7 @@ impl Complete {
         let now = (self.clock)();
         // A recorded answer replays before either model-list or Routing work.
         let stored = if call.keyed {
-            let (store, key) = (Arc::clone(&self.store), call.key.clone());
-            tokio::task::spawn_blocking(move || store.lookup_live(STORE_ROLE, &key, now))
-                .await
-                .map_err(|_| unspent(internal("the completion record is unavailable")))?
-                .map_err(|_| unspent(internal("the completion record is unavailable")))?
+            self.stored(&call.key, now).await?
         } else {
             None
         };
@@ -496,7 +521,7 @@ impl Complete {
             }
             Some(stored) => {
                 if stored.args_digest != call.digest || stored.scope.as_ref() != Some(&call.scope) {
-                    return Err(unspent(key_reused()));
+                    return Err(key_reused());
                 }
                 if let Some(answer) = replay(&stored.outcomes) {
                     return answer;
@@ -537,6 +562,19 @@ impl Complete {
         .await
     }
 
+    /// The completion recorded under `key`, if there is one.
+    async fn stored(
+        &self,
+        key: &str,
+        now: i64,
+    ) -> Result<Option<broca_store::system_one::StoredBatch>, Vec<u8>> {
+        let (store, key) = (Arc::clone(self.store()), key.to_owned());
+        tokio::task::spawn_blocking(move || store.lookup_live(STORE_ROLE, &key, now))
+            .await
+            .map_err(|_| unspent(internal("the completion record is unavailable")))?
+            .map_err(|_| unspent(internal("the completion record is unavailable")))
+    }
+
     async fn gate_route(
         &self,
         call: &Admitted,
@@ -574,7 +612,10 @@ impl Complete {
     /// A store that can't be read counts as none, so a held call stays approved for another try,
     /// which finds the record if there is one.
     pub async fn recorded(&self, key: &str) -> bool {
-        let (store, key, now) = (Arc::clone(&self.store), key.to_owned(), (self.clock)());
+        let Some(store) = self.store.clone() else {
+            return false;
+        };
+        let (key, now) = (key.to_owned(), (self.clock)());
         tokio::task::spawn_blocking(move || store.lookup_live(STORE_ROLE, &key, now))
             .await
             .ok()
@@ -583,11 +624,17 @@ impl Complete {
             .is_some_and(|stored| !stored.outcomes.is_empty())
     }
 
-    /// Runs a held completion the person approved, on the route and at the prices it was held
-    /// with. `scope` is the caller's stamp when this process kept it beside the hold, and
+    /// Runs a held completion the person approved, on the model it was held with. It keeps the
+    /// prices it was held at, unless the model list was replaced before the send: routing then
+    /// prices the same model again, and the call is refused when it may cost more than its ceiling
+    /// or routing no longer offers that model. `scope` is the caller's stamp when this process
+    /// kept it beside the hold, and
     /// [`SendScope::Internal`] otherwise: a stamp is the daemon's word and a stored row can't
     /// carry it, so after a restart the run is not charged to the caller's run or flow.
     pub async fn approved(self: &Arc<Self>, held: Approved, scope: &SendScope) -> Answer {
+        if self.store.is_none() {
+            return Err(super::route::store_damaged_body());
+        }
         let call = readmit(&held).map_err(unspent)?;
         let frozen: Frozen = serde_json::from_str(&held.frozen_row)
             .map_err(|_| unspent(internal("the held completion's route is unreadable")))?;
@@ -676,17 +723,17 @@ impl Complete {
             owner: &self.owner,
             now_ms: now,
         };
-        let resumed = match self.store.claim(&claim) {
+        let resumed = match self.store().claim(&claim) {
             Ok(Claimed::Fresh) => None,
             Ok(Claimed::Resumed(record)) => Some(record),
             Ok(Claimed::InProgress) => return Err(still_running()),
             Ok(Claimed::Reuse { .. } | Claimed::ScopeMismatch | Claimed::Expired) => {
-                return Err(unspent(key_reused()))
+                return Err(key_reused())
             }
             Err(_) => return Err(unspent(internal("the completion record is unavailable"))),
         };
         let hold = Hold {
-            store: &self.store,
+            store: self.store(),
             key: &call.key,
             owner: &self.owner,
         };
@@ -721,19 +768,33 @@ impl Complete {
                 )
             }
         };
+        let mut turn = attempt;
         if self.send_list.is_some() && (!fresh || was_stored) {
-            let session = session_of(&call.key, admitted_at, attempt);
+            // A send that ended undelivered cost nothing; one that may have a run can have cost.
+            let mut started = false;
             let idle = if fresh {
                 true
             } else {
-                match self
-                    .sessions
-                    .send_status(&session, SEND_ID, principal)
-                    .await
-                {
+                let status = loop {
+                    let session = session_of(&call.key, admitted_at, turn);
+                    let status = self
+                        .sessions
+                        .send_status(&session, SEND_ID, principal)
+                        .await;
+                    match status {
+                        // Withdrawn before it ran, so the call goes on in its next session.
+                        Err(ServeError::SendRetracted { .. }) => turn += 1,
+                        status => break status,
+                    }
+                };
+                match status {
                     Err(ServeError::UnknownSend) => true,
-                    Ok(_) | Err(ServeError::SendRetracted { .. }) => false,
-                    Err(error) if blocked_queued_send(&error) => false,
+                    Ok(_) => {
+                        started = true;
+                        false
+                    }
+                    Err(error) if undelivered(&error).is_some() => false,
+                    Err(error) if error.delivery_unknown() => return Err(delivery_unknown()),
                     Err(_) => return Err(still_running()),
                 }
             };
@@ -751,8 +812,12 @@ impl Complete {
                 } else {
                     accepted.clone()
                 };
-                if let Err(answer) = self.gate_route(call, scope, gate, consent, &next).await {
-                    return answer;
+                // The person approved this model, and `next` still names it: another list only
+                // prices it anew.
+                if approved_route.is_none() {
+                    if let Err(answer) = self.gate_route(call, scope, gate, consent, &next).await {
+                        return answer;
+                    }
                 }
                 self.check_row_list(&next, &mut wait).await?;
                 if next != frozen {
@@ -763,27 +828,22 @@ impl Complete {
                 .as_ref()
                 .is_some_and(|route| route.model != frozen.model)
             {
-                return Err(unspent(refused(
+                return Err(serialize(Spend::unmarked(started).mark(refused(
                     NO_ROUTE,
                     "the started completion did not use the approved model",
-                )));
+                ))));
             }
         }
         let (answer, ended) = self
-            .execute(
-                call,
-                &frozen,
-                (admitted_at, attempt, fresh),
-                principal,
-                scope,
-            )
+            .execute(call, &frozen, (admitted_at, turn, fresh), principal, scope)
             .await;
         // An attempt whose run ended is recorded, a transient failure too: it is the key's final
         // outcome, which every repeat answers without running anything. One whose end broca
-        // didn't see (its run couldn't be read, or didn't stop when cancelled, or the send was
-        // refused without proof that the key has no run) is not recorded:
-        // that run may still be running or may have answered, so a repeat reads the same
-        // attempt's session again rather than answering a failure that isn't the run's.
+        // didn't see (its run couldn't be read, or didn't stop when cancelled, or waits for the
+        // restarted broca, or the send was refused without proof that the key has no run) is not
+        // recorded: that run may still be running or may have answered, so a repeat reads the same
+        // attempt's session again rather than answering a failure that isn't the run's. Neither is
+        // a send withdrawn because of a restart: a repeat makes the call again.
         if let Some(Ended {
             spend_nanos,
             tokens,
@@ -798,7 +858,7 @@ impl Complete {
                 input_tokens: tokens.0,
                 output_tokens: tokens.1,
             };
-            if let Err(error) = self.store.record(
+            if let Err(error) = self.store().record(
                 STORE_ROLE,
                 &call.key,
                 &self.owner,
@@ -912,7 +972,7 @@ impl Complete {
     }
 
     async fn replace_row(&self, call: &Admitted, frozen: &Frozen) -> Result<(), Vec<u8>> {
-        let (store, key, owner) = (self.store.clone(), call.key.clone(), self.owner.clone());
+        let (store, key, owner) = (self.store().clone(), call.key.clone(), self.owner.clone());
         let model = route_key(&frozen.model);
         let row = serde_json::to_string(frozen).expect("a frozen completion route encodes");
         let trust_id = frozen.list_id.clone();
@@ -943,13 +1003,14 @@ impl Complete {
 
     /// Run one attempt and turn its end into the answer and what the ended run spent. If broca
     /// can't establish an outcome, the reply is not recorded so a repeat can read the same run.
-    /// `fresh` says this process admitted the key just now, so no earlier send can have used the
-    /// attempt's session.
+    /// `turn` numbers the call's session: it is one higher for each session whose send was withdrawn
+    /// before it ran. `fresh` says this process admitted the key just now, so no earlier send can
+    /// have used that session.
     async fn execute(
         &self,
         call: &Admitted,
         frozen: &Frozen,
-        (admitted_at, attempt, fresh): (i64, u64, bool),
+        (admitted_at, mut turn, fresh): (i64, u64, bool),
         principal: Option<&BindPrincipal>,
         scope: &SendScope,
     ) -> (Answer, Option<Ended>) {
@@ -957,19 +1018,28 @@ impl Complete {
             spend_nanos: 0,
             tokens: (None, None),
         });
-        let session = session_of(&call.key, admitted_at, attempt);
-        let send = match send_request(&session, call, frozen, principal, scope) {
-            Ok(send) => send,
-            Err(refusal) if fresh => return (Err(unspent(refusal)), nothing),
-            Err(refusal) => return (Err(serialize(Spend::Unknown.mark(refusal))), None),
+        let (session, sent) = loop {
+            let session = session_of(&call.key, admitted_at, turn);
+            let send = match send_request(&session, call, frozen, principal, scope) {
+                Ok(send) => send,
+                Err(refusal) if fresh => return (Err(unspent(refusal)), nothing),
+                Err(refusal) => return (Err(serialize(Spend::Unknown.mark(refusal))), None),
+            };
+            match self.sessions.send(send).await {
+                // An earlier call withdrew this session's send before it ran, and a withdrawn
+                // send id never runs again.
+                Err(ServeError::SendRetracted { .. }) => turn += 1,
+                sent => break (session, sent),
+            }
         };
-        let run_id = match self.sessions.send(send).await {
+        let run_id = match sent {
             Ok(SendResponse::Pending { submission_id, .. }) => {
                 let submission = SubmissionId(submission_id);
                 match self.sessions.retract(&session, submission.clone()).await {
                     // A queued send survives a restart. Only a durable retraction proves it
-                    // won't run.
-                    Ok(RetractResponse::Retracted) => return (Err(withdrawn()), nothing),
+                    // won't run. It isn't the key's outcome: only the restart kept the call from
+                    // starting, so a repeat runs it.
+                    Ok(RetractResponse::Retracted) => return (Err(withdrawn()), None),
                     // The queued entry already named the run as `sub-<run_id>`.
                     Ok(RetractResponse::AlreadyStarted) => RunId(
                         submission
@@ -979,14 +1049,15 @@ impl Complete {
                             .into(),
                     ),
                     Ok(RetractResponse::NotPending) | Err(_) => {
-                        if let Err(error) = self
+                        let status = self
                             .sessions
                             .send_status(&session, SEND_ID, principal)
-                            .await
-                        {
-                            if blocked_queued_send(&error) {
-                                return (Err(unspent(send_refusal(&error))), nothing);
-                            }
+                            .await;
+                        if matches!(status, Err(ServeError::SendRetracted { .. })) {
+                            return (Err(withdrawn()), None);
+                        }
+                        if let Some(refusal) = status.err().as_ref().and_then(undelivered) {
+                            return (Err(refusal), nothing);
                         }
                         let refusal = internal("broca could not withdraw the queued completion");
                         return (Err(serialize(Spend::Unknown.mark(refusal))), None);
@@ -998,12 +1069,14 @@ impl Complete {
                 | SendResponse::Paused { run_id, .. }
                 | SendResponse::Finished { run_id, .. },
             ) => RunId(run_id),
-            // The retraction may have been synced before broca recorded the tool's answer.
-            Err(ServeError::SendRetracted { .. }) => return (Err(withdrawn()), nothing),
-            Err(error) if blocked_queued_send(&error) => {
-                return (Err(unspent(send_refusal(&error))), nothing);
-            }
+            // Not recorded, since it may have spent: a repeat reads the session's same record.
+            Err(error) if error.delivery_unknown() => return (Err(delivery_unknown()), None),
             Err(error) => {
+                // The queued send's end may have been synced before broca recorded the tool's
+                // answer.
+                if let Some(refusal) = undelivered(&error) {
+                    return (Err(refusal), nothing);
+                }
                 // What the refusal says about this send says nothing about an earlier one under
                 // the same key, whose run may be going on. Only the session's records do.
                 let earlier = if fresh {
@@ -1013,11 +1086,19 @@ impl Complete {
                         .send_status(&session, SEND_ID, principal)
                         .await
                 };
+                if let Some(refusal) = earlier.as_ref().err().and_then(undelivered) {
+                    return (Err(refusal), nothing);
+                }
+                if earlier.as_ref().is_err_and(ServeError::delivery_unknown) {
+                    return (Err(delivery_unknown()), None);
+                }
                 use broca_wire::SendResult::{Active, Finished, Paused};
                 match earlier {
                     Ok(Active { run_id } | Paused { run_id, .. } | Finished { run_id, .. }) => {
                         RunId(run_id)
                     }
+                    // Withdrawn between this call's two questions: the key has no run.
+                    Err(ServeError::SendRetracted { .. }) => return (Err(withdrawn()), None),
                     Err(ServeError::UnknownSend) if refuses_for_good(&error) => {
                         return (Err(unspent(send_refusal(&error))), nothing);
                     }
@@ -1062,8 +1143,9 @@ impl Complete {
 
     /// Wait for the run to end, and say whether broca stopped it. A run that pauses is stopped,
     /// since a tool call can't wait on a person signing in or an account limit resetting, and so
-    /// is one that runs past [`MAX_RUN`]. A stopped run that is still active or paused after
-    /// `stop_wait` is answered as unread: broca didn't see it end.
+    /// is one that runs past [`MAX_RUN`]. A run paused for a restart is left alone: the restarted
+    /// broca goes on with it, and a repeat of the key reads its answer there. A stopped run that is
+    /// still active or paused after `stop_wait` is answered as unread: broca didn't see it end.
     async fn wait(
         &self,
         session: &LineageKey,
@@ -1092,7 +1174,16 @@ impl Complete {
                         ));
                     }
                 }
+                ("paused", None) if paused_for_restart(&result) && self.sessions.restarting() => {
+                    return Err(refused(
+                        batch::PROVIDER_ERROR,
+                        "Model Runner is restarting and finishes this call afterwards; repeat it \
+                         with the same call_key",
+                    ));
+                }
                 ("active", None) if tokio::time::Instant::now() < deadline => {}
+                ("paused", None)
+                    if paused_for_restart(&result) && tokio::time::Instant::now() < deadline => {}
                 ("active", None) => {
                     stop = Some(Stop::TimedOut);
                     stop_by = Some(tokio::time::Instant::now() + self.stop_wait);
@@ -1203,13 +1294,14 @@ fn admit(
     }
     let ceiling_nanos = usd_to_nanos(&request.max_cost_usd, Rounding::Down)
         .ok_or_else(|| Refusal::invalid_params("max_cost_usd", "max_cost_usd is out of range"))?;
-    let (key, keyed) = super::admission::call_id(principal, stamp, call_key)?;
+    let id = super::admission::call_id(principal, stamp, call_key)?;
     Ok(Admitted {
         identity: serde_json::to_string(&value).expect("JSON values encode"),
         digest: super::admission::hash(&value),
         request,
-        key,
-        keyed,
+        key: id.key,
+        earlier_key: id.earlier,
+        keyed: id.keyed,
         consumer: consumer(principal, &batch_scope),
         scope: batch_scope,
         ceiling_nanos,
@@ -1234,6 +1326,7 @@ fn readmit(held: &Approved) -> Result<Admitted, Refusal> {
         digest: held.args_digest.clone(),
         request,
         key,
+        earlier_key: None,
         keyed: true,
         consumer: consumer(held.principal.as_ref(), &held.batch_scope),
         scope: held.batch_scope.clone(),
@@ -1360,18 +1453,14 @@ fn catalog_key(model: &complete::Model) -> String {
     format!("{}/{}", model.provider, model.model)
 }
 
-/// The session attempt `attempt` of call `key` runs in. `admitted_at` is the record's first
+/// The session that call `key` runs in, its `turn`th. `admitted_at` is the record's first
 /// admission, in milliseconds: a session outlives the record it ran for (its seven days count
 /// from its run's end, the record's from the call's admission), so a key used again after its
 /// record expired must name new sessions rather than reach the old call's run. It is in
 /// broca's folderless namespace: a completion reads no files, and its spend is attributed by
 /// the caller's scope.
-fn session_of(key: &str, admitted_at: i64, attempt: u64) -> LineageKey {
-    BindIdentity::new(
-        broca_protocol::session::UNSCOPED_SESSION_ROOT,
-        SESSION_HARNESS,
-        format!("llm-complete:{key}:{admitted_at}:{attempt}"),
-    )
+fn session_of(key: &str, admitted_at: i64, turn: u64) -> LineageKey {
+    broca_module::completion_session::completion_session(key, admitted_at, turn)
 }
 
 /// The attempt's one send: the caller's text on the frozen route, no tools, the output cap,
@@ -1679,6 +1768,10 @@ fn provider_refusal(error: &broca_protocol::caller::SharedProviderError) -> (Ref
     (refused(code, message), unbilled)
 }
 
+fn paused_for_restart(result: &RunResultResponse) -> bool {
+    result.reason.as_deref() == Some(broca_protocol::PauseReason::Restart.as_str())
+}
+
 /// The refusal for a run broca stopped because it paused, and whether its cause is unbilled.
 fn pause_refusal(reason: &str) -> (Refusal, bool) {
     match reason {
@@ -1741,14 +1834,40 @@ fn send_refusal(error: &ServeError) -> Refusal {
     )
 }
 
-fn blocked_queued_send(error: &ServeError) -> bool {
-    matches!(
-        error,
+/// The key's final refusal when `error` proves that its queued send was never delivered and never
+/// will be: no request left broca, so nothing was spent. `None` for every other error, which
+/// leaves open whether a run started, and for a withdrawn send, which a repeat of the call makes
+/// again.
+fn undelivered(error: &ServeError) -> Option<Vec<u8>> {
+    use broca_records::record::SendEndReason;
+    let (outcome, reason) = match error {
         ServeError::SendEnded {
-            reason: Some(cortexkit_role_llm_runner::send::REASON_CATALOG_WITHDRAWN),
-            ..
-        }
-    )
+            outcome, reason, ..
+        } => (*outcome, *reason),
+        _ => return None,
+    };
+    let refusal = || Some(unspent(send_refusal(error)));
+    // A send left behind by a session that went on elsewhere has no recorded end, so this reason
+    // is the only one that no `SendEndReason` names.
+    if reason == Some(cortexkit_role_llm_runner::send::REASON_SESSION_MOVED) {
+        return refusal();
+    }
+    // The error carries the end only by name: the reason, or the outcome when there is none. It
+    // is read back as the recorded reason so that the match below lists them all, and a new
+    // reason doesn't compile until someone decides here whether it proves the send undelivered.
+    // `by` is a member of `superseded` alone; the other reasons ignore it.
+    let named = json!({"kind": reason.unwrap_or(outcome), "by": ""});
+    match serde_json::from_value::<SendEndReason>(named).ok()? {
+        SendEndReason::Superseded { .. }
+        | SendEndReason::Expired
+        | SendEndReason::CatalogWithdrawn
+        | SendEndReason::RoutingRefused
+        | SendEndReason::StartRefused
+        | SendEndReason::SpendLimitReached
+        | SendEndReason::CredentialVaultUnavailable => refusal(),
+        // It may have run. The error names it by an outcome of its own (`delivery_unknown`).
+        SendEndReason::DeliveryUnknown => None,
+    }
 }
 
 /// The call runs elsewhere, so what it spends isn't known here yet.
@@ -1759,9 +1878,19 @@ fn still_running() -> Vec<u8> {
     )))
 }
 
+/// The call's session was damaged before its queued send started, so it may have run and spent.
+/// Permanent, so that nobody makes the call again on this answer.
+fn delivery_unknown() -> Vec<u8> {
+    let mut refusal =
+        internal("the completion's stored session was damaged, so broca can't tell whether it ran");
+    refusal.detail.class = batch::ErrorClass::Permanent;
+    serialize(Spend::Unknown.mark(refusal))
+}
+
 fn withdrawn() -> Vec<u8> {
     unspent(internal(
-        "the completion was withdrawn before it could start",
+        "Model Runner is about to restart and took this call back before it started; repeat it \
+         with the same call_key",
     ))
 }
 
@@ -1794,11 +1923,13 @@ fn internal(message: &str) -> Refusal {
     crate::system_one::internal_refusal(message)
 }
 
-fn key_reused() -> Refusal {
-    Refusal::invalid_params(
+/// The refusal of a call whose key names a call made with other arguments or in another scope. It
+/// spent nothing.
+pub(super) fn key_reused() -> Vec<u8> {
+    unspent(Refusal::invalid_params(
         "call_key",
         "call_key names a call made with other arguments or in another scope",
-    )
+    ))
 }
 
 /// Whether a record first admitted at `admitted_at` is past its seven days at `now`. The store

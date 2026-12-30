@@ -1292,6 +1292,19 @@ class WorkflowGraph(unittest.TestCase):
         self.assertEqual(len(versions), 1, versions)
         self.assertRegex(versions.pop(), r'^1\.\d+\.\d+$')
 
+    def test_only_windows_test_builds_let_sqlite_skip_waiting_for_the_disk(self):
+        """A program for people built that way could lose data in a power cut."""
+        found = {}
+        for path in sorted((ROOT / '.github/workflows').glob('*.yml')):
+            self.assertNotIn('SQLITE_NO_SYNC', json.dumps(self.workflow(path.name).get('env', {})))
+            for name, job in self.workflow(path.name)['jobs'].items():
+                if 'SQLITE_NO_SYNC' in json.dumps(job):
+                    found[path.name, name] = job.get('env', {}).get('LIBSQLITE3_FLAGS')
+        flag = "${{ matrix.os == 'windows' && '-DSQLITE_NO_SYNC' || '' }}"
+        self.assertEqual(found, {('ci.yml', 'integration-build'): flag, ('ci.yml', 'unit'): flag})
+        for script in (ROOT / 'scripts').rglob('*.sh'):
+            self.assertNotIn('SQLITE_NO_SYNC', script.read_text(), script.name)
+
     def test_store_contention_runs_on_all_three_native_platforms(self):
         jobs = self.workflow('ci.yml')['jobs']
         macos = jobs['store-contention-macos']
@@ -1368,7 +1381,7 @@ class WorkflowGraph(unittest.TestCase):
             root = Path(tmp).resolve()
             (root / 'scripts').mkdir()
             shutil.copy(ROOT / 'scripts/mac-service-tests.sh', root / 'scripts')
-            # Stands in for the shared gate: the same names, and it only notes what would run.
+            # Stands in for scripts/rust-test-gate.sh: the same names, but it only notes what would run.
             (root / 'scripts/rust-test-gate.sh').write_text(
                 f"cd '{root}'\nrepo_root='{root}'\ncargo_feature_args=(-F some/feature)\n"
                 "nextest_filter='kind(test) and not binary(=live)'\n"

@@ -9,6 +9,7 @@ use crate::keys::{Cipher, DeploymentKey};
 use crate::record::{Event, Input, Placement, Record};
 
 pub(super) mod creation_cuts;
+mod restore_boundary;
 
 cipher_tests!(
     a_created_session_loads_back_with_the_same_state,
@@ -91,143 +92,6 @@ fn create_and_write<B: SessionBackend>(backend: &B, cipher: Cipher) -> (Vec<u8>,
         session.close().await.unwrap();
         written
     })
-}
-
-#[test]
-fn unpublished_staging_has_byte_identical_final_artifacts() {
-    use crate::backend::unpublished::UnpublishedBackend;
-    use crate::codec::hex;
-    use sha2::{Digest, Sha256};
-
-    fn tree(root: &std::path::Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
-        fn walk(
-            root: &std::path::Path,
-            dir: &std::path::Path,
-            files: &mut std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>,
-        ) {
-            for entry in std::fs::read_dir(dir).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    walk(root, &path, files);
-                } else {
-                    files.insert(
-                        path.strip_prefix(root).unwrap().to_owned(),
-                        std::fs::read(path).unwrap(),
-                    );
-                }
-            }
-        }
-        let mut files = std::collections::BTreeMap::new();
-        walk(root, root, &mut files);
-        files
-    }
-
-    fn build<B: SessionBackend>(backend: &B, cipher: Cipher) {
-        crate::keys::test_entropy::replay(|| {
-            block_on(async {
-                let deployment = deployment(cipher);
-                let mut session = Session::create_with_history_version(
-                    backend,
-                    addr(),
-                    triple(),
-                    &deployment,
-                    true,
-                    519,
-                )
-                .await
-                .unwrap();
-                let setup_key = deployment.setup_key_for(cipher).unwrap();
-                crate::setup::SetupStore::new(backend, &setup_key)
-                    .put(crate::record::PartKind::Tools, b"[]")
-                    .await
-                    .unwrap();
-                let bytes = b"native image bytes";
-                let reference = serde_json::from_value(serde_json::json!({"kind":"image", "mime":"image/png", "byte_size":bytes.len(), "sha256":hex(&Sha256::digest(bytes)), "width":1,"height":1})).unwrap();
-                let Record::Input(mut photo) = input("look") else {
-                    unreachable!()
-                };
-                std::sync::Arc::make_mut(&mut photo.message)
-                    .content
-                    .push(ContentBlock::Media(reference));
-                session
-                    .append_input_media(
-                        &[Record::Input(photo)],
-                        vec![super::NewInputMedia {
-                            record: 0,
-                            message: 0,
-                            block: 1,
-                            part: None,
-                            bytes: bytes.to_vec(),
-                        }],
-                        true,
-                    )
-                    .await
-                    .unwrap();
-                session.append(&[event("complete")], true).await.unwrap();
-                assert_eq!(session.head().history_version, 519);
-                assert_eq!(session.version, 2);
-                session.close().await.unwrap();
-            })
-        });
-    }
-
-    for cipher in Cipher::ALL {
-        let root = broca_test_support::scratch_root().join(format!(
-            "staging-bytes-{}-{}",
-            cipher.label(),
-            hex(&crate::keys::random_id().0)
-        ));
-        std::fs::create_dir_all(&root).unwrap();
-        let live = root.join("live");
-        let staged = root.join("staged");
-        build(&LocalBackend::new(&live), cipher);
-        let backend = UnpublishedBackend::staging(&staged, None);
-        build(&backend, cipher);
-        backend.finish().unwrap();
-        let mut expected = tree(&live);
-        // The live backend keeps the creation marker; staging keeps only its final head version.
-        expected
-            .remove(&std::path::PathBuf::from(format!("heads/{}/v/1", addr().0)))
-            .unwrap();
-        let actual = tree(&staged);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            for path in actual.keys() {
-                assert_eq!(
-                    std::fs::metadata(staged.join(path))
-                        .unwrap()
-                        .permissions()
-                        .mode()
-                        & 0o777,
-                    0o600,
-                    "{}",
-                    path.display()
-                );
-            }
-        }
-        assert!(actual.keys().any(|path| path.starts_with("objects")));
-        assert!(actual
-            .keys()
-            .any(|path| path.starts_with(if cipher == Cipher::None {
-                "setup-plain"
-            } else {
-                "setup"
-            })));
-        assert_eq!(actual, expected, "{}", cipher.label());
-        block_on(async {
-            let view = Session::view(
-                LocalBackend::new(&staged),
-                addr(),
-                &triple(),
-                &deployment(cipher),
-            )
-            .await
-            .unwrap();
-            assert_eq!(texts(&view.conversation.held_messages().unwrap()), ["look"]);
-        });
-        std::fs::remove_dir_all(root).unwrap();
-    }
 }
 
 /// A byte 23 bytes into the claim-only frame `close` writes last, which is inside that frame's
@@ -758,6 +622,52 @@ fn an_append_without_a_barrier_is_told_durable_once_synced(cipher: Cipher) {
         session.sync().await.unwrap();
         session.sync().await.unwrap();
         assert_eq!(*told.lock().unwrap(), ["written", "synced"]);
+    });
+}
+
+/// An append waits for what its observers handed to other tasks without holding its thread, and
+/// so does a sync. A caller that gives up meanwhile leaves the writer refusing to go on, as one
+/// that gives up during the write does.
+#[test]
+fn an_append_waits_for_its_observers_and_holds_no_thread() {
+    use futures::FutureExt;
+    use std::sync::{Arc, Mutex};
+    let backend = MemoryBackend::default();
+    block_on(async {
+        let deployment = deployment(Cipher::None);
+        let mut session = Session::create(&backend, addr(), triple(), &deployment, false)
+            .await
+            .unwrap();
+        let waits = session.append_waits();
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let handed = Arc::clone(&writes);
+        session.add_append_observer(Box::new(move |appended| {
+            if matches!(appended, super::Appended::Records { durable: false, .. }) {
+                return;
+            }
+            let (written, end) = futures::channel::oneshot::channel::<()>();
+            handed.lock().unwrap().push(written);
+            waits.push(Box::pin(async move {
+                let _ = end.await;
+            }));
+        }));
+        {
+            let records = [event("a")];
+            let mut append = Box::pin(session.append(&records, true));
+            assert!(append.as_mut().now_or_never().is_none());
+            writes.lock().unwrap().clear();
+            append.await.unwrap();
+        }
+        session.append(&[event("b")], false).await.unwrap();
+        {
+            let mut sync = Box::pin(session.sync());
+            assert!(sync.as_mut().now_or_never().is_none());
+            writes.lock().unwrap().clear();
+            sync.await.unwrap();
+        }
+        assert!(session.append(&[event("c")], true).now_or_never().is_none());
+        let refused = session.append(&[event("d")], true).await;
+        assert!(matches!(refused, Err(SessionError::Poisoned)));
     });
 }
 

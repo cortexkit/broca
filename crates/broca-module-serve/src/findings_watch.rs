@@ -105,9 +105,13 @@ pub fn spawn(
     })
 }
 
-/// Answers an `events_get` request's body.
-pub fn answer(body: &[u8]) -> Result<Value, ErrorBody> {
-    events_get(crate::diagnostics::request_params(body)?)
+/// Answers an `events_get` request's body. The store is read on a blocking thread: it waits for a
+/// connection that the run index's writers hold while they wait for the drive.
+pub async fn answer(body: Vec<u8>) -> Result<Value, ErrorBody> {
+    let params = crate::diagnostics::request_params(&body)?;
+    tokio::task::spawn_blocking(move || events_get(params))
+        .await
+        .unwrap_or_else(|error| Err(ErrorBody::new("unavailable", error.to_string())))
 }
 
 /// `events_get`'s parameters; any other member is refused.

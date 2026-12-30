@@ -271,7 +271,9 @@ pub struct EpisodeRenderInput {
     pub prompt_start: usize,
     /// First user message in the admitted input, not a later steer or model step.
     pub first_user: Option<usize>,
-    pub frozen_config: Value,
+    /// The render config the episode froze, never changed in place: episodes that froze the same
+    /// one share it, and so do the copies of a history that only move its positions.
+    pub frozen_config: Arc<Value>,
 }
 
 /// Metadata used only when rendering a request. Keeping it behind the existing

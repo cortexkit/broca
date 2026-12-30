@@ -12,6 +12,7 @@ use std::{
 
 use broca_core::tool_plane::{LateResultRegistration, LateResultsIntake};
 use broca_protocol::canonical_module;
+use broca_store::older_copy::CopyNumber;
 use cortexkit_role_tool_provider::late_results::{Cursor, IntakeKey};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -81,7 +82,33 @@ pub(crate) fn retention_block_reason(
             |row| row.get(0),
         )
         .map_err(|error| error.to_string())?;
-    Ok(registered.then_some("provider_held_registered"))
+    if registered {
+        return Ok(Some("provider_held_registered"));
+    }
+    // Withdrawals can outlive their feed registration. The durable copy of the registration
+    // identifies its lineage even after the session is gone.
+    let has_withdrawals: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='held_withdrawals')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    if !has_withdrawals {
+        return Ok(None);
+    }
+    let unsettled: bool = connection
+        .query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM held_withdrawals
+                WHERE state IN ('watching','pending','failed') AND NOT ({WITHDRAWAL_SCOPE_GONE})
+                  AND json_extract(registration, '$.lineage') = ?1)"
+            ),
+            [lineage],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(unsettled.then_some("provider_held_withdrawal_owed"))
 }
 
 /// The feed cursor as this store keeps it: the provider's incarnation plus the sequence the
@@ -258,6 +285,7 @@ impl LateResultsStore {
         let prepared_at = std::time::Instant::now();
         #[cfg(test)]
         boot_io::record(|counts| counts.opens += 1);
+        let copy_number = CopyNumber::of(&path);
         let mut connection = broca_store::open_sqlite_writer(&path, rusqlite::OpenFlags::default())
             .map_err(|error| error.to_string())?;
         let schema_at = std::time::Instant::now();
@@ -267,13 +295,23 @@ impl LateResultsStore {
             "startup late-results schema begin");
         #[cfg(test)]
         boot_io::record(|counts| counts.schema_batches += 1);
-        Self::initialize_schema(&mut connection)?;
+        let older_copy = Self::initialize_schema(&mut connection, &copy_number)?;
+        if older_copy {
+            // A call registered since the copy was made is missing here, and an answer for it would
+            // be acknowledged as nobody's. The fence comes before the new number, which would
+            // otherwise make the copy look sound to the next start if this one stopped in between.
+            let root = path.parent().ok_or("intake store has no state root")?;
+            sync_marker(root, REBUILD_REQUIRED_MARKER)?;
+            copy_number.renew(&connection)?;
+            tracing::warn!(target: "late_results", path = %path.display(),
+                "the late-results store is older than the chats beside it, so its calls are read from the chats again");
+        }
         tracing::debug!(target: "lifecycle", elapsed_ms = schema_at.elapsed().as_millis() as u64,
             "startup late-results schema complete");
         let connection = Arc::new(Mutex::new(connection));
         let root = path.parent().ok_or("intake store has no state root")?;
         let store = Self {
-            shared: SharedCommits::new(Arc::clone(&connection), root.to_path_buf()),
+            shared: SharedCommits::new(Arc::clone(&connection), root.to_path_buf(), copy_number),
             connection,
             path,
             held_history: std::sync::atomic::AtomicBool::new(false),
@@ -290,7 +328,11 @@ impl LateResultsStore {
         Ok(store)
     }
 
-    fn initialize_schema(connection: &mut Connection) -> Result<(), String> {
+    /// Creates the tables that are missing. Returns whether the database is an older copy.
+    fn initialize_schema(
+        connection: &mut Connection,
+        copy_number: &CopyNumber,
+    ) -> Result<bool, String> {
         connection
             .execute_batch("PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL;")
             .map_err(|error| error.to_string())?;
@@ -325,11 +367,27 @@ impl LateResultsStore {
              );",
             )
             .map_err(|error| error.to_string())?;
+        // An entry of a call that isn't registered any more is settled without looking for its
+        // receipt, so that receipt serves nothing. One is left behind when an ack reached the
+        // provider and its answer was lost: the provider doesn't list the entry again.
+        schema
+            .execute(
+                "DELETE FROM receipts WHERE NOT EXISTS (
+                     SELECT 1 FROM registrations
+                     WHERE registrations.module = receipts.provider
+                       AND registrations.call_key = receipts.call_key)",
+                [],
+            )
+            .map_err(|error| error.to_string())?;
         #[cfg(test)]
         if boot_io::INTERRUPT_SCHEMA.with(|pending| pending.replace(false)) {
             return Err("interrupted before committing the late-results schema".into());
         }
-        schema.commit().map_err(|error| error.to_string())
+        let older_copy = copy_number
+            .is_older_copy(&schema)
+            .map_err(|error| error.to_string())?;
+        schema.commit().map_err(|error| error.to_string())?;
+        Ok(older_copy)
     }
 
     pub fn path(&self) -> &Path {
@@ -488,6 +546,45 @@ impl LateResultsStore {
             .transpose()
     }
 
+    /// The call `call_key` at `module` as it was registered before its key was sent: its
+    /// registration, or the withdrawal watch that can outlast it.
+    pub(crate) fn registered_call(
+        &self,
+        module: &str,
+        call_key: &str,
+    ) -> Result<Option<LateResultRegistration>, String> {
+        if let Some(row) = self.registration(module, call_key)? {
+            return Ok(Some(row.call));
+        }
+        self.watched_registration(module, call_key)?
+            .map(|json| serde_json::from_str(&json).map_err(|error| error.to_string()))
+            .transpose()
+    }
+
+    /// The registration that the withdrawal row of the call holds, in any state. A store that never
+    /// registered a call has no withdrawal table yet.
+    fn watched_registration(&self, module: &str, call_key: &str) -> Result<Option<String>, String> {
+        let connection = self.lock()?;
+        let exists: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='held_withdrawals')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+        if !exists {
+            return Ok(None);
+        }
+        connection
+            .query_row(
+                "SELECT registration FROM held_withdrawals WHERE module=?1 AND call_key=?2",
+                params![canonical_module(module), call_key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())
+    }
+
     /// Registrations on one provider module, under either id of a renamed module. Read by the
     /// table's key, so an idle poll of one module doesn't decode every other module's rows.
     pub fn registrations_for(&self, module: &str) -> Result<Vec<RegistrationRow>, String> {
@@ -596,10 +693,20 @@ impl LateResultsStore {
         Ok(())
     }
 
-    /// Store the cursor an ack went through, and clear the owed ack.
-    pub fn record_ack(&self, module: &str, through: &FeedPosition) -> Result<(), String> {
-        let connection = self.lock()?;
-        connection
+    /// Store the cursor an ack went through, clear the owed ack, and drop the receipts of the
+    /// `covered` entries, all in one transaction: nothing reads those entries again once the
+    /// cursor is past them, so nothing would drop their receipts later.
+    pub fn record_ack(
+        &self,
+        module: &str,
+        through: &FeedPosition,
+        covered: &[IntakeKey],
+    ) -> Result<(), String> {
+        let mut connection = self.lock()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        transaction
             .execute(
                 "INSERT INTO feeds (module, provider_incarnation, seq, ack_owed)
                  VALUES (?1, ?2, ?3, 0)
@@ -612,7 +719,21 @@ impl LateResultsStore {
                 ],
             )
             .map_err(|error| error.to_string())?;
-        Ok(())
+        for key in covered {
+            transaction
+                .execute(
+                    "DELETE FROM receipts
+                     WHERE provider = ?1 AND custodian = ?2 AND call_key = ?3 AND event_id = ?4",
+                    params![
+                        canonical_module(&key.provider),
+                        key.custodian,
+                        key.call_key,
+                        key.event_id
+                    ],
+                )
+                .map_err(|error| error.to_string())?;
+        }
+        transaction.commit().map_err(|error| error.to_string())
     }
 
     /// Raise the owed ack: an entry was handed over or classified and no ack covers it yet.
@@ -721,34 +842,6 @@ impl LateResultsStore {
         }
         transaction.commit().map_err(|error| error.to_string())
     }
-
-    /// Drop the receipts an ack through `through` covers: those up to that sequence of the
-    /// provider's incarnation in which they were pulled.
-    pub fn prune_receipts(&self, keys: &[IntakeKey]) -> Result<(), String> {
-        if keys.is_empty() {
-            return Ok(());
-        }
-        let mut connection = self.lock()?;
-        let transaction = connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|error| error.to_string())?;
-        for key in keys {
-            transaction
-                .execute(
-                    "DELETE FROM receipts
-                     WHERE provider = ?1 AND custodian = ?2 AND call_key = ?3 AND event_id = ?4",
-                    params![
-                        canonical_module(&key.provider),
-                        key.custodian,
-                        key.call_key,
-                        key.event_id
-                    ],
-                )
-                .map_err(|error| error.to_string())?;
-        }
-        transaction.commit().map_err(|error| error.to_string())?;
-        Ok(())
-    }
 }
 
 impl LateResultsStore {
@@ -761,6 +854,7 @@ impl LateResultsStore {
         }
         mark_registered(self.path.parent().ok_or("intake store has no state root")?)?;
         let mut connection = self.lock()?;
+        self.shared.renew_copy_number(&connection)?;
         #[cfg(test)]
         boot_io::record(|counts| counts.writes += 1);
         let transaction = connection
@@ -821,6 +915,72 @@ impl LateResultsStore {
         .collect()
     }
 
+    /// Keep that the held call `call_key` at `module` is to be withdrawn because its run's scope
+    /// ended, before its provider is asked. After a cancel the run's records show that a withdrawal
+    /// is owed; here only this row does, so it says so through every attempt.
+    pub async fn owe_withdrawal_after_scope_end(
+        &self,
+        module: &str,
+        call_key: &str,
+    ) -> Result<(), String> {
+        let change = Change::OweAfterScopeEnd {
+            module: module.to_owned(),
+            call_key: call_key.to_owned(),
+        };
+        self.shared.commit(change).await
+    }
+
+    /// The keys of those of `calls` whose withdrawal is owed because their run's scope ended.
+    pub(crate) fn owed_after_scope_end(
+        &self,
+        calls: &[LateResultRegistration],
+    ) -> Result<std::collections::HashSet<String>, String> {
+        let connection = self.lock()?;
+        let mut query = connection
+            .prepare(
+                "SELECT 1 FROM held_withdrawals WHERE module=?1 AND call_key=?2
+                 AND json_extract(detail, '$.closed_by') = 'scope_end'",
+            )
+            .map_err(|error| error.to_string())?;
+        let mut owed = std::collections::HashSet::new();
+        for call in calls {
+            if query
+                .exists(params![canonical_module(&call.module), call.call_key])
+                .map_err(|error| error.to_string())?
+            {
+                owed.insert(call.call_key.clone());
+            }
+        }
+        Ok(owed)
+    }
+
+    /// Since when, in milliseconds since the epoch, the withdrawal of `call` is owed because its
+    /// run's scope ended. `None` for one that a person's stop owes, and for a call without a row.
+    pub(crate) fn owed_since_scope_end(
+        &self,
+        call: &LateResultRegistration,
+    ) -> Result<Option<u64>, String> {
+        let since: Option<Option<i64>> = self
+            .lock()?
+            .query_row(
+                "SELECT json_extract(detail, '$.owed_since_ms') FROM held_withdrawals
+                 WHERE module=?1 AND call_key=?2
+                 AND json_extract(detail, '$.closed_by') = 'scope_end'",
+                params![canonical_module(&call.module), call.call_key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
+        Ok(since.map(|since| {
+            since
+                .and_then(|since| u64::try_from(since).ok())
+                .unwrap_or_else(crate::actor::epoch_ms)
+        }))
+    }
+
+    /// Records how far the withdrawal of `call` got. That it is owed since its run's scope ended,
+    /// and since when, stays in a row that says so ([`Self::owe_withdrawal_after_scope_end`]). One
+    /// that doesn't say since when gets the time of now.
     pub fn record_withdrawal(
         &self,
         call: &LateResultRegistration,
@@ -828,8 +988,8 @@ impl LateResultsStore {
         attempts: u32,
         detail: &serde_json::Value,
     ) -> Result<(), String> {
-        let changed = self.lock()?.execute("UPDATE held_withdrawals SET state=?3, attempts=?4, detail=?5 WHERE module=?1 AND call_key=?2",
-            params![canonical_module(&call.module), call.call_key, state, attempts, detail.to_string()]).map_err(|error| error.to_string())?;
+        let changed = self.lock()?.execute("UPDATE held_withdrawals SET state=?3, attempts=?4, detail=CASE WHEN json_extract(detail, '$.closed_by') IS NULL THEN ?5 ELSE json_set(?5, '$.closed_by', json_extract(detail, '$.closed_by'), '$.owed_since_ms', COALESCE(json_extract(detail, '$.owed_since_ms'), ?6)) END WHERE module=?1 AND call_key=?2",
+            params![canonical_module(&call.module), call.call_key, state, attempts, detail.to_string(), crate::actor::epoch_ms() as i64]).map_err(|error| error.to_string())?;
         if changed != 1 {
             return Err("held withdrawal registration was removed".into());
         }
@@ -1059,6 +1219,44 @@ fn advance_unsent(
     Ok(())
 }
 
+/// A withdrawal already begun is left as it is.
+fn owe_after_scope_end(
+    transaction: &Connection,
+    module: &str,
+    call_key: &str,
+) -> Result<(), String> {
+    let changed = transaction
+        .execute(
+            "UPDATE held_withdrawals SET state='pending', detail=?3
+             WHERE module=?1 AND call_key=?2 AND state='watching'",
+            params![
+                canonical_module(module),
+                call_key,
+                serde_json::json!({
+                    "closed_by": "scope_end",
+                    "owed_since_ms": crate::actor::epoch_ms(),
+                })
+                .to_string()
+            ],
+        )
+        .map_err(|error| error.to_string())?;
+    let begun = changed == 1
+        || transaction
+            .query_row(
+                "SELECT 1 FROM held_withdrawals WHERE module=?1 AND call_key=?2",
+                params![canonical_module(module), call_key],
+                |_| Ok(()),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?
+            .is_some();
+    if begun {
+        Ok(())
+    } else {
+        Err("held withdrawal registration was removed".into())
+    }
+}
+
 fn delete_calls(transaction: &Connection, calls: &[(String, String)]) -> Result<(), String> {
     for (module, call_key) in calls {
         transaction
@@ -1224,10 +1422,7 @@ mod tests {
             &self,
             _: &LateResultRegistration,
             _: bool,
-        ) -> (
-            cortexkit_role_tool_provider::withdraw::WithdrawVerdict,
-            serde_json::Value,
-        ) {
+        ) -> crate::held_withdrawals::Withdrawal {
             panic!("a never-held root has no withdrawal work")
         }
     }
@@ -1303,6 +1498,7 @@ mod tests {
                     provider_incarnation: "inc".into(),
                     seq: 4,
                 },
+                &[],
             )
             .unwrap();
         let feed = store.feed("prefrontal-core").unwrap().unwrap();
@@ -1400,6 +1596,44 @@ mod tests {
             2,
             "an absent marker does not prove its unlink was synced"
         );
+    }
+
+    /// An attempt overwrites what the row says of the one before, but not why the call is to be
+    /// withdrawn: a later start still has to know that. A watch that is retired meanwhile keeps
+    /// such a row, and a withdrawal under way isn't begun again.
+    #[tokio::test]
+    async fn a_row_keeps_that_its_withdrawal_is_owed_since_the_scopes_end() {
+        let root = scratch("owed-after-scope-end");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let store = LateResultsStore::open(&root.join("late-results.db")).unwrap();
+        let calls = [call("lineage:1"), call("lineage:2")];
+        store.register_calls(&calls).unwrap();
+        let owe = |key| store.owe_withdrawal_after_scope_end("provider", key);
+        let owed = || store.owed_after_scope_end(&calls).unwrap();
+        let first = std::collections::HashSet::from(["lineage:1".to_owned()]);
+        owe("lineage:1").await.unwrap();
+        assert_eq!(owed(), first);
+
+        let keys = calls
+            .each_ref()
+            .map(|call| ("provider".to_owned(), call.call_key.clone()));
+        store.retire_watches(&keys).unwrap();
+        let refused = serde_json::json!({"code": "target_unavailable"});
+        store
+            .record_withdrawal(&calls[0], "failed", 3, &refused)
+            .unwrap();
+        owe("lineage:1").await.unwrap();
+        assert_eq!(
+            store.withdrawal_state("provider", "lineage:1").unwrap(),
+            Some(("failed".into(), 3))
+        );
+        assert_eq!(owed(), first);
+        assert_eq!(
+            store.withdrawal_details(false).unwrap()[0]["code"],
+            refused["code"]
+        );
+        assert!(owe("lineage:2").await.is_err(), "its row is gone");
     }
 
     fn intake_key(event: &str) -> IntakeKey {
@@ -1542,6 +1776,7 @@ mod tests {
                     provider_incarnation: "inc-2".into(),
                     seq: 7,
                 },
+                &[],
             )
             .unwrap();
         let acked = store.feed("provider").unwrap().unwrap();
@@ -1558,7 +1793,7 @@ mod tests {
     }
 
     #[test]
-    fn a_receipt_remembers_the_disposition_and_is_pruned_by_its_key() {
+    fn a_receipt_remembers_the_disposition_and_goes_with_the_ack_that_covers_it() {
         let path = scratch("late-results-receipt.db");
         let store = LateResultsStore::open(&path).unwrap();
         let key = intake_key("ev-1");
@@ -1573,8 +1808,78 @@ mod tests {
             .record_receipt(&key, "result", Disposition::NoOp)
             .unwrap();
         assert_eq!(store.receipt(&key).unwrap(), Some(Disposition::Delivered));
-        store.prune_receipts(std::slice::from_ref(&key)).unwrap();
+        let later = intake_key("ev-2");
+        store
+            .record_receipt(&later, "result", Disposition::NoOp)
+            .unwrap();
+        let through = FeedPosition {
+            provider_incarnation: "inc-1".into(),
+            seq: 1,
+        };
+        store
+            .record_ack("provider", &through, std::slice::from_ref(&key))
+            .unwrap();
         assert_eq!(store.receipt(&key).unwrap(), None);
+        assert_eq!(store.receipt(&later).unwrap(), Some(Disposition::NoOp));
+    }
+
+    /// Cut between its two halves, an ack leaves both undone: the entries are read and settled
+    /// again, and then their receipts go.
+    #[test]
+    fn an_ack_moves_the_cursor_only_together_with_the_receipts_it_covers() {
+        let path = scratch("late-results-ack-cut.db");
+        let _ = std::fs::remove_file(&path);
+        let store = LateResultsStore::open(&path).unwrap();
+        let key = intake_key("ev-1");
+        store
+            .record_receipt(&key, "result", Disposition::NoOp)
+            .unwrap();
+        store.set_ack_owed("provider", true).unwrap();
+        let fault = |sql: &str| store.lock().unwrap().execute_batch(sql).unwrap();
+        fault(
+            "CREATE TEMP TRIGGER cut BEFORE DELETE ON receipts
+             BEGIN SELECT RAISE(ABORT, 'cut'); END",
+        );
+        let through = FeedPosition {
+            provider_incarnation: "inc-1".into(),
+            seq: 1,
+        };
+        let ack = || store.record_ack("provider", &through, std::slice::from_ref(&key));
+        assert!(ack().is_err());
+        let feed = store.feed("provider").unwrap().unwrap();
+        assert_eq!((feed.position, feed.ack_owed), (None, true));
+        assert_eq!(store.receipt(&key).unwrap(), Some(Disposition::NoOp));
+
+        fault("DROP TRIGGER cut");
+        ack().unwrap();
+        let feed = store.feed("provider").unwrap().unwrap();
+        assert_eq!((feed.position, feed.ack_owed), (Some(through), false));
+        assert_eq!(store.receipt(&key).unwrap(), None);
+    }
+
+    /// Receipts that no ack covered any more used to pile up for good. A start drops those of
+    /// calls that are registered no longer, and keeps the others: their entries may be read again.
+    #[test]
+    fn a_start_drops_the_receipts_of_calls_that_are_not_registered() {
+        let path = scratch("late-results-stale-receipts.db");
+        let _ = std::fs::remove_file(&path);
+        let store = LateResultsStore::open(&path).unwrap();
+        store.register_calls(&[call("lineage:1")]).unwrap();
+        let waiting = intake_key("ev-1");
+        let mut stale = intake_key("ev-2");
+        stale.call_key = "lineage:2".into();
+        for key in [&waiting, &stale] {
+            store
+                .record_receipt(key, "result", Disposition::Delivered)
+                .unwrap();
+        }
+        drop(store);
+        let store = LateResultsStore::open(&path).unwrap();
+        assert_eq!(
+            store.receipt(&waiting).unwrap(),
+            Some(Disposition::Delivered)
+        );
+        assert_eq!(store.receipt(&stale).unwrap(), None);
     }
 
     #[test]
@@ -1588,6 +1893,7 @@ mod tests {
                     provider_incarnation: "inc-1".into(),
                     seq: 4,
                 },
+                &[],
             )
             .unwrap();
         store.ensure_feed("provider", true).unwrap();
@@ -1611,7 +1917,7 @@ mod tests {
             provider_incarnation: "inc-1".into(),
             seq: 42,
         };
-        store.record_ack("provider", &position).unwrap();
+        store.record_ack("provider", &position, &[]).unwrap();
         store.set_ack_owed("provider", true).unwrap();
         let deleted_receipt = intake_key("deleted");
         let mut unregistered_receipt = intake_key("pruned");

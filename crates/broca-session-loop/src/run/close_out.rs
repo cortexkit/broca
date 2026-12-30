@@ -145,6 +145,33 @@ pub(super) fn finished<W: Writer>(writer: &W, reason: RunFinishReason) -> Finish
 /// would only spend money. broca's start opens every such session (see the recovery sweep).
 pub const SIGN_IN_WAIT_LIMIT_MS: u64 = 14 * 24 * 60 * 60 * 1000;
 
+/// The error that ends `run`, which paused for a sign-in at `paused_at_ms`, once that is longer
+/// ago than [`SIGN_IN_WAIT_LIMIT_MS`], and how many days it waited: the error that paused it, or
+/// `paused_by` when the run holds none, with a message that says how long it waited. `None` while
+/// the run may still wait, and when neither error is there.
+pub fn stale_sign_in_error(
+    run: &broca_session_store::fold::operations::Run,
+    paused_by: Option<&ProviderError>,
+    paused_at_ms: u64,
+    now_ms: u64,
+) -> Option<(ProviderError, u64)> {
+    let waited_ms = now_ms.saturating_sub(paused_at_ms);
+    if waited_ms <= SIGN_IN_WAIT_LIMIT_MS {
+        return None;
+    }
+    let mut error = run
+        .end_error
+        .clone()
+        .and_then(|error| serde_json::from_value::<ProviderError>(error).ok())
+        .or_else(|| paused_by.cloned())?;
+    let days = waited_ms / (24 * 60 * 60 * 1000);
+    error.message = format!(
+        "this run waited {days} days for a sign-in, longer than the 14-day limit, and was ended"
+    );
+    error.provider_code = None;
+    Some((error, days))
+}
+
 /// End a sign-in pause older than [`SIGN_IN_WAIT_LIMIT_MS`], measured from the run's latest
 /// pause record in the open log, with the error that paused it. A pause whose record, time or
 /// error can't be read keeps waiting.
@@ -168,23 +195,15 @@ pub(super) async fn stale_sign_in_end<W: Writer, P, T>(
     let Some(paused_at) = paused_at else {
         return Ok(None);
     };
-    let waited_ms = (seams.now_ms)().saturating_sub(paused_at);
-    if waited_ms <= SIGN_IN_WAIT_LIMIT_MS {
-        return Ok(None);
-    }
-    let paused_by = run_state(writer)
-        .end_error
-        .clone()
-        .and_then(|error| serde_json::from_value::<ProviderError>(error).ok())
-        .or_else(|| seams.pause_for_auth_at_start.clone());
-    let Some(mut error) = paused_by else {
+    let stale = stale_sign_in_error(
+        run_state(writer),
+        seams.pause_for_auth_at_start.as_ref(),
+        paused_at,
+        (seams.now_ms)(),
+    );
+    let Some((error, days)) = stale else {
         return Ok(None);
     };
-    let days = waited_ms / (24 * 60 * 60 * 1000);
-    error.message = format!(
-        "this run waited {days} days for a sign-in, longer than the 14-day limit, and was ended"
-    );
-    error.provider_code = None;
     let finished =
         end_with_error(writer, seams, run_id, RunFinishReason::Interrupted, &error).await?;
     tracing::info!(
@@ -237,7 +256,7 @@ pub(super) async fn synced_closed<P, T>(
 /// result for each planned call that never left, a provider-held call's close result, and the
 /// batch's end. Also the held calls whose providers must be asked to withdraw once the run's end
 /// is durable. Nothing without an open batch.
-pub(super) fn open_batch_close_out<W: Writer>(
+fn open_batch_close_out<W: Writer>(
     writer: &W,
     run_id: &str,
     now: u64,
@@ -276,19 +295,7 @@ pub(super) fn open_batch_close_out<W: Writer>(
                         .and_then(|at| batch.sleep(at))
                         .map_or(now, |(started, _)| started);
                     (
-                        ToolResult {
-                            tool_call_id: id.clone(),
-                            output: ToolOutput::Text {
-                                text: broca_provider::persistent_reasoning::sleep_stopped_output(
-                                    now.saturating_sub(started),
-                                )
-                                .into(),
-                            },
-                            cut: None,
-                            provider_error_code: None,
-                            refused: false,
-                            is_error: false,
-                        },
+                        persistent::stopped_sleep(id, now.saturating_sub(started)),
                         CallOutcome::Interrupted,
                         None,
                     )
@@ -375,11 +382,7 @@ pub(super) fn turn_positions<'a>(
 /// The records that keep a tool turn whose calls were never dispatched: the step's batch started
 /// if it wasn't, a never-run result for each call without one, and the batch's end. Nothing when
 /// the run's last step asked for no tools.
-pub(super) fn never_dispatched_close_out<W: Writer>(
-    writer: &W,
-    run_id: &str,
-    now: u64,
-) -> Vec<Record> {
+fn never_dispatched_close_out<W: Writer>(writer: &W, run_id: &str, now: u64) -> Vec<Record> {
     let Some(open) = writer.conversation().open_tool_turn() else {
         return Vec::new();
     };
@@ -563,14 +566,30 @@ async fn end_with<W: Writer>(
     Ok(finished(writer, reason))
 }
 
-/// Appends the run's `end`, sending nothing, after the records that close the tool turn the run
-/// left open, as a seal closes it: the open batch's close-out (an unknown outcome for each call
-/// that was sent, not run for each that wasn't, a held call's close result), or with no open
-/// batch a never-run result for each call of a turn whose batch never started. Without them the
-/// turn would stay open past the run's end, the next run would leave it out of its input, and a
-/// message steered in before the end could not be placed inside it. Each call a provider still
-/// holds is withdrawn through `held` once the end is durable.
-async fn end_closing_turn<W: Writer>(
+/// The records that close the tool turn the run left open, sending nothing: the open batch's
+/// close-out ([`open_batch_close_out`]), or with no open batch a never-run result for each call of
+/// a turn whose batch never started. Also the held calls to withdraw once the run's end is
+/// durable. Every end of a run that can have an open turn writes these records ahead of itself.
+/// Without them the turn would stay open past the end, the next run would leave it out of its
+/// input, and a message steered in before the end could not be placed inside it, which would fail
+/// the end itself.
+pub(super) fn turn_close_out<W: Writer>(
+    writer: &W,
+    run_id: &str,
+    now: u64,
+    reason: RunFinishReason,
+) -> (Vec<Record>, Vec<ProviderHeldReply>) {
+    let (mut records, held) = open_batch_close_out(writer, run_id, now, reason);
+    if records.is_empty() {
+        records = never_dispatched_close_out(writer, run_id, now);
+    }
+    (records, held)
+}
+
+/// Appends the run's `end` after the records that close the tool turn the run left open
+/// ([`turn_close_out`]). Each call a provider still holds is withdrawn through `held` once the
+/// end is durable.
+pub(super) async fn end_closing_turn<W: Writer>(
     writer: &mut W,
     run_id: &str,
     reason: RunFinishReason,
@@ -578,11 +597,8 @@ async fn end_closing_turn<W: Writer>(
     end: Record,
     held: Option<&dyn ProviderHeldLifecycle>,
 ) -> Result<(), LoopError> {
-    let (mut records, closed) = open_batch_close_out(writer, run_id, now_ms, reason);
+    let (mut records, closed) = turn_close_out(writer, run_id, now_ms, reason);
     let saved = saved_held_call_keys(writer);
-    if records.is_empty() {
-        records = never_dispatched_close_out(writer, run_id, now_ms);
-    }
     records.push(end);
     append_end(writer, run_id, records).await?;
     if let Some(lifecycle) = held {

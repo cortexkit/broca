@@ -195,3 +195,51 @@ async fn a_request_before_the_settings_are_frozen_is_refused() {
     list.fill(Some(A));
     check.check().await.unwrap();
 }
+
+/// Nobody can say anything about the list for five seconds, as when the computer is busy or Model
+/// Catalog restarts. The run goes on with its request. A withdrawal found then still stops it.
+#[tokio::test(start_paused = true)]
+async fn a_run_waits_for_an_answer_that_is_only_late() {
+    let verified = record(CatalogTrustState::Verified, A, 0);
+    let withdrawn = record(CatalogTrustState::Withdrawn, A, 1);
+    // A withdrawal is also given up to three seconds to reach the disk, which this clock skips.
+    for (name, later, expected, at_most) in [
+        ("late-yes", verified.clone(), None, 6),
+        ("late-no", withdrawn, blocked(None), 8),
+    ] {
+        let trust = trust(name, verified.clone()).with_full_patience();
+        trust.answer(None);
+        let check = trust.reader.run_check(FrozenListId::known(Some(A)));
+        let answer = async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            trust.answer(Some(later));
+        };
+        let began = Instant::now();
+        let (checked, ()) = tokio::join!(check.check(), answer);
+        let refusal = checked
+            .err()
+            .map(|error| (error.provider_code.unwrap(), error.cause));
+        assert_eq!(refusal, expected, "{name}");
+        let waited = began.elapsed().as_secs();
+        assert!((5..=at_most).contains(&waited), "{name}: {waited}");
+    }
+}
+
+/// How long each kind of request waits when no answer comes at all.
+#[tokio::test(start_paused = true)]
+async fn an_answer_that_never_comes_ends_each_wait_in_time() {
+    let verified = record(CatalogTrustState::Verified, A, 0);
+    let trust = trust("never-answered", verified).with_full_patience();
+    trust.answer(None);
+    let list = || FrozenListId::known(Some(A));
+    let run = trust.reader.run_check(list());
+    let request = trust.reader.request_check(list());
+    let warm = trust.reader.warm_check(list());
+    for (check, seconds) in [(run, 15), (request, 3), (warm, 0)] {
+        let began = Instant::now();
+        let error = check.check().await.unwrap_err();
+        assert_eq!(error.cause.as_deref(), Some("trust_record_unreadable"));
+        assert_eq!(began.elapsed().as_secs(), seconds);
+        trust.expire_permission();
+    }
+}

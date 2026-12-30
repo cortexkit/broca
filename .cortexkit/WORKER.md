@@ -11,6 +11,8 @@ them. Start with `CONTRIBUTING.md` and the public contracts under `docs/`.
 - Always state the memory; a job that names none gets 2 GiB per vCPU, which is too little here. 4
   vCPUs are enough for filtered tests and start sooner than 8. Put the lint and the tests of one
   crate into one job.
+- `scripts/doctor-manifest.py` looks like a text check, but it builds the workspace with cargo, also
+  with `--check`. Don't run it: the head makes that file anew once the work is joined.
 - Build time is scarce, and everybody shares it. Start with `cargo check --tests -p <crate>` in the
   same job, so that a compile error ends it in minutes. Don't send a red run again without a change,
   and end a job whose result you no longer need (`ck motor cancel <job> --any`).
@@ -36,18 +38,20 @@ The integrating agent runs every full suite once over each batch of merged deliv
 testing proves your change, in minutes, not hours:
 
 - Run only the tests for the code and behaviour you changed, with
-  `cargo nextest run --locked -p <crate> -E '<filterset>'` plus the features and
+  `cargo nextest run --locked --no-tests=fail -p <crate> -E '<filterset>'` plus the features and
   `BROCA_REQUIRE_*` variables the test needs. A bug fix adds a test and shows it failing once
   without the fix.
 - Never run a whole crate's tests, an integration suite, `scripts/gate.sh`,
   `scripts/linux-preflight.sh` or `scripts/prepush.sh`.
 - A failure that looks unrelated: rerun that one test by name on your base commit, never a suite.
 - A filtered run longer than about 15 minutes means the filter is too broad. Narrow it.
-- Run clippy twice, before your last commit, on the crates you changed: once plain
-  (`cargo clippy --locked --all-targets -p <crate> -- -D warnings`) and once with the features
-  your tests need (`--features broca-module/test-clock,broca-module-serve/test-clock`). The plain
-  run is the one that finds a test helper that only clock tests use: it needs
-  `#[cfg(feature = "test-clock")]`, as those tests have.
+- Run Clippy twice before your last commit. First run
+  `cargo clippy --locked --all-targets -p <crate> -- -D warnings` without test features.
+  This catches helpers that need the same feature guard as their tests. Then run it with
+  your tests’ features before `--`. Use the selected package’s `Cargo.toml`: for example,
+  `-p broca-module --features test-clock` or `-p broca-session-store --features fs-override`.
+  Only name both `broca-module/test-clock` and `broca-module-serve/test-clock` when both
+  packages are selected. Do not add a package just to make a feature flag work.
 - Put a limit on every run whose code you broke on purpose (`timeout 300`): a break can make a
   request try again for ever.
 - Keep the normal build directory. Never set a separate `CARGO_TARGET_DIR` for a run.

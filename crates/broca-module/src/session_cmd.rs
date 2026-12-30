@@ -81,6 +81,35 @@ pub struct CutLockReply {
     pub retired: Option<RetiredForCut>,
 }
 
+/// A send routed to a session actor, without its reply channel. Keeping the fields in one
+/// cloneable value lets a route hand every channel attempt the same named fields.
+#[derive(Clone)]
+pub struct ActorSend {
+    pub list_wait: SendListWait,
+    pub session_class: Option<String>,
+    pub retention: Option<u64>,
+    pub stop_sequences_named: bool,
+    pub conversation_key: Option<String>,
+    /// The caller's informational title, recorded on the record the send writes.
+    pub title: Option<String>,
+    /// The assigned run ID. When the caller supplies a `send_id` instead, the actor
+    /// looks up the original run or assigns a new one.
+    pub run_id: Option<RunId>,
+    pub request: Box<SubmissionRequest>,
+    pub kind: RunKind,
+    pub key: SendKey,
+    pub skip_materialization: bool,
+    /// Queue behind an active run (the default), steer into it, or interrupt it.
+    pub delivery: broca_protocol::Delivery,
+    /// The fetch plan the send carried, if any. Boxed so this value stays small enough to
+    /// hand back whole in the registry's `Err` when the actor's channel is closed.
+    pub plan: Option<Box<SendPlan>>,
+    /// The send's `delivery_order` group, when it uses one (an ordered `delivery` list, a
+    /// `dedupe_key` or an expiry). Such a send is always queued; see
+    /// `broca_core::delivery_order`.
+    pub order: Option<Box<broca_protocol::DeliveryOrder>>,
+}
+
 /// A command to a session actor. Each carries a reply channel; the actor NEVER silently drops a
 /// command with a live reply (on close it replies `Reopen` so the caller re-routes).
 pub enum LineageCmd {
@@ -125,31 +154,10 @@ pub enum LineageCmd {
         request: Box<crate::harness_move::MoveRequest>,
         reply: oneshot::Sender<crate::harness_move::MoveOutcome>,
     },
-    /// Start a run now (idle) or durably queue it (active). The submission payload stays
-    /// boxed because it is much larger than the other command variants.
+    /// Start a run now (idle) or durably queue it (active). The send's payload stays boxed in
+    /// [`ActorSend`] because it is much larger than the other command variants.
     Send {
-        list_wait: SendListWait,
-        session_class: Option<String>,
-        retention: Option<u64>,
-        stop_sequences_named: bool,
-        conversation_key: Option<String>,
-        /// The caller's informational title, recorded on the record the send writes.
-        title: Option<String>,
-        /// A minted or explicitly assigned ID. A caller-keyed send leaves this to the actor.
-        run_id: Option<RunId>,
-        request: Box<SubmissionRequest>,
-        kind: RunKind,
-        key: SendKey,
-        skip_materialization: bool,
-        /// Queue behind an active run (the default), steer into it, or interrupt it.
-        delivery: broca_protocol::Delivery,
-        /// The fetch plan the send carried, if any. Boxed so this command stays small enough to
-        /// hand back whole in the registry's `Err` when the actor's channel is closed.
-        plan: Option<Box<SendPlan>>,
-        /// The send's `delivery_order` group, when it uses one (an ordered `delivery` list, a
-        /// `dedupe_key` or an expiry). Such a send is always queued; see
-        /// `broca_core::delivery_order`.
-        order: Option<Box<broca_protocol::DeliveryOrder>>,
+        send: ActorSend,
         reply: oneshot::Sender<SendOutcome>,
     },
     /// Durably import a provider-free synthetic episode on the session writer.

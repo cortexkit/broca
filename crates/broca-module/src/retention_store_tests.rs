@@ -29,14 +29,23 @@ mod closed_view_slots;
 mod damaged;
 #[path = "retention_store_tests/damaged_requests.rs"]
 mod damaged_requests;
+#[cfg(feature = "test-clock")]
+#[path = "retention_store_tests/forget.rs"]
+mod forget;
+#[path = "retention_store_tests/fork_spend.rs"]
+mod fork_spend;
 #[path = "retention_store_tests/harness_freeze.rs"]
 mod harness_freeze;
+#[path = "retention_store_tests/jumped_clock.rs"]
+mod jumped_clock;
 #[path = "retention_store_tests/leaving.rs"]
 mod leaving;
 #[path = "retention_store_tests/ledger_deadline.rs"]
 mod ledger_deadline;
 #[path = "retention_store_tests/ledger_position.rs"]
 mod ledger_position;
+#[path = "retention_store_tests/released_notes.rs"]
+mod released_notes;
 #[path = "retention_store_tests/unstarted.rs"]
 mod unstarted;
 
@@ -115,18 +124,31 @@ impl Rig {
         executor: Arc<dyn RunExecutor>,
         exports: bool,
     ) -> Self {
+        Self::with_runtime(root, idle_ttl, executor, |runtime| {
+            if !exports {
+                return runtime;
+            }
+            let export = Arc::new(broca_store::SqliteStore::open_in_memory().unwrap());
+            runtime.with_billing(crate::store_billing::StoreBilling {
+                index: export as Arc<dyn broca_core::ExportIndex>,
+            })
+        })
+        .await
+    }
+
+    /// The module started over the state root `root`, with its runtime as `set_up` leaves it.
+    async fn with_runtime(
+        root: PathBuf,
+        idle_ttl: Duration,
+        executor: Arc<dyn RunExecutor>,
+        set_up: impl FnOnce(StoreRuntime) -> StoreRuntime,
+    ) -> Self {
         let leases = Arc::new(FileLeaseStore::new(root.join("leases")));
         let service = Arc::new(RetentionService::new(&root, leases.clone()).unwrap());
-        let mut runtime = StoreRuntime::open(&root, deployment(), executor.clone(), idle_ttl)
+        let runtime = StoreRuntime::open(&root, deployment(), executor.clone(), idle_ttl)
             .await
             .unwrap();
-        if exports {
-            let export = Arc::new(broca_store::SqliteStore::open_in_memory().unwrap());
-            runtime = runtime.with_billing(crate::store_billing::StoreBilling {
-                index: export as Arc<dyn broca_core::ExportIndex>,
-            });
-        }
-        let runtime = Arc::new(runtime);
+        let runtime = Arc::new(set_up(runtime));
         let opener = Arc::new(DefaultOpener::new(
             leases,
             executor,
@@ -263,6 +285,24 @@ fn store_end(run: &str, ts: u64) -> Record {
         interrupt_reason: None,
         error: None,
     })
+}
+
+/// Gives `records`, those of a finished run, what its spend facts are built from, so that the
+/// export can still take them. Without it the run owes facts that nothing can build.
+fn exportable(records: &mut [Record]) {
+    for record in records {
+        match record {
+            Record::RunStart(start) => {
+                start.run_choices = Some(serde_json::json!({"config": {
+                    "tools": [], "tool_choice": {"type": "auto"}, "generation": {},
+                    "response_format": broca_protocol::request::ResponseFormat::default(),
+                    "context_epoch": 0,
+                }}));
+            }
+            Record::RunEnd(end) => end.usage = Some(Default::default()),
+            _ => {}
+        }
+    }
 }
 
 /// The export holds run `run`'s spend.
@@ -618,6 +658,7 @@ async fn retained_read_fixture(
                 runs: vec!["r1".into()],
                 history_version: Some(head.history_version),
                 policy_deleted: Some(true),
+                released_at_ms: None,
             },
             head.cipher(),
             &deployment(),
@@ -1541,7 +1582,9 @@ async fn unexpired_and_leased_sessions_in_the_new_storage_are_kept() {
     let forever = rig.key("forever");
     rig.seed(&idle, &finished, false).await;
     rig.seed(&open, &finished, false).await;
-    rig.seed(&owed, &finished[..2], false).await;
+    let mut unexported = finished[..2].to_vec();
+    exportable(&mut unexported);
+    rig.seed(&owed, &unexported, false).await;
     rig.seed(
         &running,
         &[store_start("r1", Some(SECONDS), STARTED_MS)],
@@ -2049,16 +2092,10 @@ async fn the_operator_deletes_a_session_that_holds_no_work() {
         false,
     )
     .await;
-    rig.seed_in(
-        StorageClass::Durable,
-        &owed,
-        &[
-            store_start("r1", None, STARTED_MS),
-            store_end("r1", ENDED_MS),
-        ],
-        false,
-    )
-    .await;
+    let mut unexported = finished[..2].to_vec();
+    exportable(&mut unexported);
+    rig.seed_in(StorageClass::Durable, &owed, &unexported, false)
+        .await;
     rig.seed_in(StorageClass::Durable, &open, &finished, false)
         .await;
     let leases = FileLeaseStore::new(rig.root.join("leases"));

@@ -2,6 +2,7 @@
 //! prompt cache, and sending a warm through a provider built for that config.
 
 use broca_module::{CacheDeclaration, WarmError};
+use broca_provider::spec::ONE_HOUR_WRITE_PER_INPUT;
 use broca_provider::wire::FrozenRenderConfig;
 
 /// Reads a session's cache declaration from its frozen render config, with the provider
@@ -269,7 +270,7 @@ fn failed_cost_from_schedule(
     } else {
         let known = contribution(Some(five_minute), write)?
             + if one_hour > 0 {
-                one_hour as f64 * rate(input)? * 2.0
+                one_hour as f64 * rate(input)? * ONE_HOUR_WRITE_PER_INPUT
             } else {
                 0.0
             };
@@ -279,9 +280,9 @@ fn failed_cost_from_schedule(
             // Reported splits are authoritative; an aggregate remainder needs the captured
             // marker TTL. Unknown TTL must not silently get the cheaper write tariff.
             match ttl_ms {
-                Some(3_600_000) => rate(input)? * 2.0,
+                Some(3_600_000) => rate(input)? * ONE_HOUR_WRITE_PER_INPUT,
                 Some(300_000) => rate(write)?,
-                _ => rate(write)?.max(rate(input)? * 2.0),
+                _ => rate(write)?.max(rate(input)? * ONE_HOUR_WRITE_PER_INPUT),
             }
         };
         known + unsplit_writes as f64 * unsplit_rate

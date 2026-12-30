@@ -95,6 +95,7 @@ async fn before_step_two() -> (Vec<Record>, Record) {
     (records[..at].to_vec(), records[at].clone())
 }
 
+mod gone_listener;
 mod ordered_lane;
 mod reply_method;
 mod rich_ui_control;
@@ -139,33 +140,6 @@ async fn a_live_unit_at_or_before_the_barrier_is_not_delivered_again() {
     assert_eq!(seqs(&controls(&mut deliveries).await), [head + 1]);
 }
 
-/// The read-access hook ends every stream where it is called: the units published before it
-/// are delivered, then the refusal, and nothing published after it.
-#[tokio::test]
-async fn ending_read_access_ends_the_stream_with_the_refusal_and_nothing_after() {
-    let mut session = session().await;
-    let mut fanout = fanout(&mut session);
-    let head = session.next_seq() - 1;
-    let (sink, mut deliveries) = mpsc::channel(64);
-    fanout.attach(&session, AttachFrom::Live, sink);
-    let refusal = broca_core::ScopeRefusal::OwnerMismatch(Box::new(
-        broca_core::OwnerMismatch::FirstPrincipal {
-            first: broca_protocol::BindPrincipal::Direct,
-            presented_principal: Some(broca_protocol::BindPrincipal::Unverified),
-        },
-    ));
-    publish(&fanout, unit(head + 1));
-    fanout.end_read_access(refusal.clone());
-    publish(&fanout, unit(head + 2));
-    let delivered = controls(&mut deliveries).await;
-    assert_eq!(seqs(&delivered), [head + 1]);
-    assert!(
-        matches!(delivered.last(), Some(Delivery::AccessEnded(ended)) if **ended == refusal),
-        "{delivered:?}"
-    );
-    assert!(deliveries.recv().await.is_none(), "the stream ended");
-}
-
 #[tokio::test]
 async fn queued_access_changes_precede_ready_display_deltas() {
     let mut session = session().await;
@@ -187,7 +161,7 @@ async fn queued_access_changes_precede_ready_display_deltas() {
     )
     .await;
 
-    // Queue all three before letting this task yield to the forwarder.
+    // Queue the display event first without yielding, so both items are ready to forward.
     fanout
         .display()
         .0
@@ -196,9 +170,8 @@ async fn queued_access_changes_precede_ready_display_deltas() {
         ))
         .unwrap();
     fanout.recheck_read_access();
-    fanout.end_read_access(broca_core::ScopeRefusal::SenderNotOwner);
     broca_test_support::wait_for(
-        "fanout ends before displaying another delta",
+        "fanout rechecks access before displaying another event",
         async {
             assert!(matches!(
                 deliveries.recv().await,
@@ -206,11 +179,11 @@ async fn queued_access_changes_precede_ready_display_deltas() {
             ));
             assert!(matches!(
                 deliveries.recv().await,
-                Some(Delivery::AccessEnded(_))
+                Some(Delivery::Display(event))
+                    if matches!(*event, broca_protocol::display::DisplayEvent::DisplayGap { dropped: 1 })
             ));
-            assert!(deliveries.recv().await.is_none());
         },
-        || "waiting for access change and close".into(),
+        || "waiting for access change and display event".into(),
     )
     .await;
 }

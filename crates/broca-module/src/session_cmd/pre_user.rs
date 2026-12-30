@@ -1,7 +1,6 @@
 //! Input transforms shared by the session actors, before a steer can take the inbox lock or
 //! interrupt a run.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use broca_core::hooks::{HookPlan, HookRuntime, Subject, Trace};
@@ -21,6 +20,8 @@ pub(crate) struct PreparedInput {
     pub kept: Option<Vec<Message>>,
     pub hooks: Option<Box<broca_records::record::Hooks>>,
     pub refused: Option<String>,
+    /// The hooks were asked, whether or not any of them did something.
+    pub asked: bool,
 }
 
 /// The words that a send brought, which its caller is about to store.
@@ -71,16 +72,14 @@ impl<'a> SentWords<'a> {
         let kept = kept.unwrap_or_default().iter().filter(is_user);
         let sent = self.input.iter_mut();
         let sent = sent.filter(|message| message.role == Role::User);
-        let (mut before, mut after) = (Vec::new(), Vec::new());
+        let mut changed = false;
         for (sent, kept) in sent.zip(kept).filter(|(sent, kept)| *sent != *kept) {
-            before.extend(texts(sent));
-            after.extend(texts(kept));
             *sent = kept.clone();
+            changed = true;
         }
-        let changed = !after.is_empty();
         if changed {
-            self.title
-                .take_if(|title| !title_may_stay(title, &before, &after));
+            // An app may have made the title from the words that are gone, in any form.
+            *self.title = None;
             if let Some(template) = self.template {
                 broca_core::admission::digest_slots(&mut template.slots);
             }
@@ -93,29 +92,6 @@ fn texts(message: &Message) -> impl Iterator<Item = String> + '_ {
     message.content.iter().filter_map(|block| match block {
         ContentBlock::Text { text } => Some(text.to_string()),
         _ => None,
-    })
-}
-
-/// Whether the title that an app gave with a message can stay after the message's texts became
-/// `after`. Apps make a title from the message's first words, so it may hold just what was taken
-/// out. It stays only when none of its words is, or is cut from, a word that is gone.
-fn title_may_stay(title: &str, before: &[String], after: &[String]) -> bool {
-    // Without the punctuation around it, unless it is nothing else.
-    fn bare(word: &str) -> &str {
-        match word.trim_matches(|c: char| !c.is_alphanumeric()) {
-            "" => word,
-            bare => bare,
-        }
-    }
-    fn words(texts: &[String]) -> impl Iterator<Item = &str> {
-        let words = texts.iter().flat_map(|text| text.split_whitespace());
-        words.map(bare)
-    }
-    let left: HashSet<&str> = words(after).collect();
-    let gone: HashSet<&str> = words(before).filter(|word| !left.contains(word)).collect();
-    title.split_whitespace().map(bare).all(|word| {
-        let is_gone = |gone: &&str| gone.contains(word) || word.contains(*gone);
-        left.contains(word) || !gone.iter().any(is_gone)
     })
 }
 
@@ -142,20 +118,49 @@ pub(crate) struct MessagePlans {
     pub applied: Arc<broca_records::record::PlanManifest>,
 }
 
+/// What decides which modules are asked about a message, and what they may do with it. The answers
+/// that a message already has count only as long as this is the same: a person who has meanwhile
+/// allowed a module to look at the chat, or taken that back, expects it of this message, too.
+/// Everything else in the plans may change without another question.
+#[derive(Clone, PartialEq)]
+pub(crate) struct AskedUnder {
+    /// The hooks and the person's grants of the newest accepted plan.
+    hooks: [Option<serde_json::Value>; 2],
+    declarations: Vec<broca_records::record::FrozenDeclaration>,
+    /// The module that compacts the chat, which may shorten messages without a grant.
+    compaction_provider: Option<serde_json::Value>,
+    scope: Option<broca_protocol::SessionScope>,
+}
+
+impl AskedUnder {
+    pub fn of(plans: &MessagePlans, scope: Option<broca_protocol::SessionScope>) -> Self {
+        // A plan that isn't JSON has no hooks, so nothing is asked under it.
+        let read = |plan: &broca_records::record::PlanManifest| {
+            serde_json::from_str::<serde_json::Value>(plan.plan.as_json_text()).unwrap_or_default()
+        };
+        let (hooks, applied) = (read(&plans.hooks), read(&plans.applied));
+        Self {
+            hooks: ["step_transform_items", "user_grants"].map(|name| hooks.get(name).cloned()),
+            declarations: plans.hooks.declarations.clone(),
+            compaction_provider: applied.pointer("/compaction_item/provider").cloned(),
+            scope,
+        }
+    }
+}
+
 /// The `pre_user` transforms `plans` declare, with the hook plane that calls them.
 /// `None` when they declare no step transforms, so the input goes on as sent and nothing
 /// is recorded about it. A plan whose transforms can't be read, or that has no plane to call
 /// them, is refused.
 pub(crate) fn input_transforms(
-    plans: Option<MessagePlans>,
+    plans: &MessagePlans,
     plane: Option<Arc<dyn broca_core::HookPlane>>,
 ) -> Result<Option<InputTransforms>, SendOutcome> {
-    let Some(MessagePlans { hooks, applied }) =
-        plans.filter(|plans| broca_core::hooks::has_transforms(&plans.hooks.plan))
-    else {
+    let MessagePlans { hooks, applied } = plans;
+    if !broca_core::hooks::has_transforms(&hooks.plan) {
         return Ok(None);
-    };
-    let plan = HookPlan::of(&hooks, &applied).map_err(SendOutcome::Error)?;
+    }
+    let plan = HookPlan::of(hooks, applied).map_err(SendOutcome::Error)?;
     let plane = plane.ok_or_else(|| {
         SendOutcome::Error("plan.step_transform_items requires an installed hook plane".into())
     })?;
@@ -180,6 +185,7 @@ pub(crate) async fn transform_input(
     mut prepared: PreparedInput,
     abandon: impl std::future::Future<Output = SendOutcome>,
 ) -> Result<PreparedInput, SendOutcome> {
+    prepared.asked = true;
     let at_ms = prepared.at_ms;
     let mut trace = Trace::default();
     let mut changed_by = Vec::new();
@@ -303,24 +309,6 @@ pub(crate) fn drained_hooks(
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_title_made_from_words_that_are_gone_goes_with_them() {
-        let before = ["my password is Hunter2-xyz, please fix the login".to_owned()];
-        let after = ["my password is [removed] please fix the login".to_owned()];
-        let stays = |title: &str| title_may_stay(title, &before, &after);
-        for title in ["fix the login", "my password is", "Login broken", ""] {
-            assert!(stays(title), "{title}");
-        }
-        for title in [
-            "my password is Hunter2-xyz,",
-            "my password is Hunt\u{2026}",
-            "my password is Hunter2...",
-            "\"Hunter2-xyz\"",
-        ] {
-            assert!(!stays(title), "{title}");
-        }
-    }
-
     /// `original` says that a module changed the message after the ones that the person allowed. When
     /// only those changed it, the run that takes the queued send must not claim that there was
     /// another text.
@@ -359,7 +347,7 @@ mod tests {
             message(Role::User, "one secret"),
             message(Role::User, "two"),
         ];
-        let mut title = Some("one secret".to_owned());
+        let mut title = Some("Login broken".to_owned());
         let words = SentWords::joining(&mut input, &mut title);
         assert_eq!(words.to_transform().len(), 2);
         let kept = [message(Role::User, "one [x]"), message(Role::User, "two")];
@@ -373,7 +361,9 @@ mod tests {
                 kept[1].clone()
             ]
         );
+        let mut title = Some("A title".to_owned());
         assert!(!SentWords::joining(&mut input, &mut title).keep_only(Some(&kept)));
         assert!(!SentWords::joining(&mut input, &mut title).keep_only(None));
+        assert_eq!(title.as_deref(), Some("A title"), "nothing was changed");
     }
 }

@@ -31,7 +31,7 @@ impl ConsentIo for DiskIo {
         }
         Ok("one-deciding-card".into())
     }
-    async fn answers(&self, _: &SessionScope, _: u64) -> Result<AnswersPage, ConsentError> {
+    async fn answers(&self, _: Option<&SessionScope>, _: u64) -> Result<AnswersPage, ConsentError> {
         Ok(AnswersPage {
             records: if self.root.join("answered").exists() {
                 vec![serde_json::to_value(answer()).unwrap()]
@@ -42,11 +42,12 @@ impl ConsentIo for DiskIo {
             continuation: None,
         })
     }
-    async fn wait(&self, _: &SessionScope, _: &str) -> Result<ConsentRecord, ConsentError> {
+    async fn wait(&self, _: Option<&SessionScope>, _: &str) -> Result<ConsentRecord, ConsentError> {
         Ok(answer())
     }
-    async fn withdraw(&self, _: &SessionScope, id: &str) {
+    async fn withdraw(&self, _: Option<&SessionScope>, id: &str) -> Result<bool, ConsentError> {
         std::fs::write(self.root.join("withdrawn"), id).unwrap();
+        Ok(true)
     }
     async fn run_live(
         &self,

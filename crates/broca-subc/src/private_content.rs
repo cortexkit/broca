@@ -25,6 +25,7 @@ use subc_protocol::scope::ScopeParent;
 use subc_protocol::Principal;
 
 use crate::connection::{ConnError, RouteOpenRetry, SubcConnection};
+use crate::route_close::OwnRoute;
 
 /// The module whose management surface answers `private_content.query`.
 pub const CEREBELLUM_MODULE: &str = "cerebellum";
@@ -352,14 +353,15 @@ impl PrivateContentClient {
             )
             .await
             .map_err(|_| ImageResolveError::SourceUnavailable)?;
+        let route = OwnRoute::new(route, self.conn.route_closer());
         let body = image_request_body(handle, scope, parent_scope)
             .expect("image resolution request encodes");
         let reply = tokio::time::timeout(
             QUERY_TIMEOUT,
-            self.conn.route_unary_reply(&route, body, QUERY_TIMEOUT),
+            self.conn
+                .route_unary_reply(&route.handle, body, QUERY_TIMEOUT),
         )
         .await;
-        let _ = self.conn.route_close(&route).await;
         match reply {
             Ok(Ok(Ok(bytes))) => decode_image(&bytes),
             Ok(Ok(Err(error))) if error.code == subc_protocol::error_codes::FRAME_TOO_LARGE => {
@@ -395,14 +397,14 @@ impl PrivateContentClient {
             )
             .await
             .map_err(|error| PrivateContentError::Route(error.to_string()))?;
-        // Close the route once the question is answered or timed out. A cancelled question
-        // relies on the connection ending, since this code never reaches the close.
+        let route = OwnRoute::new(route, self.conn.route_closer());
         let body = request_body(scope, parent_scope)
             .map_err(|error| PrivateContentError::Protocol(error.to_string()));
-        let reply = match body {
+        match body {
             Ok(body) => match tokio::time::timeout(
                 QUERY_TIMEOUT,
-                self.conn.route_unary_reply(&route, body, QUERY_TIMEOUT),
+                self.conn
+                    .route_unary_reply(&route.handle, body, QUERY_TIMEOUT),
             )
             .await
             {
@@ -412,9 +414,7 @@ impl PrivateContentClient {
                 ))),
             },
             Err(error) => Err(error),
-        };
-        let _ = self.conn.route_close(&route).await;
-        reply
+        }
     }
 }
 
@@ -966,6 +966,43 @@ mod tests {
             })
             .unwrap()
         ));
+    }
+
+    /// The caller stops waiting while Cerebellum still works on its answer. The connection is
+    /// Model Runner's own and lives on, so the route has to be closed without it.
+    #[tokio::test]
+    async fn a_question_given_up_closes_its_route() {
+        let head = wire_scope("prefrontal", HEAD_REF, 1);
+        for image in [false, true] {
+            let (conn, route, mut module) = SubcConnection::in_process_for_test(5, 3);
+            let client = PrivateContentClient::new(
+                Arc::new(conn),
+                BindIdentity::new("project", "test", "given-up"),
+            );
+            {
+                let asking = async {
+                    if image {
+                        drop(client.resolve_image(HANDLE, &head, None).await);
+                    } else {
+                        drop(client.query(&head, None).await);
+                    }
+                };
+                tokio::select! {
+                    () = asking => panic!("no answer was given yet"),
+                    () = async {
+                        accept_route_open(&mut module, &route).await;
+                        module.next_request().await;
+                    } => {}
+                }
+            }
+            let closed = tokio::time::timeout(
+                broca_test_support::EVENT_HANG_GUARD,
+                module.next_closed_route(),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("the route stays open (image: {image})"));
+            assert_eq!(closed, route.channel);
+        }
     }
 
     /// Whether the client sent another request after the one answered.

@@ -83,6 +83,8 @@ fn check_with_env(
     if mode == Mode::Full {
         findings.extend(stores::checks(&state_root));
         findings.extend(permissions::full_checks(&state_root)?);
+    } else {
+        findings.extend(stores::decision_check(&state_root));
     }
     Ok(findings)
 }

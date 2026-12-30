@@ -134,21 +134,26 @@ async fn no_note_ordered_idle_start_keeps_masters_wire_and_queued_input() {
     let key = SendKey::Minted;
     let outcome = module
         .registry
-        .route_submission_with_order(
+        .route_submission(
             &module.key,
-            broca_protocol::RunId("r2".into()),
-            module.caller.shape("r2", &key, req),
-            RunKind::FreshOrResume,
-            key,
-            false,
-            broca_protocol::Delivery::Queue,
-            None,
-            None,
-            None,
-            None,
-            None,
-            false,
-            Some(serde_json::from_value(serde_json::json!({"modes":["idle_start"]})).unwrap()),
+            crate::session_cmd::ActorSend {
+                list_wait: Default::default(),
+                session_class: None,
+                retention: None,
+                stop_sequences_named: false,
+                conversation_key: None,
+                title: None,
+                run_id: Some(broca_protocol::RunId("r2".into())),
+                request: Box::new(module.caller.shape("r2", &key, req)),
+                kind: RunKind::FreshOrResume,
+                key,
+                skip_materialization: false,
+                delivery: broca_protocol::Delivery::Queue,
+                plan: None,
+                order: Some(Box::new(
+                    serde_json::from_value(serde_json::json!({"modes":["idle_start"]})).unwrap(),
+                )),
+            },
         )
         .await
         .unwrap();

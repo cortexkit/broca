@@ -155,6 +155,24 @@ impl<'a, B: SessionBackend> Export<'a, B> {
             }
         };
         check_range(self.session, &entries, following.as_ref())?;
+        // A neutral package carries the projected text but not the rule that produced it.
+        // Importing it as a native row could apply the original rule again and change that text.
+        for entry in &entries {
+            if let Some(rule) = entry
+                .state
+                .facts
+                .as_ref()
+                .and_then(|facts| facts.reply_cleaning)
+            {
+                return Err(ExportError::Project {
+                    ordinal: entry.ordinal,
+                    reason: format!(
+                        "reply_cleaning {} cannot be carried in a neutral export",
+                        rule.plan_version()
+                    ),
+                });
+            }
+        }
         let last = entries.last().map_or(self.through, |entry| entry.ordinal);
 
         let mut facts = facts(self.session, self.parts, from, last).await?;

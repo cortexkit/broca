@@ -104,6 +104,7 @@ fn grant(store: &GrantsStore) {
                 card_id: "card-1".into(),
                 decision: Decision::AllowRun,
                 run_live: true,
+                answered_at_ms: None,
             },
             1000,
         )
@@ -205,6 +206,7 @@ fn always_answer_after_reopen_uses_the_frozen_project_and_cannot_be_recreated_af
         card_id: "card-1".into(),
         decision: Decision::AllowAlways,
         run_live: false,
+        answered_at_ms: None,
     };
     store
         .apply_answer(&scope(), answer(), 1000 + HOLD_MS + 1)
@@ -246,6 +248,7 @@ fn legacy_cards_and_held_calls_without_project_remain_readable_and_never_mint_al
                 card_id: "card-1".into(),
                 decision: Decision::AllowAlways,
                 run_live: true,
+                answered_at_ms: None,
             },
             1001,
         )
@@ -478,12 +481,14 @@ fn answer_page_is_atomic_first_decision_wins_and_revoke_survives_replay() {
         card_id: "card-1".into(),
         decision: Decision::Allow24h,
         run_live: true,
+        answered_at_ms: None,
     };
     let bad = CardAnswer {
         dedup_key: "unknown".into(),
         card_id: "missing".into(),
         decision: Decision::Deny,
         run_live: true,
+        answered_at_ms: None,
     };
     assert!(store
         .apply_answer_page(&scope(), "page-1", &[allow(), bad], 1000)
@@ -515,6 +520,7 @@ fn answer_page_is_atomic_first_decision_wins_and_revoke_survives_replay() {
                     card_id: "duplicate".into(),
                     decision: Decision::Deny,
                     run_live: true,
+                    answered_at_ms: None,
                 },
             ],
             2000,
@@ -545,6 +551,7 @@ fn run_answers_are_epoch_scoped_and_late_run_allow_cannot_mint() {
                 card_id: "card-1".into(),
                 decision: Decision::AllowRun,
                 run_live: false,
+                answered_at_ms: None,
             }],
             1000,
         )
@@ -563,6 +570,7 @@ fn run_answers_are_epoch_scoped_and_late_run_allow_cannot_mint() {
                 card_id: "card-2".into(),
                 decision: Decision::Deny,
                 run_live: true,
+                answered_at_ms: None,
             }],
             1000,
         )
@@ -1546,6 +1554,7 @@ fn retention_ages_out_expired_grants_and_settled_cards() {
                 card_id: "card-1".into(),
                 decision: Decision::Allow24h,
                 run_live: false,
+                answered_at_ms: None,
             },
             1000,
         )
@@ -1563,6 +1572,7 @@ fn retention_ages_out_expired_grants_and_settled_cards() {
                 card_id: "card-2".into(),
                 decision: Decision::AllowAlways,
                 run_live: false,
+                answered_at_ms: None,
             },
             1000,
         )
@@ -1599,3 +1609,6 @@ fn held_calls_are_indexed_by_dedup_key() {
         "{leading:?}"
     );
 }
+
+#[path = "llm_tools_held/withdraw.rs"]
+mod withdraw;

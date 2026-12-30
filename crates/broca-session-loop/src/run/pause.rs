@@ -159,7 +159,7 @@ pub(super) async fn take_deposited<W: Writer, P, T: ToolPlane>(
     let mut records = Vec::new();
     let mut delivered = Vec::new();
     for held in known_calls(writer).into_iter().filter_map(|call| call.held) {
-        let Some(mut result) = lifecycle.deposited_result(&ctx, &held) else {
+        let Some(result) = lifecycle.deposited_result(&ctx, &held) else {
             continue;
         };
         let Some(call) = planned
@@ -178,6 +178,7 @@ pub(super) async fn take_deposited<W: Writer, P, T: ToolPlane>(
             intent.as_ref().and_then(|intent| intent.args.as_ref()),
         );
         let call = call.as_ref();
+        let mut result = result.capture_files(&ctx).await;
         checked_result(&ctx, &mut result);
         let fact = intent
             .as_ref()
@@ -295,10 +296,12 @@ pub(super) fn restart_pause(run_id: &str, now: u64) -> Record {
 /// paused run they already abandoned. Messages steered in stay unplaced, for the resume.
 ///
 /// A run that pauses on calls a provider holds (`held`, the batch they belong to) has its batch
-/// open. When the cancel wins, that batch closes in the same durable write as the run's end, as
-/// cancelling a parked run closes it: each held call gets its close result and each call still
-/// in flight the unknown-outcome result. A run that ended with its batch open would leave its
-/// tool turn without results, and the session's next run could not number its messages.
+/// open, and one that pauses before its batch has a tool turn without results. When the cancel
+/// wins, that turn closes in the same durable write as the run's end, as cancelling a paused run
+/// closes it: each held call gets its close result, each call still in flight the unknown-outcome
+/// result, and each call that was never sent the never-run result. A run that ended with its
+/// turn open would leave it without results, and the session's next run could not number its
+/// messages.
 pub(super) async fn pause<W: Writer, P, T>(
     writer: &mut W,
     seams: &Seams<'_, P, T>,
@@ -347,8 +350,7 @@ pub(super) async fn write_pause<W: Writer, P, T>(
     let now = (seams.now_ms)();
     // Only the run writes its batch's records, so the close-out read here still holds when the
     // write below decides.
-    let (close_out, withdrawn) =
-        open_batch_close_out(writer, run_id, now, RunFinishReason::Cancelled);
+    let (close_out, withdrawn) = turn_close_out(writer, run_id, now, RunFinishReason::Cancelled);
     let mut close_out = Some(close_out);
     let mut cancelled_end = Some(run_end(writer, run_id, RunFinishReason::Cancelled, now));
     let owned_run_id = run_id.to_string();

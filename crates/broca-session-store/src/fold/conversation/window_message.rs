@@ -21,6 +21,7 @@ use std::sync::Arc;
 use broca_protocol::content::{ContentBlock, Message, Role, ToolOutput, ToolOutputPart};
 use broca_protocol::ids::ToolCallId;
 use broca_protocol::tags::v1::PartKind;
+use broca_protocol::tags::ReplyCleaning;
 
 use crate::codec::{DecodeError, Raw, Value, Wire};
 
@@ -114,9 +115,8 @@ pub struct BlockShape {
     /// Whether the block held media (see [`WindowMessage::has_media`]).
     pub has_media: bool,
     /// The part kind the runner's own numbering gives the block
-    /// (`broca_protocol::tags::part_kind`), as written and with replies cleaned: a run freezes
-    /// one of the two, and the kind can depend on the content.
-    pub runner_kinds: [Option<PartKind>; 2],
+    /// (`broca_protocol::tags::part_kind`), for the original text and for each distinct rule.
+    runner_kinds: [Option<PartKind>; 4],
     /// SHA-256 of the block as JSON, so a block read back can be checked to be the one released.
     pub digest: [u8; 32],
 }
@@ -136,7 +136,13 @@ impl BlockShape {
             text_empty: held.text_empty(),
             tool_call_id: held.tool_call_id().cloned(),
             has_media: holds_media(block),
-            runner_kinds: [false, true].map(|clean| held.runner_kind(role, clean)),
+            runner_kinds: [
+                None,
+                Some(ReplyCleaning::LEGACY),
+                ReplyCleaning::from_plan_version(4),
+                Some(ReplyCleaning::SECTION_SIGNS),
+            ]
+            .map(|clean| held.runner_kind(role, clean)),
             digest: block_digest(block),
         }
     }
@@ -192,10 +198,19 @@ impl<'a> BlockRef<'a> {
 
     /// The part kind the runner's own numbering gives the block in a message of `role`, with
     /// replies cleaned or not (see `broca_protocol::tags::part_kind`).
-    pub fn runner_kind(&self, role: Role, clean: bool) -> Option<PartKind> {
+    pub fn runner_kind(&self, role: Role, clean: Option<ReplyCleaning>) -> Option<PartKind> {
         match self {
             Self::Held(block) => broca_protocol::tags::part_kind(role, block, clean),
-            Self::Released(shape) => shape.runner_kinds[usize::from(clean)],
+            Self::Released(shape) => {
+                let index = match clean.map(ReplyCleaning::plan_version) {
+                    None => 0,
+                    Some(2 | 3) => 1,
+                    Some(4 | 5) => 2,
+                    Some(6) => 3,
+                    Some(_) => unreachable!("every supported cleaning rule has a shape"),
+                };
+                shape.runner_kinds[index]
+            }
         }
     }
 
@@ -458,6 +473,23 @@ impl crate::fuzzing::gen::Gen for WindowMessage {
 #[cfg(test)]
 mod shape_tests {
     use super::*;
+
+    #[test]
+    fn released_reply_kind_uses_the_stored_cleaning_rule() {
+        let block = ContentBlock::Text {
+            text: "§12§ §5".into(),
+        };
+        let shape = BlockShape::of(Role::Assistant, &block);
+        let released = BlockRef::Released(&shape);
+        assert_eq!(
+            released.runner_kind(Role::Assistant, Some(ReplyCleaning::LEGACY)),
+            Some(PartKind::EmptyText)
+        );
+        assert_eq!(
+            released.runner_kind(Role::Assistant, Some(ReplyCleaning::SECTION_SIGNS)),
+            Some(PartKind::AssistantText)
+        );
+    }
 
     /// A released block is recognised again by its digest, not by its kind or ids alone.
     #[test]

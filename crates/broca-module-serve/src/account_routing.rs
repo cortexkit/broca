@@ -59,6 +59,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use broca_core::clock::SleepAwareInstant;
 use broca_core::run::CatalogWithdrawn;
 use broca_core::{AccountDecision, AccountSelectionRefusal, AuthSelection, RoutingUnavailable};
 use broca_protocol::{
@@ -495,7 +496,7 @@ async fn open_selected_route(
     match scoped {
         Some(scoped) => scoped.open(module, retry).await,
         None => {
-            conn.route_open_management_within(module, identity, retry)
+            conn.route_open_spending_within(module, identity, retry)
                 .await
         }
     }
@@ -3088,6 +3089,8 @@ where
                     "routing picked a credential or account outside the candidates broca offered for this provider; the run is refused routing_unavailable",
                 );
                 record_diagnostic_refusal(provider, "routing_unavailable");
+                // Under the same id routing would repeat this grant to the send's next try.
+                client.leave_unused(inputs.run_id, &admission);
                 return Err(ChoiceRefusal::Unavailable(
                     RoutingUnavailable::invalid_pick(),
                 ));
@@ -3881,8 +3884,9 @@ impl RunReporter {
 
     /// Report an unrecovered refusal of the admitted credential, not a resettable limit.
     /// A policy denial makes the credential unusable; an expired subscription login needs
-    /// sign-in instead. Only API-key authentication failures block a credential.
-    /// The executor calls this only for a routed admission's error terminal or API-key auth pause.
+    /// sign-in instead. An authentication failure blocks the credential only when it is a key: a
+    /// provider's own API key or a company gateway's.
+    /// The executor calls this only for a routed admission's error terminal or a key's auth pause.
     pub fn terminal_credential_refused(
         &self,
         wal_seq: u64,
@@ -3913,7 +3917,10 @@ fn is_credential_refusal(error: &ProviderError, auth_method: Option<&str>) -> bo
                 | OAUTH_NOT_ALLOWED_FOR_ORGANIZATION
                 | GOOGLE_TOS_VIOLATION
         )
-    ) || (auth_method == Some("apikey")
+    ) || (auth_method
+        .and_then(AuthMethod::from_token)
+        // Nothing renews a key, so one that is refused stays refused until somebody enters another.
+        .is_some_and(|method| !method.is_subscription())
         && error.class == ErrorClass::Auth
         && matches!(error.status, Some(401 | 403)))
 }
@@ -4149,8 +4156,10 @@ fn charge_basis_log_answers(listing: &ScopedList) -> BTreeMap<String, ChargeBasi
 /// routing. Kept for [`LISTING_MAX_AGE`]; an older one is still used while a refresh runs.
 #[derive(Default)]
 pub struct ListingCache {
-    latest: Mutex<Option<(Arc<ScopedList>, std::time::Instant)>>,
+    latest: Mutex<Option<(Arc<ScopedList>, SleepAwareInstant)>>,
     changed: tokio::sync::watch::Sender<()>,
+    /// The ids any listing of this process had, so that one missing now is known to be gone.
+    ever_listed: Mutex<std::collections::HashSet<String>>,
     /// Set while a background refresh is in flight, so a burst of admissions starts one.
     refreshing: std::sync::atomic::AtomicBool,
     /// The credentials of the latest listing that lack account-selection metadata.
@@ -4186,10 +4195,17 @@ impl ListingCache {
     pub fn store(&self, listing: ScopedList) -> Arc<ScopedList> {
         self.unmapped.observe(&listing);
         self.charge_basis_log.observe(&listing);
+        let ids = listing.credentials.iter().map(|row| row.id.clone());
+        self.ever_listed.lock().unwrap().extend(ids);
         let listing = Arc::new(listing);
-        *self.latest.lock().unwrap() = Some((Arc::clone(&listing), std::time::Instant::now()));
+        *self.latest.lock().unwrap() = Some((Arc::clone(&listing), SleepAwareInstant::now()));
         self.changed.send_replace(());
         listing
+    }
+
+    /// Whether any listing of this process had the credential `id`.
+    pub fn was_listed(&self, id: &str) -> bool {
+        self.ever_listed.lock().unwrap().contains(id)
     }
 
     pub(crate) fn watch(&self) -> tokio::sync::watch::Receiver<()> {

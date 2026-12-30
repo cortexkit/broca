@@ -312,8 +312,8 @@ pub(super) async fn dispatch_all<W: Writer, P, T: ToolPlane>(
     let mut answers_taken = false;
     loop {
         // A cancel or a dead scope closes a hold that still has no answer. Calls already
-        // answering finish as usual; providers are asked to withdraw the closed holds after
-        // the run's end is durable.
+        // answering finish as usual. Providers are asked to withdraw the holds a cancel closed
+        // after the run's end is durable, and those a dead scope closed at once.
         let cancelled = seams.cancel.is_cancelled();
         if (cancelled || answers_taken) && !open_held.is_empty() {
             answers_taken = false;
@@ -326,7 +326,8 @@ pub(super) async fn dispatch_all<W: Writer, P, T: ToolPlane>(
                     .iter()
                     .position(|call| call.tool_call_id == id)
                     .expect("a held call is one of the batch's");
-                let (result, outcome, code) = match scope_end.as_ref().filter(|_| !cancelled) {
+                let ended_scope = scope_end.as_ref().filter(|_| !cancelled);
+                let (result, outcome, code) = match ended_scope {
                     Some(reason) => (
                         broca_core::tool_results::live_outcome_unknown_result(
                             &id,
@@ -356,7 +357,14 @@ pub(super) async fn dispatch_all<W: Writer, P, T: ToolPlane>(
                 if let Some(lifecycle) = seams.held {
                     lifecycle.terminal_synced(plan.ctx, &id).await;
                 }
-                closed.push(held_reply_of(writer, plan, &id));
+                let reply = held_reply_of(writer, plan, &id);
+                if let (Some(lifecycle), Some(_)) = (seams.held, ended_scope) {
+                    // A crash between the terminal above and this leaves the provider unasked: it
+                    // works on until its own limit. Nothing is lost here, since the call takes no
+                    // result any more.
+                    let _ = lifecycle.withdraw_after_scope_end(&reply).await;
+                }
+                closed.push(reply);
                 settled[index] = true;
                 if let Some(abort) = aborts[index].take() {
                     abort.abort();

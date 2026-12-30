@@ -30,7 +30,9 @@ use serde_json::{json, value::RawValue, Value};
 use super::{
     classify::{self, FrozenRow, Hold, RawParams, Slot},
     credential::{CredentialSource, VaultCredential},
-    internal_refusal, ModelPin, SystemOne,
+    internal_refusal,
+    lease::Lease,
+    ModelPin, SystemOne,
 };
 use crate::account_routing::{self, Candidates, RoutingCallError, RoutingClient};
 use crate::llm_tools::spend::{ItemSpend, MarkedItemError, Spend};
@@ -310,6 +312,20 @@ impl Run {
         }
     }
 
+    /// Attempt number `attempt` of an item stays here. On the first one the item was never
+    /// dispatched at all; a later one follows an attempt that did reach the provider, so the item
+    /// stays counted.
+    fn not_sent(&mut self, attempt: usize) {
+        if attempt == 1 {
+            self.dispatched = self.dispatched.saturating_sub(1);
+        }
+    }
+
+    /// What every item gets that a failed renewal keeps from being sent.
+    fn renewal_error(&self) -> ItemError {
+        self.error.clone().expect("failed renewal has an error")
+    }
+
     fn observation_admission(&self) -> &str {
         // Routing binds observations to the exact admission row. The latest renewal
         // names the row whose run_finished releases the currently held pin.
@@ -352,6 +368,13 @@ struct Rpc {
 }
 
 impl Journal {
+    /// Whether a provider request of this batch may have left, in this call or an earlier one.
+    /// The count goes up before the request is sent, and down again only when nothing left: the
+    /// raised count couldn't be stored, or the request was held back.
+    fn dispatched(&self) -> bool {
+        self.runs.iter().any(|run| run.dispatched > 0)
+    }
+
     fn pending(&self) -> bool {
         // A content-free row must remain discoverable after its final report is
         // acknowledged, until archive_expired permits deletion by the owner's release.
@@ -714,7 +737,7 @@ impl SystemOne {
         &self,
         batch_id: &str,
     ) -> Result<Option<ToolRoute>, Refusal> {
-        let (store, role, id) = (self.store.clone(), self.role.clone(), batch_id.to_owned());
+        let (store, role, id) = (self.store().clone(), self.role.clone(), batch_id.to_owned());
         let Some(row) = classify::blocking(move || store.routing(&role, &id)).await? else {
             return Ok(None);
         };
@@ -892,7 +915,7 @@ async fn release_pending(
 
 async fn save(service: &Arc<SystemOne>, batch_id: &str, journal: &Journal) -> Result<(), Error> {
     let (store, role, owner, batch_id) = (
-        service.store.clone(),
+        service.store().clone(),
         service.role.clone(),
         service.owner.clone(),
         batch_id.to_owned(),
@@ -927,7 +950,7 @@ async fn freeze(
     relisted: bool,
 ) -> Result<(), Error> {
     let (store, role, owner, batch_id, model, trust_id) = (
-        service.store.clone(),
+        service.store().clone(),
         service.role.clone(),
         service.owner.clone(),
         batch_id.to_owned(),
@@ -984,6 +1007,14 @@ pub(super) fn retained(outcome: &StoredOutcome) -> bool {
     }
 }
 
+/// Whether a stored outcome counts towards its decision's usage: an answer, or a failure whose
+/// provider reported what it used.
+fn metered(outcome: &StoredOutcome) -> bool {
+    matches!(outcome.outcome, Outcome::Answered(_))
+        || outcome.input_tokens.is_some()
+        || outcome.output_tokens.is_some()
+}
+
 fn finished_report(
     run: &Run,
     batch: Option<&StoredBatch>,
@@ -1012,11 +1043,7 @@ fn finished_report(
         let answered = batch
             .outcomes
             .iter()
-            .filter(|outcome| {
-                matches!(outcome.outcome, Outcome::Answered(_))
-                    || outcome.input_tokens.is_some()
-                    || outcome.output_tokens.is_some()
-            })
+            .filter(|outcome| metered(outcome))
             .collect::<Vec<_>>();
         usage.input_tokens = sum(&answered
             .iter()
@@ -1242,7 +1269,18 @@ fn queue_finished_run(
     batch: Option<&StoredBatch>,
 ) {
     if !journal.runs[index].finished {
-        journal.runs[index].finished = true;
+        let run = &mut journal.runs[index];
+        run.finished = true;
+        // Only a dispatching run owns the hold. An admission never used is Routing's to
+        // release, and the batch's frozen choice isn't a second owner.
+        if let Some(hold) = run
+            .choice
+            .account
+            .as_mut()
+            .and_then(|a| a.budget_hold.take())
+        {
+            journal.releases.insert(run.id.clone(), hold);
+        }
         let run = &journal.runs[index];
         if run.choice.account.is_some() {
             journal.observe(account_routing::run_finished_body(
@@ -1276,16 +1314,26 @@ fn queue_finished_run(
                     && rpc.params["decision_id"] == run.choice.select.decision_id
             });
         if !already_reported {
+            let runs: Vec<&Run> = journal
+                .runs
+                .iter()
+                .filter(|other| other.choice.select.decision_id == run.choice.select.decision_id)
+                .collect();
+            // The report of a whole decision sums the stored outcomes. A metered failure that a
+            // later attempt replaced was paid for too, so that sum would be too low and is left
+            // out.
             let decision_measured = run.choice.describe.serves("report_usage_run_id")
-                || journal
-                    .runs
-                    .iter()
-                    .filter(|other| {
-                        other.choice.select.decision_id == run.choice.select.decision_id
-                    })
-                    .all(|other| {
-                        !other.unmeasured_attempt && other.input.len() == other.dispatched
-                    });
+                || (runs.iter().all(|other| {
+                    !other.unmeasured_attempt && other.input.len() == other.dispatched
+                }) && batch.is_none_or(|batch| {
+                    let measured: usize = runs.iter().map(|other| other.input.len()).sum();
+                    measured
+                        == batch
+                            .outcomes
+                            .iter()
+                            .filter(|outcome| metered(outcome))
+                            .count()
+                }));
             let report = finished_report(run, batch, decision_measured);
             let capabilities = run.choice.describe.capabilities.clone();
             let refusal = run.renewal_refusal.clone();
@@ -1463,10 +1511,11 @@ impl SystemOne {
     pub async fn recover_routing(self: &Arc<Self>) -> Result<(), String> {
         let service = self.clone();
         let now = (self.clock)();
-        let ids =
-            classify::blocking(move || service.store.routing_recovery_batches(&service.role, now))
-                .await
-                .map_err(|error| error.message)?;
+        let ids = classify::blocking(move || {
+            service.store().routing_recovery_batches(&service.role, now)
+        })
+        .await
+        .map_err(|error| error.message)?;
         for id in ids {
             if let Err(error) = recover_batch(self, &id).await {
                 tracing::warn!(target: "system_one", batch_id=%id, error=%String::from_utf8_lossy(&error.bytes()), "routing batch recovery failed; continuing with other batches");
@@ -1502,7 +1551,7 @@ impl SystemOne {
 
 async fn recover_batch(service: &Arc<SystemOne>, batch_id: &str) -> Result<(), Error> {
     let (store, role, id, owner, now) = (
-        service.store.clone(),
+        service.store().clone(),
         service.role.clone(),
         batch_id.to_owned(),
         service.owner.clone(),
@@ -1518,7 +1567,7 @@ async fn recover_batch(service: &Arc<SystemOne>, batch_id: &str) -> Result<(), E
         local: false,
     };
     let result = async {
-        let (store, role, id) = (service.store.clone(), service.role.clone(), batch_id.to_owned());
+        let (store, role, id) = (service.store().clone(), service.role.clone(), batch_id.to_owned());
         let Some(row) = classify::blocking(move || store.routing(&role, &id)).await? else { return Ok(()); };
         let batch = service.stored_batch_for_routing_cleanup(batch_id).await
             .map_err(|_| internal_refusal("routing retention lookup failed"))?;
@@ -1527,7 +1576,7 @@ async fn recover_batch(service: &Arc<SystemOne>, batch_id: &str) -> Result<(), E
             Ok(journal) => journal,
             Err(_) if expired => {
                 tracing::error!(target: "system_one", %batch_id, "expired routing journal is undecodable; scrubbing unrecoverable content");
-                let (store, role, id, owner) = (service.store.clone(), service.role.clone(), batch_id.to_owned(), service.owner.clone());
+                let (store, role, id, owner) = (service.store().clone(), service.role.clone(), batch_id.to_owned(), service.owner.clone());
                 classify::blocking(move || store.expire_routed(&role, &id, &owner, None)).await?;
                 return Ok(());
             }
@@ -1632,7 +1681,7 @@ async fn archive_expired(
         serde_json::to_string(&archive).expect("outbox archive encodes")
     });
     let (store, role, id, owner) = (
-        service.store.clone(),
+        service.store().clone(),
         service.role.clone(),
         batch_id.to_owned(),
         service.owner.clone(),
@@ -1657,6 +1706,7 @@ pub(super) async fn run(
         prepared,
         consumer,
         None,
+        &mut false,
     )
     .await
 }
@@ -1674,7 +1724,10 @@ pub(super) async fn run_tool(
     prepared: &super::images::PreparedImages,
     tool: ToolRun<'_>,
 ) -> Result<Box<RawValue>, Vec<u8>> {
-    run_on(
+    // Kept outside the call, so that no later failure in it, a refused store write included, can
+    // answer that nothing was spent.
+    let mut dispatched = false;
+    let answer = run_on(
         service,
         params,
         scope,
@@ -1682,14 +1735,20 @@ pub(super) async fn run_tool(
         prepared,
         "",
         Some(tool),
+        &mut dispatched,
     )
-    .await
-    .and_then(|reply| {
-        reply.ok_or_else(|| internal_refusal("routed tool reservation is missing").into())
-    })
-    .map_err(|error| error.tool_bytes(Spend::Nothing))
+    .await;
+    answer
+        .and_then(|reply| {
+            reply.ok_or_else(|| internal_refusal("routed tool reservation is missing").into())
+        })
+        .map_err(|error| error.tool_bytes(Spend::unmarked(dispatched)))
 }
 
+/// `dispatched` says, when this returns, whether a provider request of this batch may have left.
+/// It stays false when the call ends before the batch's stored progress is read, since a call
+/// sends nothing before that.
+#[allow(clippy::too_many_arguments)]
 async fn run_on(
     service: &Arc<SystemOne>,
     params: &str,
@@ -1698,6 +1757,7 @@ async fn run_on(
     prepared: &super::images::PreparedImages,
     consumer: &str,
     tool: Option<ToolRun<'_>>,
+    dispatched: &mut bool,
 ) -> Result<Option<Box<RawValue>>, Error> {
     cortexkit_role_classifier::request::check_request_bytes(
         params.len(),
@@ -1708,7 +1768,7 @@ async fn run_on(
     )?;
     let request = parse_request(params)?;
     let (store, role, id) = (
-        service.store.clone(),
+        service.store().clone(),
         service.role.clone(),
         request.batch_id.clone(),
     );
@@ -1795,7 +1855,7 @@ async fn run_on(
     };
     let answer = async {
         let (store, role, owner, id, model, scope) = (
-            service.store.clone(),
+            service.store().clone(),
             service.role.clone(),
             service.owner.clone(),
             request.batch_id.clone(),
@@ -1856,7 +1916,7 @@ async fn run_on(
             };
         hold.stored = true;
         let (store, role, id) = (
-            service.store.clone(),
+            service.store().clone(),
             service.role.clone(),
             request.batch_id.clone(),
         );
@@ -1867,6 +1927,7 @@ async fn run_on(
             .map_err(|_| internal_refusal("stored routing choice does not decode"))?;
         let mut journal: Journal = serde_json::from_str(&routing.runs)
             .map_err(|_| internal_refusal("stored routing journal does not decode"))?;
+        *dispatched = journal.dispatched();
         let is_tool = tool.is_some();
         if let Some(tool) = tool {
             if let Some(refused) = &journal.tool_refusal {
@@ -1937,7 +1998,7 @@ async fn run_on(
                 .map_err(Into::into);
             }
         }
-        if is_tool && stored_outcomes.is_empty() && journal.runs.iter().any(|run| run.dispatched > 0) {
+        if is_tool && stored_outcomes.is_empty() && *dispatched {
             // Without a recorded outcome we cannot tell whether the interrupted send was billed.
             // Finish its routing work, but never send the same call key to the provider again.
             let refused = Error::from(internal_refusal("model tool execution failed; retry the call"))
@@ -1964,19 +2025,15 @@ async fn run_on(
             consumer,
         )
         .await;
+        *dispatched = journal.dispatched();
         if is_tool {
             return match answer {
                 Ok(reply) => Ok(Some(reply)),
                 Err(error) => {
-                    let sent = journal.runs.iter().any(|run| run.dispatched > 0);
-                    if !sent && undecided(&error) {
-                        return Err(Error::ToolRefusal(error.tool_bytes(Spend::Nothing)));
+                    if !*dispatched && undecided(&error) {
+                        return Err(error);
                     }
-                    let refused = error.tool_bytes(if sent {
-                        Spend::Unknown
-                    } else {
-                        Spend::Nothing
-                    });
+                    let refused = error.tool_bytes(Spend::unmarked(*dispatched));
                     journal.tool_refusal = Some(refused.clone());
                     save(service, &request.batch_id, &journal).await?;
                     Err(Error::ToolRefusal(refused))
@@ -1987,7 +2044,7 @@ async fn run_on(
             && journal.pending_admission.is_none()
             && journal.selected.is_none() {
             let (store, role, owner, id) = (
-                service.store.clone(),
+                service.store().clone(),
                 service.role.clone(),
                 service.owner.clone(),
                 request.batch_id.clone(),
@@ -2616,6 +2673,13 @@ async fn dispatch(
             .with_credential(source)
             .ok_or_else(|| internal_refusal("the adapter cannot bind a routed credential"))?;
         pin.provider = service.checked_provider(pin.provider, choice.trust_id.as_deref())?;
+        // An adapter keeps one check, so the lease's check asks the model list as well. An adapter
+        // that can't ask was refused above wherever there is a list to ask.
+        let lease = Lease::new(service.clock.clone());
+        let check = lease.check(service.send_check(choice.trust_id.as_deref()));
+        if let Some(provider) = pin.provider.with_send_check(check) {
+            pin.provider = provider;
+        }
         journal.pending_admission = None;
         let run_index = journal.runs.len();
         journal.runs.push(Run {
@@ -2657,7 +2721,7 @@ async fn dispatch(
         flush(service, &request.batch_id, journal).await?;
         let result = dispatch_items(
             service, request, &raw, &pin, &choice, &estimates, &mut slots, ceiling, &mut spent,
-            prepared, journal, run_index,
+            prepared, journal, run_index, &lease,
         )
         .await;
         if let Err(error) = result {
@@ -2930,6 +2994,7 @@ async fn dispatch_items(
     prepared: &super::images::PreparedImages,
     journal: &mut Journal,
     run_index: usize,
+    lease: &Lease,
 ) -> Result<(), Error> {
     let is_tool = service.role == super::LLM_CLASSIFY_STORE_ROLE;
     let mut stop: Option<ItemError> = None;
@@ -2991,9 +3056,22 @@ async fn dispatch_items(
         );
         let first_provider_call = journal.runs[run_index].dispatched == 0;
         journal.runs[run_index].dispatched += 1;
-        save(service, &request.batch_id, journal).await?;
-        let answer =
-            provider_call(service, &request.batch_id, pin, body, journal, run_index).await?;
+        if let Err(error) = save(service, &request.batch_id, journal).await {
+            // Without the stored count nothing is sent, so this item costs nothing. The items
+            // sent before it stay counted.
+            journal.runs[run_index].dispatched -= 1;
+            return Err(error);
+        }
+        let answer = provider_call(
+            service,
+            &request.batch_id,
+            pin,
+            body,
+            journal,
+            run_index,
+            lease,
+        )
+        .await?;
         let mut unstored = None;
         let (outcome, cost, fact) = match answer {
             Ok(classify::PaidAnswer {
@@ -3117,6 +3195,7 @@ async fn provider_call(
     body: String,
     journal: &mut Journal,
     run_index: usize,
+    lease: &Lease,
 ) -> Result<Result<classify::PaidAnswer, classify::FailedAnswer>, Error> {
     let unsent = |error| classify::FailedAnswer {
         error,
@@ -3125,37 +3204,54 @@ async fn provider_call(
     };
     let slot = service.model_slot(&pin.catalog_id);
     for attempt in 1..=service.config.max_attempts.max(2) {
-        let started = std::sync::atomic::AtomicBool::new(false);
-        let provider = async {
-            let _permit = slot.acquire().await;
-            started.store(true, std::sync::atomic::Ordering::SeqCst);
-            pin.provider.call(body.clone()).await
-        };
-        tokio::pin!(provider);
-        let reply = loop {
-            if journal.runs[run_index].renew_failed {
-                if started.load(std::sync::atomic::Ordering::SeqCst) {
-                    break provider.await;
-                }
-                return Ok(Err(unsent(
-                    journal.runs[run_index]
-                        .error
-                        .clone()
-                        .expect("failed renewal has an error"),
-                )));
+        let permit = slot.acquire();
+        tokio::pin!(permit);
+        let mut permitted = None;
+        // The wait for a permit can outlast the account's lease, and so can a sleep of the computer
+        // while the timer below stands still. So the clock is asked again once the permit is
+        // there, and a request starts only on a lease that is known to hold. The adapter asks
+        // `lease` once more, after its own waits.
+        let permit = loop {
+            let run = &mut journal.runs[run_index];
+            if run.renew_failed {
+                run.not_sent(attempt);
+                return Ok(Err(unsent(run.renewal_error())));
             }
             let now = (service.clock)().max(0) as u64;
             let delay = journal.runs[run_index].renew_at_ms.saturating_sub(now);
             if delay == 0 {
-                if let Some(reply) = renew_while_polling(
-                    service,
-                    batch_id,
-                    journal,
-                    run_index,
-                    provider.as_mut(),
-                    started.load(std::sync::atomic::Ordering::SeqCst),
-                )
-                .await
+                renew_during_provider(service, batch_id, journal, run_index).await;
+                continue;
+            }
+            if let Some(permit) = permitted.take() {
+                break permit;
+            }
+            tokio::select! {
+                biased;
+                permit = &mut permit => permitted = Some(permit),
+                _ = tokio::time::sleep(std::time::Duration::from_millis(delay)) => {}
+            }
+        };
+        // The permit goes back with the answer, before a renewal that is still running, the writes
+        // and the wait for the next attempt.
+        let provider = async {
+            let reply = pin.provider.call(body.clone()).await;
+            drop(permit);
+            reply
+        };
+        tokio::pin!(provider);
+        let reply = loop {
+            let run = &journal.runs[run_index];
+            lease.tell(run.renew_at_ms, run.renew_failed);
+            if run.renew_failed {
+                break provider.await;
+            }
+            let now = (service.clock)().max(0) as u64;
+            let delay = run.renew_at_ms.saturating_sub(now);
+            if delay == 0 {
+                if let Some(reply) =
+                    renew_while_polling(service, batch_id, journal, run_index, provider.as_mut())
+                        .await
                 {
                     break reply;
                 }
@@ -3164,19 +3260,21 @@ async fn provider_call(
             tokio::select! {
                 biased;
                 reply = &mut provider => break reply,
+                // The renewal came due while the timer below stood still.
+                () = lease.renewal_wanted() => {}
                 _ = tokio::time::sleep(std::time::Duration::from_millis(delay)) => {
-                    if let Some(reply) = renew_while_polling(service, batch_id, journal, run_index, provider.as_mut(), started.load(std::sync::atomic::Ordering::SeqCst)).await {
+                    if let Some(reply) = renew_while_polling(service, batch_id, journal, run_index, provider.as_mut()).await {
                         break reply;
                     }
                 }
             }
         };
         if let super::ProviderReply::Withheld(_) = &reply {
-            // Held back before it was sent, so there is no attempt to observe. An earlier attempt
-            // of this item was sent and stays counted.
-            if attempt == 1 {
-                let run = &mut journal.runs[run_index];
-                run.dispatched = run.dispatched.saturating_sub(1);
+            // Held back before it was sent, so there is no attempt to observe.
+            let run = &mut journal.runs[run_index];
+            run.not_sent(attempt);
+            if run.renew_failed {
+                return Ok(Err(unsent(run.renewal_error())));
             }
             return Ok(classify::paid_answer(reply, pin).map_err(unsent));
         }
@@ -3184,12 +3282,8 @@ async fn provider_call(
         let received_at_ms = (service.clock)();
         if let super::ProviderReply::Unbillable(reason) = &reply {
             // A model tool's credential gate refused the sign-in before this attempt was sent,
-            // so there is no attempt to observe. On the first attempt the item was never
-            // dispatched at all; a later one follows an attempt that did reach the provider.
-            if attempt == 1 {
-                let run = &mut journal.runs[run_index];
-                run.dispatched = run.dispatched.saturating_sub(1);
-            }
+            // so there is no attempt to observe.
+            journal.runs[run_index].not_sent(attempt);
             return Err(Error::Runner(Box::new(tool_unbilled(reason))));
         }
         let mapped = if let super::ProviderReply::Credential(message)
@@ -3203,7 +3297,7 @@ async fn provider_call(
             classify::paid_answer(reply.clone(), pin)
         };
         let (spend, reported) =
-            classify::error_spend(&reply, &journal.runs[run_index].choice.frozen);
+            classify::error_spend(&reply, pin, &journal.runs[run_index].choice.frozen);
         if mapped.is_err() && !matches!(spend, ItemSpend::Measured(_)) {
             journal.runs[run_index].unmeasured_attempt = true;
         }
@@ -3396,15 +3490,13 @@ async fn renew_while_polling<F: std::future::Future<Output = super::ProviderRepl
     journal: &mut Journal,
     index: usize,
     mut provider: std::pin::Pin<&mut F>,
-    started: bool,
 ) -> Option<super::ProviderReply> {
     let renewal = renew_during_provider(service, batch_id, journal, index);
     tokio::pin!(renewal);
-    // A ready response must be consumed before an adapter's deadline can win. Do not
-    // start a request still waiting for its model permit until the renewal is known.
+    // A ready response must be consumed before an adapter's deadline can win.
     tokio::select! {
         biased;
-        reply = &mut provider, if started => {
+        reply = &mut provider => {
             renewal.await;
             Some(reply)
         }
@@ -3492,8 +3584,12 @@ async fn renew(
     });
     run.renewing = false;
     let failed = match answer {
-        Ok(answer) => {
+        Ok(mut answer) => {
             run.renew_at_ms = renew_at(now, answer.pin.lease_valid_until_ms);
+            // A renewal without a new budget hold does not cancel the one from admission.
+            if answer.budget_hold.is_none() {
+                answer.budget_hold.clone_from(&previous.budget_hold);
+            }
             run.choice.account = Some(answer);
             run.renewals += 1;
             None

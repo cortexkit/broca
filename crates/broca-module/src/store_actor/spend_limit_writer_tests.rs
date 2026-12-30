@@ -118,6 +118,8 @@ impl Lane {
 
 struct Executor {
     cancel_on_entry: std::sync::atomic::AtomicBool,
+    /// Something refused the input of every new run before the run was started.
+    input_refused: std::sync::atomic::AtomicBool,
     /// Refuses the next run before its start, after routing gave it this hold.
     refused_with_hold: Mutex<Option<String>>,
     fail_cancellation: std::sync::atomic::AtomicBool,
@@ -308,6 +310,9 @@ impl RunExecutor for Executor {
         if fresh && self.cancel_on_entry.swap(false, Ordering::SeqCst) {
             control.cancel.as_ref().unwrap().cancel();
         }
+        if fresh && self.input_refused.load(Ordering::SeqCst) {
+            control.pre_model_error = Some(crate::actor::pre_user::refusal_error());
+        }
         if mode == StoreRunMode::Resume && self.fail_cancellation.swap(false, Ordering::SeqCst) {
             assert!(control.cancel.as_ref().unwrap().is_cancelled());
             return StoreRunEnd {
@@ -492,6 +497,7 @@ impl Fixture {
         crate::store_run_events::observe(&mut session, &bind(), bus.clone());
         let executor = Arc::new(Executor {
             cancel_on_entry: Default::default(),
+            input_refused: Default::default(),
             refused_with_hold: Default::default(),
             fail_cancellation: Default::default(),
             pause_return: Mutex::new(None),
@@ -537,20 +543,22 @@ impl Fixture {
         let (reply, result) = oneshot::channel();
         self.actor
             .handle(LineageCmd::Send {
-                list_wait: Default::default(),
-                session_class: None,
-                retention: None,
-                stop_sequences_named: false,
-                conversation_key: None,
-                title: None,
-                run_id: Some(RunId(id.into())),
-                request: Box::new(request("Continue when the limit clears.")),
-                kind: RunKind::FreshOrResume,
-                key: crate::session_cmd::SendKey::RunId,
-                skip_materialization: false,
-                delivery,
-                plan: None,
-                order: None,
+                send: crate::session_cmd::ActorSend {
+                    list_wait: Default::default(),
+                    session_class: None,
+                    retention: None,
+                    stop_sequences_named: false,
+                    conversation_key: None,
+                    title: None,
+                    run_id: Some(RunId(id.into())),
+                    request: Box::new(request("Continue when the limit clears.")),
+                    kind: RunKind::FreshOrResume,
+                    key: crate::session_cmd::SendKey::RunId,
+                    skip_materialization: false,
+                    delivery,
+                    plan: None,
+                    order: None,
+                },
                 reply,
             })
             .await;
@@ -656,8 +664,14 @@ impl Fixture {
     }
 }
 
+#[path = "spend_limit_writer_tests/cancelled_tool_turns.rs"]
+mod cancelled_tool_turns;
 #[path = "spend_limit_writer_tests/harness_freeze.rs"]
 mod harness_freeze;
+#[path = "spend_limit_writer_tests/refused_starts.rs"]
+mod refused_starts;
+#[path = "spend_limit_writer_tests/waiting_messages.rs"]
+mod waiting_messages;
 
 #[tokio::test]
 async fn spend_limit_head_reports_the_reservation_but_the_rollback_record_keeps_only_the_total() {

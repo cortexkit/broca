@@ -1,5 +1,6 @@
-//! A run that only settles what is stored: a seal, the end a caller or a model list asked for, and
-//! an end already decided before a freeze. It calls no model and asks nobody for an account.
+//! A run that only settles what is stored: a seal, the end a caller or a model list asked for, the
+//! end of a run that gave up its scope, and an end already decided before a freeze. It calls no
+//! model and asks nobody for an account.
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -27,6 +28,13 @@ pub(super) fn is_cancelled_resume(mode: StoreRunMode, control: &RunControl) -> b
     );
     let cancel = control.cancel.as_ref();
     resumes && cancel.is_some_and(CancellationToken::is_cancelled)
+}
+
+/// Whether the run gave up its scope before it was stopped, so that a resume only ends it. That end
+/// must not wait for an account or a provider that isn't there yet.
+pub(super) fn only_ends(writer: &ActorWriter) -> bool {
+    let run = writer.operations().run.as_ref();
+    run.is_some_and(broca_session_loop::run::only_ends)
 }
 
 impl LiveLoopExecutor {

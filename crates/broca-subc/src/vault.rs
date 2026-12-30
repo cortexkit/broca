@@ -702,7 +702,8 @@ pub struct ScopedCredential {
     pub charge_basis_source: Option<String>,
     #[serde(default, skip_serializing, deserialize_with = "lenient_u64")]
     pub charge_basis_until_ms: Option<u64>,
-    /// The record's identity across a delete and re-create under the same id.
+    /// The record's identity across a delete and re-create under the same id. A token held for
+    /// an outage belongs to one of them.
     #[serde(default, skip_serializing, deserialize_with = "lenient_word")]
     pub incarnation: Option<String>,
 }
@@ -833,6 +834,11 @@ trait VaultConnection: Send + Sync {
 
     async fn route_close(&self, route: &RouteHandle) -> Result<(), ConnError>;
 
+    /// Whether `route` still stands, from what this side was told; sends nothing.
+    fn route_is_open(&self, _route: &RouteHandle) -> bool {
+        true
+    }
+
     /// Hold one request open on `route` as a subscription. Only a real connection can; the
     /// scripted connections the tests use refuse.
     async fn subscribe(
@@ -898,6 +904,10 @@ impl VaultConnection for SubcConnection {
         SubcConnection::route_close(self, route).await
     }
 
+    fn route_is_open(&self, route: &RouteHandle) -> bool {
+        SubcConnection::route_is_open(self, route)
+    }
+
     async fn subscribe(
         &self,
         route: &RouteHandle,
@@ -906,6 +916,9 @@ impl VaultConnection for SubcConnection {
         SubcConnection::subscribe(self, route, body).await
     }
 }
+
+/// How often [`VaultClient::unlocked`] looks whether its route has ended.
+const UNLOCK_LOOK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
 
 enum RouteState {
     Empty,
@@ -1373,6 +1386,25 @@ impl VaultClient {
             .route_request_with_effect(body, VaultRequestEffect::ReadOnly)
             .await?;
         decode_list_scoped_reply(&decode_reply_json(&reply)?)
+    }
+
+    /// Resolves when a vault that answered [`VaultError::VaultLocked`] may be open. A locked vault
+    /// keeps the route it refuses requests on, and closes every route the moment it opens, so this
+    /// waits for the end of the cached route. The notice can get lost, so a caller keeps a timer
+    /// beside it.
+    pub async fn unlocked(&self) {
+        loop {
+            // The route's end is known on this side, so looking for it costs no request.
+            tokio::time::sleep(UNLOCK_LOOK_INTERVAL).await;
+            let refused_on = match &*self.route.lock().unwrap() {
+                RouteState::Ready(route) => *route,
+                // Another request found the route ended already.
+                _ => return,
+            };
+            if !self.conn.route_is_open(&refused_on) {
+                return;
+            }
+        }
     }
 
     /// Read a handle's metadata without decrypting or refreshing its credential.
@@ -3762,7 +3794,7 @@ mod tests {
         // providers through `provider_ids` only.
         provider: Option<String>,
         // The record's identity across a delete and re-create under the same id (claustrum
-        // 62d65d78). Unread: broca keys credentials by id and re-reads them on every listing.
+        // 62d65d78).
         incarnation: Option<String>,
         // Fusiform's provider id for a catalog key (claustrum a7679aa7). Unread: broca matches
         // providers through `provider_ids` only.
@@ -4143,6 +4175,64 @@ mod tests {
             panic!("claustrum's wire contract at {}: {error}", path.display())
         });
         assert_strict_list_scoped(&contract, &path.display().to_string());
+    }
+
+    /// A vault that stays locked and closes its route when it opens.
+    struct LockedVaultConnection {
+        open_route: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait]
+    impl VaultConnection for LockedVaultConnection {
+        async fn catalog_contains(&self, _module_id: &str) -> Result<bool, ConnError> {
+            Ok(true)
+        }
+        async fn route_open_management(
+            &self,
+            _module_id: &str,
+            _identity: &broca_protocol::BindIdentity,
+            _retry: RouteOpenRetry,
+        ) -> Result<RouteHandle, ConnError> {
+            Ok(RouteHandle::synthetic(33))
+        }
+        async fn route_request(
+            &self,
+            _route: &RouteHandle,
+            _body: Vec<u8>,
+        ) -> Result<Vec<u8>, ConnError> {
+            unreachable!("the wait sends nothing")
+        }
+        async fn route_close(&self, _route: &RouteHandle) -> Result<(), ConnError> {
+            Ok(())
+        }
+        fn route_is_open(&self, _route: &RouteHandle) -> bool {
+            self.open_route.load(Ordering::SeqCst)
+        }
+        fn consumer_module_id(&self) -> Option<String> {
+            None
+        }
+    }
+
+    /// Hours after the refusal, the end of the route it was refused on says that the vault opened.
+    #[tokio::test(start_paused = true)]
+    async fn the_end_of_the_refused_route_says_that_the_vault_opened() {
+        let conn = Arc::new(LockedVaultConnection {
+            open_route: true.into(),
+        });
+        let route = RouteState::Ready(RouteHandle::synthetic(33));
+        let client = Arc::new(test_client(conn.clone(), route));
+        let mut unlocked = tokio::spawn({
+            let client = client.clone();
+            async move { client.unlocked().await }
+        });
+        let night = std::time::Duration::from_secs(8 * 60 * 60);
+        let waited = tokio::time::timeout(night, &mut unlocked).await;
+        assert!(waited.is_err(), "the vault is locked");
+
+        conn.open_route.store(false, Ordering::SeqCst);
+        let second = std::time::Duration::from_secs(1);
+        let opened = tokio::time::timeout(second, unlocked).await;
+        opened.expect("the vault opened").unwrap();
     }
 
     /// list_scoped sends an empty params object and needs a consumer identity.

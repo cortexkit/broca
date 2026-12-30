@@ -22,6 +22,11 @@
 //! under its own lease, held while an operation uses it, so retention never deletes it under a
 //! running ask.
 //!
+//! An ask that a restart cut off is settled when its fork is next opened: its spend reaches the
+//! usage export, and routing gets its admission back. Few callers use such a fork again, so
+//! retention's full passes, the first of them at the start, open each fork that has something to
+//! settle ([`ForkManager::settle`]), and a fork is kept past its time while its spend is owed.
+//!
 //! Who may prepare is the plan member `fork_callers` of the head's plan at acceptance (the
 //! plan the head's senders follow), matched against the route's attested module id. A fork
 //! answers only its preparer; any other caller, and its preparer once revoked, reads it as
@@ -52,6 +57,7 @@ use crate::executor::{
     ForkMedia, ForkReleaseJob,
 };
 use crate::fork_state::{ForkState, FINISH_MODEL_ERROR};
+use crate::registry::OpenError;
 use crate::store_open::StoreRuntime;
 
 /// How long a fork lives after its prepare or its last counted ask: `fork_idle_s`, 600 s, as
@@ -84,6 +90,8 @@ pub enum ForkError {
     AccountHeld {
         routing_code: Option<String>,
         mismatch: Option<String>,
+        /// How many seconds until asking again can work, when routing named a time.
+        retry_after_s: Option<u64>,
     },
     AccountBlocked {
         routing_code: String,
@@ -91,6 +99,9 @@ pub enum ForkError {
     CatalogWithdrawn(CatalogWithdrawn),
     /// The head's chat went on in another session, so nothing forks it here any more.
     SessionLeft,
+    /// The head moved to another computer or into an archive. Where it went isn't said: the
+    /// caller isn't checked before this refusal.
+    HeldElsewhere,
     /// The fork could not be served right now; retrying may succeed.
     Transient(String),
 }
@@ -112,6 +123,7 @@ impl ForkError {
             Self::AccountBlocked { .. } => errors::FORK_ACCOUNT_BLOCKED,
             Self::CatalogWithdrawn(_) => errors::CATALOG_WITHDRAWN,
             Self::SessionLeft => errors::SESSION_LEFT,
+            Self::HeldElsewhere => errors::SESSION_HELD_ELSEWHERE,
             Self::Transient(_) => errors::TRANSIENT,
         }
     }
@@ -128,6 +140,10 @@ impl ForkError {
                 "the ask id was used for a different question or effort hint".into()
             }
             Self::BaseUnavailable(reason) | Self::Unsupported(reason) => reason.clone(),
+            Self::AccountHeld {
+                retry_after_s: Some(seconds),
+                ..
+            } => format!("the head's account is held; retry in {}", wait_text(*seconds)),
             Self::AccountHeld { .. } => "the head's account is held; retry later".into(),
             Self::AccountBlocked { .. } => "routing refused the head's account".into(),
             Self::CatalogWithdrawn(refusal)
@@ -138,6 +154,7 @@ impl ForkError {
             }
             Self::CatalogWithdrawn(refusal) => refusal.to_string(),
             Self::SessionLeft => "this session's chat went on in another session".into(),
+            Self::HeldElsewhere => "this session moved to another computer or is archived".into(),
             Self::Transient(reason) => reason.clone(),
         }
     }
@@ -149,6 +166,7 @@ impl ForkError {
             Self::AccountHeld {
                 routing_code,
                 mismatch,
+                retry_after_s,
             } => {
                 let mut detail = serde_json::Map::new();
                 if let Some(code) = routing_code {
@@ -156,6 +174,11 @@ impl ForkError {
                 }
                 if let Some(mismatch) = mismatch {
                     detail.insert("mismatch".into(), json!(mismatch));
+                }
+                // Named as in the refusals of a send that waits for an account.
+                if let Some(seconds) = retry_after_s {
+                    detail.insert("retry_after_s".into(), json!(seconds));
+                    detail.insert("retry_after_secs".into(), json!(*seconds as f64));
                 }
                 Some(Value::Object(detail))
             }
@@ -167,6 +190,18 @@ impl ForkError {
             _ => None,
         }
     }
+}
+
+/// A wait for a person to read, rounded up so that nobody asks too early.
+fn wait_text(seconds: u64) -> String {
+    let (count, unit) = match seconds {
+        0..=90 => (seconds, "second"),
+        91..=5_400 => (seconds.div_ceil(60), "minute"),
+        5_401..=172_800 => (seconds.div_ceil(3_600), "hour"),
+        _ => (seconds.div_ceil(86_400), "day"),
+    };
+    let plural = if count == 1 { "" } else { "s" };
+    format!("{count} {unit}{plural}")
 }
 
 fn transient(
@@ -204,6 +239,12 @@ pub fn fork_session(head: &BindIdentity, fork_id: &str) -> BindIdentity {
         head.harness.clone(),
         format!("{}{FORK_SESSION_INFIX}{fork_id}", head.session),
     )
+}
+
+/// The head and the fork id that the session `key` is named after, when it is a fork's.
+pub(crate) fn fork_of(key: &BindIdentity) -> Option<(BindIdentity, &str)> {
+    let (_, fork_id) = key.session.rsplit_once(FORK_SESSION_INFIX)?;
+    minted_fork_id(fork_id).then(|| (head_of(key, fork_id), fork_id))
 }
 
 /// Whether `fork_id` is one this runner could have minted. Any other id names no fork, and is
@@ -284,6 +325,10 @@ struct Base {
     /// covers its bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prepared_sha256: Option<String>,
+    /// Whether answers are cleaned for callers, as the base run's replies are. The fork's
+    /// own history keeps the model's text for the next request.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    answer_cleaned: bool,
     /// The head's config when the base was sent: what a restart releases the fork's routing
     /// admissions under, when the base can no longer be rebuilt, and what the fork's spend is
     /// billed under.
@@ -486,6 +531,22 @@ impl ForkManager {
     /// The head `key` as it stands now, read-only.
     async fn head(&self, key: &BindIdentity) -> Result<Option<Head>, ForkError> {
         let read_failed = "broca could not read the session you want to fork. Try again.";
+        // Also refuses a session whose copy here was deleted after it moved away.
+        self.runtime
+            .check_move(key, false)
+            .map_err(|error| match error {
+                OpenError::SessionLeft => ForkError::SessionLeft,
+                OpenError::SessionMoved { .. } | OpenError::SessionArchived { .. } => {
+                    ForkError::HeldElsewhere
+                }
+                error => transient(
+                    key,
+                    None,
+                    "check whether the head is still here",
+                    read_failed,
+                    error,
+                ),
+            })?;
         let class = self.runtime.class_of(key).map_err(|error| {
             transient(
                 key,
@@ -500,18 +561,6 @@ impl ForkManager {
                 "This session does not support forks. Retrying won't help.".into(),
             ));
         };
-        self.runtime
-            .refuse_left(&SessionAddr(broca_core::session_addr(key)))
-            .map_err(|error| match error {
-                crate::registry::OpenError::SessionLeft => ForkError::SessionLeft,
-                error => transient(
-                    key,
-                    None,
-                    "check whether the head was left",
-                    read_failed,
-                    error,
-                ),
-            })?;
         let view = self
             .runtime
             .current_view_for(key, "fork")
@@ -726,6 +775,15 @@ impl ForkManager {
         Ok(Some(entry))
     }
 
+    /// Settles what an interrupted ask left in the fork whose session is `key`, as the fork's
+    /// next use would. A fork that an operation holds open is left to that operation. Whatever
+    /// couldn't be settled is logged and stays owed.
+    pub(crate) async fn settle(&self, key: &BindIdentity) {
+        if let Some((head, fork_id)) = fork_of(key) {
+            let _ = self.entry(&head, fork_id).await;
+        }
+    }
+
     async fn load(&self, key: BindIdentity, addr: String) -> Result<Option<LoadedFork>, ForkError> {
         if self.runtime.class_of(&key).ok().flatten() != Some(StorageClass::Ephemeral) {
             return Ok(None);
@@ -904,8 +962,7 @@ pub(crate) fn render(
         .as_deref()
         .filter(|fallback| opts.target_model.as_ref() == Some(&fallback.model))
         .map_or(&frozen, |fallback| &fallback.frozen);
-    let family = broca_provider::registry::wire_family(frozen.family_id)
-        .ok_or("the head's wire family isn't known")?;
+    let family = broca_provider::registry::wire_family(frozen.family_id);
     Ok(family.render_with_provenance(&frozen.for_step(opts), opts, None))
 }
 
@@ -1028,6 +1085,10 @@ impl ForkManager {
             step_id,
             request_body_sha256: request.request_body_sha256,
             prepared_sha256,
+            answer_cleaned: broca_core::compaction_v2::metadata::clean_replies(
+                request.config.render_tags,
+                &request.config.frozen_render_config,
+            ),
             config: request.config,
             route: request.route,
         };
@@ -1176,7 +1237,7 @@ impl ForkManager {
                 if ask.question != request.question || ask.effort != hint {
                     return Err(ForkError::AskIdReuse);
                 }
-                return stored_reply(&fork.key, answer);
+                return stored_reply(&fork.key, answer, fork.base(None)?.answer_cleaned);
             }
         }
         if fork.state.in_flight.is_some() {
@@ -1345,12 +1406,15 @@ impl ForkManager {
                 finished.effort_applied.clone_from(&applied);
                 finished.detail = spend_detail(&spent);
                 facts.push(finished);
-                // A reply that called a tool ends the fork: its answer stands as given.
+                // A reply that called a tool ends the fork but still returns its text.
                 if refused && fork.state.ended_at_ms.is_none() {
                     facts.push(record(&fork_id, ForkEvent::Ended, now));
                 }
-                Ok(with_effort(
-                    ForkAskReply::new(answer, ForkFinish::parse(&finish), usage),
+                Ok(ask_reply(
+                    base.answer_cleaned,
+                    &answer,
+                    ForkFinish::parse(&finish),
+                    usage,
                     applied.as_deref(),
                 ))
             }
@@ -1369,8 +1433,11 @@ impl ForkManager {
                 }
                 finished.detail = Some(detail);
                 facts.push(finished);
-                Ok(with_effort(
-                    ForkAskReply::new("", ForkFinish::ModelError, usage),
+                Ok(ask_reply(
+                    base.answer_cleaned,
+                    "",
+                    ForkFinish::ModelError,
+                    usage,
                     applied.as_deref(),
                 ))
             }
@@ -1382,9 +1449,11 @@ impl ForkManager {
                     ForkCallRefusal::AccountHeld {
                         routing_code,
                         mismatch,
+                        retry_after_s,
                     } => ForkError::AccountHeld {
                         routing_code,
                         mismatch,
+                        retry_after_s,
                     },
                     ForkCallRefusal::AccountBlocked { routing_code } => {
                         ForkError::AccountBlocked { routing_code }
@@ -1471,6 +1540,7 @@ impl ForkManager {
 fn stored_reply(
     session: &BindIdentity,
     answer: &crate::fork_state::StoredAnswer,
+    clean: bool,
 ) -> Result<ForkAskReply, ForkError> {
     let usage: RunUsage = serde_json::from_value(answer.usage.clone()).map_err(|error| {
         transient(
@@ -1481,12 +1551,11 @@ fn stored_reply(
             error,
         )
     })?;
-    Ok(with_effort(
-        ForkAskReply::new(
-            answer.answer.clone(),
-            ForkFinish::parse(&answer.finish),
-            usage,
-        ),
+    Ok(ask_reply(
+        clean,
+        &answer.answer,
+        ForkFinish::parse(&answer.finish),
+        usage,
         answer.effort_applied.as_deref(),
     ))
 }
@@ -1499,9 +1568,18 @@ fn effort_name(effort: ForkEffort) -> String {
         .expect("an effort hint spells as a string")
 }
 
-/// `reply` naming the lowered effort its answer was given at, if any (llm-runner
-/// `fork_answer.effort_applied_values`).
-fn with_effort(mut reply: ForkAskReply, applied: Option<&str>) -> ForkAskReply {
+/// The answer for the caller, with the fork's frozen cleaning rule and any lowered effort.
+fn ask_reply(
+    clean: bool,
+    answer: &str,
+    finish: ForkFinish,
+    usage: RunUsage,
+    applied: Option<&str>,
+) -> ForkAskReply {
+    // Side answers keep the original rule: a fork's records don't name another one yet.
+    let clean = clean.then_some(broca_protocol::tags::ReplyCleaning::LEGACY);
+    let answer = broca_protocol::tags::exposed_model_text(clean, answer).into_owned();
+    let mut reply = ForkAskReply::new(answer, finish, usage);
     reply.effort_applied = applied.and_then(|effort| serde_json::from_value(json!(effort)).ok());
     reply
 }

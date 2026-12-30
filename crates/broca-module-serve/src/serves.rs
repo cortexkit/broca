@@ -65,7 +65,7 @@ pub(crate) async fn describe(
     let mut describe = with_account_service_tiers(broca_wire::broca_role_describe_with_writers(
         env!("CARGO_PKG_VERSION"),
         handler.compaction_supported(),
-        crate::RETENTION_WRITER_ENABLED,
+        true,
         handler.hook_plane_available(),
     ));
     if !handler.tag_read_history_supported() {

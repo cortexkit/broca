@@ -4077,6 +4077,11 @@ impl LlmRunnerSubject for BrocaSubject {
             // role.describe declares stopped_reply (llm-runner 0.10.72 §6.2). Its cases drive
             // `run.cancel` on a held mid-stream reply and compare model requests and reads.
             Capability::StoppedReply,
+            // These cases drive policy sends and session.release, including the retention
+            // clock and a held model step.
+            Capability::Retention,
+            Capability::RetentionClock,
+            Capability::SessionRetention,
         ]
         .into_iter()
         .collect();
@@ -4088,19 +4093,6 @@ impl LlmRunnerSubject for BrocaSubject {
         }
         if broca_core::delivery_order::RIDES_V2_WRITER_ENABLED {
             capabilities.insert(Capability::Notices);
-        }
-        // Decoding retained logs does not mean session.send accepts retention. Advertise
-        // retention and its daemon clock only when the production writer switch enables
-        // both admission and the retention group in role.describe.
-        if broca_module_serve::RETENTION_WRITER_ENABLED {
-            // role.describe declares session_retention beside retention, from the same
-            // switch. Its cases drive policy sends and session.release on ordinary routes, the
-            // retention clock above, and the held model step.
-            capabilities.extend([
-                Capability::Retention,
-                Capability::RetentionClock,
-                Capability::SessionRetention,
-            ]);
         }
         // role.describe declares both groups from the same switch.
         if broca_protocol::FORK_ANSWER_SERVED {
@@ -7524,10 +7516,7 @@ async fn production_executor_installs_hooks_and_describes_ordered_phases() {
         .as_array()
         .unwrap()
         .contains(&json!("compaction.ready")));
-    assert_eq!(
-        describe.get("retention").is_some(),
-        broca_module_serve::RETENTION_WRITER_ENABLED
-    );
+    assert!(describe.get("retention").is_some());
     assert!(
         !describe["capabilities"]
             .as_array()

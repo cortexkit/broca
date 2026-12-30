@@ -15,6 +15,7 @@ mod cuts;
 mod formats;
 mod gap;
 mod head;
+mod history_pages;
 mod joined_sends;
 mod left_out;
 mod moved_in;

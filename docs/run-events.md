@@ -47,8 +47,9 @@ dropped. Once the account is known, a broker outage does not stop events reachin
 Events describe what happens while the switch is on; history never becomes an event. Each
 session's writer derives them as an append observer, from the records that a barrier makes
 durable, so no event names a record a crash could take back. A session's events begin with the
-first record appended after its writer opens with events on. A run seeded by an import or a fork
-never calls a provider and has no events.
+first record appended after its writer opens with events on. A steer accepted before that, which
+still waits for its step, counts for the event of the step that places it. A run seeded by an import
+or a fork never calls a provider and has no events.
 
 ## Subjects and payload
 
@@ -125,10 +126,13 @@ the shared llm-runner role.
 ## Guarantees and reconciliation
 
 Lifecycle events are derived only from records a barrier has made durable. The session's
-writer hands each durable batch's events to the outbox in `run-index.db` before it goes on, so
-a run's `run.ended` is in the outbox before its end retires the session's recovery
-registration. A crash can lose events only between the barrier and that write, or while they
-wait for the machine account. Recording an event twice adds nothing: rows are keyed by epoch,
+writer hands each durable batch's events to the outbox in `run-index.db` and waits for that write
+before it goes on, so a run's `run.ended` is normally in the outbox before its end retires the
+session's recovery registration. The writer doesn't wait while the machine account isn't known,
+while 256 batches are ahead of its own, once a write has failed and is repeated, and for runs that
+the repair of a damaged session ends. A crash can lose events between the barrier and the outbox
+write; the session's records, which `run.status` and `session.read` answer from, are never behind.
+Recording an event twice adds nothing: rows are keyed by epoch,
 run, sequence and subject. One publisher drains in insertion order and marks
 published **only after a JetStream `PublishReceipt`**, retrying failures with
 exponential backoff (1–60 seconds). Each loop pass (every 250 ms) publishes until

@@ -13,7 +13,8 @@ use tokio::sync::{Mutex as AsyncMutex, MutexGuard};
 use tokio::time::{timeout_at, Instant};
 
 use crate::connection::{
-    ConnError, RoleSurface, RouteHandle, RouteOpenRetry, ServedRole, SubcConnection,
+    not_coming_back, refused_before_delivery, ConnError, RoleSurface, RouteHandle, RouteOpenRetry,
+    ServedRole, SubcConnection,
 };
 use crate::scope_describe::ScopeDescriber;
 
@@ -42,6 +43,12 @@ fn route_key(bind: &BindIdentity, provider: &str, selector: Option<&ScopeSelecto
         }),
     )
 }
+
+/// The waits before opening again after a provider's route kept answering that it never delivered
+/// the request. The first new open comes at once; while the provider restarts, that open does the
+/// waiting itself.
+const UNDELIVERED_REOPEN_WAIT: (Duration, Duration) =
+    (Duration::from_millis(100), Duration::from_secs(1));
 
 type DescribeCheck = fn(&Value) -> Result<(), String>;
 
@@ -127,6 +134,10 @@ impl RoleRoute {
         }
     }
 
+    /// Sends one request of the role and reads its answer, by `deadline`. A provider that never got
+    /// the request, because it is being restarted or its route is gone, is asked again on a fresh
+    /// route until then. With `retry_transient`, a provider that answers `transient` is asked once
+    /// more.
     pub(crate) async fn call<P: Serialize + Sync, A: DeserializeOwned>(
         &self,
         provider: &str,
@@ -149,6 +160,7 @@ impl RoleRoute {
                 .clone();
             let mut guard = slot.lock().await;
             let mut retried = false;
+            let mut reopen_wait = Duration::ZERO;
             let mut upgrade = crate::daemon_upgrade::Retry::default();
             loop {
                 let deadline = upgrade
@@ -172,6 +184,14 @@ impl RoleRoute {
                     if upgrade.after_fetch(error, &self.conn).await {
                         continue;
                     }
+                }
+                if matches!(&result, Err(FetchError::ProviderRefused { code, .. })
+                    if refused_before_delivery(code))
+                {
+                    tokio::time::sleep(reopen_wait).await;
+                    let (first, longest) = UNDELIVERED_REOPEN_WAIT;
+                    reopen_wait = (reopen_wait * 2).clamp(first, longest);
+                    continue;
                 }
                 if retry_transient
                     && !retried
@@ -459,7 +479,7 @@ fn decode<A: DeserializeOwned>(reply: &[u8]) -> Result<A, FetchError> {
     })
 }
 
-/// A role call's refusal; only `transient` is retried.
+/// A role call's refusal by the provider; of those only `transient` may be retried.
 fn refused(refusal: subc_protocol::ErrorBody) -> FetchError {
     let retryable = refusal.code == "transient";
     FetchError::provider_refused(refusal.code, refusal.detail, &refusal.message, retryable)
@@ -500,6 +520,8 @@ pub(crate) fn open_error(error: ConnError) -> FetchError {
             let code = message.code();
             if code == subc_protocol::error_codes::UNKNOWN_MODULE {
                 FetchError::UnknownModule
+            } else if not_coming_back(&message) {
+                FetchError::NotReturning { code: code.into() }
             } else {
                 FetchError::Refused {
                     code: code.into(),

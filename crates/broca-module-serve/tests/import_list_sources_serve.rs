@@ -293,6 +293,69 @@ async fn lists_two_pages_and_imports_the_same_snapshot() {
 }
 
 #[tokio::test]
+async fn list_refreshes_folders_and_import_refuses_a_moved_profile() {
+    let mut rig = Rig::start("fresh-folders").await;
+    rig.bind(1, reserved("magic-context"), false).await;
+    rig.bind(2, reserved("prefrontal"), true).await;
+    assert_eq!(
+        rig.list(1, json!({"harness":"omp"})).await,
+        json!({"chats":[]})
+    );
+
+    let legacy = rig.root.join("home/.omp/agent");
+    let profile = rig.agent.join("profiles/synthetic");
+    let mut expected = Vec::new();
+    for (folder, id) in [
+        (&rig.agent, "base"),
+        (&legacy, "legacy"),
+        (&profile, "profile"),
+    ] {
+        let sessions = folder.join("sessions/fixture");
+        fs::create_dir_all(&sessions).unwrap();
+        let journal = sessions.join(format!("{id}.jsonl"));
+        fs::write(
+            &journal,
+            json!({"type":"session", "id":id}).to_string() + "\n",
+        )
+        .unwrap();
+        expected.push(journal.canonicalize().unwrap());
+    }
+    expected.sort();
+    let first = rig.list(1, json!({"harness":"omp"})).await;
+    let rows = first["chats"].as_array().unwrap();
+    assert_eq!(
+        Value::Array(rows.iter().map(|row| row["path"].clone()).collect()),
+        json!(expected)
+    );
+    let profile_row = rows.iter().find(|row| row["session"] == "profile").unwrap();
+
+    let retired = rig.root.join("retired-profile");
+    fs::rename(&profile, &retired).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&retired, &profile).unwrap();
+    broca_test_support::remove_rig_dir(&legacy);
+
+    let moved_journal = retired
+        .join("sessions/fixture/profile.jsonl")
+        .canonicalize()
+        .unwrap();
+    for path in [profile_row["path"].clone(), json!(moved_journal)] {
+        let (kind, body) = rig.request(2, json!({"method":"session.import", "params":{
+            "import_id":"moved-omp-profile",
+            "source":{"harness":"omp", "session":profile_row["session"], "path":path, "sha256":profile_row["sha256"]},
+            "origin":{"kind":"import", "source_ref":"omp:fixture"},
+        }})).await;
+        assert_eq!(kind, FrameType::Error, "{body}");
+        assert_eq!(body["code"], "import_path_refused", "{body}");
+        assert_eq!(body["detail"]["field"], "source.path", "{body}");
+    }
+
+    let refreshed = rig.list(1, json!({"harness":"omp"})).await;
+    let base_row = rows.iter().find(|row| row["session"] == "base").unwrap();
+    assert_eq!(refreshed, json!({"chats":[base_row]}));
+}
+
+#[tokio::test]
 async fn session_filter_confirms_header_id_and_pages_matches() {
     let mut rig = Rig::start("session-filter").await;
     let expected = rig.copy_journal("01-compaction", &format!("02-{FIXTURE_ID}"));

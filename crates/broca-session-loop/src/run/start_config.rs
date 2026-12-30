@@ -474,6 +474,26 @@ pub(super) mod tests {
         crate::run::admission_of_start(&start, &parts).unwrap()
     }
 
+    /// Routing's own limits come back from a start that keeps them. A start without them, as
+    /// earlier versions write it, reads as before, and the run config skips the member.
+    #[test]
+    fn an_admission_read_back_from_its_start_keeps_routings_own_limits() {
+        let mut parts = Noting::default();
+        let mut start = without_manifest(&planned_start(&mut parts));
+        let without = run_config_of_start(&start, &parts).unwrap();
+        let admission = crate::run::admission_of_start(&start, &parts).unwrap();
+        assert_eq!(admission.route_limits, None);
+
+        let limits = broca_records::record::RouteLimits {
+            context_tokens: Some(9_000),
+            output_tokens: Some(703),
+        };
+        start.run_choices.as_mut().unwrap()["config"]["route_limits"] = json!(limits);
+        let admission = crate::run::admission_of_start(&start, &parts).unwrap();
+        assert_eq!(admission.route_limits, Some(limits));
+        assert_eq!(run_config_of_start(&start, &parts).unwrap(), without);
+    }
+
     /// The limit a caller asked for comes back from a start apart from the one the run froze.
     /// A start of an earlier version names none.
     #[test]

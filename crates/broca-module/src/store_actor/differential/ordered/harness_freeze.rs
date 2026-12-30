@@ -23,20 +23,22 @@ async fn keyed(pair: &Pair, request: SubmissionRequest, order: Value, id: &str) 
     let (reply, answer) = oneshot::channel();
     pair.commands
         .send(LineageCmd::Send {
-            list_wait: Default::default(),
-            session_class: None,
-            retention: None,
-            stop_sequences_named: false,
-            conversation_key: None,
-            title: None,
-            run_id: None,
-            request: Box::new(request),
-            kind: RunKind::FreshOrResume,
-            key: SendKey::SendId(id.into()),
-            skip_materialization: false,
-            delivery: Delivery::Queue,
-            plan: None,
-            order: Some(Box::new(serde_json::from_value(order).unwrap())),
+            send: crate::session_cmd::ActorSend {
+                list_wait: Default::default(),
+                session_class: None,
+                retention: None,
+                stop_sequences_named: false,
+                conversation_key: None,
+                title: None,
+                run_id: None,
+                request: Box::new(request),
+                kind: RunKind::FreshOrResume,
+                key: SendKey::SendId(id.into()),
+                skip_materialization: false,
+                delivery: Delivery::Queue,
+                plan: None,
+                order: Some(Box::new(serde_json::from_value(order).unwrap())),
+            },
             reply,
         })
         .unwrap();

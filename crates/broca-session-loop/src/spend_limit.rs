@@ -9,7 +9,7 @@ use broca_protocol::spend_budget::{
     CardPolicy, Kind, SpendLimitReached, UnpricedVerdictRequest, Verdict, VerdictRequest, MAX_NANOS,
 };
 use broca_protocol::{BindIdentity, SessionScope, Usage};
-use broca_provider::spec::CostSchedule;
+use broca_provider::spec::{CostSchedule, ONE_HOUR_WRITE_PER_INPUT};
 use broca_records::record::AuthSelection;
 use broca_session_store::record::{RunStart, SpendLimitPause, SpendLimitQuestion};
 
@@ -52,6 +52,11 @@ pub trait BudgetOwner: Send + Sync {
         false
     }
     fn rates(&self, catalog_provider: &str, model: &str) -> Option<CostSchedule>;
+    /// Rates for one standard step, including any separately quoted reasoning
+    /// at this prompt size. A flat schedule needs no additional lookup.
+    fn step_rates(&self, provider: &str, model: &str, _context: u64) -> Option<CostSchedule> {
+        self.rates(provider, model)
+    }
     /// What a render at a nonstandard service level is reserved at: the level's own rates with
     /// the context prices resolved, or the Standard schedule for a level that costs less.
     /// `None` when the catalog no longer prices the level as this render sends it, and then a
@@ -124,8 +129,8 @@ pub struct RunBudget {
 #[derive(Clone)]
 pub(crate) struct Quote {
     pub request: VerdictRequest,
-    // Keep the token counts for an accelerated recheck against current rates, without rendering
-    // again. Standard rechecks retain their original estimate.
+    // Keep the counts, not just the amount: on a spending pause we must check
+    // that the catalog can still price this step, without rendering it again.
     pub reprice_usage: Option<Usage>,
     /// The catalog doesn't know the price, so the step's question goes out without an estimate
     /// if the owner takes one. Once the step was asked about, this says how: a repeat must have
@@ -177,6 +182,7 @@ struct HoldLookup {
 pub enum Recheck {
     Ready,
     Waiting,
+    Refused(Box<SpendLimitPause>),
 }
 
 enum Authorization {
@@ -375,10 +381,12 @@ impl RunBudget {
             .unwrap_or(false)
     }
 
-    /// Whether this process has asked about any step of the run yet. Before that, only the run's
-    /// recorded pause can tell how a step was asked about.
-    pub(crate) fn has_asked(&self) -> bool {
-        self.state.lock().unwrap().last_checked.is_some()
+    /// A hold lookup is recorded for cleanup even when nobody answered. Only
+    /// a completed check means this process got past the saved pause. A later
+    /// step can have its own outstanding refusal in the same process.
+    pub(crate) fn needs_pause_read(&self, step: u64) -> bool {
+        let state = self.state.lock().unwrap();
+        state.checked_step.is_none() || state.held_request.as_ref().is_some_and(|(n, _)| *n == step)
     }
 
     pub(crate) fn is_checked(&self, step: u64) -> bool {
@@ -387,6 +395,12 @@ impl RunBudget {
 
     pub(crate) fn rates(&self, provider: &str, model: &str) -> CostSchedule {
         self.owner.rates(provider, model).unwrap_or_default()
+    }
+
+    pub(crate) fn step_rates(&self, provider: &str, model: &str, context: u64) -> CostSchedule {
+        self.owner
+            .step_rates(provider, model, context)
+            .unwrap_or_default()
     }
 
     pub(crate) fn accelerated_rates(
@@ -459,7 +473,10 @@ impl RunBudget {
                 self.owner
                     .unpriced_verdict(&self.session, scope, request, question, deadline);
             match self.within(deadline, ask).await {
-                // The owner takes no such question.
+                // A step previously asked without an estimate must not become a
+                // different, zero-priced question after an owner downgrade.
+                Some(None) if quote.request.request_id == id => return BudgetReply::Unavailable,
+                // The owner takes no such question on this first attempt.
                 Some(None) => {}
                 asked => {
                     quote.request.request_id = id;
@@ -576,6 +593,13 @@ impl RunBudget {
                 }
                 verdict => self.park(step, quote, verdict),
             },
+            BudgetReply::Unavailable if question == Question::Paused => {
+                // The lookup may have been refused before the step had a
+                // price. The extension that just went unanswered now fixes
+                // the form of its retry, not that earlier lookup quote.
+                self.state.lock().unwrap().held_request = Some((step, quote));
+                Authorization::Unavailable
+            }
             other => self.unanswered(other),
         }
     }
@@ -686,7 +710,8 @@ impl RunBudget {
                 Recheck::Ready
             }
             Authorization::Removed => self.resume_without_owner(run_id, step),
-            Authorization::Paused(_) | Authorization::Unavailable => Recheck::Waiting,
+            Authorization::Paused(pause) => Recheck::Refused(pause),
+            Authorization::Unavailable => Recheck::Waiting,
         }
     }
 
@@ -769,6 +794,18 @@ pub fn accelerated_tier(render: &serde_json::Value) -> Option<&str> {
 
 /// Prices estimated usage in nanodollars, rounding up and respecting the budget wire maximum.
 pub fn estimate(rates: &CostSchedule, usage: Usage) -> u64 {
+    estimate_step(rates, usage).nanos
+}
+
+/// A first request may use a partial estimate. A repeat of a priced question
+/// needs the complete price, computed from the same snapshot and context band.
+#[derive(Clone, Copy)]
+pub(crate) struct StepEstimate {
+    pub nanos: u64,
+    pub complete: bool,
+}
+
+pub(crate) fn estimate_step(rates: &CostSchedule, usage: Usage) -> StepEstimate {
     let input = usage.input_tokens.unwrap_or(0);
     let reads = usage.cached_input_tokens.unwrap_or(0);
     let writes = usage.cache_write_tokens.unwrap_or(0);
@@ -778,35 +815,49 @@ pub fn estimate(rates: &CostSchedule, usage: Usage) -> u64 {
         .rev()
         .find(|tier| input.saturating_add(reads).saturating_add(writes) >= tier.min_context);
     let output = usage.output_tokens.unwrap_or(0);
+    let split = usage.reasoning_tokens.unwrap_or(0);
     let reasoning = if rates.reasoning.is_some() {
-        usage.reasoning_tokens.unwrap_or(0).min(output)
+        split.min(output)
     } else {
         0
     };
+    let input_rate = tier.map_or(rates.input, |tier| tier.input);
+    let output_rate = tier.map_or(rates.output, |tier| tier.output);
+    let write_rate = tier.map_or(rates.cache_write, |tier| tier.cache_write);
+    // The one-hour writes are part of all writes. A caller can pass the writes of another request
+    // than the one-hour writes came from, so they never count for more than all of them.
+    let hour = usage.cache_write_1h_tokens.unwrap_or(0).min(writes);
+    let hour_rate = input_rate.map_or(write_rate, |rate| Some(rate * ONE_HOUR_WRITE_PER_INPUT));
+    let usable = |rate: &f64| rate.is_finite() && *rate >= 0.0;
+    // Keep the inclusive output estimate on a first request without a split
+    // price. That estimate is not proof the catalog still prices a repeat.
+    let mut complete = input_rate.filter(usable).is_some()
+        && output_rate.filter(usable).is_some()
+        && split == reasoning;
     let cost = [
-        (input, tier.map_or(rates.input, |tier| tier.input)),
+        (input, input_rate),
         (reads, tier.map_or(rates.cache_read, |tier| tier.cache_read)),
-        (
-            writes,
-            tier.map_or(rates.cache_write, |tier| tier.cache_write),
-        ),
-        (
-            output - reasoning,
-            tier.map_or(rates.output, |tier| tier.output),
-        ),
+        (writes - hour, write_rate),
+        (hour, hour_rate),
+        (output - reasoning, output_rate),
         (reasoning, rates.reasoning),
     ]
     .into_iter()
-    .map(|(tokens, rate)| {
-        tokens as f64
-            * rate
-                .filter(|rate| rate.is_finite() && *rate >= 0.0)
-                .unwrap_or(0.0)
-            * 1_000.0
+    .map(|(tokens, rate)| match rate.filter(usable) {
+        Some(rate) => tokens as f64 * rate * 1_000.0,
+        None => {
+            if tokens != 0 {
+                complete = false;
+            }
+            0.0
+        }
     })
     .sum::<f64>();
     // The catalog prices a million tokens in dollars; the wire carries integer nanodollars.
-    (cost.ceil() as u64).min(MAX_NANOS)
+    StepEstimate {
+        nanos: (cost.ceil() as u64).min(MAX_NANOS),
+        complete,
+    }
 }
 
 #[cfg(test)]

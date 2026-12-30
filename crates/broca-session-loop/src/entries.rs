@@ -27,6 +27,7 @@ use std::collections::HashMap;
 
 use broca_core::compaction_v2::metadata::{numbered_parts, step_usage};
 use broca_protocol::content::{ContentBlock, Message, Role};
+use broca_protocol::tags::ReplyCleaning;
 use broca_protocol::turn_end_stamp::PlanReply;
 use broca_protocol::ToolCallId;
 use broca_session_store::fold::conversation::{Conversation, Delivered};
@@ -84,13 +85,19 @@ pub struct RunnerTags {
 fn runner_high_after(
     message: &Message,
     rules: broca_protocol::tags::ComputedRules,
+    reply_cleaning: ReplyCleaning,
     high: u64,
 ) -> u64 {
     let mut numbered = message.clone();
     let mut high = high;
     // Numbering past the protocol's range is refused when a request is numbered; the base
     // recorded here then stays where it was.
-    let _ = broca_protocol::tags::number_message(&mut numbered, rules, &mut high);
+    let _ = broca_protocol::tags::number_message_with_rule(
+        &mut numbered,
+        rules,
+        reply_cleaning,
+        &mut high,
+    );
     high
 }
 
@@ -357,7 +364,8 @@ impl RunFacts {
                 contract,
                 admission.manifest.as_deref(),
                 &admission.render_config,
-            ),
+            )
+            .with_plan_version(admission.compaction_plan_version),
             rich_ui: admission
                 .manifest
                 .as_ref()
@@ -620,6 +628,12 @@ impl<W: Writer> Writer for Placed<'_, W> {
         self.inner.started_unfrozen()
     }
 
+    fn reply_cleaning(&self) -> Option<ReplyCleaning> {
+        self.facts
+            .clean_replies
+            .then_some(self.facts.reply_cleaning)
+    }
+
     fn set_step_plan_display(&mut self, plan: Option<&broca_records::record::PlanManifest>) {
         self.rich_ui = plan
             .and_then(|plan| plan.rich_ui.as_ref())
@@ -814,6 +828,8 @@ pub struct Tags {
     pub render: bool,
     /// Whether the run cleans part numbers out of the model's replies.
     pub clean_replies: bool,
+    /// Which rule a new reply uses if it is cleaned.
+    pub reply_cleaning: ReplyCleaning,
     /// Whether the session is on the current compaction contract, so it serves
     /// `session.entries` and records what that serves: part numbers, notices, usage and the view
     /// in force. Off the contract those facts take fixed values (part numbers from 0, none of
@@ -835,6 +851,7 @@ impl Tags {
             Self {
                 render: false,
                 clean_replies: false,
+                reply_cleaning: ReplyCleaning::LEGACY,
                 entries: false,
             }
         }
@@ -857,8 +874,14 @@ impl Tags {
                 render,
                 render_config,
             ),
+            reply_cleaning: ReplyCleaning::LEGACY,
             entries: true,
         }
+    }
+
+    pub(crate) fn with_plan_version(mut self, plan_version: Option<u32>) -> Self {
+        self.reply_cleaning = ReplyCleaning::for_run(plan_version);
+        self
     }
 }
 
@@ -1338,6 +1361,9 @@ pub fn with_facts_and_messages(
                     .and(at.rich_ui.cloned());
                 // Only what a model step writes was written under a plan.
                 let plan = matches!(record, Record::Assistant(_)).then_some(at.reply);
+                let reply_cleaning = plan
+                    .and(message)
+                    .and_then(|message| changed_reply_cleaning(message, at.tags.reply_cleaning));
                 pending.push(EntryFacts {
                     send_id: facts.send.send_id,
                     client_message_id: facts.send.client_message_id,
@@ -1364,6 +1390,7 @@ pub fn with_facts_and_messages(
                     usage: facts.usage.filter(|_| entries),
                     generated_under: facts.generated_under.filter(|_| entries).map(Into::into),
                     clean_reply: facts.clean_reply,
+                    reply_cleaning,
                     run_id: facts.run_id.map(Into::into),
                     created_at_ms: facts.created_at_ms,
                     delivery_mode: delivery_mode.map(Into::into),
@@ -1388,7 +1415,12 @@ pub fn with_facts_and_messages(
                     .ok_or("compaction tag numbers exceed the protocol integer range")?;
                 if let (Some(runner), Some(base), Some(message)) = (at.runner, runner_high, message)
                 {
-                    runner_high = Some(runner_high_after(message, runner.rules, base));
+                    runner_high = Some(runner_high_after(
+                        message,
+                        runner.rules,
+                        reply_cleaning.unwrap_or_default(),
+                        base,
+                    ));
                 }
             }
             known = now_known;
@@ -1396,7 +1428,17 @@ pub fn with_facts_and_messages(
         // A budget reminder's firing placed it, just before, so its facts follow it at once.
         let reminder =
             matches!(&record, Record::Input(input) if input.placement == Placement::BudgetNudge);
+        // A run refused before it started ends in the batch of its start. Its input isn't placed by
+        // that end, so the facts go before it: whoever follows the session hears of the messages
+        // while their run is still open, as when the end was a write of its own.
+        let refused_input = matches!(
+            (&record, records.peek()),
+            (Record::Input(input), Some(Record::RunEnd(end)))
+                if input.placement == Placement::RunInput
+                    && end.reason == broca_protocol::RunFinishReason::Error
+        );
         let continues = !reminder
+            && !refused_input
             && matches!(
                 (&record, records.peek()),
                 (Record::Assistant(_), Some(Record::StepEnd(_)))
@@ -2341,15 +2383,33 @@ fn runner_high_water(conversation: &Conversation, runner: &RunnerTags) -> u64 {
             None => (runner.checkpoint, len),
         },
     };
-    for (message, _) in walk().skip(from) {
+    for (message, entry) in walk().skip(from) {
+        let cleaning = facts(entry)
+            .and_then(|facts| facts.reply_cleaning)
+            .unwrap_or_default();
         high = match message {
             Walked::Window(message) => {
-                crate::window_shape::runner_high(message, runner.rules, high).unwrap_or(high)
+                crate::window_shape::runner_high(message, runner.rules, cleaning, high)
+                    .unwrap_or(high)
             }
-            Walked::Open(message) => runner_high_after(message, runner.rules, high),
+            Walked::Open(message) => runner_high_after(message, runner.rules, cleaning, high),
         };
     }
     high
+}
+
+/// Compaction projects assistant text even on routes that don't clean it for runner display.
+/// Store the rule whenever that projection or another exposure could differ from the original.
+fn changed_reply_cleaning(message: &Message, rule: ReplyCleaning) -> Option<ReplyCleaning> {
+    (rule != ReplyCleaning::LEGACY
+        && message.content.iter().any(|block| match block {
+            ContentBlock::Text { text } | ContentBlock::TextWithState { text, .. } => {
+                text.contains('§')
+                    && rule.clean(text).text != ReplyCleaning::LEGACY.clean(text).text
+            }
+            _ => false,
+        }))
+    .then_some(rule)
 }
 
 /// A message the numbering walks: a window message, which may hold only its shape, or the
@@ -2430,6 +2490,7 @@ pub fn project(stored: &StoredEntry) -> Result<Entry, String> {
         speaks_for,
         usage,
         generated_under,
+        reply_cleaning: facts.reply_cleaning.unwrap_or_default(),
     };
     // The projection reads the message and the tool message after it side by side, so an entry
     // with a tool message takes a copy of both; one without is read where it is held.
@@ -2651,6 +2712,7 @@ mod lifetime_tag_high_tests {
                     reply_method: None,
                     imported_display: None,
                     changed_by: Vec::new(),
+                    reply_cleaning: None,
                     turn_end_word: None,
                     runner_tag_base: None,
                     legacy_view_seq: None,

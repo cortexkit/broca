@@ -66,21 +66,24 @@ async fn inline_import_normalization_retry_reuse_and_nonempty_refusal_match_toda
         continued.push(
             module
                 .registry
-                .route_submission_with_order(
+                .route_submission(
                     &module.key,
-                    RunId("continued".into()),
-                    request,
-                    RunKind::FreshOrResume,
-                    SendKey::Minted,
-                    false,
-                    broca_protocol::Delivery::Queue,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    false,
-                    None,
+                    crate::session_cmd::ActorSend {
+                        list_wait: Default::default(),
+                        session_class: None,
+                        retention: None,
+                        stop_sequences_named: false,
+                        conversation_key: None,
+                        title: None,
+                        run_id: Some(RunId("continued".into())),
+                        request: Box::new(request),
+                        kind: RunKind::FreshOrResume,
+                        key: SendKey::Minted,
+                        skip_materialization: false,
+                        delivery: broca_protocol::Delivery::Queue,
+                        plan: None,
+                        order: None,
+                    },
                 )
                 .await
                 .unwrap(),
@@ -201,20 +204,22 @@ async fn queued_conversation_keys_and_key_reuse_are_served_alike() {
         let (reply, answer) = oneshot::channel();
         commands
             .send(LineageCmd::Send {
-                list_wait: Default::default(),
-                session_class: None,
-                retention: None,
-                stop_sequences_named: false,
-                conversation_key: Some(conversation.into()),
-                title: None,
-                run_id: Some(RunId(run.into())),
-                request: Box::new(request),
-                kind: RunKind::FreshOrResume,
-                key,
-                skip_materialization: false,
-                delivery: broca_protocol::Delivery::Queue,
-                plan: None,
-                order: None,
+                send: crate::session_cmd::ActorSend {
+                    list_wait: Default::default(),
+                    session_class: None,
+                    retention: None,
+                    stop_sequences_named: false,
+                    conversation_key: Some(conversation.into()),
+                    title: None,
+                    run_id: Some(RunId(run.into())),
+                    request: Box::new(request),
+                    kind: RunKind::FreshOrResume,
+                    key,
+                    skip_materialization: false,
+                    delivery: broca_protocol::Delivery::Queue,
+                    plan: None,
+                    order: None,
+                },
                 reply,
             })
             .unwrap();
@@ -266,25 +271,28 @@ async fn referencing(module: &Module) {
     let manifest = Arc::new(manifest);
     let sent = module
         .registry
-        .route_submission_with_order(
+        .route_submission(
             &module.key,
-            RunId("refs".into()),
-            module.caller.shape("refs", &SendKey::Minted, request("hi")),
-            RunKind::FreshOrResume,
-            SendKey::Minted,
-            false,
-            broca_protocol::Delivery::Queue,
-            Some(crate::actor::SendPlan {
-                identity: manifest.plan_identity.clone(),
-                manifest: Some(manifest),
-                model_check: None,
-            }),
-            None,
-            None,
-            None,
-            None,
-            false,
-            None,
+            crate::session_cmd::ActorSend {
+                list_wait: Default::default(),
+                session_class: None,
+                retention: None,
+                stop_sequences_named: false,
+                conversation_key: None,
+                title: None,
+                run_id: Some(RunId("refs".into())),
+                request: Box::new(module.caller.shape("refs", &SendKey::Minted, request("hi"))),
+                kind: RunKind::FreshOrResume,
+                key: SendKey::Minted,
+                skip_materialization: false,
+                delivery: broca_protocol::Delivery::Queue,
+                plan: Some(Box::new(crate::actor::SendPlan {
+                    identity: manifest.plan_identity.clone(),
+                    manifest: Some(manifest),
+                    model_check: None,
+                })),
+                order: None,
+            },
         )
         .await
         .unwrap();

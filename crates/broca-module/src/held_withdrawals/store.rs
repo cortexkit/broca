@@ -1,7 +1,10 @@
 //! Cancellation evidence for held calls on the session store, without reading the transcript.
+//!
+//! A call whose withdrawal is `owed` for another reason, by what its outbox row says, needs no
+//! such evidence: only its run's plan is read, for how to name the session to the provider.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use broca_core::tool_plane::LateResultRegistration;
 use broca_protocol::{BindIdentity, RunFinishReason};
@@ -73,8 +76,10 @@ pub(super) async fn cancellation_identity(
     memo: &CancellationMemo,
     runtime: &StoreRuntime,
     call: &LateResultRegistration,
+    owed: &HashSet<String>,
 ) -> Result<Option<bool>, String> {
-    let mut identities = cancellation_identities(memo, runtime, std::slice::from_ref(call)).await?;
+    let calls = std::slice::from_ref(call);
+    let mut identities = cancellation_identities(memo, runtime, calls, owed).await?;
     identities
         .remove(&call.call_key)
         .unwrap_or_else(|| Err("withdrawal dispatch intent is missing".into()))
@@ -86,6 +91,7 @@ pub(super) async fn cancellation_identities(
     memo: &CancellationMemo,
     runtime: &StoreRuntime,
     calls: &[LateResultRegistration],
+    owed: &HashSet<String>,
 ) -> Result<Identities, String> {
     let Some(first) = calls.first() else {
         return Ok(Identities::new());
@@ -98,7 +104,9 @@ pub(super) async fn cancellation_identities(
     let backend = runtime.class_backend(class);
     let addr = SessionAddr(broca_core::session_addr(bind));
     let mut identities = Identities::new();
-    let candidates = memo.candidates(calls);
+    let mut candidates = memo.candidates(calls);
+    // The row can say that a withdrawal is owed since the ledger was read, at the same position.
+    candidates.retain(|key, answer| answer.identity.is_some() || !owed.contains(key));
     let memo_position = if candidates.is_empty() {
         None
     } else {
@@ -169,7 +177,8 @@ pub(super) async fn cancellation_identities(
         if identities.contains_key(&call.call_key) {
             continue;
         }
-        let identity = call_identity(runtime, class, &mut tail, call).await;
+        let owed = owed.contains(&call.call_key);
+        let identity = call_identity(runtime, class, &mut tail, call, owed).await;
         if let Ok(identity) = identity {
             memo.remember(
                 call,
@@ -187,11 +196,7 @@ pub(super) async fn cancellation_identities(
 
 fn cancellation_record(record: Record) -> Option<Record> {
     match record {
-        Record::HarnessHeldResult(saved) => {
-            let mut identity = Arc::unwrap_or_clone(saved);
-            identity.result.output = broca_protocol::ToolOutput::Text { text: "".into() };
-            Some(Record::HarnessHeldResult(Arc::new(identity)))
-        }
+        Record::HarnessHeldResult(saved) => Some(crate::late_results_puller::without_output(saved)),
         record => crate::late_results_puller::withdrawal_record(record),
     }
 }
@@ -212,12 +217,14 @@ fn stop_at_intents(mut unseen: HashSet<&str>) -> impl FnMut(&Record) -> bool + '
 }
 
 /// Whether `call` was cancelled while held, from `tail`, the session's ledger from the
-/// newest record back to at least the call's intent.
+/// newest record back to at least the call's intent. A call whose withdrawal is `owed` anyway
+/// skips that check.
 async fn call_identity(
     runtime: &StoreRuntime,
     class: StorageClass,
     tail: &mut LedgerTail<LocalBackend>,
     call: &LateResultRegistration,
+    owed: bool,
 ) -> Result<Option<bool>, String> {
     let records = tail.records();
     let Some(at) = records.iter().position(|(_, record)| {
@@ -255,14 +262,14 @@ async fn call_identity(
             && saved.batch_id == intent.batch_id && saved.tool_call_id == intent.tool_call_id
             && broca_protocol::same_module(&saved.module, &call.module))
     });
-    if !held
-        || !cancelled
-        || answered
-        || !terminal.is_some_and(|outcome| {
+    let shown = held
+        && cancelled
+        && !answered
+        && terminal.is_some_and(|outcome| {
             outcome.outcome == CallOutcome::Interrupted
                 && outcome.reason.as_deref() == Some("provider_held_cancelled")
-        })
-    {
+        });
+    if !owed && !shown {
         return Ok(None);
     }
     let run_id = intent.run_id.clone();

@@ -1,4 +1,8 @@
-use broca_core::tool_plane::{refusal_detail, DispatchResult};
+use std::borrow::Cow;
+
+use broca_core::tool_plane::{
+    model_refusal_detail, refusal_detail, DispatchResult, ToolPlaneError,
+};
 use broca_core::UncutResult;
 use cortexkit_role_tool_provider::call::VersionedSchemaPin;
 use cortexkit_role_tool_provider::catalog::is_schema_digest;
@@ -6,6 +10,25 @@ use cortexkit_role_tool_provider::errors::{TOOL_MAJOR_CHANGED, TOOL_SCHEMA_CHANG
 use serde_json::Value;
 
 use crate::connection::RejectedMessage;
+
+pub(super) fn model_detail_text(refusal: &RejectedMessage) -> Option<String> {
+    match model_refusal_detail(refusal.provider_detail())? {
+        Cow::Borrowed(_) => Some(refusal.detail()),
+        Cow::Owned(detail) => Some(detail.to_string()),
+    }
+}
+
+pub(super) fn model_outage_detail(refusal: &RejectedMessage) -> String {
+    model_detail_text(refusal).unwrap_or_else(|| refusal.message().to_owned())
+}
+
+pub(super) fn model_not_sent_reason(mut error: ToolPlaneError) -> String {
+    // At route setup, the model gets a not-sent reason in prose rather than a JSON result.
+    if let ToolPlaneError::Permanent { detail, .. } = &mut error {
+        *detail = model_refusal_detail(detail.as_ref()).map(Cow::into_owned);
+    }
+    error.to_string()
+}
 
 pub(super) fn terminal(
     msg: &RejectedMessage,

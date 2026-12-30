@@ -27,6 +27,16 @@ pub(crate) enum Spend {
 }
 
 impl Spend {
+    /// The spend of a refusal that no step marked: nothing only when no provider request can have
+    /// left, whatever failed since.
+    pub(crate) fn unmarked(dispatched: bool) -> Self {
+        if dispatched {
+            Self::Unknown
+        } else {
+            Self::Nothing
+        }
+    }
+
     /// `refusal` carrying exactly this mark, replacing any mark it had. A `cost_unmeasured`
     /// refusal is returned unchanged: its code already states its spend, and a second mark
     /// would make it invalid.

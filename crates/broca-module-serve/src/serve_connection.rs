@@ -13,6 +13,7 @@ pub(super) struct Services<H> {
     pub vault_auditor: Option<Arc<dyn crate::vault_audit::VaultAuditor>>,
     pub scope_describer: Option<Arc<broca_subc::ModuleScopeDescriber>>,
     pub agent_data: Option<Arc<crate::agent_data::AgentDataService>>,
+    pub database_faults: Vec<String>,
     pub system_one: Option<Arc<crate::system_one::SystemOne>>,
     pub llm_tools: Option<Arc<crate::llm_tools::LlmTools>>,
 }
@@ -56,6 +57,7 @@ where
         vault_auditor,
         scope_describer,
         agent_data,
+        database_faults: Vec::new(),
         system_one,
         llm_tools,
     };
@@ -236,6 +238,7 @@ where
     routes.gate = gate;
     routes.agent_data = services.agent_data.clone();
     routes.system_one = services.system_one.clone();
+    routes.database_faults.clone_from(&services.database_faults);
     routes.llm_tools = services.llm_tools.clone();
     let request_slots = Arc::new(Semaphore::new(MAX_INFLIGHT_ROUTE_REQUESTS));
     let mut request_tasks = JoinSet::new();

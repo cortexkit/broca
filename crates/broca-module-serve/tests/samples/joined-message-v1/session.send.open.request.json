@@ -1,0 +1,1 @@
+{"method":"session.send","params":{"model":{"model":"fake","provider":"fake"},"prompt":"Run a command to count the boxes.","send_id":"count-the-boxes","tools":[{"description":"does work","input_schema":{"type":"object"},"name":"work"}]}}

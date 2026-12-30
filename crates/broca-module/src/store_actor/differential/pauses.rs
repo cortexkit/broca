@@ -248,20 +248,22 @@ async fn a_steer_into_a_run_paused_for_a_restart_is_stamped_by_the_retention_clo
     let (reply, answer) = tokio::sync::oneshot::channel();
     commands
         .send(crate::actor::LineageCmd::Send {
-            list_wait: Default::default(),
-            session_class: None,
-            retention: Some(3_600),
-            stop_sequences_named: false,
-            conversation_key: None,
-            title: None,
-            run_id: Some(RunId("r1".into())),
-            request: Box::new(first),
-            kind: crate::executor::RunKind::FreshOrResume,
-            key: SendKey::Minted,
-            skip_materialization: false,
-            delivery: Delivery::Queue,
-            plan: None,
-            order: None,
+            send: crate::session_cmd::ActorSend {
+                list_wait: Default::default(),
+                session_class: None,
+                retention: Some(3_600),
+                stop_sequences_named: false,
+                conversation_key: None,
+                title: None,
+                run_id: Some(RunId("r1".into())),
+                request: Box::new(first),
+                kind: crate::executor::RunKind::FreshOrResume,
+                key: SendKey::Minted,
+                skip_materialization: false,
+                delivery: Delivery::Queue,
+                plan: None,
+                order: None,
+            },
             reply,
         })
         .unwrap();

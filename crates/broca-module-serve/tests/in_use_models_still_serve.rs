@@ -30,8 +30,8 @@
 //! successfully in production minutes earlier, which is the only reason I did not believe
 //! the instrument.
 
+use broca_catalog::live::family_for_method;
 use broca_catalog::live::{resolve_provider, AuthMethod, AuthMode, ResolveOptions};
-use broca_module_serve::family_for_method;
 use serde::Deserialize;
 
 mod common;

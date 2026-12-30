@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use broca_core::capability::ApprovalPolicy;
 use broca_core::capability::ToolManifest;
-use broca_core::compaction_v2::between_runs::RunFacts;
+use broca_core::compaction_v2::{between_runs::RunFacts, request::AfterApply};
 use broca_core::delivery_order::{appended_text, choose_mode, Boundary};
 use broca_core::output_events::OutputEvent;
 use broca_core::provider::{Provider, StepRuntime};
@@ -78,11 +78,11 @@ mod close_out;
 mod limits;
 pub use close_out::{
     end_restart_resume_refused, end_run_with_error, end_run_with_error_and_interrupt_reason,
-    open_run_facts, SIGN_IN_WAIT_LIMIT_MS,
+    open_run_facts, stale_sign_in_error, SIGN_IN_WAIT_LIMIT_MS,
 };
 use close_out::{
-    end_with_error, finished, held_close_result, missing_sign_in_end, never_dispatched_close_out,
-    open_batch_close_out, run_end, stale_sign_in_end, synced_closed, turn_positions,
+    end_with_error, finished, held_close_result, missing_sign_in_end, run_end, stale_sign_in_end,
+    synced_closed, turn_close_out, turn_positions,
 };
 mod call_ready;
 pub use call_ready::ModelCallReady;
@@ -94,6 +94,7 @@ mod fallback_send;
 mod frozen;
 use dispatch_records::{terminal, terminal_with_reason};
 mod client_fallback;
+mod live_reply;
 mod live_step;
 mod mid_run;
 mod offline_pause;
@@ -119,11 +120,15 @@ mod stops;
 pub(crate) mod waiting_cut;
 use stops::{
     append_end, closing_places, finish, finish_idle, hard_stop, name_resumed_from,
-    pause_before_batch, stop_before_batch, stopped_batch, stopped_batch_in,
+    pause_before_batch, recorded_stop, stop_resumed, stopped_batch, stopped_batch_in,
 };
 mod scope_end;
 mod sealing;
-use scope_end::{finish_scope_ended, is_stopping};
+pub use scope_end::only_ends;
+use scope_end::{
+    end_resumed, finish_scope_ended, is_stopping, leave_clock_calls, recorded_scope_end,
+    scope_ended, scope_ended_record,
+};
 mod submit;
 pub use sealing::{continues_after_cut, seal, RESTART_RESENDS};
 use submit::{pending_submit, submitted, PendingSubmit};
@@ -135,7 +140,9 @@ mod setup;
 use setup::{store_setup, Setup};
 mod ordered_sends;
 mod start_config;
-use ordered_sends::{ordered_sends, tool_batch_deliveries, turn_system_input, OrderedSendsRead};
+use ordered_sends::{
+    ordered_sends, sends_at_boundary, tool_batch_deliveries, turn_system_input, OrderedSendsRead,
+};
 use start_config::differs_only_in_persona;
 mod tag_numbering;
 pub use start_config::{
@@ -197,6 +204,8 @@ pub struct Admission {
     pub asked_context_limit: Option<u64>,
     /// Compaction reserves the effective renderer cap when account admission resolved limits.
     pub routed_limits: bool,
+    /// Routing's own limits, when the caller's hid them (`RunControl::route_limits`).
+    pub route_limits: Option<broca_records::record::RouteLimits>,
     /// For a session's first run, this is the compaction plan version to start under, so it
     /// records and renders under the current compaction contract. `None` keeps the established
     /// layout. A later run keeps its session's layout regardless of this value.
@@ -296,8 +305,9 @@ pub struct Seams<'a, P, T> {
     /// Cancels the run now: a model step in flight stops and no further call is sent.
     pub cancel: CancellationToken,
     /// Asks the run to stop starting work because the runner is shutting down. Unlike
-    /// `cancel`, it cuts nothing in flight: the run stops at its next step boundary, where it
-    /// pauses for the restart whatever restart policy its send named.
+    /// `cancel`, it cuts no request in flight: the run stops at its next step boundary, where it
+    /// pauses for the restart whatever restart policy its send named. A step still waiting for
+    /// the compaction provider has sent nothing yet, so its run pauses at once.
     pub stop: CancellationToken,
     /// Stops new steps and batches and asks dispatched yield-capable calls to hand back.
     pub accepting_drain: Option<CancellationToken>,
@@ -474,12 +484,13 @@ pub enum LoopError {
     /// batch's call keys for late results.
     Tools(String),
     /// A rule in `broca_core::fresh_start` refused the run before anything was written: for
-    /// example system text other than the session's, or a plan whose hooks can't run.
+    /// example system text other than the session's, or a plan whose hooks can't run. So did a
+    /// stored part of its setup that can't be read just now.
     Refused(broca_core::RunError),
 }
 
 mod entry;
-pub use entry::run;
+pub use entry::{read_for_run, run};
 
 /// Takes the system messages out of a run's input and decides the system text its requests
 /// render, for a session on the current compaction contract, by
@@ -563,7 +574,7 @@ where
                     seams
                         .auth_selection
                         .as_ref()
-                        .and_then(|selection| selection.account_ref.as_deref()),
+                        .map(broca_records::account_identity::evidence_account),
                     &admission.render_config,
                     (seams.now_ms)(),
                 ),
@@ -673,6 +684,9 @@ where
             return Ok(done);
         }
     }
+    if only_ends(run_state(writer)) && !seams.cancel.is_cancelled() {
+        return end_resumed(writer, parts, seams, &admission, &resolution).await;
+    }
     let run_id = &admission.run_id;
     if matches!(resolution, Resolution::Paused(_)) && !cancelling_held {
         if let Some(finished) = call_ready::refused_resume_end(writer, seams, run_id).await? {
@@ -694,6 +708,9 @@ where
                     paused: Some(PauseReason::SpendLimit),
                     ..finished(writer, RunFinishReason::Interrupted)
                 })
+            }
+            spend_limit::Wake::Replaced(pause) => {
+                return pause::write_pause(writer, seams, *pause, None).await;
             }
             spend_limit::Wake::Ready(moved) => (moved, false),
             spend_limit::Wake::RoutingAdmitted => (None, true),
@@ -1012,7 +1029,7 @@ where
         || submit.is_some()
         || drift.is_some()
         || cancelling_held
-        || stop_before_batch(writer, &admission.stop_when).is_some()
+        || recorded_stop(writer, &admission.stop_when).is_some()
     {
         resumed.redone.clear();
     }
@@ -1157,7 +1174,7 @@ async fn close_interrupted<W: Writer, P, T>(
     let ctx = held_batch_ctx(writer, seams, admission);
     let now = (seams.now_ms)();
     let (mut records, mut closed) =
-        open_batch_close_out(writer, run_id, now, RunFinishReason::Interrupted);
+        turn_close_out(writer, run_id, now, RunFinishReason::Interrupted);
     let saved = close_out::saved_held_call_keys(writer);
     let mut end = run_end(writer, run_id, RunFinishReason::Interrupted, now);
     if let Some((error, resumed)) = refused {
@@ -1201,7 +1218,7 @@ async fn finish_held_cancelled<W: Writer, P, T>(
     let ctx = held_batch_ctx(writer, seams, admission);
     let now = (seams.now_ms)();
     let (mut records, mut closed) =
-        open_batch_close_out(writer, &admission.run_id, now, RunFinishReason::Cancelled);
+        turn_close_out(writer, &admission.run_id, now, RunFinishReason::Cancelled);
     let saved = close_out::saved_held_call_keys(writer);
     records.push(run_end(
         writer,
@@ -1536,6 +1553,7 @@ pub fn admission_of_start(
         context_limit: start.context_limit,
         asked_context_limit: start.asked_context_limit(),
         routed_limits: start.has_routed_limits(),
+        route_limits: start.route_limits(),
         manifest,
         hooks_manifest: crate::plan::hooks_manifest(start, parts).map_err(LoopError::Parts)?,
         transport: decode(
@@ -1800,7 +1818,9 @@ where
         crate::transport::seed(
             &*writer,
             &moved.provider,
-            moved.selection.account_ref.as_deref(),
+            Some(broca_records::account_identity::evidence_account(
+                &moved.selection,
+            )),
             &admission.render_config,
             (seams.now_ms)(),
         )
@@ -1918,6 +1938,8 @@ where
         Ok(history) => Arc::new(history),
         Err(error) => return signed_floor::finish_error(writer, seams, admission, error).await,
     };
+    let window = compaction.map(|ctx| &ctx.window);
+    writer.share_window(crate::compaction::WeakWindow::of(window, &episodes));
     let mut responses_removals = if crate::responses_reasoning::ResponsesReasoningRemovals::applies(
         &admission.render_config,
     ) {
@@ -1956,6 +1978,18 @@ where
     let mut structured = structured_of(admission);
     let mut run_hooks = hook_plan(admission, seams)?;
     let stop_when = admission.stop_when.clone();
+    // A crash after the run's scope was given up, before the run's end was written: the run ends
+    // now, even if the scope is back. With a call still to answer, its batch does that below.
+    if reentry.is_none() && unsent_calls(writer).is_none_or(|unsent| unsent.is_empty()) {
+        if let Some(reason) = recorded_scope_end(writer, admission).await? {
+            return finish_scope_ended(writer, seams, &admission.run_id, &reason).await;
+        }
+    }
+    if reentry.is_none() {
+        if let Some(ended) = stop_resumed(writer, seams, &admission.run_id, &stop_when).await? {
+            return Ok(ended);
+        }
+    }
     // A crash after every call of a batch had its result but before the batch closed: it
     // closes now.
     if let Some(batch) = run_state(writer).open_batch.as_ref() {
@@ -2002,18 +2036,6 @@ where
         // its cancel token was made fresh.
         let cancelled_now =
             seams.cancel.is_cancelled() || run_state(writer).cancel == Some(CancelPoint::Now);
-        if let Some(stop) = stop_before_batch(writer, &stop_when) {
-            return hard_stop(
-                writer,
-                seams,
-                &admission.run_id,
-                step_id,
-                &planned,
-                false,
-                &stop,
-            )
-            .await;
-        }
         if cancelled_now || seams.stop.is_cancelled() {
             // A call a provider holds was sent, so it is never closed as not run. A cancel
             // takes any result already deposited and closes the rest as held calls close; a
@@ -2077,10 +2099,6 @@ where
         .await?
         {
             BatchOutcome::Closed => {}
-            BatchOutcome::ScopeEnded { reason, closed } => {
-                return finish_scope_ended(writer, seams, &admission.run_id, &reason, &closed)
-                    .await;
-            }
             BatchOutcome::Held(finished) | BatchOutcome::Stopped(finished) => return Ok(finished),
             BatchOutcome::Cancelled(closed) => {
                 let finished =
@@ -2105,6 +2123,11 @@ where
             let started = records.iter().any(|(_, record)| matches!(record,
                 Record::StepStart(start) if start.run_id == admission.run_id && start.step_id == step_id
             ));
+            // Only the newest pause counts. A step that a spending limit held, and that a restart
+            // or another pause interrupted since then, starts over like any interrupted step: at
+            // an ordinary boundary, which places the messages that wait.
+            let held_by_spending =
+                started && run_state(writer).paused == Some(PauseReason::SpendLimit);
             let account = run_selection(seams, admission).and_then(|s| s.account_ref.clone());
             step_clock = client_fallback::recorded_clock(&records, admission, step_id, account);
             (
@@ -2113,7 +2136,7 @@ where
                     attempt::next_attempt(&records, &admission.run_id, step_id),
                 )),
                 started.then_some(step_id),
-                spend_limit::held_step(&records, &admission.run_id, step_id).then_some(step_id),
+                held_by_spending.then_some(step_id),
             )
         }
         _ => (None, None, None),
@@ -2260,9 +2283,12 @@ where
                             account_ref,
                             steers: Vec::new(),
                         });
-                        if replaying_boundary {
-                            // Keep the accepted messages pending until a new step can show them
-                            // to the model. The replay starts only an attempt, not a new boundary.
+                        if run.next_start_keeps_waiting() {
+                            // This start leaves the accepted messages waiting for the next step,
+                            // so a copy placed here would be placed there again. That is true of
+                            // more starts than `replaying_boundary` names: routing can refuse a
+                            // restarted run at a spending limit between two steps, and the next
+                            // step then never started.
                             return vec![start];
                         }
                         // A step starts: ordered sends whose first possible mode here is `steer` or
@@ -2272,16 +2298,7 @@ where
                         // start, which also takes the step's held-release steer baseline.
                         let mut batch = Vec::new();
                         let mut delivered = Vec::new();
-                        let queued: Vec<_> = operations
-                            .queue
-                            .iter()
-                            .filter(|pending| pending.meets_boundaries_of(&run_id))
-                            .filter_map(|pending| {
-                                ordered
-                                    .get(&pending.submission_id)
-                                    .map(|send| (pending, send))
-                            })
-                            .collect();
+                        let queued = sends_at_boundary(operations, &ordered, &run_id);
                         // A turn-scoped system message is possible only where the route takes one:
                         // after the message it would follow (the last one placed here so far, else
                         // the last steered, else the conversation's last) and, on a route that
@@ -2466,7 +2483,7 @@ where
                 && !replaying_apply
                 && mid_run::waits_for_view(writer.operations())
                 && tests_mid_run_refresh(writer.operations(), step_id));
-        let live_before_apply = test_mid_run.then(|| opts.clone());
+        let mut live_before_apply = test_mid_run.then(|| opts.clone());
         // The part numbers the step's request shows, recorded on each of its attempts so a
         // citation of a number in its answer can be resolved later (`tag_read`). Only a request
         // rendered for the compaction contract shows numbers.
@@ -2490,7 +2507,8 @@ where
                     .as_ref()
                     .and_then(|entering| entering.overflow.as_deref()),
                 &mut media_step,
-                durable_media_step == Some(step_id) || account_limit_replay.is_some(),
+                (durable_media_step == Some(step_id) && after_apply != AfterApply::Unsent)
+                    || account_limit_replay.is_some(),
                 after_apply,
             )
             .await?;
@@ -2586,7 +2604,9 @@ where
                     writer,
                     parts,
                     &next,
-                    live_before_apply.expect("a step testing a refresh keeps its live input"),
+                    live_before_apply
+                        .take()
+                        .expect("a step testing a refresh keeps its live input"),
                     &episodes,
                     seams,
                     compaction,
@@ -2662,9 +2682,10 @@ where
         // retries.
         let mut downgraded_now = false;
         // A step entered again counts the retries its refused attempts used, and
-        // records its attempts after theirs.
+        // records its attempts after theirs. A step that the loop below sends again moves this
+        // ordinal on, too.
         let entered_retries = entering.as_ref().map_or(0, |entering| entering.retries);
-        let first_attempt = match &entering {
+        let mut first_attempt = match &entering {
             Some(entering) => entering.first_attempt,
             None => resumed_tries
                 .take()
@@ -2675,6 +2696,8 @@ where
         // The retries of an attempt the run's own model refused, which the re-sent step's count.
         let mut refusal_retries = 0u32;
         drop(request_timing);
+        // A seal or a plan applied before this request can have replaced the list.
+        writer.share_window(crate::compaction::WeakWindow::of(window, &episodes));
         let mut check_spend = call_ready;
         let mut probe_for_reasoning = route
             .client
@@ -2687,11 +2710,14 @@ where
                 ))
                 .await
                 {
-                    Ok(Some(limit)) => {
-                        return spend_limit::park(writer, seams, admission, limit, None).await
+                    Ok(Some(pause)) => {
+                        return pause::write_pause(writer, seams, *pause, None).await
                     }
                     Ok(None) => {}
-                    Err(error) => break Err(StepFailure::Error(error, 0, None)),
+                    Err(spend_limit::CheckError::Read(error)) => return Err(error),
+                    Err(spend_limit::CheckError::Request(error)) => {
+                        break Err(StepFailure::Error(error, 0, None))
+                    }
                 }
             }
             if let Some(error) = signed_floor::ready(&readiness, seams.provider, admission, &opts) {
@@ -2749,6 +2775,9 @@ where
                     }
                     downgraded_now = true;
                     prior_retries = entered_retries.saturating_add(*retries_used);
+                    let records = writer.open_log_records().await?;
+                    first_attempt = attempt::next_attempt(&records, &admission.run_id, step_id)
+                        .max(first_attempt);
                     continue;
                 }
             }
@@ -2806,6 +2835,9 @@ where
                     // The refused attempt's deltas already reached display subscribers.
                     reset_live_display(display::Lanes::of(seams), live_display).await;
                     refusal_retries = step.retries_used;
+                    let records = writer.open_log_records().await?;
+                    first_attempt = attempt::next_attempt(&records, &admission.run_id, step_id)
+                        .max(first_attempt);
                     route.reroute(seams.provider);
                     continue;
                 }
@@ -3286,12 +3318,15 @@ where
                 .await;
             }
         };
+        // The step is answered, so nothing renders its request again. Its prompt is a copy of the
+        // window's messages, which would otherwise stay in memory while the step's tools run.
+        drop((opts, fallback_opts, live_before_apply));
         let hooks = hook_runtime(run_hooks.as_ref(), admission, seams);
         // The post-assistant hooks edit the answer's text before anything decides on it, so
         // the stop conditions, the record and the next request all see the edited answer.
         let mut step = step;
         // What streamed live, kept only when the answer can still change before it is stored.
-        let streamed = (hooks.is_some() || finalizing).then(|| step.message.content.clone());
+        let streamed = (hooks.is_some() || finalizing).then(|| step.message.clone());
         let step_hooks = match hooks.as_ref() {
             Some(runtime) => {
                 post_assistant(runtime, &admission.run_id, step_id, &mut step.message).await
@@ -3310,14 +3345,19 @@ where
                 step.finish_reason = FinishReason::Stop;
             }
         }
-        // Words that streamed live and won't be stored are abandoned: the display lane is reset
-        // and given the answer as it will be stored.
-        if streamed.is_some_and(|streamed| streamed != step.message.content) {
+        // Words that streamed live and won't be served are abandoned: the display lane is reset
+        // and given the answer as it will be served. Both answers are compared as reads clean
+        // them, since live words were cleaned too.
+        let clean = writer.reply_cleaning();
+        if streamed.is_some_and(|streamed| {
+            live_reply::served(&streamed, clean) != live_reply::served(&step.message, clean)
+        }) {
             let mid = display::step_mid(writer);
             let announce = seams.provider.announces_block_order();
             restream(
                 display::Lanes::of(seams),
                 &step.message,
+                clean,
                 mid.as_deref(),
                 live_display,
                 announce,
@@ -3330,6 +3370,7 @@ where
         display::settle_ordered(
             display::Lanes::of(seams),
             &step.message,
+            clean,
             display::step_mid(writer).as_deref(),
             live_display,
             seams.provider.announces_block_order(),
@@ -3594,10 +3635,6 @@ where
         .await?
         {
             BatchOutcome::Closed => {}
-            BatchOutcome::ScopeEnded { reason, closed } => {
-                return finish_scope_ended(writer, seams, &admission.run_id, &reason, &closed)
-                    .await;
-            }
             BatchOutcome::Held(finished) | BatchOutcome::Stopped(finished) => return Ok(finished),
             BatchOutcome::Cancelled(closed) => {
                 let finished =
@@ -3671,6 +3708,9 @@ async fn admit<W: Writer>(
     }
     if admission.routed_limits {
         config.insert("routed_limits".into(), json!(true));
+        if let Some(limits) = &admission.route_limits {
+            config.insert("route_limits".into(), json!(limits));
+        }
     }
     if !admission.provider_options.is_null() {
         config.insert(
@@ -3727,7 +3767,7 @@ async fn admit<W: Writer>(
         choices.insert("transport".into(), json!(admission.transport));
     }
     if let Some(hooks) = hooks_manifest {
-        choices.insert(crate::plan::HOOKS_MANIFEST.into(), hooks);
+        choices.insert(broca_session_store::record::HOOKS_MANIFEST.into(), hooks);
     }
     if let Some(rest) = manifest_rest {
         choices.insert("manifest".into(), rest);
@@ -3849,34 +3889,8 @@ async fn admit<W: Writer>(
 mod shown_tags;
 use shown_tags::shown_high;
 
-/// Every window run's place in the prompt (its first message's index, and its first user
-/// message's) and the render config it ran under, as requests carry them.
-fn render_episodes<W: Writer>(
-    writer: &W,
-    parts: &dyn Parts,
-) -> Result<Vec<EpisodeRenderInput>, LoopError> {
-    let conversation = writer.conversation();
-    // The runs past the window whose settings still shape a request come first, in run order,
-    // then the window's own.
-    conversation
-        .sealed_episodes
-        .iter()
-        .chain(&conversation.episodes)
-        .map(|episode| {
-            // Positions count from the session's first message: once history is sealed at a cut,
-            // the window's first message keeps its place.
-            let index = |ordinal: u64| (ordinal - 1) as usize;
-            Ok(EpisodeRenderInput {
-                prompt_start: index(episode.start),
-                first_user: episode.first_user.map(index),
-                frozen_config: match &episode.render_config {
-                    Some(part) => crate::parts::value(parts, part).map_err(LoopError::Parts)?,
-                    None => Value::Null,
-                },
-            })
-        })
-        .collect()
-}
+mod episodes;
+use episodes::render_episodes;
 
 mod end_notice;
 use end_notice::tell_run_end;
@@ -4105,20 +4119,14 @@ use broca_core::account_limit_pause::FailedAccountLimitAttempt;
 enum BatchOutcome {
     /// Every call has a durable outcome; the run proceeds to its next step boundary.
     Closed,
-    /// The run's scope ended and stayed so while the batch waited for it. The batch has closed
-    /// and the run cannot start another step.
-    ScopeEnded {
-        reason: String,
-        closed: Vec<ProviderHeldReply>,
-    },
     /// Only calls a provider holds were still waiting, so the run paused for their late
     /// results.
     Held(Finished),
     /// The caller cancelled while a provider held calls: they were closed and the run must end
     /// cancelled, then ask each provider to withdraw its call.
     Cancelled(Vec<ProviderHeldReply>),
-    /// A stop or the caller's cancel cut a pre-tool hook short: the batch closed unsent and
-    /// the run ended.
+    /// The batch closed and the run ended with it: a stop or the caller's cancel cut a pre-tool
+    /// hook short, or the run's scope ended and stayed so while the batch waited for it.
     Stopped(Finished),
 }
 
@@ -4173,11 +4181,16 @@ where
             .iter()
             .any(|known| known.id == call.tool_call_id && known.held.is_some())
     };
+    // A batch that gave up the run's scope before a crash sends nothing more, even if the scope is
+    // back by now.
+    let given_up = if started {
+        recorded_scope_end(writer, admission).await?
+    } else {
+        None
+    };
     // Late results need no route, so they are taken whatever has become of the run's scope.
-    let sends_nothing = calls
-        .iter()
-        .all(is_held)
-        .then(|| guard.clone().sending_nothing());
+    let sends_nothing =
+        (given_up.is_some() || calls.iter().all(is_held)).then(|| guard.clone().sending_nothing());
     let refusal = seams
         .tools
         .batch_started_guarded(
@@ -4191,11 +4204,10 @@ where
     use broca_core::tool_plane::ToolPlaneError;
     // An unscoped run can use a scoped tool route without itself owning that scope.
     // Losing that route does not end the run.
-    let scope_end = ctx.scope.as_ref().and_then(|_| {
-        refusal
-            .as_ref()
-            .and_then(ToolPlaneError::ended_scope_reason)
-            .map(str::to_owned)
+    let scope_end = given_up.or_else(|| {
+        ctx.scope.as_ref()?;
+        let refused = refusal.as_ref()?.ended_scope_reason()?;
+        Some(refused.to_owned())
     });
     // A stop or a drain that cut the plane's wait short leaves a resumed batch as it is, on the
     // calls that providers hold; a new batch pauses below, before any of it is written.
@@ -4252,7 +4264,7 @@ where
         manifest,
     );
     let clock_now_ms = persistent::serves_clock(admission).then(|| (seams.now_ms)());
-    let Some(plans) = plan_calls(
+    let Some(mut plans) = plan_calls(
         &mut calls,
         known,
         drained.as_ref().or(refusal.as_ref()),
@@ -4282,6 +4294,9 @@ where
             .map(BatchOutcome::Stopped);
     };
     let calls = &calls[..];
+    if let Some(reason) = &scope_end {
+        leave_clock_calls(&mut plans, calls, &[], reason, (seams.now_ms)());
+    }
     let route_facts = dispatch::route_facts(manifest, planned);
     let recorded_targets = dispatch::recorded_targets(
         writer,
@@ -4335,6 +4350,15 @@ where
         Box::pin(ordered_sends(writer, sends_read)).await?
     };
     let system_after = system_after_results(seams.provider);
+    // The write that closes such a batch also ends a run whose scope is gone. The plane hears
+    // first that the batch is over, since a person's cancel until then still decides the end.
+    let ended = if scope_end.is_some() && !dispatching {
+        let _ = seams.tools.batch_finished(&ctx).await;
+        Some(scope_ended_record(writer, seams, run_id)?)
+    } else {
+        None
+    };
+    let (finish, mut end) = ended.unzip();
     let mut deferred = false;
     let written = writer
         .append_with(
@@ -4478,28 +4502,32 @@ where
                         placing,
                     );
                     records.extend(firings);
+                    if let Some(end) = end.take() {
+                        records.extend(placed_copies(operations, run_id));
+                        records.push(end);
+                    }
                 }
                 records
             },
             true,
         )
         .await?;
-    if deferred {
+    if finish.is_none() && (deferred || !dispatching) {
         let _ = seams.tools.batch_finished(&ctx).await;
+    }
+    if deferred {
         return pause_before_batch(writer, seams, admission)
             .await
             .map(BatchOutcome::Stopped);
     }
     if !dispatching {
-        let _ = seams.tools.batch_finished(&ctx).await;
         if let Some(changes) = changes {
             changes.tell(writer, seams).await;
         }
-        return Ok(match scope_end {
-            Some(reason) => BatchOutcome::ScopeEnded {
-                reason,
-                closed: Vec::new(),
-            },
+        return Ok(match scope_end.zip(finish) {
+            Some((reason, finish)) => BatchOutcome::Stopped(
+                scope_ended(writer, seams, run_id, finish, &reason, &[]).await,
+            ),
             None => BatchOutcome::Closed,
         });
     }
@@ -4574,16 +4602,30 @@ where
     let (dispatched, sleep_left) = broca_core::keep_warm_wait::wait_tools_with_spend(
         async {
             let dispatched = dispatch_all(writer, seams, &plan).await?;
-            // A sleep cut short by shutdown stays open for the resumed run to finish.
-            let sleep_left = persistent::sleeps(
-                writer,
-                seams,
-                (run_id, &batch_id),
-                calls,
-                &plans,
-                sends_read,
-            )
-            .await?;
+            let sleep_left = match &dispatched {
+                // A sleep starts when the calls before it have their results, and a provider still
+                // holds one. The run pauses for that result, which is stored as soon as it
+                // comes; the resumed run then sleeps.
+                Dispatched::Held(_) => plans
+                    .iter()
+                    .any(|plan| matches!(plan, CallPlan::Sleep { .. })),
+                // The run ends with this batch, so nothing in it sleeps.
+                Dispatched::All {
+                    scope_end: Some(_), ..
+                } => false,
+                // A sleep cut short by shutdown stays open for the resumed run to finish.
+                Dispatched::All { .. } => {
+                    persistent::sleeps(
+                        writer,
+                        seams,
+                        (run_id, &batch_id),
+                        calls,
+                        &plans,
+                        sends_read,
+                    )
+                    .await?
+                }
+            };
             Ok::<_, LoopError>((dispatched, sleep_left))
         },
         warming.map(|warming| warming.wait(&seams.cancel, sent)),
@@ -4609,11 +4651,14 @@ where
             None,
         ),
     };
+    if let Some(reason) = &scope_end {
+        leave_clock_calls(&mut plans, calls, &clock_now, reason, (seams.now_ms)());
+    }
     // The answers, back in the message's order, with each synthesized terminal in its place.
     let mut records = Vec::new();
-    // A repeat of a clock call's id waits while a sleep the shutdown cut short leaves clock calls
-    // unanswered: an outcome names only its id, and reading the session back would give the
-    // repeat's error to the first copy still open.
+    // A repeat of a clock call's id waits while clock calls are unanswered, because a shutdown cut
+    // a sleep short or a provider's hold kept one from starting: an outcome names only its id, and
+    // reading the session back would give the repeat's error to the first copy still open.
     let clock_ids: std::collections::HashSet<&ToolCallId> = calls
         .iter()
         .zip(&plans)
@@ -4674,6 +4719,12 @@ where
     // barrier, after its end, read as it closes.
     let ordered = Box::pin(ordered_sends(writer, sends_read)).await?;
     let closed_at = (seams.now_ms)();
+    // The same write ends a run whose scope is gone.
+    let ended = match &scope_end {
+        Some(_) => Some(scope_ended_record(writer, seams, run_id)?),
+        None => None,
+    };
+    let (finish, mut end) = ended.unzip();
     let mut records = Some(records);
     let cancelling = !closed.is_empty();
     writer
@@ -4702,6 +4753,10 @@ where
                     );
                     batch.extend(firings);
                 }
+                if let Some(end) = end.take() {
+                    batch.extend(placed_copies(operations, run_id));
+                    batch.push(end);
+                }
                 batch
             },
             true,
@@ -4710,8 +4765,9 @@ where
     if let Some(changes) = changes {
         changes.tell(writer, seams).await;
     }
-    if let Some(reason) = scope_end {
-        return Ok(BatchOutcome::ScopeEnded { reason, closed });
+    if let Some((reason, finish)) = scope_end.zip(finish) {
+        let finished = scope_ended(writer, seams, run_id, finish, &reason, &closed).await;
+        return Ok(BatchOutcome::Stopped(finished));
     }
     if !closed.is_empty() {
         return Ok(BatchOutcome::Cancelled(closed));

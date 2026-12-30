@@ -18,21 +18,24 @@ async fn a_closed_chat_goes_on_when_the_sign_ins_change() {
         store.registry.enable_restart_resumes();
         let sent = store
             .registry
-            .route_submission_with_order(
+            .route_submission(
                 &store.key,
-                RunId("r1".into()),
-                store.caller.shape("r1", &SendKey::Minted, request("first")),
-                RunKind::FreshOrResume,
-                SendKey::Minted,
-                false,
-                broca_protocol::Delivery::Queue,
-                None,
-                None,
-                None,
-                None,
-                class.map(str::to_owned),
-                false,
-                None,
+                crate::session_cmd::ActorSend {
+                    list_wait: Default::default(),
+                    session_class: class.map(str::to_owned),
+                    retention: None,
+                    stop_sequences_named: false,
+                    conversation_key: None,
+                    title: None,
+                    run_id: Some(RunId("r1".into())),
+                    request: Box::new(store.caller.shape("r1", &SendKey::Minted, request("first"))),
+                    kind: RunKind::FreshOrResume,
+                    key: SendKey::Minted,
+                    skip_materialization: false,
+                    delivery: broca_protocol::Delivery::Queue,
+                    plan: None,
+                    order: None,
+                },
             )
             .await
             .unwrap();

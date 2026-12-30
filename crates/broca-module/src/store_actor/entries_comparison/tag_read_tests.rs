@@ -878,21 +878,24 @@ async fn app_message_session() -> Side {
     let key = SendKey::SendId("app-send-1".into());
     let outcome = side
         .registry
-        .route_submission_with_order(
+        .route_submission(
             &side.key,
-            RunId("r2".into()),
-            side.caller.shape("r2", &key, typed),
-            RunKind::FreshOrResume,
-            key,
-            false,
-            broca_protocol::Delivery::Queue,
-            Some(planned("plan-1", None)),
-            None,
-            None,
-            None,
-            None,
-            false,
-            None,
+            crate::session_cmd::ActorSend {
+                list_wait: Default::default(),
+                session_class: None,
+                retention: None,
+                stop_sequences_named: false,
+                conversation_key: None,
+                title: None,
+                run_id: Some(RunId("r2".into())),
+                request: Box::new(side.caller.shape("r2", &key, typed)),
+                kind: RunKind::FreshOrResume,
+                key,
+                skip_materialization: false,
+                delivery: broca_protocol::Delivery::Queue,
+                plan: Some(Box::new(planned("plan-1", None))),
+                order: None,
+            },
         )
         .await
         .expect("the session opens");

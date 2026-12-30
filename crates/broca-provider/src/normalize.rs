@@ -1267,8 +1267,87 @@ pub(crate) fn context_overflow_code<'a>(
         {
             Some(code.unwrap_or("context_length_exceeded"))
         }
+        // These providers give an overflow only a generic code, or one of their own, so callers
+        // get OpenAI's stable code for it.
+        WireFamilyId::OpenAiChat if chat_context_overflow(code, message) => {
+            Some("context_length_exceeded")
+        }
+        WireFamilyId::OpenAiChat | WireFamilyId::OpenAiResponses
+            if grok_context_overflow(code, message) =>
+        {
+            Some("context_length_exceeded")
+        }
         _ => None,
     }
+}
+
+/// The "conversation is too long" refusals of the providers on the OpenAI Chat format that don't
+/// send OpenAI's `context_length_exceeded`. Each sentence is matched from its start and only
+/// together with the code its provider sends, so a sentence quoted inside another refusal, or the
+/// same words under another code, stays an ordinary invalid request.
+fn chat_context_overflow(code: Option<&str>, message: &str) -> bool {
+    match code {
+        None | Some("invalid_request_error") => {
+            // DeepSeek (type and code `invalid_request_error`):
+            // https://github.com/evalstate/fast-agent/issues/621
+            // OpenRouter (a numeric `code` of 400, which is no provider code):
+            // https://github.com/earendil-works/pi/issues/10497
+            let too_many_requested = message
+                .strip_prefix("This model's maximum context length is ")
+                .and_then(|rest| after_number(rest, " tokens. However, you requested "))
+                .or_else(|| {
+                    message
+                        .strip_prefix("This endpoint's maximum context length is ")
+                        .and_then(|rest| {
+                            after_number(rest, " tokens. However, you requested about ")
+                        })
+                })
+                .and_then(|rest| after_number(rest, " tokens ("))
+                .is_some();
+            // Kimi (type `invalid_request_error`, no code), with and without the lead-in:
+            // https://github.com/MoonshotAI/kimi-cli/issues/2011
+            // https://www.kimi.com/code/docs/en/kimi-code/error-reference
+            let over_kimi_limit = message
+                .strip_prefix("Invalid request: ")
+                .unwrap_or(message)
+                .strip_prefix("Your request exceeded model token limit: ")
+                .and_then(|rest| after_number(rest, ""))
+                .is_some();
+            too_many_requested || over_kimi_limit
+        }
+        // Z.ai's documented code for a prompt that is too long, in the words of its error table
+        // (https://docs.z.ai/api-reference/api-code), of the Chinese one
+        // (https://docs.bigmodel.cn/cn/api/api-code), and of the Chinese endpoint's live answers
+        // (https://github.com/earendil-works/pi/issues/10208).
+        Some("1261") => matches!(
+            message.trim_end_matches('.'),
+            "Prompt too long" | "Prompt exceeds max length" | "Prompt 超长"
+        ),
+        _ => false,
+    }
+}
+
+/// xAI's refusal of a prompt that is too long, the same on its Chat and Responses APIs. Reports
+/// show it with the code `Client specified an invalid argument`
+/// (https://github.com/scross01/chatbridge/issues/1) and, later, `invalid-argument`
+/// (https://github.com/tsnl/myco/issues/185).
+fn grok_context_overflow(code: Option<&str>, message: &str) -> bool {
+    matches!(
+        code,
+        Some("invalid-argument" | "Client specified an invalid argument")
+    ) && message
+        .strip_prefix("This model's maximum prompt length is ")
+        .and_then(|rest| after_number(rest, " but the request contains "))
+        .and_then(|rest| after_number(rest, " tokens"))
+        .is_some()
+}
+
+/// What follows the number `text` begins with and then `next`; `None` when either is missing.
+fn after_number<'a>(text: &'a str, next: &str) -> Option<&'a str> {
+    let rest = text.trim_start_matches(|c: char| c.is_ascii_digit());
+    (rest.len() < text.len())
+        .then(|| rest.strip_prefix(next))
+        .flatten()
 }
 
 pub(crate) fn classify_error(code: Option<&str>, status: Option<u16>) -> Option<ErrorClass> {

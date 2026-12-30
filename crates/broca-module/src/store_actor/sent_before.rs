@@ -57,6 +57,22 @@ pub(super) struct EarlierSend {
     run_id: String,
 }
 
+/// Why the messages of the chat can't be read now. The same send may be answered later.
+#[derive(Debug)]
+#[expect(dead_code, reason = "the log says which one")]
+enum Unread {
+    /// Those of this session.
+    Here(SessionError),
+    /// Those of an earlier one.
+    Earlier(PartError),
+}
+
+impl From<SessionError> for Unread {
+    fn from(error: SessionError) -> Self {
+        Self::Here(error)
+    }
+}
+
 /// A message found for a send.
 struct Found {
     mid: String,
@@ -81,7 +97,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         };
         let found = match self.came_with_chat(app_id, sender, request).await {
             Ok(None) => self.in_earlier_session(app_id, sender, request).await,
-            found => found,
+            found => found.map_err(Unread::from),
         };
         let found = match found {
             Ok(found) => found?,
@@ -189,7 +205,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         app_id: &str,
         sender: &str,
         request: &SubmissionRequest,
-    ) -> Result<Option<Found>, SessionError> {
+    ) -> Result<Option<Found>, Unread> {
         let Some(part) = last_own(self.session.head().earlier()).cloned() else {
             return Ok(None);
         };
@@ -204,14 +220,14 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             return Ok(None);
         };
         let found = self.message_of(&part, send, request).await;
-        Ok(found.unwrap_or_else(|error| self.passed_over(&error)))
+        found.or_else(|error| self.passed_over(error))
     }
 
-    /// The sends in the sealed messages `part`. `None` when they can't be read now.
+    /// The sends in the sealed messages `part`. `None` when nobody can read them any more.
     async fn sent_to_earlier(
         &mut self,
         part: &EarlierPart,
-    ) -> Result<Option<Arc<SentToEarlier>>, SessionError> {
+    ) -> Result<Option<Arc<SentToEarlier>>, Unread> {
         if let Some(kept) = &self.sent_to_earlier {
             return Ok(Some(Arc::clone(kept)));
         }
@@ -231,7 +247,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             let sends = async { sends_in(&self.open_part(part).await?.part, since_ms).await };
             match sends.await {
                 Ok(sends) => sends,
-                Err(error) => return Ok(self.passed_over(&error)),
+                Err(error) => return self.passed_over(error),
             }
         };
         let sent = Arc::new(SentToEarlier {
@@ -272,11 +288,25 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         crate::chat_parts::opened(&stores, part).await
     }
 
-    /// A chat goes on whether or not its sealed messages can be read, so the send counts as new.
-    fn passed_over<T>(&self, error: &PartError) -> Option<T> {
+    /// A chat goes on when its sealed messages are lost, so the send counts as new then. When they
+    /// can only not be read now, the send waits: counted as new, it might run a second time.
+    fn passed_over<T>(&self, error: PartError) -> Result<Option<T>, Unread> {
+        let passes = match error {
+            // Without a key that is still being read, nothing says that this one ever comes, and
+            // the chat would take no message for a week.
+            PartError::KeyUnavailable => {
+                let registry = self.registry.as_ref();
+                let stores = registry.and_then(|registry| registry.store_runtime());
+                stores.is_some_and(|stores| stores.deployment().has_pending_keys())
+            }
+            error => error.retryable(),
+        };
+        if passes {
+            return Err(Unread::Earlier(error));
+        }
         tracing::warn!(session = ?self.key, reason = error.reason(),
             "an earlier part of the chat can't be asked for a repeated send");
-        None
+        Ok(None)
     }
 }
 

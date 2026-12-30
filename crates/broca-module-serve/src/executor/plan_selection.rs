@@ -2,11 +2,12 @@ use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
 
-use broca_catalog::{live::WireFamilyId, CatalogSnapshot};
-use broca_module::executor::{CreatingPlanSelection, CreatingPlanSelectionError};
-use broca_module_serve::auth_routing::{
-    catalog_provider, default_method, family_for_method, CatalogProvider,
+use broca_catalog::{
+    live::{family_for_method, WireFamilyId},
+    CatalogSnapshot,
 };
+use broca_module::executor::{CreatingPlanSelection, CreatingPlanSelectionError};
+use broca_module_serve::auth_routing::{catalog_provider, default_method, CatalogProvider};
 use broca_protocol::{request::SubmissionRequest, AuthRequest, LogicalServiceTier};
 use broca_provider::service_tier::levels::{routing_wire_api, TierRoute};
 use broca_subc::vault::ScopedList;
@@ -193,9 +194,10 @@ impl LiveLoopExecutor {
             let resolved = broca_provider::variant::resolve_variant(
                 family,
                 &format!("{served}/{model_id}"),
-                &model.id,
                 &model.reasoning_options,
                 model.limits.max_output,
+                // Only the names count here, and thinking changes none.
+                None,
                 variant,
             )
             .map_err(|error| error.to_string())?;

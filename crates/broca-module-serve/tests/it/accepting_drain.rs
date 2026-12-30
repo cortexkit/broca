@@ -823,6 +823,43 @@ async fn accepting_drain_recovers_a_scope_reopen_under_its_new_epoch() {
     rig.finish().await;
 }
 
+/// The owner's first send under its scope to a chat that had none comes during the drain. It is
+/// answered `pending`, and its run after the restart is on that scope, not on none.
+#[tokio::test]
+async fn accepting_drain_recovers_an_adopted_scope() {
+    let mut rig = Rig::start_with_scopes("drain-recover-adoption").await;
+    let owner = Principal::Reserved {
+        module_id: "prefrontal-core".into(),
+    };
+    rig.bind_with_scope(8, Some(owner), None).await;
+    bind_drain_scope(&mut rig, 9, 1).await;
+    rig.script.push(&[Step::Text("first answer")]);
+    let first = queue_send(&mut rig, 8, "first", "before any scope").await;
+    assert_eq!(result(&first)["state"], "active");
+    wait_for_first_epoch_to_finish(&rig).await;
+
+    begin_drain_with_work_in_flight(&mut rig).await;
+    let adopting = queue_send(&mut rig, 9, "adopt", "adopt after restart").await;
+    let pending = result(&adopting);
+    assert_eq!(pending["state"], "pending", "{pending}");
+    let rig = restart_after_drain(rig).await;
+    rig.registry().enable_restart_resumes();
+    let sweep = rig.registry().recover_store_crash_orphans().await.unwrap();
+    assert!(sweep.failed.is_empty(), "{sweep:?}");
+    let records = rig.wait_for_finished(2).await;
+    let scopes: Vec<_> = records
+        .iter()
+        .filter_map(|record| match record {
+            Record::RunStart(start) => {
+                Some(serde_json::to_value(&start.scope).unwrap()["ref"].clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(scopes, [Value::Null, json!("drain-head")]);
+    rig.finish().await;
+}
+
 #[tokio::test]
 async fn accepting_drain_deadline_stops_admission_while_step_is_stuck() {
     let mut rig = Rig::start("accepting-drain-deadline").await;

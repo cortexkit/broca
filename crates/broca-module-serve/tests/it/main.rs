@@ -53,6 +53,7 @@ mod anthropic_thinking_echo_live;
 mod cache_shared_prefix_render;
 mod captured_replay_e2e;
 mod chatgpt_websocket_live;
+mod delivery_rig_self_tests;
 mod early_args_boot;
 mod engram_descriptor;
 mod fork_answer_serve;

@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+from contextlib import closing
 from pathlib import Path
 import shutil
 import signal
@@ -78,7 +79,7 @@ class DeployFixture(Fixture):
         self.state_root = self.home / "model runner state"
         self.state_root.mkdir()
         self.env["BROCA_STATE_ROOT"] = str(self.state_root)
-        with sqlite3.connect(self.state_root / "run-index.db") as db:
+        with closing(sqlite3.connect(self.state_root / "run-index.db")) as db, db:
             db.execute("CREATE TABLE agent_data_session_ref "
                        "(address TEXT, project_root TEXT, harness TEXT, session TEXT)")
             db.execute("INSERT INTO agent_data_session_ref VALUES (?, ?, ?, ?)",
@@ -263,6 +264,7 @@ class DeployTests(DeployFixture):
         self.assertIn("Rollback:", result.stderr)
 
     def test_success_passes_probes_and_approval_reports_pid_and_only_then_publishes(self):
+        self.env.pop("PYTHONDONTWRITEBYTECODE", None)
         result = self.deploy("--live-approved")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         records = dict(self.records())

@@ -4,6 +4,7 @@ use super::*;
 use broca_session_store::{fold::operations::Operations, session::StoredLedger};
 use std::collections::HashMap;
 use std::time::Instant;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use tracing::Instrument as _;
 
@@ -12,6 +13,12 @@ use crate::startup_memory::{Pass, PassMemory};
 
 mod startup_shapes;
 pub(super) use startup_shapes::StartupShapes;
+
+/// How many sessions the sweep has open at once whose work isn't going on yet. A turn that goes on
+/// first waits for its sign-in and its account, up to minutes when the vault or routing is slow, so
+/// this is apart from the few places for reading sessions from disk: the sweep goes on finding
+/// other sessions meanwhile.
+pub(crate) const MAX_OPENS: usize = 8;
 
 /// The rebuildable candidate sets live inside the class roots already covered by backup.
 pub fn prepare_directories(state_root: &Path) -> std::io::Result<()> {
@@ -183,13 +190,22 @@ mod sign_in_limit_tests {
 }
 
 /// Whether `run`'s current account is one routing chose for its admission, the only kind a run
-/// paused for sign-in can ask routing to move off when the session opens. A run whose account
-/// can't be read is taken as not routed: opening could not ask for it either.
+/// paused for sign-in can ask routing to move off when the session opens. An account that only
+/// can't be read just now may be one, so opening reads it again. One whose record is damaged is
+/// taken as not routed: opening could not ask for it either.
 pub(crate) fn sign_in_move_routed(
     run: &broca_session_store::fold::operations::Run,
     parts: &dyn broca_session_loop::parts::Parts,
 ) -> bool {
-    broca_session_loop::account_move::current_auth_selection(run, parts)
+    use broca_session_loop::parts::{read_checked, PartReadError};
+    let selection = read_checked(parts, |parts| {
+        broca_session_loop::account_move::current_auth_selection(run, parts)
+            .map_err(|error| format!("{error:?}"))
+    });
+    if matches!(selection, Err(PartReadError::Transient(_))) {
+        return true;
+    }
+    selection
         .ok()
         .flatten()
         .and_then(|selection| selection.account_decision)
@@ -391,6 +407,8 @@ impl StoreRecoverySweep {
 struct RecoveryWaits {
     head_read: Duration,
     read_slot: Duration,
+    /// For one of the [`MAX_OPENS`] places. Reported as time in the queue.
+    opening_place: Duration,
     writer_open: Duration,
     actor_recovery: Duration,
     resume_admission: Duration,
@@ -406,6 +424,8 @@ impl RecoveryWaits {
         opened_for: Option<&str>,
         recovery: &CandidateRecovery,
     ) {
+        let queued = queued + self.opening_place;
+        let elapsed = elapsed.saturating_sub(self.opening_place);
         let inspection = elapsed.saturating_sub(
             self.head_read
                 + self.read_slot
@@ -574,19 +594,27 @@ impl crate::registry::LineageRegistry {
         let mut classes = StorageClass::ALL.into_iter();
         let mut rebuilding = Vec::new();
         let mut candidates: Option<(Arc<Inventory>, std::vec::IntoIter<SessionAddr>)> = None;
-        // Store reads can block inside a poll, so each candidate needs its own task. Bound the
-        // tasks to the closed-view load width, but hold actual load permits only for disk loads.
+        // Store reads can block inside a poll, so each candidate needs its own task. As many are
+        // read at once as the closed-view load width allows, but actual load permits are held only
+        // for disk loads. A candidate that has to be opened gives its place back first and waits,
+        // with little more than its address in memory, for one of the places for opening.
+        let reading = Arc::new(Semaphore::new(crate::closed_view_load::MAX_BUILDS));
+        let opening = Arc::new(Semaphore::new(MAX_OPENS));
+        let mut all_listed = false;
         let mut recoveries = JoinSet::new();
         let mut in_flight = HashMap::new();
         loop {
-            while recoveries.len() < crate::closed_view_load::MAX_BUILDS && !stopping.is_cancelled()
-            {
+            while !all_listed && !stopping.is_cancelled() {
+                let Ok(place) = Arc::clone(&reading).try_acquire_owned() else {
+                    break;
+                };
                 let Some((inventory, addr)) =
                     candidates.as_mut().and_then(|(inventory, addresses)| {
                         addresses.next().map(|addr| (Arc::clone(inventory), addr))
                     })
                 else {
                     let Some(class) = classes.next() else {
+                        all_listed = true;
                         break;
                     };
                     let runtime = Arc::clone(&runtime);
@@ -622,6 +650,7 @@ impl crate::registry::LineageRegistry {
                 let (registry, runtime) = (self.clone(), Arc::clone(&runtime));
                 let candidate = (inventory.class, addr.clone());
                 let writer_memory = Arc::clone(&writer_memory);
+                let opening = Arc::clone(&opening);
                 let task = recoveries.spawn(
                     accounted(async move {
                         registry
@@ -631,6 +660,7 @@ impl crate::registry::LineageRegistry {
                                 &addr,
                                 &writer_memory,
                                 queued_at,
+                                (place, &opening),
                             )
                             .await
                     })
@@ -645,6 +675,8 @@ impl crate::registry::LineageRegistry {
                     return Ok(sweep);
                 }
                 joined = recoveries.join_next_with_id() => joined,
+                // A candidate gave its place back and waits to be opened.
+                _ = reading.acquire(), if !all_listed => continue,
             };
             let Some(joined) = joined else {
                 break;
@@ -708,6 +740,7 @@ impl crate::registry::LineageRegistry {
         addr: &SessionAddr,
         writer_memory: &OnceLock<PassMemory>,
         queued_at: Instant,
+        (place, opening): (OwnedSemaphorePermit, &Semaphore),
     ) -> CandidateRecovery {
         let Inventory {
             class,
@@ -876,6 +909,13 @@ impl crate::registry::LineageRegistry {
             opened_for = Some(owed);
             super::recovery_index::insert(root, addr)
                 .map_err(|error| format!("register recovery: {error}"))?;
+            drop(place);
+            let started = Instant::now();
+            let _opening = opening.acquire().await.expect("opening places stay open");
+            waits.opening_place = started.elapsed();
+            if stopping.is_cancelled() {
+                return Ok(Disposition::Stopping);
+            }
             writer_memory.get_or_init(|| Pass::ResumedWriterOpens.start());
             let recovered = self.recover_store_writer(&key, &mut waits).await;
             match recovered {

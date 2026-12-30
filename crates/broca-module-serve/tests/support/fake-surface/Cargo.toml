@@ -16,8 +16,8 @@ path = "src/main.rs"
 
 [dependencies]
 base64 = "=0.22.1"
-subc-protocol = "=0.40.14"
-subc-transport = "=0.20.3"
+subc-protocol = "=0.40.17"
+subc-transport = "=0.20.4"
 serde_json = { version = "1", features = ["raw_value"] }
 tokio = { version = "1", features = ["rt", "io-util", "net", "time"] }
 

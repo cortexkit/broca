@@ -7,4 +7,3 @@
 //! the suite slow to build and slow to start.
 
 mod ck_wire_golden;
-mod opaque_probe;

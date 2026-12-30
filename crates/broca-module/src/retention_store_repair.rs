@@ -48,39 +48,16 @@ impl RetentionService {
         let triple = crate::store_open::triple(&key);
         let deleted = self
             .delete_expired_store_session(
-                runtime, backend, class, addr, &key, &triple, now_ms, None,
+                runtime,
+                backend,
+                class,
+                addr,
+                &key,
+                &triple,
+                (now_ms, true),
+                None,
             )
             .await?;
         Ok(deleted.then_some(key))
-    }
-
-    /// Keeps `deadline`, which has come, as the one the session at `addr` had before the repair
-    /// that left it at `position`.
-    pub(crate) fn keep_repaired_deadline(&self, addr: &str, position: Position, deadline: u64) {
-        self.store
-            .repaired
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(addr.to_owned(), (position, deadline));
-    }
-
-    /// The deadline the session at `addr` had before the repair that left it at `position`, when
-    /// it had already come then.
-    pub(super) fn repaired_deadline(&self, addr: &str, position: &Position) -> Option<u64> {
-        self.store
-            .repaired
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(addr)
-            .filter(|(at, _)| at == position)
-            .map(|(_, deadline)| *deadline)
-    }
-
-    pub(super) fn forget_repaired_deadline(&self, addr: &str) {
-        self.store
-            .repaired
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(addr);
     }
 }

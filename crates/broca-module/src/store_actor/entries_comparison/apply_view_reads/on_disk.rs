@@ -109,26 +109,32 @@ impl OnDisk {
     ) {
         let sent = self
             .registry
-            .route_submission_with_order(
+            .route_submission(
                 &self.key,
-                RunId(run_id.into()),
-                self.caller
-                    .shape(run_id, &SendKey::Minted, untooled("go on")),
-                RunKind::FreshOrResume,
-                SendKey::Minted,
-                false,
-                broca_protocol::Delivery::Queue,
-                Some(SendPlan {
-                    identity: "plan-1".into(),
-                    manifest: manifest.map(Arc::new),
-                    model_check: None,
-                }),
-                None,
-                None,
-                None,
-                None,
-                false,
-                None,
+                crate::session_cmd::ActorSend {
+                    list_wait: Default::default(),
+                    session_class: None,
+                    retention: None,
+                    stop_sequences_named: false,
+                    conversation_key: None,
+                    title: None,
+                    run_id: Some(RunId(run_id.into())),
+                    request: Box::new(self.caller.shape(
+                        run_id,
+                        &SendKey::Minted,
+                        untooled("go on"),
+                    )),
+                    kind: RunKind::FreshOrResume,
+                    key: SendKey::Minted,
+                    skip_materialization: false,
+                    delivery: broca_protocol::Delivery::Queue,
+                    plan: Some(Box::new(SendPlan {
+                        identity: "plan-1".into(),
+                        manifest: manifest.map(Arc::new),
+                        model_check: None,
+                    })),
+                    order: None,
+                },
             )
             .await
             .unwrap();

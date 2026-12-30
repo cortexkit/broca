@@ -29,20 +29,22 @@ pub(super) async fn send(
     next.scope = broca_protocol::SendScope::Unstamped;
     let (reply, outcome) = oneshot::channel();
     let command = LineageCmd::Send {
-        list_wait: Default::default(),
-        session_class: None,
-        retention: None,
-        stop_sequences_named: false,
-        conversation_key: None,
-        title: None,
-        run_id: Some(RunId(run.into())),
-        request: Box::new(next),
-        kind: crate::RunKind::FreshOrResume,
-        key: SendKey::Minted,
-        skip_materialization: false,
-        delivery,
-        plan: None,
-        order,
+        send: crate::session_cmd::ActorSend {
+            list_wait: Default::default(),
+            session_class: None,
+            retention: None,
+            stop_sequences_named: false,
+            conversation_key: None,
+            title: None,
+            run_id: Some(RunId(run.into())),
+            request: Box::new(next),
+            kind: crate::RunKind::FreshOrResume,
+            key: SendKey::Minted,
+            skip_materialization: false,
+            delivery,
+            plan: None,
+            order,
+        },
         reply,
     };
     assert!(commands.send(command).await.is_ok());

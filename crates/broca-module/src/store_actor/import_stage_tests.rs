@@ -329,7 +329,7 @@ async fn read_back(module: &Module, reply: &FileImportReply) -> Read {
         .read(
             &module.registry,
             &bind(),
-            crate::store_reads::StoreReadRequest::Entries {
+            crate::store_reads::query::Entries {
                 from: 1,
                 limit: 100,
             },
@@ -337,7 +337,7 @@ async fn read_back(module: &Module, reply: &FileImportReply) -> Read {
         .await
         .unwrap()
         .expect("session.entries");
-    let crate::store_reads::StoreReadReply::Entries(Ok(entries)) = entries else {
+    let Ok(entries) = entries else {
         panic!("session.entries refused")
     };
     Read {

@@ -24,6 +24,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::connection::{ConnError, RouteOpenRetry, SubcConnection};
+use crate::route_close::OwnRoute;
 
 /// The module whose management surface answers `flow.private_content_providers`.
 pub const BASAL_MODULE: &str = "basal";
@@ -140,12 +141,14 @@ impl FlowProvidersClient {
             )
             .await
             .map_err(|error| FlowProvidersError::Route(error.to_string()))?;
+        let route = OwnRoute::new(route, self.conn.route_closer());
         let body = serde_json::to_vec(&request_body(flow_id))
             .map_err(|error| FlowProvidersError::Protocol(error.to_string()));
-        let reply = match body {
+        match body {
             Ok(body) => match tokio::time::timeout(
                 QUERY_TIMEOUT,
-                self.conn.route_unary_reply(&route, body, QUERY_TIMEOUT),
+                self.conn
+                    .route_unary_reply(&route.handle, body, QUERY_TIMEOUT),
             )
             .await
             {
@@ -155,9 +158,7 @@ impl FlowProvidersClient {
                 ))),
             },
             Err(error) => Err(error),
-        };
-        let _ = self.conn.route_close(&route).await;
-        reply
+        }
     }
 }
 
@@ -247,6 +248,34 @@ mod tests {
                 })
             );
         }
+    }
+
+    /// The caller stops waiting while Basal still works on its answer. The connection is Model
+    /// Runner's own and lives on, so the route has to be closed without it.
+    #[tokio::test]
+    async fn a_question_given_up_closes_its_route() {
+        let (conn, route, mut basal) = SubcConnection::in_process_for_test(5, 3);
+        let identity = BindIdentity::new("project", "test", "given-up");
+        let client = FlowProvidersClient::new(Arc::new(conn), identity);
+        tokio::select! {
+            answer = client.query("flow") => panic!("no answer was given yet: {answer:?}"),
+            () = async {
+                let open = basal.next_request().await;
+                let opened = subc_control::ClientControlResponse::RouteOpen {
+                    route_channel: route.channel,
+                    route_epoch: route.epoch,
+                    request_window: None,
+                    watch_window: None,
+                };
+                assert!(basal.reply(&open, serde_json::to_vec(&opened).unwrap()));
+                basal.next_request().await;
+            } => {}
+        }
+        let closed = basal.next_closed_route();
+        let closed = tokio::time::timeout(broca_test_support::EVENT_HANG_GUARD, closed)
+            .await
+            .expect("the route stays open");
+        assert_eq!(closed, route.channel);
     }
 
     #[test]

@@ -2,43 +2,24 @@
 //!
 //! Client-facing JSON types live in [`broca_wire`] and are re-exported here so existing
 //! `broca_module_serve::wire` call sites keep their paths. This module retains only conversions
-//! into the coordinator's transport-agnostic request types and import-specific types.
+//! into the coordinator's transport-agnostic types.
 
 use broca_module::executor::RunKind;
 use broca_module::serve::{SendRequest, SessionImportResponse, SubscribeFrom};
 use broca_protocol::content::{ContentBlock, Message, Role};
 use broca_protocol::request::{AuthRequest, ModelHandle};
 use broca_protocol::{BindIdentity, RunId, SubmissionRequest};
-use serde::{Deserialize, Serialize};
 
 pub use broca_wire::{
-    AuthParams, CancelParams, CursorWire, FromWire, ModelParams, ReadParams, ReadResult,
-    RetractParams, RouteRequest, RunStatusResponse, SendParams, SendResult,
-    SessionReadLineageState, SessionReadMessage, SessionReadResponse, StatusParams, SubscribeEvent,
-    SubscribeParams, VaultAuditMissing, VaultAuditParams, VaultAuditResponse, VaultAuditRow,
+    AuthParams, CancelParams, CursorWire, FromWire, ImportOriginKind, ImportOriginParams,
+    ImportParams, ModelParams, ReadParams, ReadResult, RetractParams, RouteRequest,
+    RunStatusResponse, SendParams, SendResult, SessionReadLineageState, SessionReadMessage,
+    SessionReadResponse, StatusParams, SubscribeEvent, SubscribeParams, VaultAuditMissing,
+    VaultAuditParams, VaultAuditResponse, VaultAuditRow,
 };
 pub use broca_wire::{
     MemoryCache, MemoryHolders, MemoryReport, MemoryReportParams, MemorySession, MemorySetupPart,
 };
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ImportParams {
-    pub messages: Vec<Message>,
-    pub import_id: String,
-    pub origin: ImportOriginParams,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ImportOriginParams {
-    pub kind: ImportOriginKind,
-    pub source_ref: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ImportOriginKind {
-    Import,
-}
 
 pub type ImportResult = SessionImportResponse;
 

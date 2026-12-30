@@ -19,25 +19,50 @@ impl SubcConnection {
         retry: RouteOpenRetry,
     ) -> ConnResult<RouteHandle> {
         self.retry_open_through_gate(GateTarget::management_surface(module_id), retry, || {
-            self.route_open_management_scoped_single_attempt(module_id, identity, &scope)
+            self.route_open_target(
+                RouteTarget::ManagementSurface {
+                    module_id: module_id.to_owned(),
+                },
+                identity,
+                Some(scope.clone()),
+                None,
+            )
         })
         .await
     }
 
-    /// One scoped management open for callers that supply their own gated retry loop.
-    pub(crate) async fn route_open_management_scoped_single_attempt(
+    /// Ask Spending Tracker and AI Model Routing how much of a spending limit is
+    /// reserved for unfinished work. Other management clients do not opt in.
+    pub async fn route_open_spending_within(
         &self,
         module_id: &str,
         identity: &BindIdentity,
-        scope: &ScopeSelector,
+        retry: RouteOpenRetry,
     ) -> ConnResult<RouteHandle> {
-        self.route_open_target(
+        self.retry_open_through_gate(GateTarget::management_surface(module_id), retry, || {
+            self.route_open_spending_once(module_id, identity, None)
+        })
+        .await
+    }
+
+    /// When a session chooses an account under its own scope, the caller handles retries.
+    /// Declare the reserved-amount capability again on every replacement channel.
+    pub(crate) async fn route_open_spending_once(
+        &self,
+        module_id: &str,
+        identity: &BindIdentity,
+        scope: Option<&ScopeSelector>,
+    ) -> ConnResult<RouteHandle> {
+        self.route_open_target_with_capabilities(
             RouteTarget::ManagementSurface {
-                module_id: module_id.to_string(),
+                module_id: module_id.to_owned(),
             },
             identity,
-            Some(scope.clone()),
+            scope.cloned(),
             None,
+            Some(vec![
+                broca_protocol::spend_budget::OPEN_SPEND_LIMIT_CONSUMER.into(),
+            ]),
         )
         .await
     }

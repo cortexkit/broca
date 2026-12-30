@@ -1386,14 +1386,24 @@ async fn caller_cancel_during_pre_user_discards_send_without_interrupting_run() 
     let request=serde_json::from_value(json!({"model":{"provider_module_id":"fake","model_id":"fake"},"input":[{"role":"user","content":[{"type":"text","text":"cancelled"}]}]})).unwrap();
     let pending = tokio::spawn(async move {
         registry
-            .route_submission_with_delivery(
+            .route_submission(
                 &key,
-                broca_protocol::RunId("cancelled-send".into()),
-                request,
-                broca_module::RunKind::FreshOrResume,
-                broca_module::actor::SendKey::SendId("cancelled-send".into()),
-                false,
-                broca_protocol::Delivery::Interrupt,
+                broca_module::session_cmd::ActorSend {
+                    list_wait: Default::default(),
+                    session_class: None,
+                    retention: None,
+                    stop_sequences_named: false,
+                    conversation_key: None,
+                    title: None,
+                    run_id: Some(broca_protocol::RunId("cancelled-send".into())),
+                    request: Box::new(request),
+                    kind: broca_module::RunKind::FreshOrResume,
+                    key: broca_module::actor::SendKey::SendId("cancelled-send".into()),
+                    skip_materialization: false,
+                    delivery: broca_protocol::Delivery::Interrupt,
+                    plan: None,
+                    order: None,
+                },
             )
             .await
     });

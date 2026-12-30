@@ -2,6 +2,42 @@ use super::*;
 use broca_protocol::content::{ToolCall, ToolOutput, ToolResult};
 use broca_session_store::record::{Assistant, BatchStart, Input, StepEnd};
 
+#[test]
+fn runner_high_water_counts_the_earlier_reply_with_its_stored_rule() {
+    let runner = RunnerTags {
+        run_id: "synthetic-run".into(),
+        rules: broca_protocol::tags::ComputedRules {
+            render: true,
+            clean: true,
+        },
+        checkpoint: 10,
+    };
+    let mut reply = multi_message_batch().remove(1);
+    let Record::Assistant(assistant) = &mut reply else {
+        unreachable!("fixture assistant")
+    };
+    std::sync::Arc::make_mut(&mut assistant.message).content = vec![ContentBlock::Text {
+        text: "§12§ §5".into(),
+    }];
+    let mut facts = entry_facts(&reply, 1, "reply".into(), None, 10, true);
+    facts.run_id = Some(runner.run_id.clone().into());
+    facts.runner_tag_base = Some(10);
+    facts.clean_reply = true;
+    for (rule, expected) in [(None, 10), (Some(ReplyCleaning::SECTION_SIGNS), 11)] {
+        let mut conversation = Conversation::new(false);
+        conversation.apply(&reply).unwrap();
+        facts.reply_cleaning = rule;
+        conversation
+            .apply(&Record::EntryFacts(std::sync::Arc::new(facts.clone())))
+            .unwrap();
+        assert_eq!(
+            runner_high_water(&conversation, &runner),
+            expected,
+            "{rule:?}"
+        );
+    }
+}
+
 fn multi_message_batch() -> Vec<Record> {
     vec![
         Record::Input(Input {
@@ -217,6 +253,8 @@ fn message_ids_copy_rebased_facts_not_a_converted_steps_earlier_announcement() {
             keep_warm: None,
             on_restart: None,
             start: None,
+            stop_met: false,
+            scope_given_up: false,
         }),
         ..Default::default()
     };

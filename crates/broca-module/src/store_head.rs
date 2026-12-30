@@ -640,7 +640,7 @@ pub(crate) async fn serve_head(
     principal: Option<&BindPrincipal>,
     scope: &SendScope,
 ) -> Result<broca_wire::HeadResponse, crate::serve::ServeError> {
-    use crate::store_reads::{StoreReadReply, StoreReadRequest};
+    use crate::store_reads::query;
     let addr = broca_core::session_addr(key);
     let saw_actor = matches!(registry.slot_state(key), Some("open" | "closing"));
     let closed = store.closed_position(registry, key).await;
@@ -663,18 +663,14 @@ pub(crate) async fn serve_head(
                 });
             }
             // The read starts from this probe rather than probing the session again.
-            let (reply, served_at) = match store
-                .read_probed(registry, key, StoreReadRequest::Head, closed, saw_actor)
+            let (built, served_at) = match store
+                .read_probed(registry, key, query::Head, closed, saw_actor)
                 .await?
             {
-                Some(served) => served,
+                Some((built, served_at)) => (*built?, served_at),
                 // The session's creation never committed, so it holds nothing: this is the
                 // answer for a session never written.
                 None => return Ok(broca_wire::HeadResponse::default()),
-            };
-            let built = match reply {
-                StoreReadReply::Head(built) => *built?,
-                _ => return Err(crate::store_reads::mismatched()),
             };
             // Kept only when it was built from the session as stored at the position probed,
             // with no actor holding it, so the head is the one that position holds.

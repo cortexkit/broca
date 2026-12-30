@@ -64,6 +64,10 @@ enum Does {
     Cuts,
     /// Answers with a status that is tried again.
     Refuses,
+    /// Keeps the connection open and never says a word.
+    Hangs,
+    /// Sends the head of an answer, and then nothing any more.
+    HangsAfterTheHead,
 }
 
 /// The number of the connection a request came on, and its body.
@@ -78,6 +82,15 @@ struct Losing {
 
 impl Losing {
     async fn new(script: impl IntoIterator<Item = Does>, network: Away) -> Self {
+        let asked = Arc::clone(&network.asked);
+        Self::over(script, network, asked).await
+    }
+
+    async fn over(
+        script: impl IntoIterator<Item = Does>,
+        network: impl Dial + 'static,
+        asked: Arc<AtomicUsize>,
+    ) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let address = listener.local_addr().unwrap();
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -99,6 +112,16 @@ impl Losing {
                             "500 No\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}",
                             false,
                         ),
+                        Does::Hangs => {
+                            hang(socket);
+                            break;
+                        }
+                        Does::HangsAfterTheHead => {
+                            let head = b"HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\n";
+                            socket.write_all(head).await.unwrap();
+                            hang(socket);
+                            break;
+                        }
                     };
                     let answer = format!("HTTP/1.1 {answer}");
                     socket.write_all(answer.as_bytes()).await.unwrap();
@@ -111,7 +134,6 @@ impl Losing {
         let url = format!("http://api.anthropic.com:{}", address.port());
         let mut provider = retry_test_provider_at(url);
         provider.client = ProviderHttpClient::resolving_anthropic_api_to(address, false);
-        let asked = Arc::clone(&network.asked);
         provider.client.network = Arc::new(Network::new(network, no_proxy()));
         Self {
             provider,
@@ -133,6 +155,49 @@ impl Losing {
 
     fn asked(&self) -> usize {
         self.asked.load(Ordering::SeqCst)
+    }
+}
+
+/// Keeps the connection open for good. Tokio's clock stands still from then on, so that the time a
+/// request may wait for an answer passes at once.
+fn hang(socket: tokio::net::TcpStream) {
+    tokio::time::pause();
+    tokio::spawn(async move {
+        let _open = socket;
+        std::future::pending::<()>().await
+    });
+}
+
+/// A network for requests that hang. It lets the clock run again before the next request goes out.
+struct AfterHangs {
+    /// How many checks still find a network, before it goes away.
+    there: AtomicUsize,
+    away: Away,
+}
+
+impl AfterHangs {
+    fn new(there: usize, away_for: Duration) -> Self {
+        Self {
+            there: AtomicUsize::new(there),
+            away: Away {
+                clock_stands: AtomicBool::new(true),
+                ..Away::lasting(away_for)
+            },
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Dial for AfterHangs {
+    async fn connects(&self, host: &str, port: u16) -> bool {
+        let there = self.there.load(Ordering::SeqCst);
+        if there == 0 {
+            return self.away.connects(host, port).await;
+        }
+        self.there.store(there - 1, Ordering::SeqCst);
+        self.away.asked.fetch_add(1, Ordering::SeqCst);
+        tokio::time::resume();
+        true
     }
 }
 
@@ -494,4 +559,60 @@ async fn a_provider_out_of_reach_after_the_wait_gets_the_whole_time_again() {
         assert!(pauses[0] < 2 * BASE_RETRY_DELAY, "lost: {lost}, {pauses:?}");
         assert!(again.elapsed() >= 30 * MINUTE, "lost: {lost}");
     }
+}
+
+/// A provider that takes a request and hangs may bill it, so the request goes out once more and no
+/// more often.
+#[tokio::test]
+async fn a_request_without_an_answer_for_five_minutes_goes_out_once_more() {
+    let silences = [
+        (Does::Hangs, AttemptOutcome::HeaderTimeout),
+        (Does::HangsAfterTheHead, AttemptOutcome::IdleTimeout),
+    ];
+    for (hangs, silent) in silences {
+        for answers in [true, false] {
+            let second = if answers { Does::Answers } else { hangs };
+            let network = AfterHangs::new(2, Duration::ZERO);
+            let asked = Arc::clone(&network.away.asked);
+            let mut losing = Losing::over([hangs, second], network, asked).await;
+            let waits = use_virtual_retry_waits(&mut losing.provider);
+            let step = losing.step(chat(), Default::default()).await;
+            let events = step.ended().await;
+            let second = if answers {
+                AttemptOutcome::Complete
+            } else {
+                silent.clone()
+            };
+            assert_eq!(outcomes(&events), [silent.clone(), second], "{hangs:?}");
+            let requests = losing.requests.lock().unwrap();
+            assert_eq!(requests.len(), 2, "{hangs:?}");
+            assert_eq!(requests[0].1, requests[1].1, "the same bytes");
+            assert_eq!(waits.lock().unwrap().len(), 1, "{hangs:?}");
+            let error = terminal_error_if_any(&events);
+            assert_eq!(error.is_none(), answers, "{hangs:?}: {error:?}");
+        }
+    }
+}
+
+/// Behind a proxy on this computer, a request stays silent when the network goes away. A second
+/// silence ends the step only while there is a network.
+#[tokio::test]
+async fn a_second_silence_without_a_network_waits_for_one() {
+    let outage = 31 * MINUTE;
+    let network = AfterHangs::new(1, outage);
+    let asked = Arc::clone(&network.away.asked);
+    let script = [Does::Hangs, Does::Hangs, Does::Answers];
+    let losing = Losing::over(script, network, asked).await;
+    let events = losing.whole_step(chat()).await;
+    let silent = AttemptOutcome::HeaderTimeout;
+    assert_eq!(
+        outcomes(&events),
+        [silent.clone(), silent, AttemptOutcome::Complete]
+    );
+    let reasons: Vec<_> = awaits(&events)
+        .iter()
+        .map(|wait| wait["reason"].clone())
+        .collect();
+    assert_eq!(reasons, ["provider_retry", "no_network"]);
+    assert_eq!(losing.requests.lock().unwrap().len(), 3);
 }

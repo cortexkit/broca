@@ -125,6 +125,7 @@ pub(super) fn freeze_refusal_fallback(
             Some(&model_spec.reasoning_options),
             model_spec.limits.max_output,
             model_spec.reasoning_default_effort.as_deref(),
+            catalog.adaptive_thinking(provider_id, fallback_model, family),
         )
         .is_ok()
         {

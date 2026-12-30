@@ -14,6 +14,7 @@ use std::sync::Arc;
 use broca_module_serve::state_root_lock::{self, StateRootLockError, DOCTOR_LEASE_FILE, LOCK_FILE};
 use cortexkit_lease::FileLeaseStore;
 
+mod damaged_databases;
 mod doctor_stores;
 
 const HELD: &str = "another broca process holds the state root";

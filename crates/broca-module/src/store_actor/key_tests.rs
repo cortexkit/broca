@@ -312,20 +312,24 @@ async fn a_head_is_refused_transient_until_the_new_storage_can_create_it() {
     module.slot.open_without_key(&module.setup).await.unwrap();
     let head = BindIdentity::new(module.dir.join("project"), "store-actor", "new-head");
     let send = || {
-        module.registry.route_submission_with_class(
+        module.registry.route_submission(
             &head,
-            RunId("r1".into()),
-            request("first"),
-            RunKind::FreshOrResume,
-            SendKey::Minted,
-            false,
-            broca_protocol::Delivery::Queue,
-            None,
-            None,
-            None,
-            None,
-            Some(crate::registry::HEAD_SESSION_CLASS.into()),
-            false,
+            crate::session_cmd::ActorSend {
+                list_wait: Default::default(),
+                session_class: Some(crate::registry::HEAD_SESSION_CLASS.into()),
+                retention: None,
+                stop_sequences_named: false,
+                conversation_key: None,
+                title: None,
+                run_id: Some(RunId("r1".into())),
+                request: Box::new(request("first")),
+                kind: RunKind::FreshOrResume,
+                key: SendKey::Minted,
+                skip_materialization: false,
+                delivery: broca_protocol::Delivery::Queue,
+                plan: None,
+                order: None,
+            },
         )
     };
     assert_key_unavailable(send().await.expect_err("the head is refused"));
@@ -354,20 +358,24 @@ async fn a_creating_send_is_refused_transient_until_the_new_storage_can_create_i
     module.slot.open_without_key(&module.setup).await.unwrap();
     let session = BindIdentity::new(module.dir.join("project"), "store-actor", "early-sidekick");
     let send = || {
-        module.registry.route_submission_with_class(
+        module.registry.route_submission(
             &session,
-            RunId("r1".into()),
-            request("first"),
-            RunKind::FreshOrResume,
-            SendKey::Minted,
-            false,
-            broca_protocol::Delivery::Queue,
-            None,
-            None,
-            None,
-            None,
-            Some("sidekick".into()),
-            false,
+            crate::session_cmd::ActorSend {
+                list_wait: Default::default(),
+                session_class: Some("sidekick".into()),
+                retention: None,
+                stop_sequences_named: false,
+                conversation_key: None,
+                title: None,
+                run_id: Some(RunId("r1".into())),
+                request: Box::new(request("first")),
+                kind: RunKind::FreshOrResume,
+                key: SendKey::Minted,
+                skip_materialization: false,
+                delivery: broca_protocol::Delivery::Queue,
+                plan: None,
+                order: None,
+            },
         )
     };
     assert_key_unavailable(send().await.expect_err("the sidekick is refused"));
@@ -429,24 +437,28 @@ async fn a_worker_plan_with_readers_is_refused_transient_until_the_key_loads() {
         });
         request.tools = None;
         request.policy_allowed = Default::default();
-        module.registry.route_submission_with_class(
+        module.registry.route_submission(
             &session,
-            RunId("r1".into()),
-            request,
-            RunKind::FreshOrResume,
-            SendKey::Minted,
-            false,
-            broca_protocol::Delivery::Queue,
-            Some(crate::actor::SendPlan {
-                identity: "plan-1".into(),
-                manifest: Some(manifest.clone()),
-                model_check: None,
-            }),
-            None,
-            None,
-            None,
-            Some("mason".into()),
-            false,
+            crate::session_cmd::ActorSend {
+                list_wait: Default::default(),
+                session_class: Some("mason".into()),
+                retention: None,
+                stop_sequences_named: false,
+                conversation_key: None,
+                title: None,
+                run_id: Some(RunId("r1".into())),
+                request: Box::new(request),
+                kind: RunKind::FreshOrResume,
+                key: SendKey::Minted,
+                skip_materialization: false,
+                delivery: broca_protocol::Delivery::Queue,
+                plan: Some(Box::new(crate::actor::SendPlan {
+                    identity: "plan-1".into(),
+                    manifest: Some(manifest.clone()),
+                    model_check: None,
+                })),
+                order: None,
+            },
         )
     };
     // The send's front check, which runs before its admission, refuses it the same way.
@@ -496,21 +508,24 @@ async fn a_module_creating_plain_sessions_creates_the_next_one_plain() {
     let fresh = BindIdentity::new(module.dir.join("project"), "store-actor", "fresh");
     let outcome = module
         .registry
-        .route_submission_with_order(
+        .route_submission(
             &fresh,
-            RunId("r1".into()),
-            request("hi"),
-            RunKind::FreshOrResume,
-            SendKey::Minted,
-            false,
-            broca_protocol::Delivery::Queue,
-            None,
-            None,
-            None,
-            None,
-            None,
-            false,
-            None,
+            crate::session_cmd::ActorSend {
+                list_wait: Default::default(),
+                session_class: None,
+                retention: None,
+                stop_sequences_named: false,
+                conversation_key: None,
+                title: None,
+                run_id: Some(RunId("r1".into())),
+                request: Box::new(request("hi")),
+                kind: RunKind::FreshOrResume,
+                key: SendKey::Minted,
+                skip_materialization: false,
+                delivery: broca_protocol::Delivery::Queue,
+                plan: None,
+                order: None,
+            },
         )
         .await
         .expect("a plain session is created without the key");
@@ -555,21 +570,24 @@ async fn a_run_ending_on_a_held_session_writes_one_spend_fact_under_todays_fact_
     module.load_key().await;
     let outcome = module
         .registry
-        .route_submission_with_order(
+        .route_submission(
             &module.held,
-            RunId("r1".into()),
-            request("hi"),
-            RunKind::FreshOrResume,
-            SendKey::Minted,
-            false,
-            broca_protocol::Delivery::Queue,
-            None,
-            None,
-            None,
-            None,
-            None,
-            false,
-            None,
+            crate::session_cmd::ActorSend {
+                list_wait: Default::default(),
+                session_class: None,
+                retention: None,
+                stop_sequences_named: false,
+                conversation_key: None,
+                title: None,
+                run_id: Some(RunId("r1".into())),
+                request: Box::new(request("hi")),
+                kind: RunKind::FreshOrResume,
+                key: SendKey::Minted,
+                skip_materialization: false,
+                delivery: broca_protocol::Delivery::Queue,
+                plan: None,
+                order: None,
+            },
         )
         .await
         .expect("the held session takes the send");
@@ -711,6 +729,7 @@ async fn sessions_setup_parts_and_expiry_markers_open_under_both_deployment_keys
                 runs: vec![],
                 history_version: None,
                 policy_deleted: None,
+                released_at_ms: None,
             },
             Cipher::XChaCha20Poly1305,
             key,
@@ -765,20 +784,24 @@ async fn new_sessions_and_setup_parts_use_the_configured_deployment_key() {
     let new = &module.absent;
     let outcome = module
         .registry
-        .route_submission_with_class(
+        .route_submission(
             new,
-            RunId("new".into()),
-            request("a new setup"),
-            RunKind::FreshOrResume,
-            SendKey::Minted,
-            false,
-            broca_protocol::Delivery::Queue,
-            None,
-            None,
-            None,
-            None,
-            Some(crate::registry::HEAD_SESSION_CLASS.into()),
-            false,
+            crate::session_cmd::ActorSend {
+                list_wait: Default::default(),
+                session_class: Some(crate::registry::HEAD_SESSION_CLASS.into()),
+                retention: None,
+                stop_sequences_named: false,
+                conversation_key: None,
+                title: None,
+                run_id: Some(RunId("new".into())),
+                request: Box::new(request("a new setup")),
+                kind: RunKind::FreshOrResume,
+                key: SendKey::Minted,
+                skip_materialization: false,
+                delivery: broca_protocol::Delivery::Queue,
+                plan: None,
+                order: None,
+            },
         )
         .await
         .unwrap();
@@ -850,6 +873,107 @@ async fn restore_opens_a_retained_head_wrapped_by_the_other_deployment_key() {
     );
     let (restored, _) = backend.read_stored_head(&addr).unwrap().unwrap();
     head::open(&restored, &other_deployment()).expect("restore must not rewrap the retained head");
+}
+
+/// Puts a message into the queue of the held session whose tool list only the other deployment
+/// key opens: a part that was stored under that key before is not stored again.
+async fn queue_with_setup_under_the_other_key(module: &Module) {
+    use broca_session_loop::{parts::MemoryParts, queue};
+    use broca_session_store::record::{PartKind, Record};
+    use broca_session_store::setup::SetupStore;
+
+    let root = module.dir.join(broca_records::SESSION_STORAGE_DIR);
+    let mut stored = MemoryParts::default();
+    let send = queue::queued_send(
+        "sub-waiting",
+        None,
+        &request("hi"),
+        &Default::default(),
+        Default::default(),
+        None,
+        &mut stored,
+    )
+    .unwrap();
+    assert_eq!(send.setup.len(), 1, "the message carries its tool list");
+    let (backend, key) = (LocalBackend::new(&root), other_deployment().setup_key());
+    for bytes in stored.parts.values() {
+        SetupStore::new(&backend, &key)
+            .put(PartKind::Tools, bytes)
+            .await
+            .unwrap();
+    }
+    let mut session = Session::load(
+        LocalBackend::new(&root),
+        SessionAddr(broca_core::session_addr(&module.held)),
+        &triple(&module.held),
+        &DeploymentKey::new(1, &KEY),
+    )
+    .await
+    .unwrap();
+    session
+        .append(&[Record::QueuedSend(send)], true)
+        .await
+        .unwrap();
+    session.close().await.unwrap();
+}
+
+/// How many messages wait in the held session's queue, and which runs and which ends of messages
+/// its log records.
+async fn waiting_started_ended(module: &Module) -> (usize, Vec<String>, Vec<String>) {
+    use broca_session_store::record::Record;
+    let runtime = module.slot.runtime().unwrap();
+    let view = runtime.current_view(&module.held).await.unwrap().unwrap();
+    let (mut started, mut ended) = (Vec::new(), Vec::new());
+    for (_, record) in view.open_log_records().await.unwrap() {
+        match record {
+            Record::RunStart(start) => started.push(start.run_id),
+            Record::Retraction(end) => ended.push(end.submission_id),
+            _ => {}
+        }
+    }
+    (view.operations.queue.len(), started, ended)
+}
+
+/// After a restart the key of the chat has loaded and another granted one not yet, and the message
+/// that waits in the chat needs a part under that one. The message stays in the queue, and its run
+/// starts once the key arrives, without anybody opening the chat.
+#[tokio::test]
+async fn a_queued_send_waits_for_the_key_of_its_setup() {
+    let module = module("queued-setup-key", None).await;
+    queue_with_setup_under_the_other_key(&module).await;
+    module.load_key().await;
+    let runtime = module.slot.runtime().unwrap();
+    runtime.deployment().set_granted([1, OTHER_ID].into());
+    let sweep = module.registry.recover_store_crash_orphans().await.unwrap();
+    assert!(sweep.failed.is_empty(), "{sweep:?}");
+    assert_eq!(
+        waiting_started_ended(&module).await,
+        (1, vec![], vec![]),
+        "the message waits for the key"
+    );
+    load_discovered(&module).await;
+    broca_test_support::wait_until("the message's run starts", || async {
+        match waiting_started_ended(&module).await {
+            (0, started, ended) if started == ["waiting"] && ended.is_empty() => Ok(()),
+            other => Err(format!("{other:?}")),
+        }
+    })
+    .await;
+}
+
+/// With every granted key loaded, a part that none of them opens is gone, and the message that
+/// needs it ends.
+#[tokio::test]
+async fn a_queued_send_ends_when_no_key_opens_its_setup() {
+    let module = module("queued-setup-gone", None).await;
+    queue_with_setup_under_the_other_key(&module).await;
+    module.load_key().await;
+    let sweep = module.registry.recover_store_crash_orphans().await.unwrap();
+    assert!(sweep.failed.is_empty(), "{sweep:?}");
+    assert_eq!(
+        waiting_started_ended(&module).await,
+        (0, vec![], vec!["sub-waiting".to_owned()])
+    );
 }
 
 async fn load_discovered(module: &Module) {

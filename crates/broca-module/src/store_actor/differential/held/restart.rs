@@ -2,17 +2,15 @@ use super::*;
 
 #[tokio::test]
 async fn run_awaits_restart_pause_waits_on_the_runner() {
-    for store in [true] {
-        let side = paused(store).await;
-        crate::store_actor::awaits_tests::prove(
-            &side.registry,
-            &side.key,
-            "restart.after",
-            store.then_some(("paused", "runner", Some("restart"))),
-        )
-        .await;
-        assert!(side.registry.stop_and_seal().await);
-    }
+    let side = paused(true).await;
+    crate::store_actor::awaits_tests::prove(
+        &side.registry,
+        &side.key,
+        "restart.after",
+        Some(("paused", "runner", Some("restart"))),
+    )
+    .await;
+    assert!(side.registry.stop_and_seal().await);
 }
 
 async fn submit(side: &Side, run: &str, text: &str) -> SendOutcome {
@@ -22,21 +20,24 @@ async fn submit(side: &Side, run: &str, text: &str) -> SendOutcome {
         req.tools = None;
     }
     side.registry
-        .route_submission_with_order(
+        .route_submission(
             &side.key,
-            RunId(run.into()),
-            req,
-            RunKind::FreshOrResume,
-            SendKey::Minted,
-            false,
-            broca_protocol::Delivery::Queue,
-            None,
-            None,
-            None,
-            None,
-            None,
-            false,
-            None,
+            crate::session_cmd::ActorSend {
+                list_wait: Default::default(),
+                session_class: None,
+                retention: None,
+                stop_sequences_named: false,
+                conversation_key: None,
+                title: None,
+                run_id: Some(RunId(run.into())),
+                request: Box::new(req),
+                kind: RunKind::FreshOrResume,
+                key: SendKey::Minted,
+                skip_materialization: false,
+                delivery: broca_protocol::Delivery::Queue,
+                plan: None,
+                order: None,
+            },
         )
         .await
         .unwrap()
@@ -193,88 +194,72 @@ async fn story(side: &Side) -> Vec<String> {
 
 #[tokio::test]
 async fn restart_pauses_resume_after_reopen_with_the_same_records_and_replies() {
-    let mut originals = Vec::new();
-    let mut resumed = Vec::new();
-    for store in [true] {
-        let original = paused(store).await;
-        let side = original.restarted().await;
-        side.registry.handle().enable_restart_resumes_for_test();
-        resume_command(&side).await;
-        ended_without_reading(&side, "r1").await;
-        assert_eq!(side.status().await["state"], "completed");
-        assert_eq!(side.executor.provider.inner.calls().len(), 1);
-        originals.push(original);
-        resumed.push(side);
-    }
-    broca_test_support::pin!("alike", story(&resumed[0]).await);
-    broca_test_support::pin!("alike", resumed[0].status().await);
-    let mut replies = [resumed[0].result().await];
-    for reply in &mut replies {
-        reply["final_message"]
-            .as_object_mut()
-            .unwrap()
-            .remove("mid");
-    }
-    broca_test_support::pin!("alike", replies[0]);
-    for side in originals.iter().chain(&resumed) {
+    let original = paused(true).await;
+    let side = original.restarted().await;
+    side.registry.handle().enable_restart_resumes_for_test();
+    resume_command(&side).await;
+    ended_without_reading(&side, "r1").await;
+    assert_eq!(side.status().await["state"], "completed");
+    assert_eq!(side.executor.provider.inner.calls().len(), 1);
+    broca_test_support::pin!("alike", story(&side).await);
+    broca_test_support::pin!("alike", side.status().await);
+    let mut reply = side.result().await;
+    reply["final_message"]
+        .as_object_mut()
+        .unwrap()
+        .remove("mid");
+    broca_test_support::pin!("alike", reply);
+    for side in [&original, &side] {
         assert!(side.registry.stop_and_seal().await);
     }
 }
 
 #[tokio::test]
 async fn refused_restart_resume_is_interrupted_and_drains_the_next_send() {
-    let mut originals = Vec::new();
-    let mut resumed = Vec::new();
-    for store in [true] {
-        let original = paused(store).await;
-        let side = original.restarted().await;
-        seed_queued_send(&side).await;
-        side.executor.refuse_restart.store(true, Ordering::SeqCst);
-        side.registry.handle().enable_restart_resumes_for_test();
-        resume_command(&side).await;
-        ended_without_reading(&side, "r2").await;
-        let status = side.status().await;
-        assert_eq!(status["state"], "interrupted");
-        assert_eq!(status["error"]["provider_code"], "restart_resume_refused");
-        originals.push(original);
-        resumed.push(side);
-    }
-    broca_test_support::pin!("alike", story(&resumed[0]).await);
-    broca_test_support::pin!("alike", resumed[0].status().await);
-    broca_test_support::pin!("alike", resumed[0].result().await);
-    for side in originals.iter().chain(&resumed) {
+    let original = paused(true).await;
+    let side = original.restarted().await;
+    seed_queued_send(&side).await;
+    side.executor.refuse_restart.store(true, Ordering::SeqCst);
+    side.registry.handle().enable_restart_resumes_for_test();
+    resume_command(&side).await;
+    ended_without_reading(&side, "r2").await;
+    let status = side.status().await;
+    assert_eq!(status["state"], "interrupted");
+    assert_eq!(status["error"]["provider_code"], "restart_resume_refused");
+    broca_test_support::pin!("alike", story(&side).await);
+    broca_test_support::pin!("alike", side.status().await);
+    broca_test_support::pin!("alike", side.result().await);
+    for side in [&original, &side] {
         assert!(side.registry.stop_and_seal().await);
     }
 }
 
 #[tokio::test]
 async fn restart_command_waits_for_readiness_and_the_later_command_resumes() {
-    for store in [true] {
-        let original = paused(store).await;
-        let side = original.restarted().await;
-        resume_command(&side).await;
-        assert_eq!(side.executor.provider.inner.calls().len(), 0);
-        {
-            let view = side
-                .registry
-                .store_runtime()
-                .unwrap()
-                .current_view(&side.key)
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(
-                view.operations.run.as_ref().unwrap().paused,
-                Some(broca_protocol::PauseReason::Restart)
-            );
-        }
-        side.registry.handle().enable_restart_resumes_for_test();
-        resume_command(&side).await;
-        ended_without_reading(&side, "r1").await;
-        assert_eq!(side.status().await["state"], "completed");
-        assert!(side.registry.stop_and_seal().await);
-        assert!(original.registry.stop_and_seal().await);
+    let original = paused(true).await;
+    let side = original.restarted().await;
+    resume_command(&side).await;
+    assert_eq!(side.executor.provider.inner.calls().len(), 0);
+    {
+        let view = side
+            .registry
+            .store_runtime()
+            .unwrap()
+            .current_view(&side.key)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            view.operations.run.as_ref().unwrap().paused,
+            Some(broca_protocol::PauseReason::Restart)
+        );
     }
+    side.registry.handle().enable_restart_resumes_for_test();
+    resume_command(&side).await;
+    ended_without_reading(&side, "r1").await;
+    assert_eq!(side.status().await["state"], "completed");
+    assert!(side.registry.stop_and_seal().await);
+    assert!(original.registry.stop_and_seal().await);
 }
 
 #[tokio::test]
@@ -580,21 +565,24 @@ async fn a_damaged_short_lived_chat_is_repaired_and_its_paused_turn_goes_on(ciph
         first.retention_policy = Some(RetentionPolicy::new(Keep::days(1), 0, false, false));
         let sent = original
             .registry
-            .route_submission_with_order(
+            .route_submission(
                 &key,
-                RunId("r1".into()),
-                first,
-                RunKind::FreshOrResume,
-                SendKey::Minted,
-                false,
-                broca_protocol::Delivery::Queue,
-                None,
-                None,
-                None,
-                None,
-                None,
-                false,
-                None,
+                crate::session_cmd::ActorSend {
+                    list_wait: Default::default(),
+                    session_class: None,
+                    retention: None,
+                    stop_sequences_named: false,
+                    conversation_key: None,
+                    title: None,
+                    run_id: Some(RunId("r1".into())),
+                    request: Box::new(first),
+                    kind: RunKind::FreshOrResume,
+                    key: SendKey::Minted,
+                    skip_materialization: false,
+                    delivery: broca_protocol::Delivery::Queue,
+                    plan: None,
+                    order: None,
+                },
             )
             .await
             .unwrap();

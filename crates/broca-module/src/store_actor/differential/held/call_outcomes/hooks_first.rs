@@ -39,8 +39,9 @@ pub(crate) struct PostTool {
     seen: Mutex<Vec<Vec<String>>>,
     /// The operations it answers with instead of masking the key.
     ops: Mutex<Option<Value>>,
-    /// While set, it is asked and never answers.
+    /// While set, it is asked and answers only once `answer_now` is notified.
     stuck: AtomicBool,
+    answer_now: Notify,
     asked: Notify,
     /// The data that the provider sends beside the text of each result, which the plan's hook then
     /// reads.
@@ -69,7 +70,7 @@ impl PostTool {
         self.seen.lock().unwrap().push(blocks.clone());
         self.asked.notify_one();
         if self.stuck.load(Ordering::SeqCst) {
-            std::future::pending::<()>().await;
+            self.answer_now.notified().await;
         }
         let ops = self.ops.lock().unwrap().clone().unwrap_or_else(|| {
             let hidden = blocks.iter().enumerate().map(|(at, text)| {
@@ -242,21 +243,24 @@ impl Masked {
         let sent = self
             .side
             .registry
-            .route_submission_with_order(
+            .route_submission(
                 &self.side.key,
-                RunId("r1".into()),
-                request,
-                RunKind::FreshOrResume,
-                SendKey::Minted,
-                false,
-                broca_protocol::Delivery::Queue,
-                Some(masked_plan(self.hook().data().is_some())),
-                None,
-                None,
-                None,
-                None,
-                false,
-                None,
+                crate::session_cmd::ActorSend {
+                    list_wait: Default::default(),
+                    session_class: None,
+                    retention: None,
+                    stop_sequences_named: false,
+                    conversation_key: None,
+                    title: None,
+                    run_id: Some(RunId("r1".into())),
+                    request: Box::new(request),
+                    kind: RunKind::FreshOrResume,
+                    key: SendKey::Minted,
+                    skip_materialization: false,
+                    delivery: broca_protocol::Delivery::Queue,
+                    plan: Some(Box::new(masked_plan(self.hook().data().is_some()))),
+                    order: None,
+                },
             )
             .await
             .unwrap();
@@ -665,6 +669,57 @@ async fn the_model_gets_a_picture_whose_neighbouring_texts_a_hook_changed() {
     assert!(masked.side.registry.stop_and_seal().await);
 }
 
+/// A late result with a picture reaches the hook and the chat as the same result of a call that was
+/// answered at once.
+#[tokio::test]
+async fn a_hook_sees_a_late_result_with_a_picture_like_one_that_came_at_once() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let answers = [
+        ("shot", Answer::Around("one", "two")),
+        ("held", Answer::Held),
+    ];
+    let masked = Masked::new(&answers, &[]).await;
+    *masked.hook().ops.lock().unwrap() = Some(json!([
+        {"op": "append", "block": 0, "text": " more"},
+        {"op": "replace", "block": 1, "value": "other"},
+    ]));
+    masked.send().await;
+    masked.side.idle().await;
+    let body = json!({"content": [
+        {"text": "one"}, {"data": STANDARD.encode(IMAGE)}, {"text": "two"},
+    ]});
+    let delivery = SlotDelivery::new(
+        masked.side.executor.slots.clone(),
+        masked.resumer.clone(),
+        Arc::new(move |id: &ToolCallId, _: &LateEntry| {
+            Some(super::super::intake::reply_with_pictures(id, &body))
+        }),
+    );
+    let registration = masked.registration("held");
+    let entry = late_entry(&registration.call_key);
+    let id = ToolCallId("held".into());
+    let delivered = delivery.deliver_outcome(&registration, &id, &entry).await;
+    assert!(matches!(delivered, Ok(HeldDeliveryOutcome::Delivered)));
+    masked.completed().await;
+    let seen = masked.hook().seen.lock().unwrap().clone();
+    assert_eq!(seen, [["one", "two"], ["one", "two"]]);
+    let records = masked.side.records().await.into_iter();
+    let outputs: Vec<ToolOutput> = records
+        .filter_map(|record| match record {
+            Record::ToolReply(reply) => Some(reply.result.output),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(outputs.len(), 2);
+    assert_eq!(outputs[0], outputs[1]);
+    let ToolOutput::Parts { parts } = &outputs[1] else {
+        panic!("the picture is gone: {:?}", outputs[1]);
+    };
+    assert!(matches!(&parts[1], ToolOutputPart::Media { media }
+        if media.byte_size == IMAGE.len() as u64));
+    assert!(masked.side.registry.stop_and_seal().await);
+}
+
 /// A hook that has to answer and doesn't withholds the result. Then nothing that the provider sent
 /// stays, neither its text nor the detail of its refusal, which repeats the text here.
 #[tokio::test]
@@ -800,4 +855,34 @@ async fn a_stop_does_not_wait_for_a_late_results_hook_and_the_next_start_asks_ag
         .contains(MASK));
     resumed.keeps_no_piece("the result is saved").await;
     assert!(resumed.side.registry.stop_and_seal().await);
+}
+
+/// A person stops a frozen chat while the hook of a late result is still being asked. The stop
+/// doesn't wait for the hook, and the answer of the call it closed isn't saved after it.
+#[tokio::test]
+async fn a_frozen_chat_is_stopped_while_the_hook_of_a_late_result_is_asked() {
+    let masked = Masked::new(&[("held", Answer::Held)], &["held"]).await;
+    masked.send().await;
+    masked.side.idle().await;
+    masked.freeze().await;
+    masked.hook().stuck.store(true, Ordering::SeqCst);
+    let (delivered, ()) = tokio::join!(masked.answers_late("held"), async {
+        masked.asked().await;
+        let side = &masked.side;
+        let stop = side.registry.route_cancel(&side.key, RunId("r1".into()));
+        let stopped = broca_test_support::wait_for("the stop", stop, String::new).await;
+        assert_eq!(stopped.unwrap(), crate::actor::CancelOutcome::Ack);
+        broca_test_support::wait_until("the run is stopped", || async {
+            let status = side.status().await;
+            match status["state"] == "cancelled" {
+                true => Ok(()),
+                false => Err(status.to_string()),
+            }
+        })
+        .await;
+        masked.hook().answer_now.notify_one();
+    });
+    assert!(delivered.is_err(), "the provider must keep its entry");
+    assert!(masked.saved().await.is_empty());
+    assert!(masked.side.registry.stop_and_seal().await);
 }

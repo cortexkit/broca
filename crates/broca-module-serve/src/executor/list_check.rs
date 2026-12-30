@@ -117,7 +117,7 @@ impl LiveLoopExecutor {
     pub(super) fn run_client(&self, list: FrozenListId) -> ProviderHttpClient {
         let client = self.provider_client.clone();
         match &self.catalog_trust {
-            Some(reader) => client.with_send_check(reader.request_check(list)),
+            Some(reader) => client.with_send_check(reader.run_check(list)),
             None => client,
         }
     }
@@ -162,7 +162,7 @@ impl LiveLoopExecutor {
         };
         Some(Arc::new(ListedRun {
             media,
-            list: reader.request_check(FrozenListId::known(list)),
+            list: reader.run_check(FrozenListId::known(list)),
             sender_retry: control.sender_retry,
             send: send.map(|send| (send, list.map(str::to_owned))),
         }))
@@ -192,6 +192,6 @@ impl LiveLoopExecutor {
     pub(super) async fn frozen_list_refusal(&self, config: &RunConfig) -> Option<ProviderError> {
         let reader = self.catalog_trust.as_ref()?;
         let list = FrozenListId::known(config.trust_id.as_deref());
-        reader.request_check(list).check().await.err()
+        reader.run_check(list).check().await.err()
     }
 }

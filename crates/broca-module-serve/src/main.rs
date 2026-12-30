@@ -271,6 +271,9 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     // One broca per state root: take the lock before settings arrive and before any store opens.
     lock_state_root(&state_root)?;
     startup.finished("state_root_lock");
+    // Retry delays, listings and connections from before a laptop's sleep are checked again after
+    // it only when someone notices the wake.
+    tokio::spawn(broca_core::clock::watch_for_wakes());
     let catalog_trust = broca_module_serve::CatalogTrustReader::open_locked(&state_root).await;
     // A profiling build answers heap snapshot requests from a folder in its state root, so it
     // starts only once this process holds the root.
@@ -447,12 +450,13 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
         broca_module::late_results_puller::LateResultsIntake::feed_identity(&state_root),
         scope_describer.clone(),
     ));
+    let database_started_at = std::time::SystemTime::now();
     let databases = broca_module_serve::start_databases::StartDatabases::begin(
         broca_module_serve::start_databases::LOCK_WAIT,
     );
     databases.check_after_failed_start(&state_root);
     OPENING_DATABASES.store(true, std::sync::atomic::Ordering::Relaxed);
-    // This store treats a database it can't open as damaged and makes a new one.
+    // Let the previous process release its SQLite lock before an open error can trigger a rebuild.
     databases.wait_for_lock(&state_root.join(broca_module_serve::held_runtime::LATE_RESULTS_DB));
     let held_runtime = broca_module_serve::held_runtime::HeldRuntime::build(
         &state_root,
@@ -789,7 +793,7 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
             addressing,
             methods: broca_module_serve::MethodConfig::from_listing(Arc::clone(&listing_cache)),
             gauge: vault_gauge.clone(),
-            cache: executor::VaultLkgCache::default(),
+            cache: executor::VaultLkgCache::following(Arc::clone(&listing_cache)),
             listing: Arc::clone(&listing_cache),
         });
         executor_impl = executor_impl.with_routing(routing);
@@ -889,7 +893,6 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     // came back from a backup, holding each one it writes as a move does.
     registry.set_store_restorer(Arc::new(
         broca_module_serve::store_restore::StoreRestore::new(
-            registry.as_ref().clone(),
             &state_root,
             Arc::clone(&store_slot),
             Arc::clone(&store_move_leases),
@@ -933,14 +936,17 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
         llm_tools_identity.clone(),
     ));
     let system_one = {
-        let store = Arc::new(
-            databases
-                .open(&state_root.join("system-one.db"), |path| {
-                    broca_store::SystemOneStore::open(path)
-                })
-                .map_err(|e| ServeIoError(format!("open System One batch store: {e}")))?
-                .with_feature_floor(state_root.join(broca_records::FEATURE_FLOOR_FILENAME)),
-        );
+        use broca_module_serve::start_databases::{decision_db_failed, DECISION_DB};
+        let path = state_root.join(DECISION_DB);
+        let store = databases
+            .open_decision_store(&path, |path| broca_store::SystemOneStore::open(path))
+            .map_err(|e| ServeIoError(format!("open System One batch store: {e}")))?
+            .map(|store| {
+                Arc::new(
+                    store
+                        .with_feature_floor(state_root.join(broca_records::FEATURE_FLOOR_FILENAME)),
+                )
+            });
         startup.finished("classifier_store_open");
         let config = broca_module_serve::system_one::Config::default();
         let openai_decisions =
@@ -1020,18 +1026,31 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
         } else {
             service
         };
-        let service = Arc::new(service);
         startup.finished("classifier_providers");
         // The previous process may still be closing its files, so the release waits a little
         // for a batch owner that holds its lock (see `release_abandoned_within`).
-        let (released, held) = {
-            let service = Arc::clone(&service);
-            tokio::task::spawn_blocking(move || {
-                service.release_abandoned_within(SYSTEM_ONE_RELEASE_WAIT)
+        let (service, (released, held)) = if service.store_damaged() {
+            (service, (0, 0))
+        } else {
+            tokio::task::spawn_blocking(move || -> Result<_, ServeIoError> {
+                match service.release_abandoned_within(SYSTEM_ONE_RELEASE_WAIT) {
+                    Ok(counts) => Ok((service, counts)),
+                    Err(error) => {
+                        // Close the writer before the independent probe. On Unix closing a raw
+                        // reader of the file can drop locks held by this process's writer.
+                        let service = service.without_damaged_store();
+                        if decision_db_failed(&path, &error) {
+                            Ok((service, (0, 0)))
+                        } else {
+                            Err(ServeIoError(format!(
+                                "release System One batches left running: {error}"
+                            )))
+                        }
+                    }
+                }
             })
             .await
-            .map_err(|e| ServeIoError(format!("release System One batches left running: {e}")))?
-            .map_err(|e| ServeIoError(format!("release System One batches left running: {e}")))?
+            .map_err(|e| ServeIoError(format!("release System One batches left running: {e}")))??
         };
         if released > 0 {
             tracing::info!(target: "system_one", released,
@@ -1042,10 +1061,14 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
                 "batches stay claimed while the previous owner holds its lock; the first re-send of each after that owner exits recovers the batch");
         }
         startup.finished("classifier_batch_recovery");
-        service
+        Arc::new(service)
     };
-    let _routing_recovery = system_one.spawn_routing_recovery(registry.stopping_signal());
-    let _system_one_sweep = system_one.spawn_sweeper(registry.stopping_signal());
+    let _decision_workers = (!system_one.store_damaged()).then(|| {
+        (
+            system_one.spawn_routing_recovery(registry.stopping_signal()),
+            system_one.spawn_sweeper(registry.stopping_signal()),
+        )
+    });
     // Private-content admission asks cerebellum whether a scope read the person's private
     // content and Basal which providers a flow's approved version allows. Both questions ride
     // the module connection `plan_conn` presents under broca's own principal; cerebellum and
@@ -1167,9 +1190,14 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
         registry: registry.as_ref().clone(),
         connector: bus_connector.clone(),
         store_events: store_run_events,
+        try_again: bus_connector.try_again_signal(),
         stop: bus_stop,
     }
     .spawn();
+    let _bus_after_vault = store_key_listing.clone().map(|listing| {
+        let bus = bus_connector.clone();
+        tokio::spawn(async move { bus.connect_when_the_vault_opens(&listing).await })
+    });
     // The packages of chats that come here from other runners.
     registry.read_packages_through(Arc::new(broca_module_serve::package_routes::PackageRoutes(
         plan_conn.clone(),
@@ -1328,6 +1356,11 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
         daemon_capabilities,
         Some(scope_describer),
         Some(agent_data),
+        broca_module_serve::start_databases::health_faults(
+            &state_root,
+            database_started_at,
+            system_one.store_damaged(),
+        ),
         Some(system_one),
         Some(llm_tools),
         gateway_listing,

@@ -15,11 +15,6 @@
 static ALLOCATOR: broca_test_support::alloc::CountingAlloc =
     broca_test_support::alloc::CountingAlloc;
 
-/// Production `role.describe` and the conformance subject share this retention writer switch.
-/// The released v0.3.193 daemon reads retained WALs and deletes expired content, so reverting
-/// to that reader after this daemon writes retained sessions preserves deletion promises.
-pub const RETENTION_WRITER_ENABLED: bool = true;
-
 pub mod account_routing;
 pub mod agent_data;
 pub mod auth_routing;
@@ -92,7 +87,7 @@ pub mod vault_config;
 // Moved into broca-module with `claude_code_identity`, for the same reason.
 pub mod wire;
 
-pub use auth_routing::{family_for_method, AuthMethod, CredentialId, MethodConfig};
+pub use auth_routing::{AuthMethod, CredentialId, MethodConfig};
 pub use cache_routing::{
     resolve_cache_policy, resolve_caller_cache_key, resolve_prompt_cache_key, CacheTtlTable,
 };

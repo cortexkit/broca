@@ -454,7 +454,7 @@ async fn small_socket(like: &Socket, capacity: usize) -> (Arc<Socket>, tokio::io
         frames: Arc::default(),
         headers: like.headers.clone(),
         generation: like.generation + 1,
-        established_at: Instant::now(),
+        established_at: SleepAwareInstant::now(),
         last_completed_at: Mutex::new(None),
         attempt_active,
     });

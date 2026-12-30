@@ -112,6 +112,7 @@ async fn a_part_release_stopped_at_any_write_is_finished_by_the_next_one() {
                             runs: vec!["r1".into()],
                             history_version: Some(0),
                             policy_deleted: Some(true),
+                            released_at_ms: None,
                         };
                         let head = rig.runtime.stored_head_at(&addr(&key)).unwrap().unwrap();
                         broca_session_store::expired::write(

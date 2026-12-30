@@ -11,7 +11,8 @@
 //! - `SendWaiting`: still `pending`, but the queued send began or stopped waiting for the
 //!   credential vault, which a status re-read names;
 //! - `RunStart` naming the send, or a `Delivery` of it into a running run: `active`;
-//! - `SendEnded`: `superseded` or `expired` (`not_delivered` for a reason this build can't read);
+//! - `SendEnded`: `superseded` or `expired`, `finished` when a damaged log leaves unknown whether
+//!   the send was delivered (`not_delivered` for a reason this build can't read);
 //! - `Retraction`: `retracted`, or `finished` when admitting the send failed, or `not_delivered`
 //!   when it names how the send ended undelivered;
 //! - the `Pause` and `RunEnd` of the run a send started or was delivered into: `paused`,
@@ -29,8 +30,9 @@ use std::sync::Arc;
 use broca_protocol::send_states::SendStateNotice;
 use broca_protocol::{BindIdentity, BindPrincipal};
 use broca_session_store::backend::SessionBackend;
+use broca_session_store::idindex::IdKind;
 use broca_session_store::record::Record;
-use broca_session_store::session::{Appended, Session};
+use broca_session_store::session::{AppendWait, AppendWaits, Appended, Session, SessionError};
 
 /// One notice and the module it is for.
 #[derive(Debug, Clone, PartialEq)]
@@ -42,9 +44,10 @@ pub struct SendStateChange {
 /// Where the send state notices of a store session go once their records are durable.
 pub trait SendStateSink: Send + Sync {
     /// The notices of records a barrier just made durable, in seq order. Called on the
-    /// session's writer, with the session's appends held, so it returns quickly and never waits
-    /// on the bus.
-    fn durable(&self, session: &BindIdentity, changes: Vec<SendStateChange>);
+    /// session's writer, on a thread that other sessions share, so it writes nothing itself. It
+    /// returns what the append waits for before it returns: the end of the write, but never the
+    /// bus.
+    fn durable(&self, session: &BindIdentity, changes: Vec<SendStateChange>) -> Option<AppendWait>;
 }
 
 /// A keyed send a module sent: its key and the module.
@@ -60,14 +63,16 @@ struct Sent {
 const SENDS_PER_RUN: usize = 64;
 
 /// Projects `session`'s appends into send state notices for `sink`, from its next append on.
-/// The sends already queued and the run already open are remembered first, so a change after
-/// the session reopens still names its send.
-pub fn observe<B: SessionBackend>(
+/// The sends already queued and those of the run already open are remembered first, so a change
+/// after the session reopens still names its send. None of them is told again what it was told
+/// before.
+pub async fn observe<B: SessionBackend>(
     session: &mut Session<B>,
     key: &BindIdentity,
     sink: Arc<dyn SendStateSink>,
 ) {
     let mut projector = Projector::new(key.clone(), sink);
+    projector.waits = session.append_waits();
     let operations = &session.operations;
     for pending in &operations.queue {
         if let (Some(send_id), Some(sender)) = (&pending.send_id, &pending.sender) {
@@ -86,12 +91,127 @@ pub fn observe<B: SessionBackend>(
             .as_ref()
             .filter(|start| start.seeded != Some(true))
         {
-            if let Some(sent) = run_start_send(start) {
-                projector.runs.insert(run.run_id.clone(), vec![sent]);
+            let mut sends = Vec::from_iter(run_start_send(start));
+            if let Err(error) = restore_joined(session, &run.run_id, &mut sends).await {
+                // Their senders still learn it on their next read.
+                tracing::warn!(
+                    session = ?key,
+                    run_id = %run.run_id,
+                    ?error,
+                    "could not read which messages joined the open run; they get no notice of its end",
+                );
             }
+            projector.runs.insert(run.run_id.clone(), sends);
         }
     }
     session.add_append_observer(Box::new(move |appended| projector.appended(appended)));
+}
+
+/// Adds to `sends` the keyed sends delivered into the session's open run `run_id`, in the order
+/// they joined it and up to [`SENDS_PER_RUN`]. A joined send has left the queue, so only the
+/// session's records still name it.
+async fn restore_joined<B: SessionBackend>(
+    session: &Session<B>,
+    run_id: &str,
+    sends: &mut Vec<Sent>,
+) -> Result<(), SessionError> {
+    let joined =
+        |record: &Record| matches!(record, Record::Delivery(delivery) if delivery.run_id == run_id);
+    let records = match session.kept_run_any(run_id, joined) {
+        Some(false) => return Ok(()),
+        Some(true) => session.kept_run_tail(run_id, 0),
+        // The session was sealed since the run started.
+        None => {
+            let start = session
+                .find_id(IdKind::RunId, run_id)
+                .await?
+                .into_iter()
+                .find_map(|(seq, record)| matches!(record, Record::RunStart(_)).then_some(seq));
+            match start {
+                Some(start) => session.ledger_records_from(start).await?,
+                None => return Ok(()),
+            }
+        }
+    };
+    for (_, record) in records.iter().filter(|(_, record)| joined(record)) {
+        if sends.len() >= SENDS_PER_RUN {
+            break;
+        }
+        let Record::Delivery(delivery) = record else {
+            continue;
+        };
+        sends.extend(queued_as(session, &delivery.submission_id).await?);
+    }
+    Ok(())
+}
+
+/// The keyed send that was queued as `submission_id` and the module that sent it, if both are
+/// known.
+async fn queued_as<B: SessionBackend>(
+    session: &Session<B>,
+    submission_id: &str,
+) -> Result<Option<Sent>, SessionError> {
+    let named = session.find_id(IdKind::SubmissionId, submission_id).await?;
+    Ok(named.iter().find_map(|(_, record)| match record {
+        Record::QueuedSend(send) => queued_send(send),
+        _ => None,
+    }))
+}
+
+/// Tells `sink` of the sends that a repair of `session`'s damaged log ended, each queued or in a
+/// run. `ended` holds the ends the repair wrote, which are durable. No actor is there while a
+/// log is repaired, and one that opens the session later finds nothing queued or running, so
+/// nobody else would tell the senders.
+pub(crate) async fn tell_repaired<B: SessionBackend>(
+    session: &Session<B>,
+    key: &BindIdentity,
+    sink: Arc<dyn SendStateSink>,
+    ended: &[(u64, Record)],
+) -> Result<(), SessionError> {
+    let mut projector = Projector::new(key.clone(), sink);
+    for (seq, record) in ended {
+        match record {
+            Record::SendEnded(send) => {
+                if let Some(sent) = queued_as(session, &send.submission_id).await? {
+                    projector.queued.insert(send.submission_id.clone(), sent);
+                }
+            }
+            Record::RunEnd(end) => {
+                let named = session.find_id(IdKind::RunId, &end.run_id).await?;
+                let start = named.iter().find_map(|(_, record)| match record {
+                    Record::RunStart(start) if start.seeded != Some(true) => Some(start),
+                    _ => None,
+                });
+                let Some(start) = start else {
+                    continue;
+                };
+                let queued = match &start.submission_id {
+                    Some(submission_id) => queued_as(session, submission_id).await?,
+                    None => None,
+                };
+                let mut sends = Vec::from_iter(queued.or_else(|| run_start_send(start)));
+                restore_joined(session, &end.run_id, &mut sends).await?;
+                projector.runs.insert(end.run_id.clone(), sends);
+            }
+            _ => continue,
+        }
+        projector.project(*seq, record);
+    }
+    projector.release();
+    Ok(())
+}
+
+/// The `send_id` of a queued send and the module that sent it, if both are known.
+fn queued_send(send: &broca_session_store::record::QueuedSend) -> Option<Sent> {
+    let receipt = send.receipt.as_ref()?.parse();
+    let sender = receipt
+        .get("sent_by")
+        .or(receipt.get("principal"))
+        .and_then(module_of)?;
+    Some(Sent {
+        send_id: send.send_id.clone()?,
+        sender,
+    })
 }
 
 /// The keyed send a run start names and the module that sent it, if both are known.
@@ -118,10 +238,7 @@ fn module_of(principal: &serde_json::Value) -> Option<String> {
 /// The state a send that ended undelivered moved to, from the end reason its record stores.
 fn end_state(reason: Option<&serde_json::Value>) -> &'static str {
     reason
-        .cloned()
-        .and_then(|reason| {
-            serde_json::from_value::<broca_records::record::SendEndReason>(reason).ok()
-        })
+        .and_then(|reason| broca_records::record::SendEndReason::from_stored(reason).ok())
         .map_or("not_delivered", |reason| reason.as_str())
 }
 
@@ -129,6 +246,8 @@ struct Projector {
     session: BindIdentity,
     session_ref: String,
     sink: Arc<dyn SendStateSink>,
+    /// Where the append finds what the sink gave it to wait for.
+    waits: AppendWaits,
     /// Notices of records appended without a barrier, released when a barrier makes them
     /// durable.
     unsynced: Vec<SendStateChange>,
@@ -144,6 +263,7 @@ impl Projector {
             session_ref: broca_core::session_refs::agent_session_ref(&session),
             session,
             sink,
+            waits: AppendWaits::default(),
             unsynced: Vec::new(),
             queued: HashMap::new(),
             runs: HashMap::new(),
@@ -181,7 +301,9 @@ impl Projector {
             return;
         }
         let changes = std::mem::take(&mut self.unsynced);
-        self.sink.durable(&self.session, changes);
+        if let Some(recorded) = self.sink.durable(&self.session, changes) {
+            self.waits.push(recorded);
+        }
     }
 
     fn notice(&mut self, sent: &Sent, seq: u64, state: &'static str) {
@@ -207,18 +329,7 @@ impl Projector {
     fn project(&mut self, seq: u64, record: &Record) {
         match record {
             Record::QueuedSend(send) => {
-                let sender = send
-                    .receipt
-                    .as_ref()
-                    .map(|receipt| receipt.parse())
-                    .and_then(|receipt| {
-                        receipt
-                            .get("sent_by")
-                            .or(receipt.get("principal"))
-                            .and_then(module_of)
-                    });
-                if let (Some(send_id), Some(sender)) = (send.send_id.clone(), sender) {
-                    let sent = Sent { send_id, sender };
+                if let Some(sent) = queued_send(send) {
                     self.notice(&sent, seq, "pending");
                     self.queued.insert(send.submission_id.clone(), sent);
                 }
@@ -278,7 +389,7 @@ impl Projector {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Mutex;
 
     use broca_protocol::{PauseReason, RunFinishReason};
@@ -293,8 +404,9 @@ mod tests {
     struct Recorded(Mutex<Vec<Vec<SendStateChange>>>);
 
     impl SendStateSink for Recorded {
-        fn durable(&self, _: &BindIdentity, changes: Vec<SendStateChange>) {
+        fn durable(&self, _: &BindIdentity, changes: Vec<SendStateChange>) -> Option<AppendWait> {
             self.0.lock().unwrap().push(changes);
+            None
         }
     }
 
@@ -326,7 +438,11 @@ mod tests {
         })
     }
 
-    fn run_start(run: &str, submission: Option<&str>, send: Option<(&str, &str)>) -> Record {
+    pub(crate) fn run_start(
+        run: &str,
+        submission: Option<&str>,
+        send: Option<(&str, &str)>,
+    ) -> Record {
         Record::RunStart(Box::new(RunStart {
             imported_ids: None,
             render_identity: None,
@@ -475,9 +591,115 @@ mod tests {
         );
     }
 
+    /// The notices of the run `run-1`'s pause and end when the session, which holds `records`, was
+    /// closed and opened again before both, sealed in between when `sealed`.
+    async fn after_reopening(records: &[Record], sealed: bool) -> Vec<SendStateChange> {
+        use broca_session_store::backend::{MemoryBackend, SessionAddr};
+        use broca_session_store::head::SessionTriple;
+        use broca_session_store::keys::DeploymentKey;
+
+        let backend = MemoryBackend::default();
+        let addr = SessionAddr("0123456789abcdef".into());
+        let deployment = DeploymentKey::new(1, &[5; 32]);
+        let triple = SessionTriple {
+            project_root: "/project".into(),
+            harness: "broca".into(),
+            session: "s1".into(),
+        };
+        let mut session =
+            Session::create(&backend, addr.clone(), triple.clone(), &deployment, false)
+                .await
+                .unwrap();
+        session.append(records, true).await.unwrap();
+        if sealed {
+            session.seal(None, 1).await.unwrap();
+        }
+        session.close().await.unwrap();
+
+        let mut session = Session::load(&backend, addr, &triple, &deployment)
+            .await
+            .unwrap();
+        let sink = Arc::new(Recorded::default());
+        let key = BindIdentity::new("/project", "broca", "s1");
+        observe(
+            &mut session,
+            &key,
+            Arc::clone(&sink) as Arc<dyn SendStateSink>,
+        )
+        .await;
+        session.append(&[pause("run-1")], true).await.unwrap();
+        session.append(&[end("run-1")], true).await.unwrap();
+        let told = std::mem::take(&mut *sink.0.lock().unwrap());
+        told.into_iter().flatten().collect()
+    }
+
+    /// A send that joined another sender's run hears of the run's pause and end after the session
+    /// was closed and opened again, as the send that started the run does, and hears nothing twice.
+    #[tokio::test]
+    async fn a_joined_send_hears_the_runs_end_after_a_reopen() {
+        let records = [
+            queued("sub-2", Some("steer-1"), module("aft")),
+            queued("sub-3", None, module("aft")),
+            run_start("run-1", None, Some(("send-1", "occipital"))),
+            queued("sub-4", Some("steer-2"), module("mc")),
+            delivered("sub-2", "run-1"),
+            delivered("sub-3", "run-1"),
+            delivered("sub-4", "run-1"),
+        ];
+        for sealed in [false, true] {
+            let told = after_reopening(&records, sealed).await;
+            let mut said = Vec::new();
+            for change in &told {
+                let notice = &change.notice;
+                said.push((
+                    change.sender.as_str(),
+                    notice.send_id.as_str(),
+                    notice.state,
+                ));
+            }
+            assert_eq!(
+                said,
+                [
+                    ("occipital", "send-1", "paused"),
+                    ("aft", "steer-1", "paused"),
+                    ("mc", "steer-2", "paused"),
+                    ("occipital", "send-1", "finished"),
+                    ("aft", "steer-1", "finished"),
+                    ("mc", "steer-2", "finished"),
+                ],
+                "sealed: {sealed}"
+            );
+            for state in ["paused", "finished"] {
+                let of_state = told.iter().filter(|change| change.notice.state == state);
+                let seqs: Vec<_> = of_state.map(|change| change.notice.seq).collect();
+                assert_eq!(seqs, [seqs[0]; 3], "one record moved all three");
+            }
+        }
+    }
+
+    /// A run that more sends joined than one run carries notices for keeps to that many after a
+    /// reopen, the ones that joined it first.
+    #[tokio::test]
+    async fn a_reopened_run_keeps_its_first_sends_only() {
+        let mut records = vec![run_start("run-1", None, Some(("send-0", "aft")))];
+        for index in 1..=SENDS_PER_RUN {
+            let submission = format!("sub-{index}");
+            let send_id = format!("send-{index}");
+            records.push(queued(&submission, Some(&send_id), module("aft")));
+            records.push(delivered(&submission, "run-1"));
+        }
+        let told = after_reopening(&records, false).await;
+        let finished = told
+            .iter()
+            .filter(|change| change.notice.state == "finished")
+            .map(|change| change.notice.send_id.clone());
+        let first = (0..SENDS_PER_RUN).map(|index| format!("send-{index}"));
+        assert!(finished.eq(first), "{told:?}");
+    }
+
     /// A send that starts a run at once has no queued record: its run start names it and its
     /// sender. A replaced, expired, retracted, refused or undelivered send ends with its own
-    /// notice.
+    /// notice, and so does one that a damaged log leaves of unknown delivery.
     #[test]
     fn a_direct_start_and_each_way_a_queued_send_ends_have_notices() {
         // The reasons as the queue writes them (`store_actor::ordered`).
@@ -519,6 +741,12 @@ mod tests {
                     at_ms: 7,
                 }),
             }),
+            queued("sub-6", Some("f"), module("aft")),
+            // As the repair of a damaged log writes it (`Session::recover`).
+            ended(
+                "sub-6",
+                json!({"code": "delivery_unknown", "cause": "storage_damage"}),
+            ),
         ]);
         assert_eq!(
             notices,
@@ -534,6 +762,8 @@ mod tests {
                 row("aft", "d", 9, "finished"),
                 row("aft", "e", 10, "pending"),
                 row("aft", "e", 11, "not_delivered"),
+                row("aft", "f", 12, "pending"),
+                row("aft", "f", 13, "finished"),
             ]
         );
     }

@@ -17,6 +17,10 @@ use crate::session::{Session, SessionError};
 
 #[path = "display_tests.rs"]
 mod display_tests;
+#[path = "facts_tests.rs"]
+mod facts_tests;
+#[path = "views_tests.rs"]
+mod views_tests;
 
 cipher_tests!(
     a_lost_tool_result_closes_open_work_and_warns_the_model,
@@ -24,6 +28,8 @@ cipher_tests!(
     a_previous_step_with_the_same_id_does_not_close_a_later_call,
     a_kept_outcome_says_the_call_finished,
     only_outcomes_lost_with_the_log_are_derived,
+    a_run_whose_end_is_sealed_is_not_ended_again,
+    a_run_open_at_the_seal_is_still_ended,
     seqs_after_a_recovery_are_above_everything_the_damage_removed,
     transcript_records_after_a_possible_loss_are_dropped,
     damage_to_acknowledged_bytes_refuses_and_changes_nothing,
@@ -593,6 +599,77 @@ fn only_outcomes_lost_with_the_log_are_derived(cipher: Cipher) {
     let _ = from;
     assert_eq!(recovered.derived_outcomes, [ToolCallId("c1".into())]);
     assert!(recovered.unknown_calls.is_empty());
+    // The first run's end is sealed too, though its messages are still in the log.
+    assert_eq!(recovered.interrupted_runs, ["b"]);
+}
+
+/// The runs whose ends the session's records hold, oldest first, with how each ended.
+fn ends(session: &Session<&MemoryBackend>) -> Vec<(String, RunFinishReason)> {
+    block_on(session.records_from(0))
+        .unwrap()
+        .into_iter()
+        .filter_map(|(_, record)| match record {
+            Record::RunEnd(end) => Some((end.run_id, end.reason)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Two runs completed, and a seal moved both ends out of the log, which still holds their
+/// messages. Damage to a record of neither ends neither again, and the latest run still reads as
+/// completed.
+fn a_run_whose_end_is_sealed_is_not_ended_again(cipher: Cipher) {
+    let backend = MemoryBackend::default();
+    finished_runs(&backend, true, cipher);
+    let mut session = load(&backend, cipher).unwrap();
+    block_on(session.seal(None, 2_000)).unwrap();
+    let at = session.open_log().1;
+    let refused = Record::SendEnded(crate::record::SendEnded {
+        submission_id: "never queued".into(),
+        reason: None,
+    });
+    block_on(session.append(&[refused], false)).unwrap();
+    drop(session);
+    damage(&backend, at + 60, cipher);
+    let Recovery::Recovered(recovered) = recover(&backend, 3_000, cipher).unwrap() else {
+        panic!("nothing recovered");
+    };
+    assert!(recovered.loss_aware);
+    assert!(recovered.interrupted_runs.is_empty(), "{recovered:?}");
+    let session = load(&backend, cipher).unwrap();
+    let run = session.operations.run.as_ref().unwrap();
+    assert_eq!(run.run_id, "b");
+    assert_eq!(run.finished, Some(RunFinishReason::Completed));
+    let completed = |run: &str| (run.to_string(), RunFinishReason::Completed);
+    assert_eq!(ends(&session), [completed("a"), completed("b")]);
+}
+
+/// A seal moved the start of a run that was still open out of the log. The repair ends the run.
+fn a_run_open_at_the_seal_is_still_ended(cipher: Cipher) {
+    let backend = MemoryBackend::default();
+    let at = block_on(async {
+        let mut session = Session::create(&backend, addr(), triple(), &deployment(cipher), false)
+            .await
+            .unwrap();
+        session
+            .append(&[start("a"), input("a", "ask a")], true)
+            .await
+            .unwrap();
+        session.seal(None, 500).await.unwrap();
+        let at = session.open_log().1;
+        session.append(&[step("a", 1)], false).await.unwrap();
+        at
+    });
+    damage(&backend, at + 60, cipher);
+    let Recovery::Recovered(recovered) = recover(&backend, 1_000, cipher).unwrap() else {
+        panic!("nothing recovered");
+    };
+    assert_eq!(recovered.interrupted_runs, ["a"]);
+    let session = load(&backend, cipher).unwrap();
+    assert_eq!(
+        ends(&session),
+        [("a".to_string(), RunFinishReason::Interrupted)]
+    );
 }
 
 /// Damage to the last batch loses the highest seqs the log held. The recovery's own records,

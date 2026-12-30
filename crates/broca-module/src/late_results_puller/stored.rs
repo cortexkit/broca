@@ -1,11 +1,14 @@
 //! Late-result eligibility comes from the session's own durable records, not a log projection.
 
 use super::*;
+use broca_protocol::content::ToolOutput;
+use broca_records::session_storage::StorageClass;
 use broca_session_loop::freeze::person_pause;
-use broca_session_store::backend::SessionBackend;
+use broca_session_store::backend::{LocalBackend, SessionAddr, SessionBackend};
 use broca_session_store::fold::operations::{Resolution, Run};
+use broca_session_store::head::Residence;
 use broca_session_store::record::{
-    CallOutcome, CancelPoint, Record, RunStart, ToolHeld, ToolIntent,
+    CallOutcome, CancelPoint, HarnessHeldResult, Record, RunStart, ToolHeld, ToolIntent,
 };
 use broca_session_store::session::{
     ProjectedLedger, ReplayedLedger, Session, SessionError, StoredLedger,
@@ -17,82 +20,196 @@ use broca_session_store::session::{
 /// [`REBUILD_WINDOW`] are read too, for what they still owe a provider after they finished (see
 /// [`rebuild_registrations`]); a session whose latest run started before it is not read at all
 /// unless that run is still open.
-/// The caller must keep intake fenced until this scan succeeds.
+/// A store that still has rows, as an older copy put back does, keeps each of them as it is.
+///
+/// Answers the chats that couldn't be read. The rebuild is over once [`rebuild_unread_chats`] has
+/// read those too: until then a call that isn't registered may be one of theirs.
 pub async fn rebuild_store_from_sessions_with_progress(
     store: &LateResultsStore,
     state_root: &Path,
     runtime: Option<&crate::store_open::StoreRuntime>,
     report: &mut RebuildReport,
     progress: impl Fn(&RebuildReport),
-) -> Result<(), String> {
-    use broca_session_store::backend::LocalBackend;
-    let inventory = || {
-        let mut sessions = Vec::new();
-        for class in broca_records::session_storage::StorageClass::ALL {
-            let backend = LocalBackend::for_state_root(class.store_root(state_root), state_root);
-            for address in backend
-                .stored_sessions()
-                .map_err(|error| format!("{error:?}"))?
-            {
-                sessions.push((class, address));
+) -> Result<Vec<StoredChat>, String> {
+    // With many chats at work, some come and some end during every scan, so a scan that wants an
+    // unchanged list never ends. A chat created meanwhile registers the calls it makes itself, in
+    // the same database. The second listing is for one that brought calls along, as from a backup.
+    let (mut seen, mut unread) = (HashSet::new(), Vec::new());
+    for _ in 0..2 {
+        for chat in stored_chats(state_root)? {
+            if seen.contains(&chat) {
+                continue;
+            }
+            match rebuild_chat(store, state_root, runtime, &chat).await {
+                // Its folder may be waiting for its head, so the second listing looks again.
+                Ok(None) => continue,
+                Ok(Some(calls)) => report.registered += calls.len(),
+                Err(error) => {
+                    note_unread(report, state_root, runtime, &chat, &error);
+                    unread.push(chat.clone());
+                }
+            }
+            report.sessions += 1;
+            seen.insert(chat);
+            progress(report);
+        }
+    }
+    Ok(unread)
+}
+
+/// Reads the chats `unread` once more, leaves in it those that still can't be read, and returns
+/// the calls registered for the others. A chat that is gone by now needs nothing more, and one that
+/// was repaired is read like any other.
+pub async fn rebuild_unread_chats(
+    store: &LateResultsStore,
+    state_root: &Path,
+    runtime: Option<&crate::store_open::StoreRuntime>,
+    unread: &mut Vec<StoredChat>,
+    report: &mut RebuildReport,
+) -> Vec<LateResultRegistration> {
+    report.unreadable.clear();
+    let mut registered = Vec::new();
+    for chat in std::mem::take(unread) {
+        match rebuild_chat(store, state_root, runtime, &chat).await {
+            Ok(calls) => registered.extend(calls.unwrap_or_default()),
+            Err(error) => {
+                note_unread(report, state_root, runtime, &chat, &error);
+                unread.push(chat);
             }
         }
-        Ok::<_, String>(sessions)
+    }
+    report.registered += registered.len();
+    registered
+}
+
+/// A chat of this state root, by where the head of its session is kept.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct StoredChat {
+    class: StorageClass,
+    pub(super) address: SessionAddr,
+}
+
+/// Every session folder of every class. Whether one holds a head is found out by reading it: a
+/// head that can't be looked at would otherwise be left out, as if no chat were there.
+fn stored_chats(state_root: &Path) -> Result<Vec<StoredChat>, String> {
+    let mut chats = Vec::new();
+    for class in StorageClass::ALL {
+        let backend = LocalBackend::for_state_root(class.store_root(state_root), state_root);
+        let folders = backend
+            .session_folders()
+            .map_err(|error| format!("{error:?}"))?;
+        chats.extend(
+            folders
+                .into_iter()
+                .map(|address| StoredChat { class, address }),
+        );
+    }
+    Ok(chats)
+}
+
+/// Notes that `chat` couldn't be read because of `error`. Right after a start no encrypted chat can
+/// be read, because the storage keys are still loading, so each of thousands isn't worth a warning
+/// then.
+fn note_unread(
+    report: &mut RebuildReport,
+    state_root: &Path,
+    runtime: Option<&crate::store_open::StoreRuntime>,
+    chat: &StoredChat,
+    error: &str,
+) {
+    let head = broca_records::session_storage::session_storage_head(
+        state_root,
+        chat.class,
+        &chat.address.0,
+    );
+    if runtime.is_some_and(|runtime| !runtime.deployment().has_pending_keys()) {
+        tracing::warn!(
+            target: "late_results",
+            session_head = %head.display(),
+            error = %error,
+            "late-results rebuild incomplete",
+        );
+    }
+    report.unreadable.push(head);
+}
+
+/// Registers the calls of `chat` that may still get an answer or be owed a withdrawal, and
+/// returns them. `None` when no chat is there, also when it is deleted while it is read.
+async fn rebuild_chat(
+    store: &LateResultsStore,
+    state_root: &Path,
+    runtime: Option<&crate::store_open::StoreRuntime>,
+    chat: &StoredChat,
+) -> Result<Option<Vec<LateResultRegistration>>, String> {
+    let backend = LocalBackend::for_state_root(chat.class.store_root(state_root), state_root);
+    let Some((head, _)) = backend
+        .read_stored_head(&chat.address)
+        .map_err(|error| format!("{error:?}"))?
+    else {
+        return Ok(None);
     };
-    let sessions = inventory()?;
-    for (class, address) in &sessions {
-        let head = class
-            .store_root(state_root)
-            .join("heads")
-            .join(&address.0)
-            .join("head");
-        let scanned = async {
-            let runtime = runtime.ok_or("session store runtime is unavailable")?;
-            let backend = LocalBackend::for_state_root(class.store_root(state_root), state_root);
-            let (bytes, _) = backend
-                .read_stored_head(address)
-                .map_err(|error| format!("{error:?}"))?
-                .ok_or("session head disappeared")?;
-            let triple = broca_session_store::head::stored_triple(&bytes)
-                .map_err(|error| format!("{error:?}"))?;
-            let bind = BindIdentity::new(triple.project_root, triple.harness, triple.session);
-            if broca_core::session_addr(&bind) != address.0 {
-                return Err("session head identity differs from its address".into());
-            }
-            // Nothing is delivered into a session that was left, so no call of it waits.
-            if runtime.keeps_off(address) {
-                return Ok(());
-            }
-            let view = runtime
-                .current_view_for(&bind, "late_results")
-                .await
-                .map_err(|error| format!("{error:?}"))?
-                .ok_or("inventoried session disappeared")?;
-            let calls = rebuild_registrations(&view, &bind, crate::actor::epoch_ms()).await?;
+    let runtime = runtime.ok_or("session store runtime is unavailable")?;
+    match chat_calls(store, runtime, chat, &head).await {
+        Ok(calls) => {
             for call in &calls {
                 store.ensure_feed(&call.module, true)?;
             }
             store.register_calls(&calls)?;
-            report.registered += calls.len();
-            Ok::<_, String>(())
+            Ok(Some(calls))
         }
-        .await;
-        report.sessions += 1;
-        if let Err(error) = scanned {
-            tracing::warn!(
-                target: "late_results",
-                session_head = %head.display(),
-                error = %error,
-                "late-results rebuild incomplete",
-            );
-            report.unreadable.push(head);
+        // A chat's deletion takes its head away first.
+        Err(_) if matches!(backend.read_stored_head(&chat.address), Ok(None)) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// The calls to register for `chat`, whose stored head is `head`. Whatever can't be told is an
+/// error: an answer for a call that isn't registered is acknowledged, and its provider then forgets
+/// it.
+async fn chat_calls(
+    store: &LateResultsStore,
+    runtime: &crate::store_open::StoreRuntime,
+    chat: &StoredChat,
+    head: &[u8],
+) -> Result<Vec<LateResultRegistration>, String> {
+    let triple =
+        broca_session_store::head::stored_triple(head).map_err(|error| format!("{error:?}"))?;
+    let bind = BindIdentity::new(triple.project_root, triple.harness, triple.session);
+    if broca_core::session_addr(&bind) != chat.address.0 {
+        return Err("session head identity differs from its address".into());
+    }
+    // Nothing is delivered into a session that was left, so no call of it waits.
+    if runtime.was_left(&chat.address)? {
+        return Ok(Vec::new());
+    }
+    let (head, _) = broca_session_store::head::open(head, runtime.deployment())
+        .map_err(|error| format!("{error:?}"))?;
+    match head.residence {
+        // The chat went to another computer or into an archive, and nothing can be delivered into
+        // what stayed here. Or its creation stopped before its first record. Either way it refuses
+        // to be read however often one tries, and no call of it waits here.
+        Residence::Moved(_) | Residence::Archived(_) | Residence::Creating(_) => {
+            return Ok(Vec::new())
         }
-        progress(report);
+        Residence::Local(()) | Residence::Moving(_) | Residence::Recovering(_) => {}
     }
-    if inventory()? != sessions {
-        return Err("session store inventory changed during late-results rebuild".into());
+    let view = runtime
+        .current_view_for(&bind, "late_results")
+        .await
+        .map_err(|error| format!("{error:?}"))?
+        .ok_or("inventoried session disappeared")?;
+    let mut calls = rebuild_registrations(&view, &bind, crate::actor::epoch_ms()).await?;
+    for call in &mut calls {
+        // The records can name the call's provider or its route in other words than the dispatch
+        // registered, and a key is never registered in two ways.
+        if let Some(registered) = store
+            .registered_call(&call.module, &call.call_key)?
+            .filter(|registered| registered.bind == call.bind)
+        {
+            *call = registered;
+        }
     }
-    Ok(())
+    Ok(calls)
 }
 
 /// How far back a lost-database rebuild looks for what a finished run still owes a provider: the
@@ -190,8 +307,7 @@ async fn rebuild_registrations(
     if waiting.iter().any(|key| !keys.contains(*key)) {
         return Err("open call has no durable intent".into());
     }
-    let run = Some(Box::new(latest.clone()));
-    let lineage = StoredLineage::from(HeldCallRecords::of_calls(records, run, Vec::new()));
+    let lineage = StoredLineage::from(HeldCallRecords::of_calls(records, Vec::new()));
     let mut registrations = Vec::new();
     for key in &keys {
         let call = lineage
@@ -282,8 +398,8 @@ pub async fn owes_result<B: SessionBackend>(
             let lineage = held_call_records(session, &keys).await?.into();
             (keys, lineage)
         }
-        // Without registrations to go by, as while a lost database is rebuilt, the session's own
-        // records say which calls were handed back.
+        // Without registrations to go by, as while a rebuild of a lost database hasn't read this
+        // session yet, its own records say which calls were handed back.
         None => {
             let mut records = session.ledger_tail_until(|_| false).await?;
             records.reverse();
@@ -294,7 +410,7 @@ pub async fn owes_result<B: SessionBackend>(
                     _ => None,
                 })
                 .collect();
-            let lineage = HeldCallRecords::of_calls(records, None, Vec::new()).into();
+            let lineage = HeldCallRecords::of_calls(records, Vec::new()).into();
             (keys, lineage)
         }
     };
@@ -354,12 +470,40 @@ pub fn is_notice_send_id(send_id: &str) -> bool {
     send_id.starts_with(NOTICE_SEND_ID_PREFIX)
 }
 
-/// The records the intake classifies a session's registered calls by: the session's ledger from
-/// the run start of the run that made the oldest of them on, oldest first, and the session's
-/// latest run as its records fold it.
+/// What the intake asks of a session's latest run.
+#[derive(Debug)]
+struct LatestRun {
+    run_id: String,
+    finished: bool,
+    paused: bool,
+    cancel: Option<CancelPoint>,
+    /// In a frozen chat: it stays where it is until the freeze is lifted.
+    kept: bool,
+    /// In a frozen chat: it needs a person while other calls of its step still run.
+    needs_person: bool,
+}
+
+impl LatestRun {
+    fn of(run: &Run, frozen: bool) -> Self {
+        let waits_for_person = frozen && person_pause(run).is_some();
+        Self {
+            run_id: run.run_id.clone(),
+            finished: run.finished.is_some(),
+            paused: run.paused.is_some(),
+            cancel: run.cancel,
+            kept: waits_for_person && run.finished.is_none(),
+            needs_person: waits_for_person
+                && !matches!(run.resolution(), Resolution::ProviderHeld(_)),
+        }
+    }
+}
+
+/// The records the intake classifies a session's registered calls by, oldest first, and what it
+/// asks of the session's latest run. They come from the session's ledger from the run start of
+/// the run that made the oldest of the calls on (see [`records_of_calls`]).
 pub struct HeldCallRecords {
     records: Vec<(u64, Record)>,
-    run: Option<Box<Run>>,
+    run: Option<LatestRun>,
     /// The keys that belong to an earlier session at this triple (see [`held_call_records`]): that
     /// session was deleted, so nothing of theirs can be delivered any more.
     foreign: Vec<String>,
@@ -382,10 +526,10 @@ impl HeldCallRecords {
     /// Records read only for what became of single calls, as the rebuild and the withdrawals
     /// do. Whether the chat is frozen and how far its log is synced decide only how a
     /// provider's entry is settled ([`StoredLineage::classify`]), which nobody asks of these.
-    fn of_calls(records: Vec<(u64, Record)>, run: Option<Box<Run>>, foreign: Vec<String>) -> Self {
+    fn of_calls(records: Vec<(u64, Record)>, foreign: Vec<String>) -> Self {
         Self {
             records,
-            run,
+            run: None,
             foreign,
             confirmed_through: u64::MAX,
             frozen: false,
@@ -395,7 +539,7 @@ impl HeldCallRecords {
     /// Records that hold nothing but `foreign`, for tests of what keeps them.
     #[cfg(test)]
     pub(crate) fn of_foreign(foreign: Vec<String>) -> Self {
-        Self::of_calls(Vec::new(), None, foreign)
+        Self::of_calls(Vec::new(), foreign)
     }
 
     /// What the records hold, estimated by walking them (see `broca_session_store::held`).
@@ -408,13 +552,13 @@ impl HeldCallRecords {
                 .iter()
                 .map(|(_, record)| record.heap_bytes())
                 .sum::<usize>()
-            + self.run.heap_bytes()
+            + self.run.as_ref().map_or(0, |run| run.run_id.capacity())
             + self.foreign.heap_bytes()
     }
 }
 
 /// The [`HeldCallRecords`] of the calls `call_keys` names in `session`. The read walks the ledger
-/// back from its newest record and stops at the run start of the oldest call's run: it holds
+/// back from its newest record and stops at the run start of the oldest call's run: it reads
 /// every record of the runs the calls were made in, and nothing earlier.
 ///
 /// A key that names neither this session's id nor the lineage it was converted from, and whose
@@ -447,12 +591,14 @@ pub async fn held_call_records<B: SessionBackend>(
         None => Vec::new(),
     };
     records.reverse();
+    let frozen = session.operations.harness_freeze.is_some();
+    let run = session.operations.run.as_ref();
     Ok(HeldCallRecords {
-        records,
-        run: session.operations.run.clone().map(Box::new),
+        records: records_of_calls(records, call_keys),
+        run: run.map(|run| LatestRun::of(run, frozen)),
         foreign,
         confirmed_through: u64::MAX,
-        frozen: session.operations.harness_freeze.is_some(),
+        frozen,
     })
 }
 
@@ -484,12 +630,62 @@ pub(crate) async fn held_call_records_replayed<B: SessionBackend>(
     };
     records.reverse();
     Ok(HeldCallRecords {
-        records,
-        run,
+        records: records_of_calls(records, call_keys),
+        run: run.map(|run| LatestRun::of(&run, frozen)),
         foreign,
         confirmed_through,
         frozen,
     })
+}
+
+/// Of `records`, those that say what became of the calls `call_keys`, without what they carry for
+/// the model or a hook. The answer is kept while its session waits, which can take hours, for
+/// every session that waits, and a turn's own ledger can hold megabytes.
+fn records_of_calls(records: Vec<(u64, Record)>, call_keys: &[String]) -> Vec<(u64, Record)> {
+    let keys: HashSet<&str> = call_keys.iter().map(String::as_str).collect();
+    let asked = |key: &str| keys.contains(key);
+    let (mut runs, mut batches, mut calls) = (HashSet::new(), HashSet::new(), HashSet::new());
+    let intents = records.iter().filter_map(|(_, record)| match record {
+        Record::ToolIntent(intent) => Some(intent),
+        _ => None,
+    });
+    for intent in intents.filter(|intent| intent.call_key.as_deref().is_some_and(asked)) {
+        runs.insert(intent.run_id.clone());
+        batches.insert(intent.batch_id.clone());
+        calls.insert((intent.batch_id.clone(), intent.tool_call_id.clone()));
+    }
+    let mut kept: Vec<(u64, Record)> = Vec::new();
+    for (seq, record) in records {
+        let needed = match &record {
+            Record::ToolIntent(intent) => intent.call_key.as_deref().is_some_and(asked),
+            // Another call that was cut off while its provider held it says that its run is
+            // closing, so every hold stays.
+            Record::ToolHeld(_) => true,
+            Record::HarnessHeldResult(saved) => asked(&saved.call_key),
+            Record::QueuedSend(queued) => queued.send_id.as_deref().is_some_and(is_notice_send_id),
+            Record::ToolOutcome(outcome) => {
+                runs.contains(&outcome.run_id)
+                    && (matches!(
+                        outcome.outcome,
+                        CallOutcome::Interrupted | CallOutcome::MaxSteps
+                    ) || calls
+                        .contains(&(outcome.batch_id.clone(), outcome.tool_call_id.clone())))
+            }
+            Record::BatchEnd(end) => batches.contains(&end.batch_id),
+            Record::RunEnd(end) => runs.contains(&end.run_id),
+            Record::CancelRequest(cancel) => runs.contains(&cancel.run_id),
+            _ => false,
+        };
+        let stripped = match record {
+            _ if !needed => None,
+            Record::HarnessHeldResult(saved) => Some(without_output(saved)),
+            cancel @ Record::CancelRequest(_) => Some(cancel),
+            record => withdrawal_record(record),
+        };
+        kept.extend(stripped.map(|record| (seq, record)));
+    }
+    kept.shrink_to_fit();
+    kept
 }
 
 fn keys_outside_lineage<'a>(
@@ -533,8 +729,15 @@ fn held_call_stop<'a>(
     })
 }
 
-/// Shared by the two withdrawal reads. Keep the envelopes and their order; the decisions don't
-/// use tool arguments, routing or hook payloads, or queued messages.
+/// A saved result without its output, which nothing that decides about its call reads.
+pub(crate) fn without_output(saved: Arc<HarnessHeldResult>) -> Record {
+    let mut saved = Arc::unwrap_or_clone(saved);
+    saved.result.output = ToolOutput::Text { text: "".into() };
+    Record::HarnessHeldResult(Arc::new(saved))
+}
+
+/// Shared by the withdrawal reads and the intake's. Keep the envelopes and their order; the
+/// decisions don't use tool arguments, routing or hook payloads, or queued messages.
 pub(crate) fn withdrawal_record(mut record: Record) -> Option<Record> {
     match &mut record {
         Record::ToolIntent(intent) => {
@@ -548,7 +751,7 @@ pub(crate) fn withdrawal_record(mut record: Record) -> Option<Record> {
             outcome.hooks = None;
         }
         Record::QueuedSend(queued) if queued.send_id.as_deref().is_some_and(is_notice_send_id) => {
-            queued.input.clear();
+            queued.input = Vec::new();
             queued.request = None;
             queued.receipt = None;
         }
@@ -585,7 +788,7 @@ async fn projected_watches<B: SessionBackend>(
     records.reverse();
     // Only intake needs the latest run to decide whether to deliver a result. A watch is
     // settled solely by the records of its own call and run.
-    Ok(HeldCallRecords::of_calls(records, None, foreign).into())
+    Ok(HeldCallRecords::of_calls(records, foreign).into())
 }
 
 impl StoredLineage {
@@ -635,12 +838,12 @@ impl StoredLineage {
         bind: &BindIdentity,
         keys: Vec<String>,
     ) -> Option<Self> {
-        use crate::store_reads::StoreReadReply;
-        let request = crate::store_reads::StoreReadRequest::HeldCalls { call_keys: keys };
-        match runtime.read_own(registry, bind, &request).await {
+        use crate::store_reads::query;
+        let question = query::HeldCalls { call_keys: keys };
+        match runtime.read_own(registry, bind, question).await {
             Ok(None) => None,
-            Ok(Some(StoreReadReply::HeldCalls(Ok(held)))) => Some(Self::Readable(held)),
-            Ok(Some(_)) | Err(_) => Some(Self::Unreadable),
+            Ok(Some(Ok(held))) => Some(Self::Readable(held)),
+            Ok(Some(Err(_))) | Err(_) => Some(Self::Unreadable),
         }
     }
 
@@ -773,6 +976,11 @@ impl StoredLineage {
         })
     }
 
+    /// Whether the session is frozen and its run stays where it is until the freeze is lifted.
+    pub(super) fn kept_by_freeze(&self) -> bool {
+        matches!(self, Self::Readable(held) if held.run.as_ref().is_some_and(|run| run.kept))
+    }
+
     pub(super) fn needs_intake(&self, key: &str) -> bool {
         // A missing intent or unreadable store may hide a hold. A readable ordinary dispatch
         // starts no feed; its held-record callback starts one if the provider later holds it. A
@@ -795,8 +1003,9 @@ impl StoredLineage {
     /// Whether no withdrawal can ever be owed for the call: its provider answered it, or no
     /// provider ever held it. A held call the run closed itself (a cancel or stop wrote its
     /// terminal), or one left unfinished when its run ended, may be owed one, since a closed
-    /// hold is withdrawn, so its watch stays for withdrawal to settle. A deleted session's call
-    /// was withdrawn, if it was owed, before the session went.
+    /// hold is withdrawn, so its watch stays for withdrawal to settle. A hold closed because the
+    /// run's scope ended needs no watch: by then its outbox row says that it is owed one. A
+    /// deleted session's call was withdrawn, if it was owed, before the session went.
     pub(super) fn withdrawal_never_owed(&self, key: &str) -> bool {
         self.foreign(key)
             || self
@@ -919,10 +1128,10 @@ impl StoredLineage {
         // an earlier run's answer.
         match run
             .as_ref()
-            .filter(|run| run.run_id == call.intent.run_id && run.finished.is_none())
+            .filter(|run| run.run_id == call.intent.run_id && !run.finished)
         {
             Some(run) if run.cancel.is_some() => {
-                if run.cancel == Some(CancelPoint::StepBoundary) && run.paused.is_none() {
+                if run.cancel == Some(CancelPoint::StepBoundary) && !run.paused {
                     // The actor distinguishes a live batch still at its step boundary from
                     // a parked or frozen batch that is closing.
                     Classified::Delivered
@@ -932,13 +1141,7 @@ impl StoredLineage {
             }
             // While other calls of the step still run, a frozen chat takes no result for a run that
             // needs a person: it saves the result once the step waits for its held calls only.
-            Some(run)
-                if frozen
-                    && person_pause(run).is_some()
-                    && !matches!(run.resolution(), Resolution::ProviderHeld(_)) =>
-            {
-                Classified::Blocked("episode_unsettled".into())
-            }
+            Some(run) if run.needs_person => Classified::Blocked("episode_unsettled".into()),
             // The step's other calls may still run. Its batch takes the result all the same and
             // writes it down at once, so that it doesn't depend on how long the provider keeps it.
             // The actor refuses it if no batch is there to take it.

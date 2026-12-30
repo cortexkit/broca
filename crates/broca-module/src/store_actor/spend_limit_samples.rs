@@ -34,8 +34,15 @@ fn assert_no_saved_admission(body: &Value) {
 struct Bus(Mutex<Vec<RunEvent>>);
 
 impl crate::store_run_events::RunEventSink for Bus {
-    fn durable(&self, _: &BindIdentity, _: &str, _: u64, events: Vec<RunEvent>) {
+    fn durable(
+        &self,
+        _: &BindIdentity,
+        _: &str,
+        _: u64,
+        events: Vec<RunEvent>,
+    ) -> Option<broca_session_store::session::AppendWait> {
         self.0.lock().unwrap().extend(events);
+        None
     }
 }
 

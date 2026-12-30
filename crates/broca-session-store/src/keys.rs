@@ -74,44 +74,7 @@ pub fn published_key() -> [u8; 32] {
 }
 
 pub(crate) fn random_bytes(bytes: &mut [u8]) {
-    #[cfg(test)]
-    if test_entropy::fill(bytes) {
-        return;
-    }
     getrandom::getrandom(bytes).expect("the OS random source is available");
-}
-
-#[cfg(test)]
-pub(crate) mod test_entropy {
-    use sha2::{Digest, Sha256};
-    use std::cell::RefCell;
-    thread_local! { static COUNTER: RefCell<Option<u64>> = const { RefCell::new(None) }; }
-
-    pub(super) fn fill(bytes: &mut [u8]) -> bool {
-        COUNTER.with_borrow_mut(|counter| {
-            let Some(counter) = counter else {
-                return false;
-            };
-            for chunk in bytes.chunks_mut(32) {
-                let digest = Sha256::digest(counter.to_le_bytes());
-                chunk.copy_from_slice(&digest[..chunk.len()]);
-                *counter += 1;
-            }
-            true
-        })
-    }
-
-    pub(crate) fn replay<T>(build: impl FnOnce() -> T) -> T {
-        struct Reset;
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                COUNTER.set(None);
-            }
-        }
-        COUNTER.set(Some(1));
-        let _reset = Reset;
-        build()
-    }
 }
 
 /// A random 128-bit id from the OS random source.

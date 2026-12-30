@@ -25,7 +25,7 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::actor::pre_user::PreparedInput;
+use crate::actor::pre_user::{AskedUnder, PreparedInput};
 use crate::executor::SendListCheck;
 use crate::registry::{LineageKey, LineageRegistry};
 use crate::serve::{ServeError, ServeHandler as _, StoppingAt, RUN_ADMISSION_RETRY};
@@ -202,10 +202,12 @@ pub struct AccountTime {
 }
 
 /// What the input hooks made of a send. A send that is decided again keeps it: its hooks have
-/// already seen the message, and running slow ones again would outlast the next check too.
+/// already seen the message, and running slow ones again would outlast the next check too. Hooks
+/// that changed in the meantime haven't seen it, so they are asked.
 struct KeptInput {
     given: Vec<Message>,
     delivery: Delivery,
+    under: AskedUnder,
     prepared: PreparedInput,
 }
 
@@ -323,10 +325,14 @@ impl SendListWait {
     }
 
     /// The send's run has started, so the next send in line may be decided. The run goes on holding
-    /// this wait, which would otherwise keep the place until the run ends.
+    /// this wait, which would otherwise keep the place, and the sender's words from before the
+    /// hooks, until the run ends.
     pub(crate) fn leave_line(&self) {
-        let place = self.0.state.lock().unwrap().place.take();
-        drop(place);
+        let (place, input) = {
+            let mut state = self.0.state.lock().unwrap();
+            (state.place.take(), state.input.take())
+        };
+        drop((place, input));
     }
 
     /// The queued send was taken back, or ended in another way, while its run was being admitted.
@@ -359,17 +365,20 @@ impl SendListWait {
         time.vault += spent.vault;
     }
 
-    /// Keeps what the input hooks made of `given`, if any ran.
+    /// Keeps what the input hooks made of `given`, if any was asked. A hook that left the message as
+    /// it was counts, too: asked again, a slow one would outlast the next check as well.
     pub(crate) fn keep_input(
         &self,
         given: Vec<Message>,
         delivery: Delivery,
+        under: AskedUnder,
         prepared: &PreparedInput,
     ) {
-        if prepared.hooks.is_some() || prepared.refused.is_some() {
+        if prepared.asked {
             self.0.state.lock().unwrap().input = Some(KeptInput {
                 given,
                 delivery,
+                under,
                 prepared: prepared.clone(),
             });
         }
@@ -379,10 +388,12 @@ impl SendListWait {
         &self,
         given: &[Message],
         delivery: Delivery,
+        under: &AskedUnder,
     ) -> Option<PreparedInput> {
         let state = self.0.state.lock().unwrap();
         let kept = state.input.as_ref()?;
-        (kept.given == given && kept.delivery == delivery).then(|| kept.prepared.clone())
+        let same = kept.given == given && kept.delivery == delivery && kept.under == *under;
+        same.then(|| kept.prepared.clone())
     }
 
     /// Waits until [`Self::turn`] has something new to say: the send is the next one in line and its

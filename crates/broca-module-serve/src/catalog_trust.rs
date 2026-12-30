@@ -21,11 +21,10 @@ use crate::state_root::data_home_with;
 /// Whether the served program stops requests, runs and sends whose model list isn't trusted. This
 /// one switch covers every such check, so that no build enforces only part of them: a person
 /// must never be refused before the waiting, the retries and the error texts for it are there.
-/// All of them are there. It is turned on once a served program has been seen with a real Model
-/// Catalog whose list is withdrawn and replaced. A test rig that starts the real program needs a
-/// verified trust record (`broca_test_support::save_verified_model_list`), because without one
-/// every model call is refused.
-pub const ENFORCED: bool = false;
+/// A test rig that starts the real program needs a verified trust record
+/// (`broca_test_support::save_verified_model_list`), because without one every model call is
+/// refused.
+pub const ENFORCED: bool = true;
 
 const STATUS_TOOL: &str = "catalog.status";
 const FILE_BUDGET: Duration = Duration::from_millis(100);

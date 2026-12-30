@@ -129,14 +129,15 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     }
 
     /// The final result of a call that was handed back, as the chat may show it. A run that goes on
-    /// meanwhile is served while the hooks answer.
+    /// meanwhile is served while the hooks answer, and so are reads and a stop.
     pub(super) async fn settle_late_result(
         &mut self,
         call_key: &str,
         result: UncutResult,
+        mailbox: Option<&mut Commands>,
     ) -> Result<broca_protocol::ToolResult, String> {
         let hooks = self.late_hooks(call_key).await?;
-        self.while_serving_run(hooks.settle(result), None, &mut Default::default())
+        self.while_serving_run(hooks.settle(result), mailbox, &mut Default::default())
             .await
             .map(|settled| settled.result)
     }

@@ -10,6 +10,12 @@ compile_error!(
 #[cfg(feature = "test-clock")]
 pub const TEST_CLOCK_BINARY_MARKER: &str = "BROCA_TEST_CLOCK_RETENTION_CLOCK_OVERRIDE_V1";
 
+mod wake;
+
+#[cfg(any(test, feature = "test-clock"))]
+pub use wake::pretend_sleep;
+pub use wake::{sleep, sleep_until, wakes, watch_for_wakes, SleepAwareInstant, Wake};
+
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
@@ -98,6 +104,19 @@ impl Clock {
     pub fn sleep_toward(&self, deadline_ms: u64) -> Option<std::time::Duration> {
         let left = deadline_ms.saturating_sub(self.now_ms());
         (left > 0).then(|| std::time::Duration::from_millis(left).min(LONGEST_SLEEP))
+    }
+
+    /// Whether a test moved this clock, which then jumps on purpose. A release has no such clock.
+    pub fn moved_by_test(&self) -> bool {
+        #[cfg(feature = "test-clock")]
+        {
+            let fixed = self.inner.fixed.lock().expect("clock control lock");
+            fixed.is_some() || *self.inner.changes.borrow() != 0
+        }
+        #[cfg(not(feature = "test-clock"))]
+        {
+            false
+        }
     }
 
     /// Timers and the sweep must recompute their deadlines when this watch changes.
@@ -204,10 +223,10 @@ pub fn epoch_millis() -> Option<u64> {
     if let Some(now) = broca_records::repeatable::now_ms() {
         return Some(now);
     }
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .map(|duration| duration.as_millis() as u64)
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+    #[cfg(any(test, feature = "test-clock"))]
+    let now = now + wake::pretended_sleep();
+    Some(now.as_millis() as u64)
 }
 
 #[cfg(test)]

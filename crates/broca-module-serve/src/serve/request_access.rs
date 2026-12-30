@@ -2,8 +2,15 @@
 
 use super::*;
 
-/// Whether `method` only reads its session: its migration check is a read check, and a CANCEL may
-/// stop it at any point.
+/// Whether `method` changes nothing, so a CANCEL may stop it at any point. The status of a sent
+/// message is such a read too, although it is no [`is_session_read`].
+pub(super) fn only_reads(method: &str) -> bool {
+    is_session_read(method) || matches!(method, OP_SEND_STATUS | OP_SESSION_SEND_STATUS)
+}
+
+/// Whether `method` reads its session and is refused as a read while the session is moving or
+/// after it moved away. The status of a sent message isn't: it is answered as it is stored, even
+/// for a session that was left.
 pub(super) fn is_session_read(method: &str) -> bool {
     matches!(
         method,
@@ -108,9 +115,19 @@ pub(super) async fn authorize_route_request<H: ServeHandler>(
             .authorize_session_owner(session, bind.principal.as_ref(), &bind.scope)
             .await
     } else {
-        handler
+        let admission = handler
             .authorize_session(session, bind.principal.as_ref())
-            .await
+            .await;
+        match admission {
+            // Who owns a session that moved away can't be told here. Its release reads that from
+            // the copy it deletes, and refuses anybody else.
+            Err(ServeError::SessionMoved { .. } | ServeError::SessionArchived { .. })
+                if method == OP_RELEASE =>
+            {
+                Ok(())
+            }
+            admission => admission,
+        }
     }
 }
 

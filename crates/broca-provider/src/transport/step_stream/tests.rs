@@ -8,7 +8,7 @@ fn sse(payload: &str) -> Vec<u8> {
 }
 
 async fn assert_bookkeeping_stalls(family: WireFamilyId, frame: Vec<u8>, websocket: bool) {
-    let normalizer = crate::registry::wire_family(family).unwrap().normalizer(
+    let normalizer = crate::registry::wire_family(family).normalizer(
         &crate::families::frozen_config_for_family(family, "m"),
         StepId(1),
     );
@@ -178,6 +178,50 @@ async fn step_liveness_reported_idle_deadline_fails_the_attempt() {
         .is_none());
 }
 
+/// The computer sleeps while an answer is on its way. The times in the status are those of the
+/// morning: first the deadlines, at the wake, and then the time of the next record, too. The
+/// provider still gets the whole of its remaining time, which the sleep doesn't use up.
+#[tokio::test(start_paused = true)]
+async fn step_liveness_tells_the_time_of_day_after_a_sleep() {
+    let now_ms = || broca_core::clock::epoch_millis().unwrap();
+    let progress = Arc::new(std::sync::Mutex::new(Some(InFlightStep {
+        retry_awaits: None,
+        report_awaits: true,
+        step_id: StepId(1),
+        started_at_ms: 1,
+        attempt: 0,
+        attempt_started_at_ms: 1,
+        liveness: Default::default(),
+        last_content_at_ms: None,
+        max_content_gap_ms: None,
+        max_content_gap_ended_at_ms: None,
+        request: Default::default(),
+    })));
+    let liveness = || progress.lock().unwrap().as_ref().unwrap().liveness.clone();
+    let mut deadlines = StepDeadlines::start(Some(progress.clone()), STREAM_IDLE_TIMEOUT, None);
+    let started = tokio::time::Instant::now();
+    let watcher = tokio::spawn(broca_core::clock::watch_for_wakes());
+    tokio::task::yield_now().await;
+    broca_core::clock::pretend_sleep(Duration::from_secs(8 * 60 * 60));
+    let waited = tokio::time::timeout(Duration::from_secs(6), deadlines.timer()).await;
+    assert!(waited.is_err(), "a sleep doesn't end the attempt");
+    let after_wake = liveness();
+    assert!(after_wake.idle_deadline_ms.unwrap() > now_ms());
+    assert!(after_wake.content_deadline_ms.unwrap() > now_ms());
+
+    let before = now_ms();
+    deadlines.record(true, None);
+    let streaming = liveness();
+    assert!(streaming.last_event_at_ms.unwrap() >= before);
+    assert!(streaming.idle_deadline_ms.unwrap() > before);
+    deadlines.timer().await;
+    assert_eq!(
+        started.elapsed().as_secs(),
+        6 + STREAM_IDLE_TIMEOUT.as_secs()
+    );
+    watcher.abort();
+}
+
 /// What a stream cut after `records` costs. It must not matter how the network split them.
 async fn stopped_usage(
     family: WireFamilyId,
@@ -186,7 +230,7 @@ async fn stopped_usage(
     let frames: Vec<_> = records.iter().map(|r| sse(&r.to_string())).collect();
     let mut stopped = Vec::new();
     for reads in [frames.clone(), vec![frames.concat()]] {
-        let normalizer = crate::registry::wire_family(family).unwrap().normalizer(
+        let normalizer = crate::registry::wire_family(family).normalizer(
             &crate::families::frozen_config_for_family(family, "m"),
             StepId(1),
         );

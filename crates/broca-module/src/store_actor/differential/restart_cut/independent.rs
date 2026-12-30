@@ -188,6 +188,75 @@ fn hold_recovery_head(
     release
 }
 
+/// However many chats go on after a restart, only so many are opened at once. The next one is
+/// opened when a turn goes on.
+#[tokio::test]
+async fn only_so_many_turns_start_at_once_after_a_restart() {
+    use crate::store_open::recovery::MAX_OPENS;
+
+    let dir = scratch_dir();
+    let chats = MAX_OPENS + 1;
+    let keys: Vec<_> = (0..chats)
+        .map(|chat| BindIdentity::new(dir.join("project"), "restart-cut", format!("chat-{chat}")))
+        .collect();
+    let mut original = encrypted_rig(
+        dir,
+        keys[0].clone(),
+        Cutting::new(chats, Vec::new(), Vec::new()).on_seal(OnSeal::HandsOver),
+    )
+    .await;
+    for key in &keys {
+        original.key = key.clone();
+        original.send_and_hang(request("hello")).await;
+    }
+    original.stop().await;
+
+    let answers = std::iter::repeat_with(whole_answer).take(chats).flatten();
+    let mut provider = Cutting::new(0, Vec::new(), answers.collect());
+    let gates: Vec<_> = keys
+        .iter()
+        .map(|key| {
+            Arc::new(ResumeGate {
+                key: key.clone(),
+                at: BlockAt::Admission,
+                reached: CancellationToken::new(),
+                release: Notify::new(),
+            })
+        })
+        .collect();
+    provider.resume_gates.extend(gates.iter().cloned());
+    let reboot = encrypted_rig(original.snapshot_dir(false), keys[0].clone(), provider).await;
+    reboot.registry.enable_restart_resumes();
+    let registry = reboot.registry.clone();
+    let sweep = tokio::spawn(async move { registry.recover_store_crash_orphans().await.unwrap() });
+    let waiting = || gates.iter().filter(|gate| gate.reached.is_cancelled());
+    broca_test_support::wait_until("every place is taken", || {
+        let waiting = waiting().count();
+        let taken = (waiting == MAX_OPENS).then_some(());
+        std::future::ready(taken.ok_or(format!("{waiting} turns wait for their admission")))
+    })
+    .await;
+    let opened = keys
+        .iter()
+        .filter(|key| reboot.registry.slot_state(key).is_some());
+    assert_eq!(opened.count(), MAX_OPENS);
+
+    let first = waiting().next().unwrap();
+    first.release.notify_one();
+    broca_test_support::wait_until("the last chat is opened", || {
+        let all = waiting().count() == chats;
+        std::future::ready(all.then_some(()).ok_or("it still waits".to_owned()))
+    })
+    .await;
+    for gate in &gates {
+        gate.release.notify_one();
+    }
+    let sweep = sweep.await.unwrap();
+    assert!(sweep.failed.is_empty(), "{sweep:?}");
+    assert_eq!(sweep.recovered, chats);
+    reboot.stop().await;
+}
+
 async fn assert_independent_recovery(at: BlockAt) {
     let dir = scratch_dir();
     let mut keys = ["chat-1", "chat-2", "chat-3"]

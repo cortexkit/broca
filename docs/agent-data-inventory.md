@@ -13,7 +13,10 @@ proves that a session is held here.
 Session binds also use this inventory to retain an existing pair's original root.
 An existing `(harness, session)` pair is positive evidence and resolves in a read
 transaction without acquiring SQLite's write lock or waiting for discovery repair.
-Two recorded roots still refuse as ambiguous, including during repair. Only an absent pair takes an immediate transaction,
+When a pair has two recorded roots and its chat is stored under exactly one of them, that one is
+the answer. The other rows are removed in one transaction, each with a log line, whether a bind or
+a move asked. An address that a chat moved away from isn't removed. With two stored chats, or
+none, the pair refuses as ambiguous, including during repair. Only an absent pair takes an immediate transaction,
 rechecks completeness and the pair's roots, and reserves a candidate if still absent.
 Competing first binds share that writer transaction, so they cannot select different
 roots. A refused bind or an
@@ -58,19 +61,40 @@ sends again; an `abort` drops only that restore's staging and leaves the archive
 its tombstone as the release left them. `sourceCutId` is part of the request a repeat is
 compared with, so adding or dropping it on a repeat is refused `id_reused`.
 
-After a move or an archive, the original computer keeps its old copy. When the session returns,
-`diverged` checks whether installing it would lose any local records. The answer `at_cut` means
-the returning copy contains every record in the local copy. An earlier move cancelled after
-`import` can leave a newer transfer stream on disk. That stream is not the local chat.
+A computer that a session has left, by a move or into an archive, keeps the old copy. When the
+session comes back, `diverged` answers `at_cut` for that copy as long as the arriving session holds
+every record of it, whatever happened to earlier moves in between. A move that was called off after
+its `import` leaves the stream it brought, so the old copy is then behind that stream; that doesn't
+count as newer data here.
+
+The copy that a session leaves here, in an archive or on another computer, stays hidden until its
+owner sends `session.release`, which the coordinator does when the Fonso is retired. broca then
+deletes the copy, and the tombstone stays: every operation goes on refusing
+`session_held_elsewhere` with the same detail, also after a restart, and no session can start at
+the name. A move or an archive alone never deletes the copy, and neither does time. While a move
+is under way, or was cut short and isn't finished, the release refuses `session_moving`.
+
+A tombstone of a move to another computer names that computer by its backup author id, which no
+caller is told. The box id for `detail.holder` is in the session's head. So just before the head
+is deleted, broca adds the box id to the tombstone as `holderBox`. No other tombstone has that
+member, and an older broca ignores it: its refusal then names no computer.
+
+Afterwards the session can still come back. `diverged` answers `at_cut`, as for a session this
+computer never held, `import` stages it, and `activate` installs it and removes the tombstone. If
+broca stopped in the middle of the deletion, `activate` first removes what was left of the old
+copy.
 
 `agent_data.describe` advertises archive support with `archive: true`, and
 `agent_data.release` accepts releases to an archive. Releases to another Mac are unchanged.
 `describe` also declares `formats`: for each ref kind it holds, `writes` names the newest
-record-fields floor this build writes (`broca/record-fields-v2`), and `reads` lists every
-record-fields floor it knows (`broca/record-fields-v1`, `broca/record-fields-v2`). The strings
-are the floor names of `broca_records::floor::KNOWN_FEATURES` with `/` replaced by `-`. `prepare`
-gives each item the `format` that `writes` names for its kind, as the same text: the mover refuses to
-archive anything else. `import` doesn't go by it, but by the header of the stream.
+record-fields floor this build raises for every session (`broca/record-fields-v8`), and `reads`
+lists every record-fields floor it knows (`broca/record-fields-v1` to `broca/record-fields-v22`)
+and both versions of an import of another runner's messages (`broca/sealed-import-v1` and
+`broca/sealed-import-v2`). The strings are the floor names of `broca_records::floor::KNOWN_FEATURES`
+with `/` replaced by `-`. `prepare` gives each item the `format` that `writes` names for its kind,
+as the same text: the mover refuses to archive anything else. `writes` doesn't say what a single
+chat needs from its reader. A chat names newer formats in its head as soon as it uses them, and
+`import` checks those: it refuses a name it doesn't know as `incompatible_version`.
 
 ## Parts of a chat
 
@@ -114,9 +138,11 @@ the store of another module. Such a session travels as a part, under a ref of it
   Nothing changes a part.
 - **`diverged` and `import`** compare the part with the session at its address here, which may be
   the one the chat ran in before it moved away. Every record held here has to be in the part,
-  unchanged, except messages that a later undo took back. Otherwise `diverged` answers `advanced`
-  with the reason `sealed_part_differs`, and `import` refuses `participant_failed` with the same
-  reason. Nothing is staged then.
+  unchanged, except messages that a later undo took back. Both sides are compared as a compaction
+  cut leaves them, so a cut on either computer is no difference, and what the copy here may lose to
+  the part that replaces it is the provider's signatures and encrypted data of old reasoning.
+  Otherwise `diverged` answers `advanced` with the reason `sealed_part_differs`, and `import`
+  refuses `participant_failed` with the same reason. Nothing is staged then.
 - **`activate`** first writes the mark of every part in the cut, then the names that say which
   session needs which part, then the files, the parts' before the chats' and each head last. While
   it is pending, the part's locator is fenced like a session's ref: the session can't be opened to
@@ -131,8 +157,14 @@ the store of another module. Such a session travels as a part, under a ref of it
 Before a session's first record is written, its writer records the session's row. If the
 index can't take it, the writer creates and syncs the owner-only, content-free
 `session-ref-projection.incomplete` marker in the state root, then appends normally; only a
-failure to make that marker durable prevents the append. Move activation records the row the
-same way before it publishes the session's verified files. Only an identity whose derived
+failure to make that marker durable prevents the append. A move's `import` records the row of a
+chat the same way once the chat is staged, so that a bind before the activation finds the chat's
+own address instead of reserving one with this computer's folder. `activate` records it again
+before it publishes the session's verified files, for a part of a chat and for a row the index
+couldn't take before. When the move is called off, broca takes the row back, unless a chat is stored
+at the address or moved away from it, a scope reserved it, or another import brings the same chat.
+Otherwise a chat that begins here under the name later would get the other computer's folder. Only
+an identity whose derived
 address matches the session's address is recorded. Writing the row first permits extra rows
 after a failed or interrupted append or activation; a move resolves the session from the
 session store's head, never from the row alone.
@@ -149,9 +181,29 @@ folder's head for the bind identity it was created under, recording the rows the
 It runs on its own SQLite connection, off the serve path, so a move looking up refs meanwhile
 reads the index as incomplete instead of waiting on the serving connection. The head is read
 without its key, as every key-free reader of heads does to name a session; a move that follows
-the index opens the head with its key and refuses one whose authentication fails. A head that
-can't be read, or an address the pass finds no session at, is quarantined: it prevents census
-completion and never becomes absence. A folder without a head holds no session and names none.
+the index opens the head with its key and refuses one whose authentication fails. For a
+damaged head the newest older version of it that can be read (`heads/<address>/v/`) names the
+session, since a session keeps its identity from creation on. A head with no readable version,
+at an address the index doesn't name yet, is quarantined: it prevents census
+completion and never becomes absence. A damaged head at an address the index already names
+hides nothing, so it doesn't hold the census up. A folder without a head holds no session and
+names none, and neither does an address that has no folder once the folders were listed. When
+the folders can't be listed, the pass fails and settles no address.
+
+A quarantined address keeps answers for moves and retirements incomplete. It stops new chats
+only while reading it fails (an I/O error), since the chat may be whole. Once damaged heads are
+all that is missing, and no gap marker exists, a bind for an unrecorded pair goes on without
+them. The recorded reason of a damaged head starts with `damaged_head: `. A reason without it,
+as earlier versions wrote every one, counts as a failed read until the next census. Before such
+a bind reserves a pair, it reads the damaged heads again, and if one no longer reads as damaged,
+it waits for a census as above. It also looks for the pair at the damaged addresses, under every
+root known here (the bind's own folder, the stamped workdir, the fixed root, and the roots in
+the index). A match is the app's own damaged chat: it gets its row and opening it reports the
+damage, rather than an empty chat starting under its name. A damaged chat whose root no other
+chat has isn't found this way. `health.check.session_address_refusals.unreadable_chats` counts
+the quarantined addresses. A pass that listed every folder and lacks only damaged heads also
+removes the gap marker, as a complete one does and under the same lease check: it has read every
+head the lost row could be of. A failed listing or a failed read leaves the marker.
 
 Boot schedules the census without blocking serve startup. A bind for an unrecorded
 pair that finds incomplete inventory joins that census, or starts one if none is
@@ -159,6 +211,10 @@ running. Concurrent binds share one repair and its readiness signal, rather than
 polling SQLite. Known-session binds, reads and resumes keep serving. Each new bind
 waits at most 60 seconds, then rechecks resolution; a timeout does not cancel the
 shared repair. A later bind may start another attempt after a failed repair.
+
+While a move brings a chat to this computer and its row isn't recorded yet, a bind for the pair
+reserves nothing. It is refused `session_address_unavailable` as below, with the reason
+`session_moving`, which route-open clients retry.
 
 The refusal remains `session_address_unavailable`, with `detail.class: "transient"`
 and `detail.reason` identifying `wait_expired`, `migration_failed`, or a remaining
@@ -204,11 +260,17 @@ inventory-progress health metric.
 ## Read and send fencing
 
 Ordinary reads check the session head's residence, which records that another computer holds
-the session. Write checks also refuse while a release or activation of the session is pending.
+the session. Write checks also refuse while a release or activation of the session is pending, and
+from the start of an `import` that brings the session until its `activate` or `abort`: what is
+written then would be replaced, or would stop the activation. To another cut, and to `busy`, a
+waiting import doesn't count, as before.
 At boot a small, durable per-ref fence index (`agent-data/write-fences/`) is rebuilt from the
 cut JSON files. A cut save publishes its fences before its intent, and removes them only after
 completion is durable. Checks then read only the named ref's fence, not every cut JSON file. A
 reader that finds the index uninitialized scans the cut files; cut JSON remains the authority.
+A waiting import has a file of its own there, `<ref>.<cutId>`, which older versions don't look up
+and remove at their next boot. An import that a later cut has overtaken, which was activated here
+since, holds the session no longer.
 
 Busy probes inspect the requested session for active runs, queued sends, held calls and handed-back calls whose provider still owes a result (`background_job`), with the existing actor, lease and move-fence observations. INFO events
 report op, cut id, ref count and elapsed milliseconds, including cancelled calls.

@@ -176,8 +176,10 @@ fn rides_after_results_are_held_beside_the_tool_message() {
     let renders = |rides: &super::entries::RideEnvelopes| {
         [
             render::deliveries_only_with_rides(&messages, &entries, rides).unwrap(),
-            render::prompt_with_rides(&messages, &entries, rides, &[], |_| panic!("no image"))
-                .unwrap(),
+            render::prompt_with_rides(&messages, &entries, rides, &[], recorded(), |_| {
+                panic!("no image")
+            })
+            .unwrap(),
         ]
     };
     let today = renders(&rides);
@@ -298,6 +300,52 @@ fn compaction_v2_reply_cleaning_does_not_clean_user_or_tool_text() {
     assert!(matches!(&entries[1].parts[0].body, PartBody::Text { text } if text == "answer"));
     assert!(
         matches!(&entries[2].parts[1].body, PartBody::Tool(tool) if tool.output.as_deref() == Some("§99§ denied") && tool.status == ToolStatus::Denied)
+    );
+}
+
+#[test]
+fn compaction_v2_view_sends_text_cleaned_by_each_stored_reply_rule() {
+    use broca_protocol::tags::ReplyCleaning;
+
+    let messages = [
+        text(Role::Assistant, "§ 433 BGB and §12§ other text"),
+        text(Role::Assistant, "§ 433 BGB and §12§ other text"),
+    ];
+    let mut facts = facts(messages.len());
+    facts[1].reply_cleaning = ReplyCleaning::SECTION_SIGNS;
+    let entries = project(&messages, &facts, &Deliveries::new(), true);
+    assert!(
+        matches!(&entries[0].parts[0].body, PartBody::Text { text } if text == "433 BGB and  other text")
+    );
+    assert!(
+        matches!(&entries[1].parts[0].body, PartBody::Text { text } if text == "§ 433 BGB and other text")
+    );
+
+    let view = View::seal(1, Vec::new());
+    let (edits, plan) = render::plan_for_render(
+        &entries,
+        Some(&view),
+        &rules::defaults("gpt-5"),
+        Floor::none(),
+        session_conditions::ViewPlanVersion::of_run(Some(6)),
+    )
+    .unwrap();
+    let rendered = render::prompt_planned(
+        &messages,
+        &entries,
+        &Default::default(),
+        &edits,
+        plan,
+        |_| panic!("no images"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(rendered.len(), 2);
+    assert!(
+        matches!(&rendered[0].content[0], ContentBlock::Text { text } if text == "§1§ 433 BGB and  other text")
+    );
+    assert!(
+        matches!(&rendered[1].content[0], ContentBlock::Text { text } if text == "§2§ § 433 BGB and other text")
     );
 }
 
@@ -1252,7 +1300,8 @@ fn compaction_v2_plan_version_mismatch_refuses_by_name() {
     assert!(error.contains("compaction_plan_version 1"));
     assert!(error.contains("version 2"));
     let newer = cortexkit_compaction_view::PLAN_VERSION + 1;
-    assert!(session_conditions::check_plan_version(newer).is_err());
+    let error = session_conditions::check_plan_version(newer).unwrap_err();
+    assert!(error.contains(&format!("compaction_plan_version {newer}")));
 }
 
 #[derive(Default)]

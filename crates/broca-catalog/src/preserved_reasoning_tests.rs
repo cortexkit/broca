@@ -61,6 +61,7 @@ fn preserved_reasoning_follows_a_canonical_model_only_on_the_vendors_wire_family
         "reseller/claude-responses": row("@ai-sdk/openai", None, Some("anthropic/claude-test")),
         "reseller/gpt-responses": row("@ai-sdk/openai", None, Some("openai/gpt-test")),
         "reseller/gpt-chat": row("@ai-sdk/openai-compatible", None, Some("openai/gpt-test")),
+        "amazon-bedrock/claude": row("@ai-sdk/amazon-bedrock", None, Some("anthropic/claude-test")),
     }));
 
     for (model, family, fact) in [
@@ -80,6 +81,11 @@ fn preserved_reasoning_follows_a_canonical_model_only_on_the_vendors_wire_family
             Some(true),
         ),
         ("reseller/gpt-chat", WireFamilyId::OpenAiChat, None),
+        (
+            "amazon-bedrock/claude",
+            WireFamilyId::BedrockConverse,
+            Some(false),
+        ),
     ] {
         let resolved = resolve(model, None);
         assert_eq!(resolved.family_id, family, "{model}");
@@ -219,6 +225,72 @@ fn a_persistent_reasoning_model_resolves_a_send_without_the_mode_as_before() {
         "{:?}",
         refused.map(|_| ())
     );
+}
+
+/// An effort brings adaptive thinking where the route's own row says the model takes it, else where
+/// the maker's row says so, and for another maker's model. Where the catalog says nothing about a
+/// Claude model, its options decide.
+#[test]
+fn an_effort_thinks_adaptively_where_the_catalog_says_so() {
+    let _held = crate::test_catalog_lock()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let claude = |fact: Option<bool>, canonical, budget: bool| {
+        let mut row = row("@ai-sdk/anthropic", None, canonical);
+        let mut options = vec![json!({"type": "effort", "values": ["low", "high"]})];
+        if budget {
+            options.push(json!({"type": "budget_tokens", "min": 1024}));
+        }
+        row["capability.reasoning_options"] = json!(options);
+        if let Some(fact) = fact {
+            row["capability.adaptive_thinking"] = json!(fact);
+        }
+        row
+    };
+    let new = Some("anthropic/claude-new");
+    install(json!({
+        "anthropic/claude-new": claude(Some(true), None, true),
+        "anthropic/claude-opus-5-old": claude(Some(false), None, false),
+        "reseller/names-the-new-one": claude(None, new, true),
+        "reseller/takes-none-itself": claude(Some(false), new, false),
+        "reseller/another-makers": claude(None, Some("alibaba/qwen-test"), true),
+        "reseller/names-an-unlisted-claude": claude(None, Some("anthropic/claude-gone"), true),
+        "reseller/says-nothing": claude(None, None, true),
+        "reseller/says-nothing-and-takes-no-budget": claude(None, None, false),
+    }));
+    for (model, adaptive) in [
+        ("anthropic/claude-new", true),
+        ("anthropic/claude-opus-5-old", false),
+        ("reseller/names-the-new-one", true),
+        ("reseller/takes-none-itself", false),
+        ("reseller/another-makers", true),
+        ("reseller/names-an-unlisted-claude", false),
+        ("reseller/says-nothing", false),
+        ("reseller/says-nothing-and-takes-no-budget", true),
+    ] {
+        let resolved = resolve_catalog_episode_with_client(
+            model,
+            Some(2048),
+            &AuthMode::Secret("test-secret".to_string()),
+            &ResolveOptions {
+                variant: Some("high"),
+                ..Default::default()
+            },
+            broca_provider::build_provider_http_client(),
+            EpisodeRenderConfig::default(),
+        )
+        .unwrap_or_else(|error| panic!("resolve {model}: {error}"));
+        let frozen: FrozenRenderConfig =
+            serde_json::from_value(resolved.provider.render_config_blob()).unwrap();
+        let Some(VariantRequest::Anthropic { thinking, effort }) =
+            frozen.variant.map(|variant| variant.request)
+        else {
+            panic!("{model} froze no Claude effort");
+        };
+        assert_eq!(effort.as_deref(), Some("high"), "{model}");
+        let kind = thinking.map(|thinking| thinking["type"].clone());
+        assert_eq!(kind, adaptive.then(|| json!("adaptive")), "{model}");
+    }
 }
 
 /// A catalog row for a persistent-reasoning test: an OpenAI Responses model with an effort list

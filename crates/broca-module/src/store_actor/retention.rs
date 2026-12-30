@@ -7,6 +7,7 @@
 use super::*;
 use crate::retention::policy::{self, Effective, Refusal};
 use broca_records::session_storage::StorageClass;
+use broca_session_store::fold::operations::Pending;
 use broca_session_store::record::{Retention, RetentionEvent};
 use cortexkit_role_llm_runner::session_retention::{Keep, ReleaseExpect, RunActiveState};
 
@@ -155,10 +156,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// Records `session.release` from `principal`, synced, and stops the session's idle cache
     /// warming. Only the principal that made the session's first send releases it, never a
     /// parent scope's owner, and anybody a session that nobody has started
-    /// ([`Self::unstarted`]); a repeat records nothing again. The session is deleted once no run
-    /// is active or paused and no send is queued: by this actor when its retention deadline,
-    /// the release itself, comes ([`Self::release_reply`] answers then), and by retention's pass
-    /// after a restart.
+    /// ([`Self::unstarted`]); a repeat records nothing again. A queued send that no run can deliver
+    /// any more is retracted in the same write ([`Self::retract_undeliverable`]). The session is
+    /// deleted once no run is active or paused and no queued send can start one: by this actor when
+    /// its retention deadline, the release itself, comes ([`Self::release_reply`] answers then), and
+    /// by retention's pass after a restart.
     pub(super) async fn release(
         &mut self,
         principal: Option<broca_protocol::BindPrincipal>,
@@ -202,6 +204,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 } else if self.run.is_some() || unfinished.is_some() {
                     Some(RunActiveState::active())
                 } else if !operations.queue.is_empty() {
+                    // Every queued send counts here, also one that can only join a run and never
+                    // starts its own. The head that the caller compared doesn't show it, and if the
+                    // session were deleted now, its sender would never hear what became of it.
                     Some(RunActiveState::queued())
                 } else {
                     None
@@ -212,19 +217,65 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             }
             self.mark_for_retention(true)
                 .map_err(ReleaseOutcome::Error)?;
-            let record = Record::Retention(Retention {
+            let released = Record::Retention(Retention {
                 event: RetentionEvent::Released,
                 at_ms: (self.now_ms)(),
                 policy: None,
             });
-            self.append_own(record)
+            let mut records = vec![released];
+            records.extend(self.undeliverable());
+            self.append_own_batch_with_media(&records, &[])
                 .await
-                .map_err(ReleaseOutcome::Error)?;
+                .map_err(|error| ReleaseOutcome::Error(format!("{error:?}")))?;
         }
         if let Some(registry) = &self.registry {
             registry.stop_idle_warm(&self.key, "released");
         }
         Ok(())
+    }
+
+    /// The retraction of every queued send, when none of them can start a run and no run is
+    /// unfinished: in a released session, which takes no new send, nothing can deliver them any
+    /// more. While a run goes on, or a queued send can start one, they can still join it. None in a
+    /// session frozen for a move: its chat goes on in another session, and its sends are answered
+    /// as moved.
+    fn undeliverable(&self) -> Vec<Record> {
+        let operations = self.session.operations();
+        if self.run.is_some()
+            || operations.harness_freeze.is_some()
+            || crate::store_open::left::unfinished(operations).is_some()
+        {
+            return Vec::new();
+        }
+        let retraction = |pending: &Pending| {
+            Record::Retraction(Retraction {
+                submission_id: pending.submission_id.clone(),
+                failure: None,
+                ended: None,
+            })
+        };
+        operations.queue.iter().map(retraction).collect()
+    }
+
+    /// Retracts the queued sends that a released session can't deliver any more, once its last run
+    /// has ended. When the write fails, the next opening tries again; they don't hold back the
+    /// session's deletion meanwhile.
+    pub(super) async fn retract_undeliverable(&mut self) {
+        if self.session.operations().released_at_ms.is_none() {
+            return;
+        }
+        let records = self.undeliverable();
+        if records.is_empty() {
+            return;
+        }
+        if let Err(error) = self.append_own_batch_with_media(&records, &[]).await {
+            tracing::warn!(
+                target: "retention",
+                session = %broca_core::session_addr(&self.key),
+                ?error,
+                "the messages left in a released chat could not be taken back",
+            );
+        }
     }
 
     /// Builds the refusal's head from the state just compared, before another command can

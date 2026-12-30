@@ -630,6 +630,7 @@ async fn startup_rechecks_an_encrypted_deletion_after_the_key_loads() {
             runs: Vec::new(),
             history_version: None,
             policy_deleted: Some(true),
+            released_at_ms: None,
         },
         Cipher::XChaCha20Poly1305,
         &deployment,
@@ -927,6 +928,72 @@ impl DeploymentKeySource for CountedListing {
     }
 }
 
+/// A vault that is locked until `open` has a permit.
+struct LockedAtFirst {
+    lists: AtomicUsize,
+    open: tokio::sync::Semaphore,
+}
+
+#[async_trait]
+impl DeploymentKeySource for LockedAtFirst {
+    async fn read(&self, _id: &str) -> broca_subc::VaultGet {
+        broca_subc::VaultGet::replied(Err(broca_subc::VaultError::NotFound))
+    }
+
+    async fn list(&self) -> Result<broca_subc::vault::ScopedList, broca_subc::VaultError> {
+        self.lists.fetch_add(1, Ordering::SeqCst);
+        if self.open.available_permits() == 0 {
+            return Err(broca_subc::VaultError::VaultLocked);
+        }
+        Ok(scoped_rows(true))
+    }
+
+    async fn unlocked(&self) {
+        drop(self.open.acquire().await);
+    }
+}
+
+/// The listing is read again when the vault opens, not when the wait after its last refusal ends.
+#[tokio::test]
+async fn an_opened_vault_is_listed_without_waiting_out_the_backoff() {
+    use crate::account_routing::ListingCache;
+    let rig = Rig::new("vault-opens").await;
+    let listing = Arc::new(ListingCache::default());
+    let source = Arc::new(LockedAtFirst {
+        lists: AtomicUsize::new(0),
+        open: tokio::sync::Semaphore::new(0),
+    });
+    let mut loader = rig.loader(Some(source.clone()));
+    // Longer than the test may take, so only the opening can end this wait.
+    loader.backoff = Backoff {
+        first: Duration::from_secs(60 * 60),
+        max: Duration::from_secs(60 * 60),
+    };
+    let loading =
+        tokio::spawn(loader.run_following(rig.registry.clone(), listing.clone(), || async {}));
+    broca_test_support::wait_until("the refused listing", || async {
+        rig.slot
+            .vault_locked()
+            .then_some(())
+            .ok_or_else(|| "not refused yet".into())
+    })
+    .await;
+    source.open.add_permits(1);
+    broca_test_support::wait_until("the listing of the opened vault", || async {
+        listing
+            .get()
+            .map(drop)
+            .ok_or_else(|| format!("{} listings", source.lists.load(Ordering::SeqCst)))
+    })
+    .await;
+    assert_eq!(source.lists.load(Ordering::SeqCst), 2);
+    rig.registry.begin_stop();
+    tokio::time::timeout(broca_test_support::EVENT_HANG_GUARD, loading)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
 /// The vault's watch never lists by itself: an invalidation wakes this one refresher, a burst
 /// of them costs one listing, and the refresher does not wait out its timer for it.
 #[tokio::test]
@@ -966,6 +1033,45 @@ async fn charge_basis_invalidations_wake_the_one_refresher_and_coalesce() {
         tokio::task::yield_now().await;
     }
     assert_eq!(lists(), 2, "the burst coalesced into one listing");
+    rig.registry.begin_stop();
+    tokio::time::timeout(broca_test_support::EVENT_HANG_GUARD, loading)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+/// A wake ends the refresher's wait: the listing from before the sleep is read again once, not
+/// after the rest of its 45 seconds.
+#[cfg(feature = "test-clock")]
+#[tokio::test]
+async fn a_wake_reads_the_listing_again_once() {
+    use crate::account_routing::ListingCache;
+    let rig = Rig::new("wake-refreshes-listing").await;
+    let listing = Arc::new(ListingCache::default());
+    let source = Arc::new(CountedListing {
+        lists: AtomicUsize::new(0),
+    });
+    let watcher = tokio::spawn(broca_core::clock::watch_for_wakes());
+    let loading = tokio::spawn(rig.loader(Some(source.clone())).run_following(
+        rig.registry.clone(),
+        listing.clone(),
+        || async {},
+    ));
+    let lists = || source.lists.load(Ordering::SeqCst);
+    let listed = |count: usize| {
+        let ready = lists() == count && !listing.refresh_due_in().is_zero();
+        ready
+            .then_some(())
+            .ok_or_else(|| format!("{} listings", lists()))
+    };
+    broca_test_support::wait_until("the first listing", || async { listed(1) }).await;
+    broca_core::clock::pretend_sleep(Duration::from_secs(8 * 60 * 60));
+    broca_test_support::wait_until("the listing after the wake", || async { listed(2) }).await;
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(lists(), 2, "one listing for the wake");
+    watcher.abort();
     rig.registry.begin_stop();
     tokio::time::timeout(broca_test_support::EVENT_HANG_GUARD, loading)
         .await

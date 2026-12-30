@@ -656,6 +656,64 @@ fn openai_chat_split_arguments_without_ids_stay_one_call() {
     assert_eq!(calls[0].input, json!({"query": "token refresh"}));
 }
 
+/// A delta that goes on with a call may leave out its id, repeat its name, or carry a wrong index
+/// without a name.
+#[test]
+fn openai_chat_odd_continuations_stay_one_call() {
+    let start = json!({"index": 0, "id": "x", "function": {"name": "lookup", "arguments": ""}});
+    let continuations = [
+        json!({"index": 0, "function": {"arguments": "{\"q\":1}"}}),
+        json!({"index": 3, "id": "x", "function": {"arguments": "{\"q\":1}"}}),
+        json!({"index": 0, "id": "", "function": {"name": "", "arguments": "{\"q\":1}"}}),
+        json!({"index": 0, "id": "x", "function": {"name": "lookup", "arguments": "{\"q\":1}"}}),
+    ];
+    let trailing = json!({"index": 0, "id": "x", "function": {"name": "lookup", "arguments": ""}});
+    for continuation in continuations {
+        let mut fixture = String::new();
+        for delta in [&start, &continuation, &trailing] {
+            let chunk =
+                json!({"id": "c", "choices": [{"index": 0, "delta": {"tool_calls": [delta]}}]});
+            fixture.push_str(&format!("data: {chunk}\n\n"));
+        }
+        fixture.push_str("data: [DONE]\n\n");
+        let message = normalize_chat_fixture(&fixture);
+        let calls: Vec<&ToolCall> = message.tool_calls().collect();
+        assert_eq!(calls.len(), 1, "{continuation}");
+        assert_eq!(calls[0].tool_name, "lookup", "{continuation}");
+        assert_eq!(calls[0].input, json!({"q": 1}), "{continuation}");
+    }
+}
+
+/// The arguments of two calls with one id go to the call that has their index.
+#[test]
+fn openai_chat_keeps_arguments_of_calls_with_one_id_apart() {
+    let mut fixture = String::new();
+    for (index, name, arguments) in [
+        (0, "first_call", ""),
+        (1, "second_call", ""),
+        (0, "", "{\"x\":1}"),
+        (1, "", "{\"y\":2}"),
+    ] {
+        let delta = json!({"index": index, "id": "same",
+            "function": {"name": name, "arguments": arguments}});
+        let chunk = json!({"id": "c", "choices": [{"index": 0, "delta": {"tool_calls": [delta]}}]});
+        fixture.push_str(&format!("data: {chunk}\n\n"));
+    }
+    fixture.push_str("data: [DONE]\n\n");
+    let message = normalize_chat_fixture(&fixture);
+    let calls: Vec<_> = message
+        .tool_calls()
+        .map(|call| (call.tool_name.as_str(), call.input.parse()))
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            ("first_call", json!({"x": 1})),
+            ("second_call", json!({"y": 2})),
+        ]
+    );
+}
+
 fn normalize_chat_usage(usage: serde_json::Value) -> Usage {
     normalize_chat_usage_with_policy(usage, UsagePolicy::OpenAiUsage)
 }

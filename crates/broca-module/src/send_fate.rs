@@ -19,11 +19,24 @@ pub(crate) fn lineage_keyed_run_id(head: &Head, send_id: &str) -> RunId {
 
 /// Allocate an ID for a key with no recorded receipt. An untouched head may be discarded, but
 /// only a durable deletion advances the address's generation.
-pub(crate) fn fresh_keyed_run_id(head: &Head, send_id: &str, generation: u64) -> RunId {
-    generation_keyed_run_id(head, send_id, generation)
+pub(crate) fn fresh_keyed_run_id(
+    head: &Head,
+    send_id: &str,
+    generation: u64,
+    forgotten: Option<u64>,
+) -> RunId {
+    match (send_id.is_empty(), generation, forgotten) {
+        (true, 0, Some(_)) => lineage_keyed_run_id(head, send_id),
+        (true, _, _) => generation_keyed_run_id(head, send_id, generation),
+        (false, _, _) => {
+            generation_keyed_run_id(head, send_id, generation.max(forgotten.unwrap_or(0)))
+        }
+    }
 }
 
 /// A deletion marker separates reused addresses without depending on a provisional head's ID.
+/// If the first attempt was refused before its receipt was written, retiring more markers between
+/// attempts can give the retry a different run ID.
 pub(crate) fn generation_keyed_run_id(head: &Head, send_id: &str, generation: u64) -> RunId {
     if generation == 0 {
         return legacy_keyed_run_id(head, send_id);

@@ -47,6 +47,21 @@ Not all quota errors are the same class, and they all arrive as HTTP 429:
   healthy model and fires a false chain-dead alarm in the consumer's health
   channel.
 
+Z.ai's GLM Coding Plan (and Zhipu's in China) shows all three: its codes `1308`, `1310` and
+`1316` to `1321` are used-up allowances, `transient` with `account_limit_exhausted` and the reset
+the message states; `1113`, `1309` and `1314` are an empty balance or an expired plan, `permanent`
+with `billing_exhausted`; every other 429 stays an ordinary rate limit. The stated reset has no time
+zone and is read as China's time (UTC+8). One that can't be read, isn't ahead, or lies past the end
+of the named window is left out, never guessed.
+
+Some providers answer an empty prepaid balance with HTTP 402 and a code that says something else.
+DeepSeek (`api.deepseek.com`) says "Insufficient Balance" with the code it also gives a malformed
+request, Inception (`api.inceptionlabs.ai`) says "Account is inactive", and OpenCode's gateways
+give the code of a server error. A 402 from one of these addresses is `permanent` with
+`billing_exhausted`: the money is used up until somebody adds some. Every other provider's 402
+keeps the provider's own code, because it can mean something else, such as one request that is too
+large for the credit left (OpenRouter).
+
 The `permanent` arm's definition pins as "cannot recover without human or config
 action", which makes the quota split derivable per provider code.
 
@@ -98,14 +113,24 @@ change the consumer contract:
 | Provider response | Class |
 |---|---|
 | HTTP 401 | `auth_required` |
+| HTTP 401 with `error.type` `authentication_error` and the generic `error.code` `invalid_request_error` (DeepSeek) | `auth_required` |
 | HTTP 403 (authenticated but forbidden) | `permanent` |
 | Anthropic `authentication_error` | `auth_required` |
 | Anthropic `permission_error` | `permanent` |
+| Anthropic 403 `permission_error` with the message `OAuth token has been revoked. Please obtain a new token.` | `auth_required` |
 
 A producer may use a more specific structured provider code before applying a generic status
 default. In particular, a credential-authentication code remains `auth_required`, while an
 authorization/entitlement denial remains `permanent`. Only the former reaches vault auth-failure
-reporting; a 403 must not invalidate a valid credential.
+reporting; a 403 for a caller the provider did authenticate must not invalidate a valid
+credential. Anthropic's revoked sign-in is a 403 that says the opposite, so it is handled like a
+401: broca reports the rejected token to the vault, asks once for a fresh one, and otherwise pauses
+the run for a new sign-in.
+
+Some providers refuse a conversation that is too long without a code of their own for it. An HTTP
+400 from DeepSeek, Kimi, OpenRouter, Z.ai's GLM (code `1261`) or xAI is `context_overflow` with
+`provider_code: "context_length_exceeded"` only when its code and the opening of its message are
+the ones that provider is known to send. Any other 400 keeps its class.
 
 ## Sibling fields and the detail channel
 

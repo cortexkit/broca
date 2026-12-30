@@ -16,45 +16,92 @@ use cortexkit_role_tool_provider::late_results::{
     AckRequest, Cursor, LateResultsReply, LateResultsRequest,
 };
 use serde::Serialize;
-use subc_protocol::error_codes::SCOPE_NOT_LIVE;
+use subc_protocol::{error_codes::SCOPE_NOT_LIVE, ErrorBody};
 
-use crate::connection::{ConnError, RouteHandle, SubcConnection};
+use crate::connection::{
+    never_delivered, not_coming_back, refused_before_delivery, ConnError, RouteHandle,
+    SubcConnection,
+};
+use crate::route_close::OwnRoute;
 use crate::subc_plane::{followed_scope_selector, frozen_scope_selector, SCOPE_ENDED};
 use crate::ScopeDescriber;
 
+/// What a provider answered to a withdrawal: the caller policy's verdict and the answer as it came.
+type Withdrawn = (
+    cortexkit_role_tool_provider::withdraw::WithdrawVerdict,
+    serde_json::Value,
+);
+
+/// How long a withdrawal may take before it is sent: the daemon's lists and the route open. The
+/// caller gives a whole attempt longer than this, so an attempt it gives up had been sent.
+const BEFORE_SEND_TIMEOUT: Duration = Duration::from_secs(20);
+
 /// Ask under the call's frozen scope first, using its original carrier's connection. A refused
 /// route open can follow the same session to a later epoch; a provider reply cannot.
+///
+/// `Err` says why the withdrawal never reached the provider although it may later: the provider is
+/// restarting, or the connection to the daemon is being made again. It is the refusal as JSON, for
+/// diagnostics. Nothing was withdrawn, and the same withdrawal may be sent again.
 pub async fn withdraw_held_call(
     conn: &SubcConnection,
     describer: &dyn ScopeDescriber,
     call: &broca_core::tool_plane::LateResultRegistration,
     session_identity: bool,
-) -> (
-    cortexkit_role_tool_provider::withdraw::WithdrawVerdict,
-    serde_json::Value,
-) {
+) -> Result<Withdrawn, serde_json::Value> {
     if conn.consumer_module_id().is_none() {
-        return withdraw_error(
+        return Ok(withdraw_error(
             false,
             ConnError::Protocol(
                 "tool.withdraw requires the original carrier's consumer identity".into(),
             ),
-        );
+        ));
     }
-    let selector = match call.scope.as_ref().map(frozen_scope_selector).transpose() {
-        Ok(selector) => selector,
-        Err(message) => return withdraw_error(false, ConnError::Protocol(message)),
-    };
     let federated = routed_withdrawal(call);
-    if selector.is_some() {
-        if let Err(error) = scoped_withdrawal_admitted(conn).await {
-            return withdraw_error(federated, error);
+    let open = open_withdrawal(conn, describer, call, session_identity);
+    let (route, later_epoch) = match tokio::time::timeout(BEFORE_SEND_TIMEOUT, open).await {
+        Ok(Ok(opened)) => opened,
+        Ok(Err(error)) => return before_delivery(federated, error),
+        Err(_) => {
+            return Err(serde_json::json!({
+                "code": "target_unavailable",
+                "message": format!("no route for tool.withdraw within {BEFORE_SEND_TIMEOUT:?}"),
+            }))
+        }
+    };
+    let result = withdraw_on_route(conn, &route.handle, &call.call_key, federated).await;
+    drop(route);
+    if let (Some(epoch), Ok((_, answer))) = (later_epoch, &result) {
+        if answer["code"] == "withdraw_not_permitted" {
+            tracing::warn!(target: "late_results", module = %call.module, call_key = %call.call_key,
+                scope_epoch = epoch,
+                "The provider refused to withdraw the held call at the later scope epoch.");
+        } else if answer["answer"] == "unknown_call" {
+            tracing::warn!(target: "late_results", module = %call.module, call_key = %call.call_key,
+                scope_epoch = epoch,
+                "The provider did not recognize the held call at the later scope epoch.");
         }
     }
-    let catalog = match conn.provider_catalog().await {
-        Ok(catalog) => catalog,
-        Err(error) => return withdraw_error(federated, error),
-    };
+    result
+}
+
+/// The route for one withdrawal, with the later epoch it followed the call's scope to, if it did.
+/// It closes when dropped: the caller may stop waiting for the answer.
+async fn open_withdrawal(
+    conn: &SubcConnection,
+    describer: &dyn ScopeDescriber,
+    call: &broca_core::tool_plane::LateResultRegistration,
+    session_identity: bool,
+) -> Result<(OwnRoute, Option<u64>), ConnError> {
+    let selector = call
+        .scope
+        .as_ref()
+        .map(frozen_scope_selector)
+        .transpose()
+        .map_err(ConnError::Protocol)?;
+    if selector.is_some() {
+        scoped_withdrawal_admitted(conn).await?;
+    }
+    let catalog = conn.provider_catalog().await?;
     let policy = crate::connection::ToolProviderRoutePolicy::for_provider(
         &catalog,
         &call.module,
@@ -93,24 +140,7 @@ pub async fn withdraw_held_call(
         }
         (opened, _) => opened,
     };
-    let route = match opened {
-        Ok(route) => route,
-        Err(error) => return withdraw_error(federated, error),
-    };
-    let result = withdraw_on_route(conn, &route, &call.call_key, federated).await;
-    let _ = conn.route_close(&route).await;
-    if let Some(epoch) = later_epoch {
-        if result.1["code"] == "withdraw_not_permitted" {
-            tracing::warn!(target: "late_results", module = %call.module, call_key = %call.call_key,
-                scope_epoch = epoch,
-                "The provider refused to withdraw the held call at the later scope epoch.");
-        } else if result.1["answer"] == "unknown_call" {
-            tracing::warn!(target: "late_results", module = %call.module, call_key = %call.call_key,
-                scope_epoch = epoch,
-                "The provider did not recognize the held call at the later scope epoch.");
-        }
-    }
-    result
+    Ok((OwnRoute::new(opened?, conn.route_closer()), later_epoch))
 }
 
 fn routed_withdrawal(call: &broca_core::tool_plane::LateResultRegistration) -> bool {
@@ -140,10 +170,7 @@ async fn withdraw_on_route(
     route: &RouteHandle,
     call_key: &str,
     federated: bool,
-) -> (
-    cortexkit_role_tool_provider::withdraw::WithdrawVerdict,
-    serde_json::Value,
-) {
+) -> Result<Withdrawn, serde_json::Value> {
     use cortexkit_role_tool_provider::withdraw::{caller_verdict, WithdrawArguments};
     let body = serde_json::to_vec(&WithdrawArguments::new(call_key).into_request())
         .expect("withdraw request serializes");
@@ -154,28 +181,38 @@ async fn withdraw_on_route(
         Ok(Ok(bytes)) => {
             let body = serde_json::from_slice(&bytes)
                 .unwrap_or_else(|_| serde_json::json!({"unreadable_body": bytes}));
-            (caller_verdict(Ok(&body)), body)
+            Ok((caller_verdict(Ok(&body)), body))
         }
         Ok(Err(bytes)) => {
             let raw = serde_json::from_slice(&bytes)
                 .unwrap_or_else(|_| serde_json::json!({"unreadable_body": bytes}));
-            let error = serde_json::from_slice::<subc_protocol::ErrorBody>(&bytes).unwrap_or_else(
-                |error| subc_protocol::ErrorBody::new("invalid_withdraw_reply", error.to_string()),
-            );
+            let error = serde_json::from_slice::<ErrorBody>(&bytes).unwrap_or_else(|error| {
+                ErrorBody::new("invalid_withdraw_reply", error.to_string())
+            });
+            if refused_before_delivery(&error.code) {
+                return Err(raw);
+            }
             let verdict = withdrawal_refusal(federated, error);
-            (verdict, raw)
+            Ok((verdict, raw))
         }
-        Err(error) => withdraw_error(federated, error),
+        Err(error) if never_delivered(&error) => before_delivery(federated, error),
+        // The request was sent, or may have been: nothing says that the provider didn't get it.
+        Err(error) => Ok(withdraw_error(federated, error)),
     }
 }
 
-fn withdraw_error(
-    federated: bool,
-    error: ConnError,
-) -> (
-    cortexkit_role_tool_provider::withdraw::WithdrawVerdict,
-    serde_json::Value,
-) {
+/// A withdrawal ended by `error` before it was sent: `Err` when it may be sent again, and its
+/// verdict when no wait would help, as for an ended scope or a provider that won't come back.
+fn before_delivery(federated: bool, error: ConnError) -> Result<Withdrawn, serde_json::Value> {
+    use cortexkit_role_tool_provider::withdraw::WithdrawVerdict;
+    let gone = matches!(&error, ConnError::Rejected(refusal) if not_coming_back(refusal));
+    match withdraw_error(federated, error) {
+        (WithdrawVerdict::Retry(_), refusal) if !gone => Err(refusal),
+        ended => Ok(ended),
+    }
+}
+
+fn withdraw_error(federated: bool, error: ConnError) -> Withdrawn {
     use cortexkit_role_tool_provider::withdraw::WithdrawVerdict;
     let lost = matches!(
         error,
@@ -183,14 +220,12 @@ fn withdraw_error(
     );
     let body = match error {
         ConnError::Rejected(refusal) => {
-            let mut body = subc_protocol::ErrorBody::new(refusal.code(), refusal.to_string());
+            let mut body = ErrorBody::new(refusal.code(), refusal.to_string());
             body.detail = refusal.provider_detail().cloned();
             body
         }
-        ConnError::Protocol(message) => {
-            subc_protocol::ErrorBody::new("invalid_withdraw_reply", message)
-        }
-        other => subc_protocol::ErrorBody::new("target_unavailable", other.to_string()),
+        ConnError::Protocol(message) => ErrorBody::new("invalid_withdraw_reply", message),
+        other => ErrorBody::new("target_unavailable", other.to_string()),
     };
     let raw = serde_json::to_value(&body).expect("error serializes");
     let verdict = if federated && lost {
@@ -224,7 +259,7 @@ const PERMANENT_FED_WITHDRAWAL_REFUSALS: &[&str] = &[
 
 fn withdrawal_refusal(
     federated: bool,
-    error: subc_protocol::ErrorBody,
+    error: ErrorBody,
 ) -> cortexkit_role_tool_provider::withdraw::WithdrawVerdict {
     use crate::connection::{classify_tool_route_code, ToolRouteRefusal};
     use cortexkit_role_tool_provider::withdraw::{caller_verdict, WithdrawVerdict};
@@ -448,7 +483,8 @@ impl LateResultsFeed {
 ///   was sent on a route declaring `content/v1`, to a tool that opted into it, so the body is
 ///   read with the same `content/v1` mapper a synchronous reply goes through. A body that does
 ///   not validate, or that is itself held again, closes the call with an error naming the
-///   problem rather than letting interim content reach the model.
+///   problem rather than letting interim content reach the model. Its pictures and other files
+///   come with the result, for the chat to take ([`broca_core::UncutResult::capture_files`]).
 /// - `reduced: true` means the provider kept only the call's outcome code (contract §7), so the
 ///   model is told the call finished and that only its outcome survives.
 /// - `not_started` and `expired` are the contract's terminal answers: the call never ran, or its
@@ -487,10 +523,10 @@ pub fn late_entry_tool_result(
                 let data = raw
                     .as_object_mut()
                     .and_then(|fields| fields.remove("structuredContent"));
-                serde_json::from_value(raw)
+                serde_json::from_value(raw.clone())
                     .ok()
                     .and_then(|reply| {
-                        crate::content_v1::map_content_v1_result(tool_call_id, &reply).ok()
+                        crate::subc_plane::answer_with_files(tool_call_id, &reply, &raw).ok()
                     })
                     .unwrap_or_else(|| by_runner(crate::content_v1::no_model_content(tool_call_id)))
                     .with_data(data)
@@ -500,15 +536,31 @@ pub fn late_entry_tool_result(
         // that never ran, so none is a failure of the tool.
         EntryKind::NotStarted => Some(by_runner(broca_protocol::ToolResult {
             refused: true,
-            ..error(format!(
-                "This call never ran: its provider settled it as not started ({}).",
-                entry.reason.as_deref().unwrap_or("no reason given")
-            ))
+            ..error(never_ran(entry.reason.as_deref()).to_owned())
         })),
         EntryKind::Expired => Some(unknown(
             "its result expired at the provider before it was collected",
         )),
         _ => None,
+    }
+}
+
+/// What the model reads about a call that never ran. A reason that this build doesn't know is left
+/// out: its code would mean nothing to the model, and the tool's own log has it.
+fn never_ran(reason: Option<&str>) -> &'static str {
+    use cortexkit_role_tool_provider::late_results::reasons;
+    use cortexkit_role_tool_provider::withdraw::{answers::WITHDRAWN, reasons::DENIED};
+    match reason {
+        Some(reasons::RESTART_BEFORE_DISPATCH) => {
+            "This call never ran: the tool's program restarted before it started. You can call it \
+             again."
+        }
+        Some(reasons::SCOPE_ENDED) => {
+            "This call never ran: the session that asked for it had ended."
+        }
+        Some(WITHDRAWN) => "This call never ran: it was stopped before it started.",
+        Some(DENIED) => "This call never ran: it was denied.",
+        _ => "This call never ran.",
     }
 }
 
@@ -617,7 +669,9 @@ mod tests {
             );
             module.reply(&request, br#"{"answer":"withdrawn"}"#.to_vec());
         });
-        let (verdict, raw) = withdraw_on_route(&feed.conn, &feed.route, "lineage:4", false).await;
+        let (verdict, raw) = withdraw_on_route(&feed.conn, &feed.route, "lineage:4", false)
+            .await
+            .unwrap();
         assert_eq!(
             verdict,
             cortexkit_role_tool_provider::withdraw::WithdrawVerdict::NeverRan
@@ -639,8 +693,9 @@ mod tests {
                 let request = module.next_request().await;
                 module.reply(&request, serde_json::to_vec(&answer).unwrap());
             });
-            let (verdict, body) =
-                withdraw_on_route(&feed.conn, &feed.route, "lineage:4", false).await;
+            let (verdict, body) = withdraw_on_route(&feed.conn, &feed.route, "lineage:4", false)
+                .await
+                .unwrap();
             assert!(!verdict.retries());
             assert_eq!(body, raw);
             provider.await.unwrap();
@@ -660,8 +715,9 @@ mod tests {
                 let request = module.next_request().await;
                 module.refuse(&request, code);
             });
-            let (verdict, raw) =
-                withdraw_on_route(&feed.conn, &feed.route, "lineage:4", false).await;
+            let (verdict, raw) = withdraw_on_route(&feed.conn, &feed.route, "lineage:4", false)
+                .await
+                .unwrap();
             assert_eq!(verdict.retries(), retries, "{code}");
             assert_eq!(raw["code"], code);
             provider.await.unwrap();
@@ -689,7 +745,10 @@ mod tests {
         ] {
             let (feed, mut module) = feed(Duration::from_millis(500));
             let ((verdict, raw), ()) = tokio::join!(
-                withdraw_on_route(&feed.conn, &feed.route, "lineage:4", true),
+                async {
+                    let answer = withdraw_on_route(&feed.conn, &feed.route, "lineage:4", true);
+                    answer.await.unwrap()
+                },
                 async {
                     let request = module.next_request().await;
                     module.refuse(&request, code);
@@ -701,7 +760,10 @@ mod tests {
 
         let (feed, mut module) = feed(Duration::from_millis(500));
         let ((verdict, raw), ()) = tokio::join!(
-            withdraw_on_route(&feed.conn, &feed.route, "lineage:4", true),
+            async {
+                let answer = withdraw_on_route(&feed.conn, &feed.route, "lineage:4", true);
+                answer.await.unwrap()
+            },
             async {
                 let request = module.next_request().await;
                 module.reply(&request, br#"{"answer":"withdrawn"}"#.to_vec());
@@ -1001,8 +1063,7 @@ mod tests {
                 other => panic!("the last message holds the third result: {other:?}"),
             }
         };
-        let told =
-            "This call never ran: its provider settled it as not started (a_reason_from_later).";
+        let told = "This call never ran.";
         assert_eq!(guided(prompt.clone()), told);
 
         // The same results as an earlier build stored them, without the mark, still count.
@@ -1053,15 +1114,26 @@ mod tests {
         assert_eq!(
             render(&settled(kinds::NOT_STARTED).with_reason("restart_before_dispatch")),
             Some(
-                json!({"tool_call_id": "tc_1", "output": {"kind": "error", "message": "This call never ran: its provider settled it as not started (restart_before_dispatch)."}, "is_error": true})
+                json!({"tool_call_id": "tc_1", "output": {"kind": "error", "message": "This call never ran: the tool's program restarted before it started. You can call it again."}, "is_error": true})
             )
         );
         assert_eq!(
             render(&settled(kinds::NOT_STARTED).with_reason("scope_ended")),
             Some(
-                json!({"tool_call_id": "tc_1", "output": {"kind": "error", "message": "This call never ran: its provider settled it as not started (scope_ended)."}, "is_error": true})
+                json!({"tool_call_id": "tc_1", "output": {"kind": "error", "message": "This call never ran: the session that asked for it had ended."}, "is_error": true})
             )
         );
+        for (reason, told) in [
+            (
+                "withdrawn",
+                "This call never ran: it was stopped before it started.",
+            ),
+            ("denied", "This call never ran: it was denied."),
+            ("a_reason_from_later", "This call never ran."),
+        ] {
+            let rendered = render(&settled(kinds::NOT_STARTED).with_reason(reason)).unwrap();
+            assert_eq!(rendered["output"]["message"], told);
+        }
         assert_eq!(
             render(&settled(kinds::EXPIRED)),
             Some(

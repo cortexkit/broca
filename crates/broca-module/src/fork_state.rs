@@ -60,7 +60,7 @@ pub struct Ask {
     pub answer: Option<StoredAnswer>,
 }
 
-/// What an ask answered: replayed unchanged.
+/// What the model answered, before any text cleaning for callers.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StoredAnswer {
     pub answer: String,
@@ -281,6 +281,18 @@ impl ForkState {
     /// Whether the fork has expired at `now_ms`.
     pub fn expired(&self, now_ms: u64) -> bool {
         self.expires_at_ms().is_some_and(|at| now_ms >= at)
+    }
+
+    /// Whether what an attempt spent may be missing from the usage export: the attempt never
+    /// ended, or its end was stored and its spend not exported yet.
+    pub fn spend_owed(&self) -> bool {
+        self.in_flight.is_some() || !self.unbilled.is_empty()
+    }
+
+    /// Whether opening the fork still has something to settle: spend that is owed, or a routing
+    /// admission that nothing released.
+    pub fn unsettled(&self) -> bool {
+        self.spend_owed() || !self.unreleased.is_empty()
     }
 
     /// The newest time any of the fork's records carries.

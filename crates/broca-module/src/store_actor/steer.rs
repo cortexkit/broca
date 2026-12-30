@@ -1,14 +1,15 @@
 //! Joining a new message to an active run.
 
+use super::queued::unsaved;
 use super::*;
 use crate::actor::pre_user::SentWords;
 
 impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// Joins `start` to the running run as a steer. It is refused if it names a setting the run
     /// froze; otherwise, it is queued as a steer if the run has already written its end, before
-    /// its transforms run, or while they run. Otherwise, its input goes through the session's
-    /// `pre_user` transforms, and its record is written durably before the reply; the run
-    /// places its messages at its next step boundary. The actor writes nothing while the run
+    /// its transforms run, or while they run, and if it is stopped while they run. Otherwise, its
+    /// input goes through the session's `pre_user` transforms, and its record is written durably
+    /// before the reply; the run places its messages at its next step boundary. The actor writes nothing while the run
     /// builds a batch, so the run either takes the steer or has ended before it. `reply` is the
     /// sender's; the transforms stop for it when the sender stops waiting.
     pub(super) async fn steer(
@@ -52,6 +53,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             );
             return SendOutcome::Transient("This run is still starting. Try again shortly.".into());
         };
+        let owed_a_stop = run.is_some_and(|run| run.cancel == Some(CancelPoint::Now));
         if let Err(outcome) = send_phase!(
             phases,
             FrozenSettings,
@@ -66,7 +68,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let frozen = match send_phase!(
             phases,
             FrozenSettings,
-            broca_session_loop::run::admission_of_start(run_start, &self.parts)
+            admission_checked(run_start, &self.parts)
         ) {
             Ok(frozen) => frozen,
             Err(error) => {
@@ -74,23 +76,26 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     &self.key,
                     Some(&active.0),
                     "read the active run's admission for a steer",
-                    error,
+                    &error,
                 );
-                return SendOutcome::Error(READ_RUN_FAILED.into());
+                return read_failed(&error, RUN_SETTINGS);
             }
         };
-        let current_auth = match run
-            .map(|run| broca_session_loop::account_move::current_auth_selection(run, &self.parts))
-        {
+        let current_auth = match run.map(|run| {
+            read_checked(&self.parts, |parts| {
+                broca_session_loop::account_move::current_auth_selection(run, parts)
+                    .map_err(|error| format!("{error:?}"))
+            })
+        }) {
             Some(Ok(selection)) => selection,
             Some(Err(error)) => {
                 warn_refusal(
                     &self.key,
                     Some(&active.0),
                     "read current auth selection for a steer",
-                    error,
+                    &error,
                 );
-                return SendOutcome::Error(READ_RUN_FAILED.into());
+                return read_failed(&error, RUN_SETTINGS);
             }
             None => frozen.auth_selection.clone(),
         };
@@ -110,7 +115,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 })
                 .and_then(|requested| {
                     self.executor.joining_temperature(
-                        &crate::plan_change::listed_model(Some(&frozen), &frozen.model),
+                        &crate::plan_change::listed_model(
+                            Some((&frozen.model, frozen.served_provider.as_deref())),
+                            &frozen.model,
+                        ),
                         &frozen.render_config,
                         requested,
                     )
@@ -143,7 +151,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 SentWords::joining(&mut start.request.input, &mut start.title),
                 broca_protocol::Delivery::Steer,
                 None,
-                None,
+                start.scope.as_ref(),
                 self.retention_timestamp()
                     .or_else(broca_core::clock::epoch_millis),
                 (reply, mailbox, phases),
@@ -156,33 +164,14 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         if let Some(provider) = prepared.refused.clone() {
             return SendOutcome::PreUserUnavailable { provider };
         }
-        // The run went on while the transforms ran, and may have ended meanwhile: the steer then
-        // queues with the input they left, as a steer that meets an ended run queues.
-        if self
-            .session
-            .operations()
-            .run
-            .as_ref()
-            .is_some_and(|run| run.finished.is_some())
-        {
-            phases.details.branch = Some("steer_to_queue");
-            let selected_tier = match send_phase!(
-                phases,
-                FrozenSettings,
-                self.fresh_service_tier(&start.request, start.manifest.as_deref())
-            ) {
-                Ok(tier) => tier,
-                Err(outcome) => return outcome,
-            };
+        // The run went on while the transforms ran, and may have ended meanwhile, or somebody may
+        // have stopped it, and it reads nothing more: the steer then queues with the input they
+        // left, as a steer that meets an ended run queues.
+        if self.session.operations().run.as_ref().is_some_and(|run| {
+            run.finished.is_some() || (run.cancel == Some(CancelPoint::Now) && !owed_a_stop)
+        }) {
             return self
-                .queue_transformed(
-                    start,
-                    broca_protocol::Delivery::Steer,
-                    prepared,
-                    selected_tier.as_deref(),
-                    &staged,
-                    phases,
-                )
+                .queue_late_steer(start, prepared, &staged, phases)
                 .await;
         }
         let hand_back = self.steer_yield(
@@ -218,13 +207,42 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             SteerWrite,
             self.append_own_batch_with_media(&batch, &staged).await
         ) {
-            warn_refusal(&self.key, Some(&active.0), "write the steer record", error);
-            return SendOutcome::Error(SAVE_SEND_FAILED.into());
+            warn_refusal(&self.key, Some(&active.0), "write the steer record", &error);
+            return unsaved(&error);
         }
         self.admitted_steer_for_yield(hand_back);
         SendOutcome::Active {
             run_id: active,
             delivered: None,
         }
+    }
+
+    /// Queues a steer whose run ended or was stopped while the steer's input went through its transforms, with
+    /// the input they left. It then starts a run of its own.
+    pub(super) async fn queue_late_steer(
+        &mut self,
+        start: Start,
+        prepared: crate::actor::pre_user::PreparedInput,
+        staged: &[super::send_media::SendMedia],
+        phases: &mut send_preview::SendPhases,
+    ) -> SendOutcome {
+        phases.details.branch = Some("steer_to_queue");
+        let selected_tier = match send_phase!(
+            phases,
+            FrozenSettings,
+            self.fresh_service_tier(&start.request, start.manifest.as_deref())
+        ) {
+            Ok(tier) => tier,
+            Err(outcome) => return outcome,
+        };
+        self.queue_transformed(
+            start,
+            broca_protocol::Delivery::Steer,
+            prepared,
+            selected_tier.as_deref(),
+            staged,
+            phases,
+        )
+        .await
     }
 }

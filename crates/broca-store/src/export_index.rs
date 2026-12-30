@@ -115,6 +115,25 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(String, u64, u64), rusql
     )
 }
 
+/// Has the next usage fact numbered behind every fact that the database, an older copy, lost: from
+/// the present time in milliseconds on. A thousand facts a second are never written, so the lost
+/// ones stay below, also those from after an earlier return of the same copy. `export_seq` is
+/// documented as increasing and not dense, so readers take the gap as it is.
+pub(crate) fn skip_lost_facts(conn: &Connection, now_ms: i64) -> rusqlite::Result<()> {
+    // SQLite keeps the highest number that `AUTOINCREMENT` gave out here, once there was one.
+    let moved = conn.execute(
+        "UPDATE sqlite_sequence SET seq = MAX(seq, ?1) WHERE name = 'export_facts'",
+        [now_ms],
+    )?;
+    if moved == 0 {
+        conn.execute(
+            "INSERT INTO sqlite_sequence (name, seq) VALUES ('export_facts', ?1)",
+            [now_ms],
+        )?;
+    }
+    Ok(())
+}
+
 pub(crate) fn read_export_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<(String, u64, u64)> {
     Ok((
         row.get(0)?,

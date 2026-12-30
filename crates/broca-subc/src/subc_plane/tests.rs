@@ -17,6 +17,7 @@ use tokio::sync::Notify;
 use super::*;
 use crate::content_v1::stored;
 
+pub(super) mod refusal_intake_tests;
 #[cfg(not(feature = "test-attachments"))]
 mod release_tool_capture_tests;
 #[cfg(feature = "test-attachments")]
@@ -1112,7 +1113,8 @@ async fn warm_transport_route_open_error_still_retries_to_timeout() {
 
 #[tokio::test(start_paused = true)]
 async fn tool_route_health_counts_ownership_and_idle_age_without_names() {
-    let conn = ScriptedToolPlaneConnection::new(vec![Vec::new()], Vec::new());
+    // The list names no provider, so each of the two opens reads it again for the provider's limit.
+    let conn = ScriptedToolPlaneConnection::new(vec![Vec::new(); 2], Vec::new());
     let plane = SubcToolPlane::with_connection(conn, "aft");
     let live = BindIdentity::new("/project", "alfonso", "live-private-name");
     let orphan = BindIdentity::new("/project", "alfonso", "closed-private-name");
@@ -1143,10 +1145,8 @@ async fn tool_route_health_counts_ownership_and_idle_age_without_names() {
 
 #[tokio::test]
 async fn late_open_cleanup_preserves_reopened_generation_route() {
-    let conn = ScriptedToolPlaneConnection::new(
-        vec![Vec::new(), Vec::new()],
-        vec![successful_tool_reply("fresh")],
-    );
+    let conn =
+        ScriptedToolPlaneConnection::new(vec![Vec::new(); 3], vec![successful_tool_reply("fresh")]);
     let plane = SubcToolPlane::with_connection(conn.clone(), "aft");
     let ctx = batch_ctx("reopened");
     plane
@@ -2083,6 +2083,7 @@ fn a_sessions_routes_under_one_scope_are_read_as_one_range() {
                     RouteState {
                         handle: RouteHandle::synthetic(channel),
                         sem: Arc::new(Semaphore::new(1)),
+                        window: 1,
                         stamp: None,
                         last_used: Instant::now(),
                     },
@@ -3525,6 +3526,7 @@ fn route_match_rejects_a_replaced_route_even_if_the_channel_number_is_reused() {
         RouteState {
             handle: old_handle,
             sem: Arc::clone(&old_sem),
+            window: 1,
             stamp: None,
             last_used: Instant::now(),
         },
@@ -3534,6 +3536,7 @@ fn route_match_rejects_a_replaced_route_even_if_the_channel_number_is_reused() {
         RouteState {
             handle: new_handle,
             sem: Arc::clone(&new_sem),
+            window: 1,
             stamp: None,
             last_used: Instant::now(),
         },
@@ -5491,7 +5494,10 @@ mod call_keepalive {
         (module.next_request().await, keepalive)
     }
 
-    fn frozen_manifest(keepalive: bool, reply: Option<u64>) -> broca_records::record::PlanManifest {
+    pub(super) fn frozen_manifest(
+        keepalive: bool,
+        reply: Option<u64>,
+    ) -> broca_records::record::PlanManifest {
         let tool = serde_json::json!({
             "name":"read", "description":"probe", "input_schema": {"type":"object"},
             "module":"aft", "execution_mode":"parallel"
@@ -6013,4 +6019,6 @@ mod call_keepalive {
     }
 }
 
+mod lost_connection_tests;
 mod outage_wait_tests;
+mod window_tests;

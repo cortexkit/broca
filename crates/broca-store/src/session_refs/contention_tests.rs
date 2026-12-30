@@ -1,4 +1,4 @@
-use super::tests::{head_path, stored};
+use super::tests::{damage_every_version, head_path, stored};
 use super::*;
 use rusqlite::Connection;
 use std::sync::{
@@ -142,7 +142,7 @@ fn interrupted_candidate_batch_is_replayed_before_census_completion() {
     stored(&root, &session);
     let path = head_path(&root, &session);
     let bytes = std::fs::read(&path).unwrap();
-    std::fs::write(&path, b"damaged head").unwrap();
+    damage_every_version(&root, &session);
     store.record_session(&address, &session).unwrap();
     let mut conn = census_connection(&root.join("run-index.db"));
     conn.execute(

@@ -57,6 +57,25 @@ async fn paused_probe(label: &str) -> ProbeFixture {
     paused_on(label, true, 0).await
 }
 
+/// A registry for an actor that a test serves itself. It opens no session.
+pub(super) fn registry_over(
+    label: &str,
+    executor: Arc<dyn RunExecutor>,
+) -> crate::registry::LineageRegistry {
+    let root =
+        broca_test_support::scratch_root().join(format!("sign-in-{label}-{}", std::process::id()));
+    let leases = Arc::new(broca_core::FileLeaseStore::new(root.join("leases")));
+    let opener = crate::opener::DefaultOpener::new(
+        leases,
+        executor,
+        std::sync::Arc::new(crate::store_open::StoreSlot::awaiting_key(
+            std::path::Path::new("/nonexistent-broca-test-store"),
+            1,
+        )),
+    );
+    crate::registry::LineageRegistry::new(Arc::new(opener))
+}
+
 /// A session whose first run paused for sign-in, its account routed or not, and an actor over it
 /// that hasn't opened yet.
 /// A session whose run paused for sign-in, on an account routing chose when `routed`, and
@@ -102,18 +121,7 @@ async fn paused_on_with_key(
     drop(task.await.unwrap());
     assert_eq!(runner.calls.load(Ordering::SeqCst), 1);
 
-    let root =
-        broca_test_support::scratch_root().join(format!("sign-in-{label}-{}", std::process::id()));
-    let leases = Arc::new(broca_core::FileLeaseStore::new(root.join("leases")));
-    let opener = crate::opener::DefaultOpener::new(
-        leases,
-        runner.clone(),
-        std::sync::Arc::new(crate::store_open::StoreSlot::awaiting_key(
-            std::path::Path::new("/nonexistent-broca-test-store"),
-            1,
-        )),
-    );
-    let registry = crate::registry::LineageRegistry::new(Arc::new(opener));
+    let registry = registry_over(label, runner.clone());
     let session = Session::load(backend, SessionAddr(ADDR.into()), &triple(), &deployment())
         .await
         .unwrap();
@@ -168,6 +176,184 @@ async fn only_a_routed_old_or_kept_sign_in_pause_stays_registered_for_recovery()
         drop(fixture.registry);
         let _ = std::fs::remove_dir_all(index);
     }
+}
+
+/// A turn that has waited for a sign-in longer than 14 days ends when its chat is opened, whoever
+/// chose its account: the chat is no longer registered for the next start, and takes messages
+/// again. A pause that isn't as old stays.
+#[tokio::test]
+async fn opening_a_chat_ends_a_sign_in_pause_older_than_fourteen_days() {
+    const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+    for (routed, days) in [(false, 13), (false, 15), (true, 15)] {
+        let label = format!("old-pause-{routed}-{days}");
+        let mut fixture = paused_on(&label, routed, 20 * DAY_MS).await;
+        let paused_at = broca_core::clock::epoch_millis().unwrap() - days * DAY_MS;
+        let pause = Record::Pause(broca_session_store::record::Pause {
+            run_id: "r1".into(),
+            reason: broca_protocol::PauseReason::AuthRequired,
+            ts_ms: Some(paused_at),
+            error: Some(
+                serde_json::json!({"class": "auth", "message": "Sign in again", "provider_code": "needs_reauth"})
+                    .into(),
+            ),
+            account_limit: None,
+            spend_limit: None,
+            routing_admission: None,
+        });
+        fixture.actor.append_own(pause).await.unwrap();
+        let index = broca_test_support::scratch_root()
+            .join(format!("sign-in-index-{label}-{}", std::process::id()));
+        let addr = SessionAddr(broca_core::session_addr(&bind()));
+        crate::store_open::recovery::register_candidate(&index, &addr).unwrap();
+        let actor = fixture.actor.with_recovery_index(index.clone());
+        let (tx, rx) = mpsc::unbounded_channel();
+        let commands = Commands::over(tx, fixture.backend);
+        let task = tokio::spawn(actor.serve(rx));
+        idle(&commands).await;
+        let ends = days > 14;
+        assert_eq!(
+            crate::store_open::recovery_index::registered_for_test(&index, &addr),
+            !ends,
+            "{label}"
+        );
+        let answer = send_with(&commands, "r2", request("second"), SendKey::Minted).await;
+        if ends {
+            assert!(
+                matches!(&answer, SendOutcome::Active { run_id, .. } if run_id.0 == "r2"),
+                "{label}: {answer:?}"
+            );
+            idle(&commands).await;
+        } else {
+            assert!(
+                matches!(&answer, SendOutcome::RunPaused { run_id, .. } if run_id.0 == "r1"),
+                "{label}: {answer:?}"
+            );
+        }
+        drop(commands);
+        let session = task.await.unwrap();
+        let records = session.open_log_records().await.unwrap();
+        let end = records.iter().find_map(|(_, record)| match record {
+            Record::RunEnd(end) if end.run_id == "r1" => Some(end),
+            _ => None,
+        });
+        assert_eq!(end.is_some(), ends, "{label}");
+        if let Some(end) = end {
+            assert_eq!(end.reason, broca_protocol::RunFinishReason::Interrupted);
+            assert_eq!(
+                end.error.as_ref().unwrap().parse()["message"],
+                "this run waited 15 days for a sign-in, longer than the 14-day limit, and was ended"
+            );
+        }
+        assert_eq!(
+            fixture.runner.calls.load(Ordering::SeqCst),
+            if ends { 2 } else { 1 },
+            "{label}: the old turn is ended without running it"
+        );
+        drop(fixture.registry);
+        let _ = std::fs::remove_dir_all(index);
+    }
+}
+
+/// A recovery register whose folder is gone, so that registering a chat fails until
+/// `register_candidate` makes it again.
+fn missing_register(label: &str) -> std::path::PathBuf {
+    let index = broca_test_support::scratch_root()
+        .join(format!("no-recovery-index-{label}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&index);
+    index
+}
+
+/// How `r1` ended.
+async fn end_of_r1(
+    session: &Session<&'static MemoryBackend>,
+) -> Option<broca_protocol::RunFinishReason> {
+    let records = session.open_log_records().await.unwrap();
+    records.iter().find_map(|(_, record)| match record {
+        Record::RunEnd(end) if end.run_id == "r1" => Some(end.reason),
+        _ => None,
+    })
+}
+
+/// A person stops a paused turn while the register of chats to recover can't be written. The turn
+/// ends all the same, and the chat takes messages again once the register can be written.
+#[tokio::test]
+async fn a_paused_turn_is_stopped_without_the_recovery_register() {
+    let fixture = paused_on("stop-unregistered", false, 0).await;
+    let index = missing_register("stop");
+    let addr = SessionAddr(broca_core::session_addr(&bind()));
+    let actor = fixture.actor.with_recovery_index(index.clone());
+    let (tx, rx) = mpsc::unbounded_channel();
+    let commands = Commands::over(tx, fixture.backend);
+    let task = tokio::spawn(actor.serve(rx));
+    idle(&commands).await;
+    let (reply, stopped) = oneshot::channel();
+    commands
+        .send(LineageCmd::Cancel {
+            run_id: RunId("r1".into()),
+            at: broca_records::record::RunCancelAt::Now,
+            reply,
+        })
+        .unwrap();
+    assert_eq!(stopped.await.unwrap(), CancelOutcome::Ack);
+    idle(&commands).await;
+
+    crate::store_open::recovery::register_candidate(&index, &addr).unwrap();
+    let answer = send_with(&commands, "r2", request("second"), SendKey::Minted).await;
+    assert!(
+        matches!(&answer, SendOutcome::Active { run_id, .. } if run_id.0 == "r2"),
+        "{answer:?}"
+    );
+    idle(&commands).await;
+    drop(commands);
+    let session = task.await.unwrap();
+    assert_eq!(
+        end_of_r1(&session).await,
+        Some(broca_protocol::RunFinishReason::Cancelled)
+    );
+    let _ = std::fs::remove_dir_all(index);
+}
+
+/// A turn that waits for a restart isn't given up because the register can't be written at the
+/// moment it is to go on. It is tried again and goes on.
+#[tokio::test(start_paused = true)]
+async fn a_turn_goes_on_after_a_restart_once_the_recovery_register_can_be_written() {
+    let mut fixture = paused_on("restart-unregistered", false, 0).await;
+    let paused = Record::Pause(broca_session_store::record::Pause {
+        run_id: "r1".into(),
+        reason: broca_protocol::PauseReason::Restart,
+        ts_ms: broca_core::clock::epoch_millis(),
+        error: None,
+        account_limit: None,
+        spend_limit: None,
+        routing_admission: None,
+    });
+    fixture.actor.append_own(paused).await.unwrap();
+    fixture.registry.enable_restart_resumes();
+    let index = missing_register("restart");
+    let addr = SessionAddr(broca_core::session_addr(&bind()));
+    let actor = fixture.actor.with_recovery_index(index.clone());
+    let (tx, rx) = mpsc::unbounded_channel();
+    let commands = Commands::over(tx, fixture.backend);
+    let task = tokio::spawn(actor.serve(rx));
+    idle(&commands).await;
+    assert_eq!(fixture.runner.calls.load(Ordering::SeqCst), 1);
+
+    crate::store_open::recovery::register_candidate(&index, &addr).unwrap();
+    broca_test_support::wait_until("the turn goes on", || async {
+        match fixture.runner.calls.load(Ordering::SeqCst) {
+            2 => Ok(()),
+            calls => Err(format!("{calls} runs asked for")),
+        }
+    })
+    .await;
+    idle(&commands).await;
+    drop(commands);
+    let session = task.await.unwrap();
+    assert_eq!(
+        end_of_r1(&session).await,
+        Some(broca_protocol::RunFinishReason::Completed)
+    );
+    let _ = std::fs::remove_dir_all(index);
 }
 
 /// A chat that is kept goes on with its paused run by itself: when it opens and the sign-in works

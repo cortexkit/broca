@@ -43,7 +43,7 @@ fn retention_flag_does_not_change_any_family_rendered_body() {
     ] {
         let mut frozen = frozen_config_for_family(id, "test-model");
         frozen.project_id = Some("test-project".into());
-        let family = crate::registry::wire_family(id).unwrap();
+        let family = crate::registry::wire_family(id);
         assert_eq!(
             family.render(&frozen, &forever),
             family.render(&frozen, &ephemeral),

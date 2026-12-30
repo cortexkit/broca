@@ -179,18 +179,32 @@ pub fn on_episode_admitted(
 
 /// A `client`-mode episode's fallback table: for each requested model, the refusal categories it
 /// has fallbacks for and their targets, in the order they are tried. Anthropic names the
-/// category on the refusal (`stop_details.category`); only these two are routed, and a refusal
-/// of any other category, or of none, stands. The table matches anthropic-auth 2.18.0's, which
-/// has no per-model override, so it is fixed here rather than read from settings.
+/// category on the refusal (`stop_details.category`): `bio`, `cyber`, `cryptanalysis`, or
+/// `frontier_llm` for research on training large models. A refusal of any other category, of one
+/// a model has no targets for, or of none, stands. The table matches the one in anthropic-auth
+/// 2.27.0 (`refusalFallbacks` in its `model-capabilities.ts`), so that a Claude model behaves the
+/// same in every harness. That one has no per-model override, so this is fixed here rather than
+/// read from settings.
 pub const CLIENT_FALLBACK_TABLE: &[(&str, ClientFallbackRoutes)] = &[
     ("claude-fable-5", FABLE_ROUTES),
     ("claude-fable-5-1", FABLE_ROUTES),
     ("claude-fable-5-2", FABLE_ROUTES),
     (
+        "claude-opus-5-6",
+        &[
+            ("bio", &["claude-opus-5", "claude-opus-4-8"]),
+            ("cyber", &["claude-opus-4-8", "claude-opus-5"]),
+            ("cryptanalysis", &["claude-opus-5-5"]),
+            ("frontier_llm", &["claude-opus-5-5"]),
+        ],
+    ),
+    (
         "claude-opus-5-5",
         &[
             ("bio", &["claude-opus-4-8", "claude-opus-5"]),
             ("cyber", &["claude-opus-4-8", "claude-opus-5"]),
+            ("cryptanalysis", &["claude-opus-5"]),
+            ("frontier_llm", &["claude-opus-5"]),
         ],
     ),
     (
@@ -198,6 +212,15 @@ pub const CLIENT_FALLBACK_TABLE: &[(&str, ClientFallbackRoutes)] = &[
         &[
             ("bio", &["claude-opus-4-8"]),
             ("cyber", &["claude-opus-4-8"]),
+        ],
+    ),
+    // `cyber` and `frontier_llm` have Sonnet 5 as their target, which takes neither system messages
+    // nor an effort per message, so a request can't be sent there as it is.
+    (
+        "claude-sonnet-5-6",
+        &[
+            ("bio", &["claude-sonnet-5-5"]),
+            ("cryptanalysis", &["claude-sonnet-5-5"]),
         ],
     ),
 ];
@@ -376,7 +399,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_client_table_routes_bio_and_cyber_in_the_reference_order() {
+    fn the_client_table_routes_each_category_in_the_reference_order() {
         for fable in ["claude-fable-5", "claude-fable-5-1", "claude-fable-5-2"] {
             assert_eq!(
                 client_fallback_routes(fable),
@@ -389,9 +412,26 @@ mod tests {
                 "{fable}"
             );
         }
+        let opus_5_6: &[(&str, &[&str])] = &[
+            ("bio", &["claude-opus-5", "claude-opus-4-8"]),
+            ("cyber", &["claude-opus-4-8", "claude-opus-5"]),
+            ("cryptanalysis", &["claude-opus-5-5"]),
+            ("frontier_llm", &["claude-opus-5-5"]),
+        ];
+        assert_eq!(client_fallback_routes("claude-opus-5-6"), Some(opus_5_6));
+        let sonnet_5_6: &[(&str, &[&str])] = &[
+            ("bio", &["claude-sonnet-5-5"]),
+            ("cryptanalysis", &["claude-sonnet-5-5"]),
+        ];
+        assert_eq!(
+            client_fallback_routes("claude-sonnet-5-6"),
+            Some(sonnet_5_6)
+        );
         let opus_5_5: &[(&str, &[&str])] = &[
             ("bio", &["claude-opus-4-8", "claude-opus-5"]),
             ("cyber", &["claude-opus-4-8", "claude-opus-5"]),
+            ("cryptanalysis", &["claude-opus-5"]),
+            ("frontier_llm", &["claude-opus-5"]),
         ];
         assert_eq!(client_fallback_routes("claude-opus-5-5"), Some(opus_5_5));
         let opus_5: &[(&str, &[&str])] = &[
