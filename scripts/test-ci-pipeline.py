@@ -1320,7 +1320,10 @@ class WorkflowGraph(unittest.TestCase):
         self.assertIn('cargo nextest run --locked --workspace --lib --bins', libraries['run'])
         service = steps['Integration tests against the real service']
         self.assertEqual(service['if'], "matrix.part == 'real service'")
-        self.assertIn('cargo nextest run --locked --workspace --tests', service['run'])
+        # Compiling the unit tests too makes the Intel machine run out of memory.
+        self.assertIn("cargo nextest run --locked --workspace --test '*'", service['run'])
+        self.assertNotIn('--workspace --tests', service['run'])
+        self.assertIn('session_close_releases_hook_and_compaction_routes', service['run'])
         self.assertIn('ck_broca_passes_the_llm_runner_conformance_suite', service['run'])
         broker = steps['Install the pinned bus server for the tests']
         self.assertEqual(broker['if'], service['if'])

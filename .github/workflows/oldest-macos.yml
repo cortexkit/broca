@@ -150,8 +150,14 @@ jobs:
           CARGO_BUILD_JOBS: ${{ matrix.arch == 'x86_64' && '1' || '2' }}
         run: |
           source scripts/rust-test-gate.sh
-          run_phase 'integration tests' cargo nextest run --locked --workspace --tests --no-fail-fast "${cargo_feature_args[@]}" -P ci \
-            -E "($nextest_filter) or test(/::session_close_releases_hook_and_compaction_routes$/)"
+          # `--test '*'` instead of `--tests`, which would also compile every crate's own unit tests.
+          # They are the largest programs of all, the other part runs them, and even one of them at a
+          # time made the Intel machine swap.
+          run_phase 'integration tests' cargo nextest run --locked --workspace --test '*' --no-fail-fast "${cargo_feature_args[@]}" -P ci \
+            -E "$nextest_filter"
+          # The one unit test that needs the real service.
+          run_phase 'the service test inside ck-broca' cargo nextest run --locked -p broca-module-serve --bin ck-broca --no-fail-fast \
+            "${cargo_feature_args[@]}" -P ci -E 'test(/::session_close_releases_hook_and_compaction_routes$/)'
           # The runner contract once more with pictures, as the Mac release lanes run it.
           run_phase 'tests with pictures' cargo nextest run --locked -p broca-module-serve --no-fail-fast "${cargo_feature_args[@]}" \
             -F broca-module-serve/test-attachments -P ci --test it --test llm_runner_conformance \
