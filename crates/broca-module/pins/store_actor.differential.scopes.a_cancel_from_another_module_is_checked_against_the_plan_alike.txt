@@ -85,6 +85,7 @@ Ack
   {
     "event": {
       "run_id": "r1",
+      "turn_end_word": null,
       "type": "run_started"
     },
     "unit": {
@@ -175,6 +176,9 @@ Object {
         "model": String("m"),
         "provider": String("stub"),
     },
+    "plan_reply": Object {
+        "turn_end_word": Null,
+    },
     "retention_policy": Object {
         "archive_after_days": Number(0),
         "backup": Bool(false),
@@ -183,6 +187,14 @@ Object {
     },
     "retention_state": Object {
         "source": String("runner"),
+    },
+    "sealed_formats": Object {
+        "broca": Array [
+            String("record-fields/v15"),
+            String("record-fields/v17"),
+            String("record-fields/v18"),
+            String("record-fields/v7"),
+        ],
     },
     "updated_at": Bool(true),
 }
@@ -203,6 +215,9 @@ Object {
         "model": String("m"),
         "provider": String("stub"),
     },
+    "plan_reply": Object {
+        "turn_end_word": Null,
+    },
     "retention_policy": Object {
         "archive_after_days": Number(0),
         "backup": Bool(false),
@@ -211,6 +226,14 @@ Object {
     },
     "retention_state": Object {
         "source": String("runner"),
+    },
+    "sealed_formats": Object {
+        "broca": Array [
+            String("record-fields/v15"),
+            String("record-fields/v17"),
+            String("record-fields/v18"),
+            String("record-fields/v7"),
+        ],
     },
     "sender": Object {
         "interrupt": Bool(true),
@@ -241,6 +264,9 @@ Object {
         "model": String("m"),
         "provider": String("stub"),
     },
+    "plan_reply": Object {
+        "turn_end_word": Null,
+    },
     "retention_policy": Object {
         "archive_after_days": Number(0),
         "backup": Bool(false),
@@ -249,6 +275,14 @@ Object {
     },
     "retention_state": Object {
         "source": String("runner"),
+    },
+    "sealed_formats": Object {
+        "broca": Array [
+            String("record-fields/v15"),
+            String("record-fields/v17"),
+            String("record-fields/v18"),
+            String("record-fields/v7"),
+        ],
     },
     "sender": Object {
         "interrupt": Bool(true),
@@ -261,134 +295,7 @@ Object {
     "updated_at": Bool(true),
 }
 == control stream
-[
-  {
-    "event": {
-      "run_id": "r1",
-      "type": "run_started"
-    },
-    "unit": {
-      "run_id": "r1",
-      "type": "run_started"
-    }
-  },
-  {
-    "event": {
-      "mid": "mid#0",
-      "type": "message_started"
-    },
-    "unit": {
-      "mid": "mid#0",
-      "type": "message_boundary"
-    }
-  },
-  {
-    "event": {
-      "mid": "mid#0",
-      "type": "message_finished"
-    },
-    "unit": {
-      "mid": "mid#0",
-      "type": "message_boundary"
-    }
-  },
-  {
-    "event": {
-      "mid": "mid#1",
-      "type": "message_started"
-    },
-    "unit": {
-      "mid": "mid#1",
-      "type": "message_boundary"
-    }
-  },
-  {
-    "event": {
-      "mid": "mid#1",
-      "type": "message_finished"
-    },
-    "unit": {
-      "mid": "mid#1",
-      "type": "message_boundary"
-    }
-  },
-  {
-    "event": {
-      "mid": "mid#2",
-      "type": "message_started"
-    },
-    "unit": {
-      "step_id": 1,
-      "type": "step_started"
-    }
-  },
-  {
-    "event": {
-      "reason": "cancelled",
-      "run_id": "r1",
-      "type": "run_finished"
-    },
-    "unit": {
-      "reason": "cancelled",
-      "retries_used": 0,
-      "run_id": "r1",
-      "type": "run_finished"
-    }
-  },
-  {
-    "event": {
-      "run_id": "r2",
-      "type": "run_started"
-    },
-    "unit": {
-      "run_id": "r2",
-      "type": "run_started"
-    }
-  },
-  {
-    "event": {
-      "mid": "mid#3",
-      "type": "message_started"
-    },
-    "unit": {
-      "mid": "mid#3",
-      "type": "message_boundary"
-    }
-  },
-  {
-    "event": {
-      "mid": "mid#3",
-      "type": "message_finished"
-    },
-    "unit": {
-      "mid": "mid#3",
-      "type": "message_boundary"
-    }
-  },
-  {
-    "event": {
-      "mid": "mid#4",
-      "type": "message_started"
-    },
-    "unit": {
-      "step_id": 1,
-      "type": "step_started"
-    }
-  },
-  {
-    "event": {
-      "reason": "cancelled",
-      "run_id": "r2",
-      "type": "run_finished"
-    },
-    "unit": {
-      "reason": "cancelled",
-      "retries_used": 0,
-      "run_id": "r2",
-      "type": "run_finished"
-    }
-  }
-]
+sha256:781ee3feac3cd19ff034e4885712db1156b02a02e3aa5e1b29d03776713764b4 (2105 bytes)
 == Reserved { module_id: "stranger" } over Unstamped: reply
 ScopeRefused(
     OwnerMismatch(
@@ -476,6 +383,7 @@ Ack
   {
     "event": {
       "run_id": "r1",
+      "turn_end_word": null,
       "type": "run_started"
     },
     "unit": {
@@ -566,6 +474,9 @@ Object {
         "model": String("m"),
         "provider": String("stub"),
     },
+    "plan_reply": Object {
+        "turn_end_word": Null,
+    },
     "retention_policy": Object {
         "archive_after_days": Number(0),
         "backup": Bool(false),
@@ -574,6 +485,14 @@ Object {
     },
     "retention_state": Object {
         "source": String("runner"),
+    },
+    "sealed_formats": Object {
+        "broca": Array [
+            String("record-fields/v15"),
+            String("record-fields/v17"),
+            String("record-fields/v18"),
+            String("record-fields/v7"),
+        ],
     },
     "updated_at": Bool(true),
 }
@@ -594,6 +513,9 @@ Object {
         "model": String("m"),
         "provider": String("stub"),
     },
+    "plan_reply": Object {
+        "turn_end_word": Null,
+    },
     "retention_policy": Object {
         "archive_after_days": Number(0),
         "backup": Bool(false),
@@ -602,6 +524,14 @@ Object {
     },
     "retention_state": Object {
         "source": String("runner"),
+    },
+    "sealed_formats": Object {
+        "broca": Array [
+            String("record-fields/v15"),
+            String("record-fields/v17"),
+            String("record-fields/v18"),
+            String("record-fields/v7"),
+        ],
     },
     "sender": Object {
         "interrupt": Bool(true),
@@ -632,6 +562,9 @@ Object {
         "model": String("m"),
         "provider": String("stub"),
     },
+    "plan_reply": Object {
+        "turn_end_word": Null,
+    },
     "retention_policy": Object {
         "archive_after_days": Number(0),
         "backup": Bool(false),
@@ -640,6 +573,14 @@ Object {
     },
     "retention_state": Object {
         "source": String("runner"),
+    },
+    "sealed_formats": Object {
+        "broca": Array [
+            String("record-fields/v15"),
+            String("record-fields/v17"),
+            String("record-fields/v18"),
+            String("record-fields/v7"),
+        ],
     },
     "sender": Object {
         "interrupt": Bool(true),
@@ -652,131 +593,4 @@ Object {
     "updated_at": Bool(true),
 }
 == control stream
-[
-  {
-    "event": {
-      "run_id": "r1",
-      "type": "run_started"
-    },
-    "unit": {
-      "run_id": "r1",
-      "type": "run_started"
-    }
-  },
-  {
-    "event": {
-      "mid": "mid#0",
-      "type": "message_started"
-    },
-    "unit": {
-      "mid": "mid#0",
-      "type": "message_boundary"
-    }
-  },
-  {
-    "event": {
-      "mid": "mid#0",
-      "type": "message_finished"
-    },
-    "unit": {
-      "mid": "mid#0",
-      "type": "message_boundary"
-    }
-  },
-  {
-    "event": {
-      "mid": "mid#1",
-      "type": "message_started"
-    },
-    "unit": {
-      "mid": "mid#1",
-      "type": "message_boundary"
-    }
-  },
-  {
-    "event": {
-      "mid": "mid#1",
-      "type": "message_finished"
-    },
-    "unit": {
-      "mid": "mid#1",
-      "type": "message_boundary"
-    }
-  },
-  {
-    "event": {
-      "mid": "mid#2",
-      "type": "message_started"
-    },
-    "unit": {
-      "step_id": 1,
-      "type": "step_started"
-    }
-  },
-  {
-    "event": {
-      "reason": "cancelled",
-      "run_id": "r1",
-      "type": "run_finished"
-    },
-    "unit": {
-      "reason": "cancelled",
-      "retries_used": 0,
-      "run_id": "r1",
-      "type": "run_finished"
-    }
-  },
-  {
-    "event": {
-      "run_id": "r2",
-      "type": "run_started"
-    },
-    "unit": {
-      "run_id": "r2",
-      "type": "run_started"
-    }
-  },
-  {
-    "event": {
-      "mid": "mid#3",
-      "type": "message_started"
-    },
-    "unit": {
-      "mid": "mid#3",
-      "type": "message_boundary"
-    }
-  },
-  {
-    "event": {
-      "mid": "mid#3",
-      "type": "message_finished"
-    },
-    "unit": {
-      "mid": "mid#3",
-      "type": "message_boundary"
-    }
-  },
-  {
-    "event": {
-      "mid": "mid#4",
-      "type": "message_started"
-    },
-    "unit": {
-      "step_id": 1,
-      "type": "step_started"
-    }
-  },
-  {
-    "event": {
-      "reason": "cancelled",
-      "run_id": "r2",
-      "type": "run_finished"
-    },
-    "unit": {
-      "reason": "cancelled",
-      "retries_used": 0,
-      "run_id": "r2",
-      "type": "run_finished"
-    }
-  }
-]
+sha256:781ee3feac3cd19ff034e4885712db1156b02a02e3aa5e1b29d03776713764b4 (2105 bytes)

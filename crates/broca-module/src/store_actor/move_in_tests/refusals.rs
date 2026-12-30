@@ -32,9 +32,10 @@ async fn answers(packed: Packed, request: ImportRequest, parts: Told) -> [StoreO
     [first, second]
 }
 
-/// A move must neither discard `turn_end_word` nor be the first to write it into a session log.
+/// A known closing word must not make an otherwise valid move fail. A fact the
+/// receiver doesn't understand still stops the move at the offending message.
 #[tokio::test]
-async fn the_reader_alone_does_not_import_a_closing_word() {
+async fn a_known_closing_word_is_accepted_but_an_unknown_fact_still_stops_the_move() {
     let reply = json!({
         "source_entry": 2, "source_mid": "answer", "role": "assistant", "at_ms": 6,
         "parts": [{"kind": "text", "id": "p", "text": "Done."}],
@@ -49,16 +50,25 @@ async fn the_reader_alone_does_not_import_a_closing_word() {
         let packed = Packed::of(&entries, &BTreeMap::new(), header(false));
         let request = packed.request();
         for outcome in answers(packed, request, Told::default()).await {
-            if word.is_none() {
-                assert!(matches!(outcome, StoreOutcome::MovedIn(_)), "{outcome:?}");
-            } else {
-                let error = refusal(outcome);
-                assert_eq!(error.code, "harness_move_package_invalid");
-                assert_eq!(
-                    error.detail.unwrap(),
-                    json!({"reason": "malformed_line", "line": 3})
-                );
-            }
+            assert!(matches!(outcome, StoreOutcome::MovedIn(_)), "{outcome:?}");
+        }
+        if word.is_none() {
+            continue;
+        }
+        let mut packed = Packed::of(&entries, &BTreeMap::new(), header(false));
+        let lines = std::str::from_utf8(&packed.bytes).unwrap();
+        assert_eq!(lines.matches("\"turn_end_word\"").count(), 1);
+        packed.bytes = lines
+            .replace("\"turn_end_word\"", "\"unknown_stamp\"")
+            .into_bytes();
+        let request = packed.request();
+        for outcome in answers(packed, request, Told::default()).await {
+            let error = refusal(outcome);
+            assert_eq!(error.code, "harness_move_package_invalid");
+            assert_eq!(
+                error.detail.unwrap(),
+                json!({"reason": "malformed_line", "line": 3})
+            );
         }
     }
 }

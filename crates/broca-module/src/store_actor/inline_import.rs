@@ -162,7 +162,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 operations: self.session.operations(),
                 calls: &calls,
                 rich_ui: None,
-                reply_method: None,
+                reply: &Default::default(),
                 runner: None,
             },
         )

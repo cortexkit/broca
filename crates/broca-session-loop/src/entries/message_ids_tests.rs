@@ -109,7 +109,7 @@ fn message_ids_pair_only_the_assistant_with_its_final_entry_facts() {
         },
         view: None,
         rich_ui: None,
-        reply_method: None,
+        reply: &PlanReply::default(),
         runner: None,
     };
     let (records, messages) = with_facts_and_messages(batch, &at).unwrap();
@@ -171,7 +171,7 @@ fn message_ids_copy_rebased_facts_not_a_converted_steps_earlier_announcement() {
             },
             view: None,
             rich_ui: None,
-            reply_method: None,
+            reply: &PlanReply::default(),
             runner: None,
         },
     )
@@ -251,7 +251,7 @@ fn message_ids_copy_rebased_facts_not_a_converted_steps_earlier_announcement() {
             },
             view: None,
             rich_ui: None,
-            reply_method: None,
+            reply: &PlanReply::default(),
             runner: None,
         },
     )
@@ -287,4 +287,56 @@ fn message_ids_copy_rebased_facts_not_a_converted_steps_earlier_announcement() {
             .as_deref()
             .unwrap()
     );
+}
+
+/// A model step stamps its reply with what the plan says, a plan without a word included. No other
+/// message of the batch is stamped, and without a plan the reply isn't either.
+#[test]
+fn only_the_assistant_is_stamped_with_what_its_plan_says_of_replies() {
+    use broca_protocol::reply_method::ReplyMethod;
+    use broca_protocol::turn_end_stamp::TurnEndStamp;
+    let mut says_no_word = PlanReply::default();
+    says_no_word.turn_end_word = Some(TurnEndStamp::NoWord);
+    let mut says_both = PlanReply::default();
+    says_both.reply_method = Some(ReplyMethod::Say);
+    says_both.turn_end_word = Some(TurnEndStamp::Word("sent".into()));
+    let conversation = Conversation::new(false);
+    let operations = Operations::default();
+    let calls = OpenCalls::default();
+    for reply in [PlanReply::default(), says_no_word, says_both] {
+        let at = Placing {
+            conversation: &conversation,
+            operations: &operations,
+            calls: &calls,
+            first_seq: 10,
+            prefix: "gsynthetic",
+            session: "synthetic-session",
+            tags: Tags::default(),
+            view: None,
+            rich_ui: None,
+            reply: &reply,
+            runner: None,
+        };
+        let records = with_facts(multi_message_batch(), &at).unwrap();
+        let mut assistants = 0;
+        let mut others = 0;
+        let mut from_the_model = false;
+        for record in &records {
+            match record {
+                Record::Assistant(_) => from_the_model = true,
+                Record::Input(_) | Record::ToolReply(_) => from_the_model = false,
+                Record::EntryFacts(facts) if from_the_model => {
+                    assistants += 1;
+                    assert_eq!(facts.reply(), reply);
+                }
+                Record::EntryFacts(facts) => {
+                    others += 1;
+                    assert_eq!(facts.reply(), PlanReply::default());
+                    assert_eq!(facts.turn_end_word, None);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!((assistants, others), (1, 2));
+    }
 }

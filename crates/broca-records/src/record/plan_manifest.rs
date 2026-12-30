@@ -388,19 +388,15 @@ pub enum FrozenFetchOutcome {
 }
 
 impl PlanManifest {
-    /// Read the method from the verbatim plan rather than inferring it from any fetched tool.
-    pub fn reply_method(&self) -> Option<broca_protocol::reply_method::ReplyMethod> {
-        #[derive(Deserialize)]
-        struct Member {
-            #[serde(
-                default,
-                deserialize_with = "broca_protocol::reply_method::deserialize_optional"
-            )]
-            reply_method: Option<broca_protocol::reply_method::ReplyMethod>,
-        }
-        serde_json::from_str::<Member>(self.plan.as_json_text())
-            .ok()
-            .and_then(|member| member.reply_method)
+    /// What the verbatim plan says about replies. The method is never inferred from a fetched tool.
+    /// A plan without an end-of-turn word says that it has none, so the stamp is always there.
+    pub fn reply(&self) -> broca_protocol::turn_end_stamp::PlanReply {
+        use broca_protocol::turn_end_stamp::{PlanReply, TurnEndStamp};
+        let Ok(mut reply) = serde_json::from_str::<PlanReply>(self.plan.as_json_text()) else {
+            return PlanReply::default();
+        };
+        reply.turn_end_word.get_or_insert(TurnEndStamp::NoWord);
+        reply
     }
 
     /// Even a route-bearing item with no marked tools is a plan an older build cannot admit.

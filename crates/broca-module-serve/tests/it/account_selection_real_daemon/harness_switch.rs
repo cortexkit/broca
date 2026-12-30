@@ -19,11 +19,11 @@ use subc_protocol::scope::ScopeSelector;
 use subc_protocol::Principal;
 
 mod callers;
+mod legacy_settings;
 mod life;
 mod stand_ins;
 mod stops;
 mod two_programs;
-mod unoffered;
 
 use stand_ins::{Compactor, SourceRunner, COMPACTOR};
 pub(super) use two_programs::ChatModel;
@@ -123,7 +123,7 @@ async fn ask_raw(
     .await
 }
 
-/// A rig that offers to move chats, or doesn't, with the modules that take part.
+/// A rig with the modules that take part in moving a chat.
 struct Switch {
     rig: Rig,
     owner: SubcConnection,
@@ -143,20 +143,20 @@ impl Drop for Switch {
 impl Switch {
     /// `None` when the daemon isn't there and nothing requires it.
     async fn start() -> Option<Self> {
-        Self::start_with(None).await
+        Self::start_with(json!({}), None).await
     }
 
     /// The same with a module whose clock stands still at `now_ms` and whose ids are the same in
     /// every run, as long as it isn't started again (`broca_records::repeatable`).
     async fn start_repeatable(now_ms: u64) -> Option<Self> {
-        Self::start_with(Some(now_ms)).await
+        Self::start_with(json!({}), Some(now_ms)).await
     }
 
-    async fn start_with(repeatable_ms: Option<u64>) -> Option<Self> {
+    async fn start_with(settings: Value, repeatable_ms: Option<u64>) -> Option<Self> {
         let source = Arc::new(SourceRunner::recorded());
         let key = source.key.clone();
         let rig = Rig::start_with_modules(
-            json!({"harness_switch": true}),
+            settings,
             ROUTING,
             repeatable_ms,
             |root, config| {
@@ -453,21 +453,19 @@ fn mids(messages: &[Value]) -> Vec<&str> {
 
 /// The contract's own checks take what the module declares, and the operations it declares are
 /// the ones it answers.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_module_declares_what_it_serves() {
-    let Some(switch) = Switch::start().await else {
-        return;
-    };
+async fn assert_move_offer(switch: &Switch) {
     let describe = switch.answer("any", "role.describe", json!({})).await;
     let checked = cortexkit_role_llm_runner::describe::check_describe(&describe);
     let checked = checked.unwrap_or_else(|problems| panic!("{problems:?}: {describe}"));
-    let harness_move = checked.harness_move.unwrap();
+    let harness_move = checked.harness_move.expect("harness_move must be offered");
     cortexkit_role_llm_runner::harness_move::check_harness_move(&harness_move).unwrap();
     assert_eq!(
         serde_json::to_value(&harness_move).unwrap(),
         json!({"format": "harness-move/v1", "exports": ["broca"], "imports": ["broca"]})
     );
-    let sealed_history = checked.sealed_history.unwrap();
+    let sealed_history = checked
+        .sealed_history
+        .expect("sealed_history must be offered");
     sealed_history.check().unwrap();
     let readable = broca_session_store::session::readable_features();
     assert_eq!(
@@ -478,12 +476,36 @@ async fn the_module_declares_what_it_serves() {
             "formats": {"broca": readable, "thalamus-harness": readable},
         })
     );
+    let methods = describe["majors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|major| major["version"] == "llm-runner/v1")
+        .expect("llm-runner/v1 must be declared")["ops"]
+        .as_array()
+        .unwrap();
     for group in ["harness_move", "sealed_history"] {
+        assert!(
+            checked.capabilities.iter().any(|name| name == group),
+            "{group} must be declared"
+        );
         for method in cortexkit_role_llm_runner::capabilities::group_ops(group).unwrap() {
+            assert!(
+                methods.iter().any(|name| name == method),
+                "{method} must be declared"
+            );
             let answer = switch.ask("any", method, json!({"unknown": 1})).await;
             assert_eq!(code(&answer), errors::INVALID_PARAMS, "{method}");
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_module_declares_what_it_serves() {
+    let Some(switch) = Switch::start().await else {
+        return;
+    };
+    assert_move_offer(&switch).await;
     switch.finish();
 }
 

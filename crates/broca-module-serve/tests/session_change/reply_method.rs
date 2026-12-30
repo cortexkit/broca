@@ -3,6 +3,9 @@ use broca_module::serve::{ServeHandler as _, SessionReadRequest};
 use broca_protocol::REPLY_METHOD_SERVED;
 use std::{fs, path::PathBuf};
 
+#[path = "turn_end_stamp.rs"]
+mod turn_end_stamp;
+
 struct FixtureAdmitter(Admitter);
 
 #[async_trait::async_trait]

@@ -12,6 +12,8 @@ use std::collections::BTreeMap;
 
 #[cfg(test)]
 mod step_stamps;
+#[cfg(test)]
+mod turn_end_stamp_tests;
 
 use broca_core::{
     RunAttribution, SessionReadLineageState, SessionReadMessage, SessionReadPage,
@@ -185,7 +187,8 @@ pub struct StorePage {
     pub summaries: crate::serve::RecordedSummaries,
     /// The Rich UI stamp each assistant message's entry facts recorded, by one-based ordinal.
     pub stamps: BTreeMap<u64, broca_protocol::RichUiStamp>,
-    pub reply_methods: BTreeMap<u64, broca_protocol::reply_method::ReplyMethod>,
+    /// What the plan of each assistant message said about replies, by one-based ordinal.
+    pub replies: BTreeMap<u64, broca_protocol::turn_end_stamp::PlanReply>,
     /// The model that wrote each assistant message, where it is known, by one-based ordinal.
     pub reply_models: BTreeMap<u64, cortexkit_role_llm_runner::read::ReplyModel>,
     /// The rows that came along when their chat moved into the session.
@@ -255,7 +258,7 @@ async fn read_page_with_facts<B: SessionBackend>(
     let mut withheld = std::collections::BTreeSet::new();
     let mut summaries = crate::serve::RecordedSummaries::new();
     let mut stamps = BTreeMap::new();
-    let mut reply_methods = BTreeMap::new();
+    let mut replies = BTreeMap::new();
     let mut reply_models = BTreeMap::new();
     let mut numbering = BTreeMap::new();
     let clean_imports = source.cleans_imported_rows();
@@ -319,11 +322,8 @@ async fn read_page_with_facts<B: SessionBackend>(
                     stamps.insert(entry.ordinal, stamp);
                 }
             }
-            if let Some(method) = facts
-                .reply_method()
-                .filter(|_| entry.message.role == Role::Assistant)
-            {
-                reply_methods.insert(entry.ordinal, method);
+            if entry.message.role == Role::Assistant {
+                replies.insert(entry.ordinal, facts.reply());
             }
             if let Some(model) = broca_neutral::reply_model(&entry.message, facts) {
                 reply_models.insert(entry.ordinal, model);
@@ -375,7 +375,7 @@ async fn read_page_with_facts<B: SessionBackend>(
         withheld,
         summaries,
         stamps,
-        reply_methods,
+        replies,
         reply_models,
         came_along,
         numbering,
@@ -791,7 +791,7 @@ async fn page_from<B: SessionBackend>(
         withheld,
         summaries,
         stamps,
-        reply_methods,
+        mut replies,
         reply_models,
         came_along,
         numbering,
@@ -859,9 +859,15 @@ async fn page_from<B: SessionBackend>(
     if request.include_rich_ui {
         crate::serve::apply_rich_ui(&mut response, &stamps);
     }
-    if request.include_reply_method {
-        for entry in &mut response.messages {
-            entry.reply_method = reply_methods.get(&entry.ordinal).copied();
+    for entry in &mut response.messages {
+        let Some(reply) = replies.remove(&entry.ordinal) else {
+            continue;
+        };
+        if request.include_reply_method {
+            entry.reply_method = reply.reply_method;
+        }
+        if request.include_turn_end_word {
+            entry.turn_end_word = reply.turn_end_word;
         }
     }
     if request.include_display_facts {

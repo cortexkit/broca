@@ -281,7 +281,15 @@ async fn ask(side: &Side, when: &str, runs: &[&str], answers: &mut Answers) {
         answers.keep(side, label, list).await;
     }
     let plain = broca_protocol::SendScope::Unstamped;
-    let head = told(registry.head_for(&side.key, Some(&owner), &plain).await);
+    let mut head = told(registry.head_for(&side.key, Some(&owner), &plain).await);
+    // Only the chat starting after message 1 records a starting offset. Check its
+    // extra format separately, then compare every other format and head field.
+    let formats = head["sealed_formats"]["broca"].as_array_mut().unwrap();
+    let offset = json!(broca_records::floor::SEALED_IMPORT_FEATURE);
+    if chat_start::current().first > 1 {
+        assert_eq!(formats.pop().as_ref(), Some(&offset), "{when}");
+    }
+    assert!(!formats.contains(&offset), "{when}");
     let label = format!("{when}: session.head");
     answers.keep(side, label, head).await;
     let baseline = told(registry.baseline(&side.key, Some(&owner), &plain).await);

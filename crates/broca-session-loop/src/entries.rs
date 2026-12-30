@@ -27,6 +27,7 @@ use std::collections::HashMap;
 
 use broca_core::compaction_v2::metadata::{numbered_parts, step_usage};
 use broca_protocol::content::{ContentBlock, Message, Role};
+use broca_protocol::turn_end_stamp::PlanReply;
 use broca_protocol::ToolCallId;
 use broca_session_store::fold::conversation::{Conversation, Delivered};
 use broca_session_store::fold::operations::{CallState, OpenBatch, Operations};
@@ -55,7 +56,9 @@ pub struct Placed<'w, W> {
     pub calls: OpenCalls,
     /// The Rich UI stamp the run's plan froze, which the run's assistant messages record.
     pub rich_ui: Option<RichUi>,
-    pub reply_method: Option<broca_protocol::reply_method::ReplyMethod>,
+    /// What the plan of the current step says about replies, which each assistant message it
+    /// writes is stamped with. Empty without a plan.
+    pub reply: PlanReply,
     /// The run's own part numbering, which each message's `runner_tag_base` records.
     pub runner: Option<RunnerTags>,
     /// The ordinal, history version and message id of the last entry whose id was looked up by
@@ -337,7 +340,7 @@ impl<W: Writer> Placed<'_, W> {
 pub struct RunFacts {
     facts: Tags,
     rich_ui: Option<RichUi>,
-    reply_method: Option<broca_protocol::reply_method::ReplyMethod>,
+    reply: PlanReply,
     runner: Option<RunnerTags>,
 }
 
@@ -360,10 +363,11 @@ impl RunFacts {
                 .as_ref()
                 .and_then(|manifest| manifest.rich_ui.as_ref())
                 .and_then(rich_ui),
-            reply_method: admission
+            reply: admission
                 .manifest
                 .as_ref()
-                .and_then(|plan| plan.reply_method()),
+                .map(|plan| plan.reply())
+                .unwrap_or_default(),
             runner,
         }
     }
@@ -375,7 +379,7 @@ impl RunFacts {
             facts: self.facts,
             calls: Default::default(),
             rich_ui: self.rich_ui,
-            reply_method: self.reply_method,
+            reply: self.reply,
             runner: self.runner,
             floor_mid: Default::default(),
         }
@@ -522,7 +526,7 @@ impl<W: Writer> Writer for Placed<'_, W> {
         let mut first = 0;
         let calls = &self.calls;
         let rich_ui = self.rich_ui.as_ref();
-        let reply_method = self.reply_method;
+        let reply = &self.reply;
         let runner = self.runner.as_ref();
         let records = self
             .inner
@@ -544,7 +548,7 @@ impl<W: Writer> Writer for Placed<'_, W> {
                         operations,
                         calls,
                         rich_ui,
-                        reply_method,
+                        reply,
                         runner,
                     };
                     match with_facts_and_messages(batch, &placing) {
@@ -620,7 +624,7 @@ impl<W: Writer> Writer for Placed<'_, W> {
         self.rich_ui = plan
             .and_then(|plan| plan.rich_ui.as_ref())
             .and_then(rich_ui);
-        self.reply_method = plan.and_then(|plan| plan.reply_method());
+        self.reply = plan.map(|plan| plan.reply()).unwrap_or_default();
     }
 
     async fn riding_refresh(
@@ -877,8 +881,8 @@ pub struct Placing<'a> {
     pub calls: &'a OpenCalls,
     /// The run's Rich UI stamp (`Placed::rich_ui`).
     pub rich_ui: Option<&'a RichUi>,
-    /// The method of the plan under which this step is sent.
-    pub reply_method: Option<broca_protocol::reply_method::ReplyMethod>,
+    /// What the plan under which this step is sent says about replies.
+    pub reply: &'a PlanReply,
     /// The run's own part numbering (`Placed::runner`).
     pub runner: Option<&'a RunnerTags>,
 }
@@ -1332,6 +1336,8 @@ pub fn with_facts_and_messages(
                 let stamped = message
                     .filter(|message| message.role == Role::Assistant && facts.run_id.is_some())
                     .and(at.rich_ui.cloned());
+                // Only what a model step writes was written under a plan.
+                let plan = matches!(record, Record::Assistant(_)).then_some(at.reply);
                 pending.push(EntryFacts {
                     send_id: facts.send.send_id,
                     client_message_id: facts.send.client_message_id,
@@ -1344,16 +1350,15 @@ pub fn with_facts_and_messages(
                     ),
                     marks: facts.send.marks.map(Into::into),
                     changed_by,
-                    turn_end_word: None,
                     reasoning_summaries: message.map(reasoning_summaries).unwrap_or_default(),
                     rich_ui: stamped.map(Into::into),
-                    reply_method: if matches!(record, Record::Assistant(_)) {
-                        at.reply_method
-                            .and_then(broca_protocol::reply_method::name)
-                            .map(Into::into)
-                    } else {
-                        None
-                    },
+                    reply_method: plan
+                        .and_then(|plan| plan.reply_method)
+                        .and_then(broca_protocol::reply_method::name)
+                        .map(Into::into),
+                    turn_end_word: plan
+                        .and_then(|plan| plan.turn_end_word.as_ref())
+                        .map(|stamp| broca_protocol::turn_end_stamp::stored(stamp).into()),
                     runner_tag_base: runner_high,
                     notice: facts.notice.filter(|_| entries).map(Into::into),
                     usage: facts.usage.filter(|_| entries),
@@ -2827,7 +2832,7 @@ mod send_id_tests {
                         tags: Tags::default(),
                         view: None,
                         rich_ui: None,
-                        reply_method: None,
+                        reply: &PlanReply::default(),
                         runner: None,
                     },
                 )

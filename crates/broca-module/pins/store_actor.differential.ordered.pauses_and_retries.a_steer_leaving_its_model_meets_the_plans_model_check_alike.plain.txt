@@ -36,7 +36,7 @@ Active {
     delivered: None,
 }
 == control stream
-sha256:dcad79f7dcf359ad47cc96883a5bfd18920472bfdd501026a757e458dafa86df (4134 bytes)
+sha256:19b836cfc7a4cd4d1a19d43d2118da9de13daac1c689835c9ce7d4a3d2bfc3d7 (4163 bytes)
 == display facts, tools, rich ui (true, false, false), page (None, None)
 sha256:475c34655a0145d8bf51ac5b923524380cbe3d1fe6e5a7b4961aead317bb9a63 (6238 bytes)
 == display facts, tools, rich ui (true, false, false), page (Some(1), Some(1))

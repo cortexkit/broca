@@ -105,6 +105,7 @@ async fn routing_list_block_is_transient_and_evicts_only_the_cached_permission()
         .unwrap();
     assert_eq!(trust.reads(), reads + 1);
     drop((rig, store));
+    trust.writes_ended().await;
     broca_test_support::remove_rig_dir(&temp);
 }
 

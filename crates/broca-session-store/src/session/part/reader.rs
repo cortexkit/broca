@@ -8,9 +8,9 @@ use broca_protocol::content::{ContentBlock, ToolOutput, ToolOutputPart, ToolResu
 use super::backend::ReadOnly;
 use super::last::{LastMessage, SealedState};
 use super::names::{self, Names};
-use super::numbers::block_with_number;
+use super::numbers::{block_with_number, highest_number};
 use super::{CallLookup, NoPartRef, PageDirection, PartError, PartMedia, PartRef, SealedPart};
-use super::{NumberedBlock, PartResult};
+use super::{NumberLookup, NumberedBlock, PartResult};
 use crate::backend::{BackendError, SessionBackend};
 use crate::codec::{DecodeError, DecodeErrorKind, Id128, Message as _};
 use crate::directory::{DirectoryError, PageMemo};
@@ -19,6 +19,7 @@ use crate::idindex::{self, IdKind, IndexError, IndexPages, IndexRoot};
 use crate::keys::{DataKey, UnwrapError};
 use crate::record::{EntryFacts, ImportedIdMap, Record};
 use crate::segment::SegmentError;
+use crate::session::import::numbers::{part_numbers, PartNumbers};
 use crate::session::import::{id_map_name, is_broca_id_form};
 use crate::session::media::{object_name, read_object, record_objects};
 use crate::session::read::{
@@ -457,9 +458,9 @@ impl<'a, 'p, B: SessionBackend> Reader<'a, 'p, B> {
     pub(super) async fn block_by_number(
         &self,
         number: u64,
-    ) -> Result<Option<NumberedBlock>, SessionError> {
+    ) -> Result<NumberLookup<NumberedBlock>, SessionError> {
         if number <= self.part.tag_before || number > self.part.through.tag_checkpoint {
-            return Ok(None);
+            return Ok(NumberLookup::Absent);
         }
         // The enrollment counted the messages before it again; their own facts hold numbers
         // from before that.
@@ -487,14 +488,43 @@ impl<'a, 'p, B: SessionBackend> Reader<'a, 'p, B> {
             )
             .await?;
         self.keep_pages(memo);
-        let Some(found) = found else {
-            return Ok(None);
+        let next = if let Some(found) = found {
+            let Some(entry) = self.whole_turns(&range, vec![found]).await?.pop() else {
+                return Ok(NumberLookup::Absent);
+            };
+            let entry = recount(entry);
+            match block_with_number(&entry, number) {
+                NumberLookup::Found(block) => {
+                    return Ok(NumberLookup::Found(NumberedBlock { entry, block }))
+                }
+                NumberLookup::NumbersUnknown => return Ok(NumberLookup::NumbersUnknown),
+                // A hole inside a known list belongs to that row, not to the following gap.
+                NumberLookup::Absent
+                    if highest_number(&entry).is_some_and(|last| number <= last) =>
+                {
+                    return Ok(NumberLookup::Absent)
+                }
+                NumberLookup::Absent => entry.ordinal.checked_add(1),
+            }
+        } else {
+            Some(self.part.first)
         };
-        let Some(entry) = self.whole_turns(&range, vec![found]).await?.pop() else {
-            return Ok(None);
-        };
-        let entry = recount(entry);
-        Ok(block_with_number(&entry, number).map(|block| NumberedBlock { entry, block }))
+        // An archive can mark every lost row with the *upper* checkpoint. The search for
+        // a base strictly below the number then stops before the stretch, even for its last
+        // number. Only the next row's facts distinguish that case from an undone number.
+        if let Some(next) = next.filter(|&n| self.pinned.head.start.is_some() && self.holds(n)) {
+            if self
+                .facts_back(next, 1)
+                .await?
+                .first()
+                .is_some_and(|facts| {
+                    facts.tag_base >= number && part_numbers(facts) == PartNumbers::Unknown
+                })
+            {
+                return Ok(NumberLookup::NumbersUnknown);
+            }
+        }
+        Ok(NumberLookup::Absent)
     }
 
     pub(super) async fn entry_by_call_key(

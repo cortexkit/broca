@@ -68,6 +68,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         if !tools_and_system_only(&current, &next)? {
             return Ok(None);
         }
+        if hides_a_changed_word(&pending.manifest, &current, &next) {
+            return Ok(None);
+        }
 
         let generation = pending.generation;
         let policy = pending.policy.clone();
@@ -303,6 +306,19 @@ fn route_changed_before_step(
     !refrozen && run_id == candidate.run_id && model != &candidate.model
 }
 
+/// Whether the plan `next` ends its turns with another word than `current`, and `pending`, the
+/// reference to it, doesn't say so. An earlier build that accepted the refresh kept no word there,
+/// so nobody who follows the run could be told of the change. As in that build, such a change waits
+/// for the next run.
+fn hides_a_changed_word(
+    pending: &broca_session_store::fold::operations::ManifestRef,
+    current: &PlanManifest,
+    next: &PlanManifest,
+) -> bool {
+    pending.reply().turn_end_word.is_none()
+        && current.reply().turn_end_word != next.reply().turn_end_word
+}
+
 fn tools_and_system_only(current: &PlanManifest, next: &PlanManifest) -> Result<bool, String> {
     let other_surfaces = |manifest: &PlanManifest| {
         let mut plan: Value = serde_json::from_str(manifest.plan.as_json_text())
@@ -323,6 +339,7 @@ fn tools_and_system_only(current: &PlanManifest, next: &PlanManifest) -> Result<
             "system_text_items",
             "composition_digest",
             "reply_method",
+            "turn_end_word",
         ] {
             fields.remove(field);
         }
@@ -335,7 +352,7 @@ fn tools_and_system_only(current: &PlanManifest, next: &PlanManifest) -> Result<
         && other_surfaces(current)? == other_surfaces(next)?
         && (current.tools != next.tools
             || current.system_text != next.system_text
-            || current.reply_method() != next.reply_method()))
+            || current.reply() != next.reply()))
 }
 
 #[cfg(test)]
@@ -421,6 +438,38 @@ mod tests {
             "join_version": 1, "role_versions": {},
         }))
         .unwrap()
+    }
+
+    /// What a plan says about replies can change inside a run, alone or with its instructions.
+    #[test]
+    fn mid_run_apply_takes_a_changed_reply_method_or_end_of_turn_word() {
+        let plan = json!({"system_text_items": []});
+        let old = manifest(plan.clone(), "instructions");
+        assert!(!tools_and_system_only(&old, &old).unwrap());
+        for (field, value) in [("reply_method", "say"), ("turn_end_word", "sent")] {
+            let mut changed = plan.clone();
+            changed[field] = value.into();
+            for text in ["instructions", "new instructions"] {
+                let next = manifest(changed.clone(), text);
+                assert!(tools_and_system_only(&old, &next).unwrap(), "{field}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_changed_word_that_an_earlier_build_did_not_keep_waits_for_the_next_run() {
+        use broca_session_store::fold::operations::ManifestRef;
+        let kept = |rest: Value| ManifestRef {
+            parts: Vec::new(),
+            rest: Some(rest),
+        };
+        let old = manifest(json!({}), "instructions");
+        let worded = manifest(json!({"turn_end_word": "sent"}), "instructions");
+        let earlier = kept(json!({"plan_identity": "fixture"}));
+        assert!(hides_a_changed_word(&earlier, &old, &worded));
+        assert!(!hides_a_changed_word(&earlier, &worded, &worded));
+        let told = kept(json!({"turn_end_word": "sent"}));
+        assert!(!hides_a_changed_word(&told, &old, &worded));
     }
 
     #[test]

@@ -116,7 +116,7 @@ async fn fixture_on<B: SessionBackend + Send + Sync + 'static>(
                 operations: &session.operations,
                 calls: &Default::default(),
                 rich_ui: None,
-                reply_method: None,
+                reply: &Default::default(),
                 runner: None,
             },
         )

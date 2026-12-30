@@ -136,6 +136,10 @@ pub struct HeadResponse {
         deserialize_with = "broca_protocol::reply_method::deserialize_optional"
     )]
     pub last_run_reply_method: Option<broca_protocol::reply_method::ReplyMethod>,
+    /// What the plan in force says about replies, absent without a plan. It says nothing about a
+    /// stored reply, which has its own stamps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_reply: Option<broca_protocol::turn_end_stamp::PlanReply>,
     #[serde(skip)]
     pub lineage_id: Option<String>,
     /// The ordinal of the newest message; absent on an empty transcript.
@@ -213,6 +217,7 @@ impl Default for HeadResponse {
             mode3: false,
             last_run_rich_ui: None,
             last_run_reply_method: None,
+            plan_reply: None,
             lineage_id: None,
             last_ordinal: None,
             first_ordinal: None,
@@ -549,6 +554,16 @@ pub fn broca_role_describe_with_writers(
         capabilities.insert(
             at + 1,
             cortexkit_role_llm_runner::capabilities::REPLY_METHOD.into(),
+        );
+    }
+    if broca_protocol::TURN_END_STAMP_SERVED {
+        let at = capabilities
+            .iter()
+            .position(|name| name == cortexkit_role_llm_runner::capabilities::REPLY_METHOD)
+            .unwrap();
+        capabilities.insert(
+            at + 1,
+            cortexkit_role_llm_runner::capabilities::TURN_END_STAMP.into(),
         );
     }
     if broca_protocol::tool_routes_served() {
@@ -1046,6 +1061,7 @@ mod pinned_reply_bytes {
                 mode3: false,
                 last_run_rich_ui: None,
                 last_run_reply_method: None,
+                plan_reply: None,
                 last_run_spend_limit: None,
                 model: None,
                 fallback: None,
@@ -1090,6 +1106,7 @@ mod pinned_reply_bytes {
                 mode3: false,
                 last_run_rich_ui: None,
                 last_run_reply_method: None,
+                plan_reply: None,
                 last_run_spend_limit: None,
                 model: None,
                 fallback: None,
@@ -1171,6 +1188,7 @@ mod pinned_reply_bytes {
             mode3: false,
             last_run_rich_ui: None,
             last_run_reply_method: None,
+            plan_reply: None,
             last_run_spend_limit: None,
             model: None,
             fallback: None,
@@ -1781,7 +1799,7 @@ mod pinned_reply_bytes {
         assert_golden(
             broca_role_describe("0.0.0-reader-golden"),
             "role_describe_reader.json",
-            "4420e1fe285e3f4dc6a975af8fa8d7aa290315b05eee11bf477164535eca2031",
+            "309a59eeaeb98f1bcf689ad3d58046c87637027eaacec1d0f44993c5ba8f2395",
         );
     }
 
@@ -1921,6 +1939,7 @@ mod pinned_reply_bytes {
                 mode3: false,
                 last_run_rich_ui: None,
                 last_run_reply_method: None,
+                plan_reply: None,
                 last_run_spend_limit: None,
                 model: None,
                 fallback: None,
@@ -1993,7 +2012,7 @@ mod pinned_reply_bytes {
     const SEND_REPLY_PENDING_SHA256: &str =
         "64757351eb175035f70b80cb349f0ecc17f83549bd912d17a739a5351f628772";
     const ROLE_DESCRIBE_SHA256: &str =
-        "a729a78e4904df2fb75117464750e7c1e8393f690f88c9202af3df04a242d620";
+        "08ca629bf83a862b850017f465a00c302a997b7086e92c26614805883a41d522";
     const RUN_TOOL_CALLS_PAGE_SHA256: &str =
         "6978763bd48c30edffbf61a4b4a0966d7efdfc146b94023f4a36cca4bda0881d";
     const DELIVERED_STEP_SHA256: &str =

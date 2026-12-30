@@ -111,3 +111,34 @@ fn a_display_row_shows_what_the_row_says_of_its_parts() {
     assert_eq!(shown["role"], "user");
     assert_eq!(shown["host_frames"].as_array().unwrap().len(), 1);
 }
+
+/// A closed reply keeps the end-of-turn word of its own plan, and says it only to who asks.
+#[test]
+fn a_closed_reply_says_the_word_of_its_plan() {
+    for (fact, expected) in [
+        (Some(json!("sent")), Some(json!("sent"))),
+        (Some(Value::Null), Some(Value::Null)),
+        (None, None),
+    ] {
+        for asked in [true, false] {
+            let mut message: SessionReadMessage = serde_json::from_value(json!({
+                "ordinal": ORDINAL, "mid": "m", "message": {"role": "assistant", "content": []},
+            }))
+            .unwrap();
+            let facts = fact
+                .iter()
+                .map(|word| ("turn_end_word".to_owned(), word.clone()));
+            let request = crate::store_reads::PageRequest {
+                include_turn_end_word: asked,
+                ..Default::default()
+            };
+            let mut facts: Facts = serde_json::from_value(Value::Object(facts.collect())).unwrap();
+            name_parts(&mut facts, ORDINAL).unwrap();
+            set(&mut message, facts, &request);
+            assert_eq!(
+                json!(message).get("turn_end_word"),
+                expected.as_ref().filter(|_| asked)
+            );
+        }
+    }
+}

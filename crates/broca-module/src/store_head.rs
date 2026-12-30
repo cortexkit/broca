@@ -21,8 +21,8 @@
 //!   without ending it, and opening the session ends it interrupted;
 //! - the input profile: from the latest run's frozen render config or the catalog;
 //! - `updated_at`: the newest time a record of the open log carries;
-//! - `sealed_formats`: from the session's own head and the heads of the chat's earlier parts, and
-//!   only while the module offers to move chats (see `store_head/sealed_formats.rs`).
+//! - `sealed_formats`: from the session's own head and the heads of the chat's earlier parts
+//!   (see `store_head/sealed_formats.rs`).
 
 use broca_core::{SessionReadLineageState, SessionReadReason, SessionReadStateKind};
 use broca_protocol::{BindIdentity, BindPrincipal, RunFinishReason, SendScope};
@@ -232,6 +232,7 @@ pub fn head_reply(facts: HeadFacts) -> broca_wire::HeadResponse {
         mode3,
         last_run_rich_ui: rich_ui,
         last_run_reply_method: None,
+        plan_reply: None,
         last_run_error,
         model,
         service_tier,
@@ -452,6 +453,10 @@ pub(crate) async fn build_with_retry<B: SessionBackend>(
         latest_manifest.as_deref(),
         applied_in_run.as_deref(),
     );
+    reply.plan_reply = plan_reply(
+        operations,
+        applied_in_run.as_deref().or(latest_manifest.as_deref()),
+    );
     let mut clock = crate::store_awaits::HeadClock::default();
     if let Some(last) = &mut reply.last_run_state {
         let finished = latest
@@ -541,7 +546,23 @@ fn last_run_reply_method(
     // Select the manifest before reading the method: a later apply can clear it.
     latest_step_apply
         .or(start)
-        .and_then(|plan| plan.reply_method())
+        .and_then(|plan| plan.reply().reply_method)
+}
+
+/// What the plan in force says about replies, or `None` without a plan. The fold keeps it with the
+/// plan's reference. Only a plan stored before the end-of-turn word was kept there needs `read`,
+/// the manifest that the head has read for the latest run, and no part is read for it.
+fn plan_reply(
+    operations: &broca_session_store::fold::operations::Operations,
+    read: Option<&broca_records::record::PlanManifest>,
+) -> Option<broca_protocol::turn_end_stamp::PlanReply> {
+    let current = operations.plan.as_ref()?.current.as_ref()?;
+    let kept = current.reply();
+    if kept.turn_end_word.is_some() {
+        return Some(kept);
+    }
+    let read = read.filter(|read| current.plan_identity() == Some(read.plan_identity.as_str()));
+    Some(read.map_or(kept, |read| read.reply()))
 }
 
 /// The model's cut.
@@ -670,9 +691,7 @@ pub(crate) async fn serve_head(
     built.read_cut(store, &addr).await;
     // After the cut, which opens the part that it lies in: the head of an open part isn't read
     // again.
-    if registry.harness_switch().is_some() {
-        built.read_formats(store, &addr).await;
-    }
+    built.read_formats(store, &addr).await;
     Ok(finish_head(registry, store, key, built, principal, scope).await)
 }
 
@@ -688,8 +707,7 @@ pub(crate) async fn finish_head(
 ) -> broca_wire::HeadResponse {
     let addr = broca_core::session_addr(key);
     built.known_cut(store.heads(), &addr);
-    let offered = registry.harness_switch().is_some();
-    let sealed_formats = offered.then(|| built.known_formats(store.heads(), &addr));
+    let sealed_formats = built.known_formats(store.heads(), &addr);
     let sender = built.sender(principal, scope);
     let fallback = built.round.as_ref().and_then(|round| {
         let now_ms = registry
@@ -701,8 +719,11 @@ pub(crate) async fn finish_head(
         round.at(now_ms, store.executor().as_ref())
     });
     let mut reply = built.reply;
+    if !broca_protocol::TURN_END_STAMP_SERVED {
+        reply.plan_reply = None;
+    }
     reply.sender = sender;
-    reply.sealed_formats = sealed_formats.flatten();
+    reply.sealed_formats = sealed_formats;
     reply.fallback = fallback;
     reply.input = Some(match built.input {
         InputSource::Unknown => HeadInput::new("unknown"),

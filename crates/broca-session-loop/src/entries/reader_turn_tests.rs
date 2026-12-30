@@ -14,7 +14,7 @@ fn placed<'a, W: Writer>(inner: &'a mut W) -> Placed<'a, W> {
         facts: Tags::default(),
         calls: OpenCalls::default(),
         rich_ui: None,
-        reply_method: None,
+        reply: PlanReply::default(),
         runner: None,
         floor_mid: Default::default(),
     }

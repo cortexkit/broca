@@ -291,6 +291,7 @@ async fn facts<B: SessionBackend>(
             include_display_facts: true,
             include_rich_ui: true,
             include_reply_method: true,
+            include_turn_end_word: true,
             without_imported_facts: true,
             ..Default::default()
         };

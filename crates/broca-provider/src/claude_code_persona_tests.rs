@@ -112,7 +112,15 @@ fn main_betas_of_each_format_match_its_captured_order() {
     let current = "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,tool-provenance-2026-10-26,thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,thinking-binding-controls-2026-08-01,thinking-display-updates-2026-08-18,extended-cache-ttl-2025-04-11,cache-diagnosis-2026-04-07";
     for (version, expected) in [("2.1.302", old), ("2.1.358", current)] {
         let format = PersonaFormat::of(version);
-        let betas = |model| select_betas(format, &serde_json::json!({}), model, &[]);
+        let betas = |model| {
+            select_betas(
+                format,
+                &serde_json::json!({}),
+                model,
+                sends_per_turn_control(model),
+                &[],
+            )
+        };
         for model in ["claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-1"] {
             assert_eq!(betas(model), expected, "{version} {model}");
         }
@@ -146,7 +154,13 @@ fn optional_betas_keep_each_formats_place() {
             ("2.1.302", "", ",server-side-fallback-2026-07-01"),
             ("2.1.358", "server-side-fallback-2026-07-01,", ""),
         ] {
-            let betas = select_betas(PersonaFormat::of(version), &body, model, &["host-beta"]);
+            let betas = select_betas(
+                PersonaFormat::of(version),
+                &body,
+                model,
+                sends_per_turn_control(model),
+                &["host-beta"],
+            );
             let tail = &betas[betas.find("effort-2025-11-24,").unwrap()..];
             assert_eq!(
                 tail,

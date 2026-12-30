@@ -1763,8 +1763,8 @@ pub use stored::{replay_start, LogFrom, StoredRecords};
 pub use tail::{LedgerTail, ProjectedLedger, ReplayedLedger, StoredLedger, WholeLedger};
 mod part;
 pub use part::{
-    readable_features, CallLookup, NoPartRef, NumberedBlock, PageDirection, PartError, PartMedia,
-    PartRef, PartSession, PartThrough, SealedPart,
+    readable_features, CallLookup, NoPartRef, NumberLookup, NumberedBlock, PageDirection,
+    PartError, PartMedia, PartRef, PartSession, PartThrough, SealedPart,
 };
 mod cold;
 pub use cold::Cold;

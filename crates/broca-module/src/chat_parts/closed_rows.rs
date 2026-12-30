@@ -263,6 +263,11 @@ struct Facts {
         deserialize_with = "broca_protocol::reply_method::deserialize_optional"
     )]
     reply_method: Option<broca_protocol::reply_method::ReplyMethod>,
+    #[serde(
+        default,
+        deserialize_with = "broca_protocol::turn_end_stamp::deserialize_optional"
+    )]
+    turn_end_word: Option<broca_protocol::turn_end_stamp::TurnEndStamp>,
     model_fallback: Option<display::ModelFallback>,
     #[serde(default)]
     joined_sends: Vec<read::JoinedSend>,
@@ -427,6 +432,9 @@ fn set(message: &mut SessionReadMessage, facts: Facts, request: &crate::store_re
     }
     if request.include_reply_method {
         message.reply_method = facts.reply_method;
+    }
+    if request.include_turn_end_word {
+        message.turn_end_word = facts.turn_end_word;
     }
     if !request.include_display_facts {
         return;

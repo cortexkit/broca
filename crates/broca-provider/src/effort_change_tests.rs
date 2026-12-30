@@ -431,3 +431,79 @@ fn responses_keeps_a_native_addition_next_to_an_actual_configuration_update() {
     assert_eq!(input[1]["type"], "additional_tools");
     assert_eq!(input[2]["type"], "configuration_update");
 }
+
+/// A Claude sign-in run on `model` that follows the catalog, under adaptive thinking.
+fn catalog_run(model: &str, effort: Option<&str>) -> FrozenRenderConfig {
+    let mut frozen = crate::families::anthropic_frozen_config(model);
+    frozen.renderer_version = crate::families::ANTHROPIC_CATALOG_FACTS_RENDERER_VERSION;
+    frozen.effort_change_cache = true;
+    frozen.variant = Some(FrozenVariant {
+        name: effort.unwrap_or("adaptive").into(),
+        request: VariantRequest::Anthropic {
+            thinking: Some(json!({"type": "adaptive", "display": "summarized"})),
+            effort: effort.map(Into::into),
+        },
+    });
+    frozen
+}
+
+/// The catalog's fact decides for every model, also one no list in this crate names, and a
+/// history config without the persona gives the same answer.
+#[test]
+fn a_catalog_run_needs_no_model_name_and_no_persona() {
+    for model in ["claude-sonnet-5-6", "claude-model-of-tomorrow"] {
+        let run = catalog_run(model, Some("medium"));
+        assert!(run.claude_code_persona.is_none());
+        assert!(per_message_effort(&run), "{model}");
+        let mut unknown = run.clone();
+        unknown.effort_change_cache = false;
+        assert!(!per_message_effort(&unknown), "{model}: no fact");
+        let mut recorded = run;
+        recorded.renderer_version = crate::families::ANTHROPIC_RENDERER_VERSION;
+        assert!(!per_message_effort(&recorded), "{model}: recorded earlier");
+    }
+}
+
+/// The first catalog run after an older one, which sent its effort at the top level, keeps that
+/// top level whether its own effort is the same or another one.
+#[test]
+fn the_first_catalog_run_keeps_what_an_older_run_sent() {
+    let model = "claude-opus-5-6";
+    let mut older = catalog_run(model, Some("medium"));
+    older.renderer_version = crate::families::ANTHROPIC_THINKING_BINDING_RENDERER_VERSION;
+    assert!(!per_message_effort(&older));
+    let same = render(&[older.clone(), catalog_run(model, Some("medium"))]);
+    assert_eq!(same["output_config"], json!({"effort": "medium"}));
+    assert!(!same["messages"].to_string().contains("output_config"));
+    let raised = render(&[older.clone(), catalog_run(model, Some("high"))]);
+    assert_eq!(raised["output_config"], json!({"effort": "medium"}));
+    assert!(raised["messages"]
+        .to_string()
+        .contains(r#""effort":"high""#));
+    for effort in ["medium", "high"] {
+        assert!(anthropic_keeps_effort_prefix(
+            &older,
+            &catalog_run(model, Some(effort))
+        ));
+    }
+    // Two older runs keep the rule they were sent under: a changed effort is not a prefix.
+    let mut older_high = older.clone();
+    older_high.variant = catalog_run(model, Some("high")).variant;
+    assert!(!anthropic_keeps_effort_prefix(&older, &older_high));
+}
+
+/// A chat that named no effort and then names one keeps a top level without an effort.
+#[test]
+fn naming_an_effort_after_the_default_leaves_the_top_level_without_one() {
+    let model = "claude-opus-5-6";
+    let body = render(&[catalog_run(model, None), catalog_run(model, Some("high"))]);
+    assert!(body.get("output_config").is_none(), "{body}");
+    assert!(body["messages"].to_string().contains(r#""effort":"high""#));
+    // Going back to the default has no per-message form, so it starts again.
+    let back = render(&[catalog_run(model, Some("high")), catalog_run(model, None)]);
+    assert!(!back.to_string().contains("output_config"), "{back}");
+    assert!(!anthropic_keeps_effort_prefix(
+        &catalog_run(model, Some("high")),
+        &catalog_run(model, None)
+    ));
+}

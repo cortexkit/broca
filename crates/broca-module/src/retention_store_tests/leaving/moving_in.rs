@@ -194,10 +194,13 @@ async fn a_chat_goes_on_in_a_second_session_here() {
         "harness_move_key_reused"
     );
     later.request_key = "another".into();
-    assert_eq!(
-        chat.ask(rig, &later).await.unwrap_err().code(),
-        "session_exists"
-    );
+    let occupied = chat.ask(rig, &later).await.unwrap_err();
+    assert_eq!(occupied.code(), "invalid_params");
+    assert_eq!(occupied.detail(), Some(json!({"field": "session_name"})));
+    assert!(!cortexkit_role_llm_runner::errors::is_retryable(
+        occupied.code()
+    ));
+    assert_eq!(chat.held(rig).await, 1);
 
     // The same request answers the same, also by a module that starts again and can't read the
     // package any more.

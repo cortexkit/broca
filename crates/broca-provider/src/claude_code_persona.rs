@@ -549,7 +549,8 @@ fn select_2_1_280_betas(body: &Value, model: &str, host_betas: &[&str]) -> Strin
 }
 
 /// Whether the persona's main requests to `model` carry `per-turn-control`, the beta that lets a
-/// request change effort with a per-message `output_config`. Claude Code 2.1.302 sends it on
+/// request change effort with a per-message `output_config`. Only a run recorded before the
+/// catalog's `effort_change_cache` decided this asks here, so the list gains no new model. Claude Code 2.1.302 sends it on
 /// Sonnet 5.5, Opus 5.5, Fable 5.1 and Haiku 5.5; its 2.1.325 catalog adds Fable 5.2 and Mythos
 /// 5.2, and Opus 5 and Mythos 5.1 take it too (Anthropic's per-message effort page lists them).
 pub fn sends_per_turn_control(model: &str) -> bool {
@@ -567,17 +568,23 @@ pub fn sends_per_turn_control(model: &str) -> bool {
 
 /// The `anthropic-beta` value for a final `body` sent to `model` in `format`, with the caller's
 /// own `host_betas` (each may itself be a comma-separated list) merged after the persona's.
-/// Duplicates keep their first position.
+/// Duplicates keep their first position. `per_turn_control` says whether the run changes effort
+/// with a per-message `output_config`; the 2.1.280 format predates that and decides by itself.
 pub fn select_betas(
     format: PersonaFormat,
     body: &Value,
     model: &str,
+    per_turn_control: bool,
     host_betas: &[&str],
 ) -> String {
     match format {
         PersonaFormat::V2_1_280 => select_2_1_280_betas(body, model, host_betas),
-        PersonaFormat::V2_1_302 => select_main_betas(false, body, model, host_betas),
-        PersonaFormat::Current => select_main_betas(true, body, model, host_betas),
+        PersonaFormat::V2_1_302 => {
+            select_main_betas(false, body, model, per_turn_control, host_betas)
+        }
+        PersonaFormat::Current => {
+            select_main_betas(true, body, model, per_turn_control, host_betas)
+        }
     }
 }
 
@@ -589,7 +596,13 @@ pub fn select_betas(
 /// 2.1.358 adds `tool-provenance`, sends `thinking-token-count` right after it instead of right
 /// after `interleaved-thinking`, and sends `server-side-fallback` right after `effort` instead
 /// of last.
-fn select_main_betas(current: bool, body: &Value, model: &str, host_betas: &[&str]) -> String {
+fn select_main_betas(
+    current: bool,
+    body: &Value,
+    model: &str,
+    per_turn_control: bool,
+    host_betas: &[&str],
+) -> String {
     let mut betas = Vec::with_capacity(24);
     let haiku = model.starts_with("claude-haiku-");
     if !haiku {
@@ -606,7 +619,7 @@ fn select_main_betas(current: bool, body: &Value, model: &str, host_betas: &[&st
     if haiku {
         betas.push(CLAUDE_CODE_BETA);
     }
-    if sends_per_turn_control(model) {
+    if per_turn_control {
         betas.push(PER_TURN_CONTROL_BETA);
     }
     betas.push("mid-conversation-tool-changes-2026-07-01");
@@ -920,8 +933,8 @@ mod beta_view_tests {
                     PersonaFormat::Current,
                 ] {
                     assert_eq!(
-                        select_betas(format, &view, model, &[]),
-                        select_betas(format, &body, model, &[])
+                        select_betas(format, &view, model, sends_per_turn_control(model), &[]),
+                        select_betas(format, &body, model, sends_per_turn_control(model), &[])
                     );
                 }
             }

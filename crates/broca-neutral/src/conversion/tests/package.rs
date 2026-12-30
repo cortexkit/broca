@@ -16,7 +16,7 @@ use super::generated::{chat, with_forms, Dice};
 use super::left_out::leaving_out;
 use super::*;
 use crate::normalize::normalize_for;
-use crate::package::{from_package, to_package, to_package_with};
+use crate::package::{from_package, to_package};
 use crate::{
     restore, restore_source, Fetch, ResultCut, ResultForm, ResultItem, Signature, SignatureForm,
     Unstored,
@@ -114,7 +114,6 @@ fn expected(message: &NeutralMessage) -> NeutralMessage {
         }
     }
     message.facts.retain(|_, fact| *fact != json!([]));
-    message.facts.remove("turn_end_word");
     if let Some(Value::Array(times)) = message.facts.get_mut("tool_times") {
         for time in times {
             time.as_object_mut().unwrap().remove("reason");
@@ -679,11 +678,9 @@ fn what_only_a_part_says_becomes_a_fact() {
     assert_eq!(message.facts["tool_times"], expected);
 }
 
-/// Runners in use refuse a package with a fact they don't know, so none made here says which word
-/// a reply could end with. One that does say it is read, and a plan without a word stays apart from
-/// a word that nobody recorded.
+/// A plan without a closing word stays distinct from a reply whose plan is unknown.
 #[test]
-fn the_end_of_turn_word_is_read_from_a_package_and_not_written_yet() {
+fn a_package_preserves_all_three_closing_word_choices() {
     let words = [Some(json!("sent")), Some(Value::Null), None];
     let page: Vec<_> = (1..)
         .zip(&words)
@@ -710,7 +707,7 @@ fn the_end_of_turn_word_is_read_from_a_package_and_not_written_yet() {
             .collect()
     };
 
-    let told = from_package(travel(to_package_with(&page, true).unwrap()), &files).unwrap();
+    let told = from_package(travel(to_package(&page).unwrap()), &files).unwrap();
     assert_eq!(said(&told), words);
     let rows = encode_page(told).unwrap();
     let stored: Vec<_> = rows
@@ -721,10 +718,10 @@ fn the_end_of_turn_word_is_read_from_a_package_and_not_written_yet() {
     assert_reads_closed(&rows, &page);
     assert_eq!(said(&decode_page(&rows).unwrap()), words);
 
-    for entry in to_package(&page).unwrap() {
-        assert_eq!(json!(entry.facts).get("turn_end_word"), None);
+    for (entry, expected) in to_package(&page).unwrap().iter().zip(&words) {
+        assert_eq!(json!(entry.facts).get("turn_end_word"), expected.as_ref());
     }
-    assert_eq!(said(&there_and_back(&page)), [None, None, None]);
+    assert_eq!(said(&there_and_back(&page)), words);
 }
 
 #[test]

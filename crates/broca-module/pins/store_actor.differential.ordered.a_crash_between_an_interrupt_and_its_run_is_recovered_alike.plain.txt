@@ -22,7 +22,7 @@ Pending {
     send_awaits: None,
 }
 == control stream
-sha256:8b8aef655af5294ce1b855f58a3f7354a1bc16d0530d0168df0964bc1e184c31 (5195 bytes)
+sha256:03269352ab2265071d619863c74e54be4161e338d3427bfa35ecde29a6156718 (5253 bytes)
 == display facts, tools, rich ui (true, false, false), page (None, None)
 sha256:39ae1583e96157e8b21d8a42c3f095660382e3b47bc476bc5142fe1befb5b8df (6492 bytes)
 == display facts, tools, rich ui (true, false, false), page (Some(1), Some(1))

@@ -7,7 +7,7 @@
 use broca_core::compaction_v2::protocol::read::ReadName;
 use broca_core::compaction_v2::protocol::COMPACTION_LIMITS_PROVIDES;
 use broca_core::compaction_v2::views;
-use broca_session_store::session::{PageDirection, SessionError};
+use broca_session_store::session::{NumberLookup, PageDirection, SessionError};
 
 use super::*;
 use crate::chat_parts::{closed_rows, Earlier, PartRows, Rows};
@@ -95,10 +95,19 @@ pub(super) async fn page<B: SessionBackend>(
                 return Ok(None);
             };
             let mut named = Named::default();
+            let mut lost = Vec::new();
             for tag in tags {
                 if let Some(part) = earlier.numbering(*tag) {
-                    named.take(ReadName::Tag(*tag), by_number(earlier, part, *tag).await);
+                    match by_number(earlier, part, *tag).await {
+                        Ok(NumberLookup::Found(entry)) => named.entries.push(entry),
+                        Ok(NumberLookup::Absent) => {}
+                        Ok(NumberLookup::NumbersUnknown) => lost.push(*tag),
+                        Err(error) => named.take(ReadName::Tag(*tag), Err(error)),
+                    }
                 }
+            }
+            if !lost.is_empty() {
+                return Err(Refusal::numbers_unknown(lost));
             }
             let own_entries = crate::store_read::served_compaction_entries_by_tag(session, tags)
                 .await
@@ -173,6 +182,29 @@ impl Named {
         }
         Ok(page)
     }
+}
+
+/// A provider that cannot read `numbers_unknown` would mistake parts whose numbers
+/// were lost for parts that never had numbers.
+pub(super) async fn check_number_support(
+    store: Option<&StoreRuntime>,
+    caller: Option<&str>,
+) -> Result<(), Refusal> {
+    let plane = store.and_then(|store| store.executor().compaction_plane());
+    if let (Some(plane), Some(caller)) = (plane, caller) {
+        if let broca_core::ProviderCapabilities::Declared(provides) =
+            plane.provider_capabilities(caller).await
+        {
+            if broca_core::compaction_v2::protocol::provides_numbers_unknown(&provides) {
+                return Ok(());
+            }
+        }
+    }
+    Err(Refusal::new(
+        "numbers_unknown",
+        "the provider cannot read entries with unknown part numbers",
+        None,
+    ))
 }
 
 /// Whether the provider `caller` said that it reads `unanswered`.
@@ -258,15 +290,22 @@ async fn by_number(
     earlier: Earlier<'_>,
     named: &broca_session_store::head::EarlierPart,
     number: u64,
-) -> Result<Option<Entry>, ServeError> {
+) -> Result<NumberLookup<Entry>, ServeError> {
     let rows = earlier.open(named).await?;
-    let find = async {
-        let Some((ordinal, _)) = rows.by_number(number).await? else {
-            return Ok(None);
-        };
-        Ok::<_, SessionError>(entries_of(&rows, ordinal, 1).await?.pop())
-    };
-    find.await.map_err(|_| rows.refused())
+    match rows
+        .lookup_number(number)
+        .await
+        .map_err(|_| rows.refused())?
+    {
+        NumberLookup::Found((ordinal, _)) => entries_of(&rows, ordinal, 1)
+            .await
+            .map_err(|_| rows.refused())?
+            .pop()
+            .map(NumberLookup::Found)
+            .ok_or_else(|| rows.refused()),
+        NumberLookup::Absent => Ok(NumberLookup::Absent),
+        NumberLookup::NumbersUnknown => Ok(NumberLookup::NumbersUnknown),
+    }
 }
 
 /// The head of a page: the chat's newest entry, which is the last part's when the session holds

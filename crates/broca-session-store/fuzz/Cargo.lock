@@ -103,11 +103,11 @@ checksum = "dc0b364ead1874514c8c2855ab558056ebfeb775653e7ae45ff72f28f8f3166c"
 
 [[package]]
 name = "broca-memory-relief"
-version = "0.4.300"
+version = "0.4.301"
 
 [[package]]
 name = "broca-owner-only"
-version = "0.4.300"
+version = "0.4.301"
 dependencies = [
  "subc-os",
  "windows-sys 0.61.2",
@@ -115,7 +115,7 @@ dependencies = [
 
 [[package]]
 name = "broca-protocol"
-version = "0.4.300"
+version = "0.4.301"
 dependencies = [
  "cortexkit-anthropic-policy",
  "cortexkit-bus-naming",
@@ -134,7 +134,7 @@ dependencies = [
 
 [[package]]
 name = "broca-records"
-version = "0.4.300"
+version = "0.4.301"
 dependencies = [
  "broca-owner-only",
  "broca-protocol",
@@ -145,7 +145,7 @@ dependencies = [
 
 [[package]]
 name = "broca-session-store"
-version = "0.4.300"
+version = "0.4.301"
 dependencies = [
  "broca-memory-relief",
  "broca-owner-only",

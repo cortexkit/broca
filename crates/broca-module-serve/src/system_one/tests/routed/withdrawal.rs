@@ -72,7 +72,7 @@ async fn withdrawn_readmission_returns_the_paid_answer_without_sending_again() {
     let rig = routed_rig(true, true);
     let root = broca_test_support::scratch_root().join("classifier-readmission-list-block");
     std::fs::create_dir_all(&root).unwrap();
-    let _trust = follow_list_trust(&rig, &root);
+    let trust = follow_list_trust(&rig, &root);
     let params = routed_request(&["paid", "open"]);
     let first = leave_one_item_open(&rig, &params).await;
     let before = rig.store.lookup(STORE_ROLE, "routed").unwrap().unwrap();
@@ -92,6 +92,7 @@ async fn withdrawn_readmission_returns_the_paid_answer_without_sending_again() {
             .outcomes,
         before.outcomes
     );
+    trust.writes_ended().await;
     broca_test_support::remove_rig_dir(&root);
 }
 
@@ -101,7 +102,7 @@ async fn withdrawn_replay_of_unknown_admission_returns_stored_answers() {
     let rig = routed_rig(true, true);
     let root = broca_test_support::scratch_root().join("classifier-admission-replay-list-block");
     std::fs::create_dir_all(&root).unwrap();
-    let _trust = follow_list_trust(&rig, &root);
+    let trust = follow_list_trust(&rig, &root);
     let params = routed_request(&["paid", "open"]);
     let first = leave_one_item_open(&rig, &params).await;
     let before = rig.store.lookup(STORE_ROLE, "routed").unwrap().unwrap();
@@ -130,6 +131,7 @@ async fn withdrawn_replay_of_unknown_admission_returns_stored_answers() {
             .outcomes,
         before.outcomes
     );
+    trust.writes_ended().await;
     broca_test_support::remove_rig_dir(&root);
 }
 
@@ -162,5 +164,6 @@ async fn routing_list_block_on_renewal_preserves_the_answer_and_spend() {
     check.check().await.unwrap();
     assert_eq!(trust.reads(), reads + 1);
     drop((rig, store));
+    trust.writes_ended().await;
     broca_test_support::remove_rig_dir(&root);
 }

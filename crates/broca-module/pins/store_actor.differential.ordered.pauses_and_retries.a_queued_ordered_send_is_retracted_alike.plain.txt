@@ -30,7 +30,7 @@ Retracted {
     ),
 }
 == control stream
-sha256:0fcd818850ae0ce070344619c1cec0799765d08f7bdf077cf53f3a549ffdd009 (3813 bytes)
+sha256:c5dd50c64aff0a39d17a8a2921f1f769515757c01b28f43e91b3b61a593a9217 (3842 bytes)
 == display facts, tools, rich ui (true, false, false), page (None, None)
 sha256:53c541d595cb2496450ce6d40db93cbc0f67fb890a4eaea2e3146076001c4bc8 (5479 bytes)
 == display facts, tools, rich ui (true, false, false), page (Some(1), Some(1))

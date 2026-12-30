@@ -312,9 +312,6 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
         .base_url(broca_module_serve::system_one::workers_ai::PROVIDER_ID)
         .map(str::to_owned);
     let part_folders = broca_module_serve::part_folders::part_folders();
-    let harness_switch = broca_module_serve::config::HarnessSwitchConfig::from_settings(&settings)
-        .map_err(ServeIoError)?
-        .switch(&part_folders);
     let stop_signal = shutdown_signal()?;
     // Refuse unsupported markers before the stall log or any durable store is opened.
     state_format::prepare(&state_root).map_err(ServeIoError)?;
@@ -881,11 +878,12 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     if let Some(ttl) = idle_ttl {
         opener_builder = opener_builder.with_idle_ttl(ttl);
     }
-    let registry = LineageRegistry::new_with_run_index(Arc::new(opener_builder), store_reader);
+    let registry = LineageRegistry::new_with_run_index(
+        Arc::new(opener_builder),
+        store_reader,
+        &store_setup.part_folders,
+    );
     registry.set_session_address_inventory(run_index.as_ref().unwrap().clone());
-    if let Some(switch) = harness_switch {
-        registry.offer_harness_switch(switch);
-    }
     let registry = Arc::new(registry);
     // `session.restore_from_backup` repairs sessions kept in the session store after their files
     // came back from a backup, holding each one it writes as a move does.

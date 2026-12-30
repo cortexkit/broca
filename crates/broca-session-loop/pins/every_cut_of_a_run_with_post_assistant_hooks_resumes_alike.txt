@@ -7,7 +7,7 @@ sha256:eeeded59540d9981d2f5dbaecadee1462a4d05676647e70680ef3f7990018e48 (5251 by
 == cut after record 4 of 20: record count
 17
 == cut after record 4 of 20: records
-sha256:579ab07ee6097749bcd1d4f8250e4b01f52a4b943d9f55aea296be0b4c2544f9 (5352 bytes)
+sha256:4bfe77017c41be192660f7d9eb4ad45c8c9735514234d2f3a502e21c0f54f863 (5390 bytes)
 == cut after record 4 of 20: tool calls
 [
     "\"batch_started_guarded [\\\"c1\\\"]\"",
@@ -24,7 +24,7 @@ sha256:eeeded59540d9981d2f5dbaecadee1462a4d05676647e70680ef3f7990018e48 (5251 by
 == cut after record 5 of 20: record count
 17
 == cut after record 5 of 20: records
-sha256:579ab07ee6097749bcd1d4f8250e4b01f52a4b943d9f55aea296be0b4c2544f9 (5352 bytes)
+sha256:4bfe77017c41be192660f7d9eb4ad45c8c9735514234d2f3a502e21c0f54f863 (5390 bytes)
 == cut after record 5 of 20: tool calls
 [
     "\"batch_started_guarded [\\\"c1\\\"]\"",
@@ -39,7 +39,7 @@ sha256:eeeded59540d9981d2f5dbaecadee1462a4d05676647e70680ef3f7990018e48 (5251 by
 == cut after record 8 of 20: record count
 13
 == cut after record 8 of 20: records
-sha256:ae133335158189226a0fc4883c1c3d45acdf76ab46dbeb75af6a767525bc9b49 (3907 bytes)
+sha256:5f589ca3f473ca7322b7e259fcec29a6a5502f5c3cc6055aadd08cf461eaf690 (3926 bytes)
 == cut after record 8 of 20: tool calls
 [
     "\"batch_started_guarded [\\\"c1\\\"]\"",
@@ -73,7 +73,7 @@ sha256:eeeded59540d9981d2f5dbaecadee1462a4d05676647e70680ef3f7990018e48 (5251 by
 {"StepStart":{"kind":"StepStart","mid":"mid#3","run_id":"r1","step_id":2}}
 {"Assistant":{"budget_finalize":null,"kind":"Assistant","last_content_at_ms":null,"message":{"content":[{"text":"done, review me [reviewed by the harness hook]","type":"text"}],"origin":{"model_id":"m","provider_module_id":"stub"},"role":"assistant"},"provider_message_id":"a2","pruned":[],"run_id":"r1","step_id":2,"tags_v1":null,"usage":{"input_tokens":100,"output_tokens":20},"written_at_ms":"<normalized>"}}
 {"StepEnd":{"budget_finalize":null,"by_model":[{"model":"m","provider":"stub","usage":{"input_tokens":100,"output_tokens":20},"variant":null}],"call_count":0,"fallback":null,"finish_reason":"stop","hooks":{"ops":[{"block":0,"hook":"post_assistant","module":"p0","op":"append","phase":null}],"original":{"content":[{"text":"done, review me","type":"text"}],"message_id":"a2"}},"kind":"StepEnd","limiting_stop_met":null,"retries_used":0,"run_id":"r1","service_tier_used":null,"speed_used":null,"step_id":2,"stop_met":null,"total_usage":null,"usage":{"input_tokens":100,"output_tokens":20}}}
-{"EntryFacts":{"clean_reply":false,"client_message_id":null,"created_at_ms":null,"delivery_mode":null,"delivery_tool_call_id":null,"generated_under":null,"kept_notice":null,"kind":"EntryFacts","legacy_view_seq":null,"marks":null,"mid":"mid#3","named_speaker":null,"native":true,"no_display_facts":null,"notice":null,"notices":[],"ordinal":4,"reasoning_summaries":[],"render_tags":false,"rich_ui":null,"run_id":"r1","runner_tag_base":0,"send_id":null,"sender":null,"tag_base":0,"usage":null,"written_at_ms":"<normalized>"}}
+{"EntryFacts":{"clean_reply":false,"client_message_id":null,"created_at_ms":null,"delivery_mode":null,"delivery_tool_call_id":null,"generated_under":null,"kept_notice":null,"kind":"EntryFacts","legacy_view_seq":null,"marks":null,"mid":"mid#3","named_speaker":null,"native":true,"no_display_facts":null,"notice":null,"notices":[],"ordinal":4,"reasoning_summaries":[],"render_tags":false,"rich_ui":null,"run_id":"r1","runner_tag_base":0,"send_id":null,"sender":null,"tag_base":0,"turn_end_word":"","usage":null,"written_at_ms":"<normalized>"}}
 {"RunEnd":{"error":null,"interrupt_reason":null,"kind":"RunEnd","reason":"completed","retries_used":0,"run_id":"r1","ts_ms":"<normalized>","usage":{"input_tokens":200,"output_tokens":40}}}
 == cut after record 14 of 20: tool calls
 []
@@ -88,7 +88,7 @@ sha256:eeeded59540d9981d2f5dbaecadee1462a4d05676647e70680ef3f7990018e48 (5251 by
 {"StepStart":{"kind":"StepStart","mid":"mid#3","run_id":"r1","step_id":2}}
 {"Assistant":{"budget_finalize":null,"kind":"Assistant","last_content_at_ms":null,"message":{"content":[{"text":"done, review me [reviewed by the harness hook]","type":"text"}],"origin":{"model_id":"m","provider_module_id":"stub"},"role":"assistant"},"provider_message_id":"a2","pruned":[],"run_id":"r1","step_id":2,"tags_v1":null,"usage":{"input_tokens":100,"output_tokens":20},"written_at_ms":"<normalized>"}}
 {"StepEnd":{"budget_finalize":null,"by_model":[{"model":"m","provider":"stub","usage":{"input_tokens":100,"output_tokens":20},"variant":null}],"call_count":0,"fallback":null,"finish_reason":"stop","hooks":{"ops":[{"block":0,"hook":"post_assistant","module":"p0","op":"append","phase":null}],"original":{"content":[{"text":"done, review me","type":"text"}],"message_id":"a2"}},"kind":"StepEnd","limiting_stop_met":null,"retries_used":0,"run_id":"r1","service_tier_used":null,"speed_used":null,"step_id":2,"stop_met":null,"total_usage":null,"usage":{"input_tokens":100,"output_tokens":20}}}
-{"EntryFacts":{"clean_reply":false,"client_message_id":null,"created_at_ms":null,"delivery_mode":null,"delivery_tool_call_id":null,"generated_under":null,"kept_notice":null,"kind":"EntryFacts","legacy_view_seq":null,"marks":null,"mid":"mid#3","named_speaker":null,"native":true,"no_display_facts":null,"notice":null,"notices":[],"ordinal":4,"reasoning_summaries":[],"render_tags":false,"rich_ui":null,"run_id":"r1","runner_tag_base":0,"send_id":null,"sender":null,"tag_base":0,"usage":null,"written_at_ms":"<normalized>"}}
+{"EntryFacts":{"clean_reply":false,"client_message_id":null,"created_at_ms":null,"delivery_mode":null,"delivery_tool_call_id":null,"generated_under":null,"kept_notice":null,"kind":"EntryFacts","legacy_view_seq":null,"marks":null,"mid":"mid#3","named_speaker":null,"native":true,"no_display_facts":null,"notice":null,"notices":[],"ordinal":4,"reasoning_summaries":[],"render_tags":false,"rich_ui":null,"run_id":"r1","runner_tag_base":0,"send_id":null,"sender":null,"tag_base":0,"turn_end_word":"","usage":null,"written_at_ms":"<normalized>"}}
 {"RunEnd":{"error":null,"interrupt_reason":null,"kind":"RunEnd","reason":"completed","retries_used":0,"run_id":"r1","ts_ms":"<normalized>","usage":{"input_tokens":200,"output_tokens":40}}}
 == cut after record 15 of 20: tool calls
 []
@@ -103,7 +103,7 @@ sha256:eeeded59540d9981d2f5dbaecadee1462a4d05676647e70680ef3f7990018e48 (5251 by
 {"StepStart":{"kind":"StepStart","mid":"mid#3","run_id":"r1","step_id":2}}
 {"Assistant":{"budget_finalize":null,"kind":"Assistant","last_content_at_ms":null,"message":{"content":[{"text":"done, review me [reviewed by the harness hook]","type":"text"}],"origin":{"model_id":"m","provider_module_id":"stub"},"role":"assistant"},"provider_message_id":"a2","pruned":[],"run_id":"r1","step_id":2,"tags_v1":null,"usage":{"input_tokens":100,"output_tokens":20},"written_at_ms":"<normalized>"}}
 {"StepEnd":{"budget_finalize":null,"by_model":[{"model":"m","provider":"stub","usage":{"input_tokens":100,"output_tokens":20},"variant":null}],"call_count":0,"fallback":null,"finish_reason":"stop","hooks":{"ops":[{"block":0,"hook":"post_assistant","module":"p0","op":"append","phase":null}],"original":{"content":[{"text":"done, review me","type":"text"}],"message_id":"a2"}},"kind":"StepEnd","limiting_stop_met":null,"retries_used":0,"run_id":"r1","service_tier_used":null,"speed_used":null,"step_id":2,"stop_met":null,"total_usage":null,"usage":{"input_tokens":100,"output_tokens":20}}}
-{"EntryFacts":{"clean_reply":false,"client_message_id":null,"created_at_ms":null,"delivery_mode":null,"delivery_tool_call_id":null,"generated_under":null,"kept_notice":null,"kind":"EntryFacts","legacy_view_seq":null,"marks":null,"mid":"mid#3","named_speaker":null,"native":true,"no_display_facts":null,"notice":null,"notices":[],"ordinal":4,"reasoning_summaries":[],"render_tags":false,"rich_ui":null,"run_id":"r1","runner_tag_base":0,"send_id":null,"sender":null,"tag_base":0,"usage":null,"written_at_ms":"<normalized>"}}
+{"EntryFacts":{"clean_reply":false,"client_message_id":null,"created_at_ms":null,"delivery_mode":null,"delivery_tool_call_id":null,"generated_under":null,"kept_notice":null,"kind":"EntryFacts","legacy_view_seq":null,"marks":null,"mid":"mid#3","named_speaker":null,"native":true,"no_display_facts":null,"notice":null,"notices":[],"ordinal":4,"reasoning_summaries":[],"render_tags":false,"rich_ui":null,"run_id":"r1","runner_tag_base":0,"send_id":null,"sender":null,"tag_base":0,"turn_end_word":"","usage":null,"written_at_ms":"<normalized>"}}
 {"RunEnd":{"error":null,"interrupt_reason":null,"kind":"RunEnd","reason":"completed","retries_used":0,"run_id":"r1","ts_ms":"<normalized>","usage":{"input_tokens":200,"output_tokens":40}}}
 == cut after record 16 of 20: tool calls
 []
@@ -125,7 +125,7 @@ sha256:eeeded59540d9981d2f5dbaecadee1462a4d05676647e70680ef3f7990018e48 (5251 by
 == cut after record 4 of 20: record count
 17
 == cut after record 4 of 20: records
-sha256:579ab07ee6097749bcd1d4f8250e4b01f52a4b943d9f55aea296be0b4c2544f9 (5352 bytes)
+sha256:4bfe77017c41be192660f7d9eb4ad45c8c9735514234d2f3a502e21c0f54f863 (5390 bytes)
 == cut after record 4 of 20: tool calls
 [
     "\"batch_started_guarded [\\\"c1\\\"]\"",
@@ -142,7 +142,7 @@ sha256:eeeded59540d9981d2f5dbaecadee1462a4d05676647e70680ef3f7990018e48 (5251 by
 == cut after record 5 of 20: record count
 17
 == cut after record 5 of 20: records
-sha256:579ab07ee6097749bcd1d4f8250e4b01f52a4b943d9f55aea296be0b4c2544f9 (5352 bytes)
+sha256:4bfe77017c41be192660f7d9eb4ad45c8c9735514234d2f3a502e21c0f54f863 (5390 bytes)
 == cut after record 5 of 20: tool calls
 [
     "\"batch_started_guarded [\\\"c1\\\"]\"",
@@ -157,7 +157,7 @@ sha256:eeeded59540d9981d2f5dbaecadee1462a4d05676647e70680ef3f7990018e48 (5251 by
 == cut after record 8 of 20: record count
 13
 == cut after record 8 of 20: records
-sha256:ae133335158189226a0fc4883c1c3d45acdf76ab46dbeb75af6a767525bc9b49 (3907 bytes)
+sha256:5f589ca3f473ca7322b7e259fcec29a6a5502f5c3cc6055aadd08cf461eaf690 (3926 bytes)
 == cut after record 8 of 20: tool calls
 [
     "\"batch_started_guarded [\\\"c1\\\"]\"",
@@ -191,7 +191,7 @@ sha256:eeeded59540d9981d2f5dbaecadee1462a4d05676647e70680ef3f7990018e48 (5251 by
 {"StepStart":{"kind":"StepStart","mid":"mid#3","run_id":"r1","step_id":2}}
 {"Assistant":{"budget_finalize":null,"kind":"Assistant","last_content_at_ms":null,"message":{"content":[{"text":"done, review me [reviewed by the harness hook]","type":"text"}],"origin":{"model_id":"m","provider_module_id":"stub"},"role":"assistant"},"provider_message_id":"a2","pruned":[],"run_id":"r1","step_id":2,"tags_v1":null,"usage":{"input_tokens":100,"output_tokens":20},"written_at_ms":"<normalized>"}}
 {"StepEnd":{"budget_finalize":null,"by_model":[{"model":"m","provider":"stub","usage":{"input_tokens":100,"output_tokens":20},"variant":null}],"call_count":0,"fallback":null,"finish_reason":"stop","hooks":{"ops":[{"block":0,"hook":"post_assistant","module":"p0","op":"append","phase":null}],"original":{"content":[{"text":"done, review me","type":"text"}],"message_id":"a2"}},"kind":"StepEnd","limiting_stop_met":null,"retries_used":0,"run_id":"r1","service_tier_used":null,"speed_used":null,"step_id":2,"stop_met":null,"total_usage":null,"usage":{"input_tokens":100,"output_tokens":20}}}
-{"EntryFacts":{"clean_reply":false,"client_message_id":null,"created_at_ms":null,"delivery_mode":null,"delivery_tool_call_id":null,"generated_under":null,"kept_notice":null,"kind":"EntryFacts","legacy_view_seq":null,"marks":null,"mid":"mid#3","named_speaker":null,"native":true,"no_display_facts":null,"notice":null,"notices":[],"ordinal":4,"reasoning_summaries":[],"render_tags":false,"rich_ui":null,"run_id":"r1","runner_tag_base":0,"send_id":null,"sender":null,"tag_base":0,"usage":null,"written_at_ms":"<normalized>"}}
+{"EntryFacts":{"clean_reply":false,"client_message_id":null,"created_at_ms":null,"delivery_mode":null,"delivery_tool_call_id":null,"generated_under":null,"kept_notice":null,"kind":"EntryFacts","legacy_view_seq":null,"marks":null,"mid":"mid#3","named_speaker":null,"native":true,"no_display_facts":null,"notice":null,"notices":[],"ordinal":4,"reasoning_summaries":[],"render_tags":false,"rich_ui":null,"run_id":"r1","runner_tag_base":0,"send_id":null,"sender":null,"tag_base":0,"turn_end_word":"","usage":null,"written_at_ms":"<normalized>"}}
 {"RunEnd":{"error":null,"interrupt_reason":null,"kind":"RunEnd","reason":"completed","retries_used":0,"run_id":"r1","ts_ms":"<normalized>","usage":{"input_tokens":200,"output_tokens":40}}}
 == cut after record 14 of 20: tool calls
 []
@@ -206,7 +206,7 @@ sha256:eeeded59540d9981d2f5dbaecadee1462a4d05676647e70680ef3f7990018e48 (5251 by
 {"StepStart":{"kind":"StepStart","mid":"mid#3","run_id":"r1","step_id":2}}
 {"Assistant":{"budget_finalize":null,"kind":"Assistant","last_content_at_ms":null,"message":{"content":[{"text":"done, review me [reviewed by the harness hook]","type":"text"}],"origin":{"model_id":"m","provider_module_id":"stub"},"role":"assistant"},"provider_message_id":"a2","pruned":[],"run_id":"r1","step_id":2,"tags_v1":null,"usage":{"input_tokens":100,"output_tokens":20},"written_at_ms":"<normalized>"}}
 {"StepEnd":{"budget_finalize":null,"by_model":[{"model":"m","provider":"stub","usage":{"input_tokens":100,"output_tokens":20},"variant":null}],"call_count":0,"fallback":null,"finish_reason":"stop","hooks":{"ops":[{"block":0,"hook":"post_assistant","module":"p0","op":"append","phase":null}],"original":{"content":[{"text":"done, review me","type":"text"}],"message_id":"a2"}},"kind":"StepEnd","limiting_stop_met":null,"retries_used":0,"run_id":"r1","service_tier_used":null,"speed_used":null,"step_id":2,"stop_met":null,"total_usage":null,"usage":{"input_tokens":100,"output_tokens":20}}}
-{"EntryFacts":{"clean_reply":false,"client_message_id":null,"created_at_ms":null,"delivery_mode":null,"delivery_tool_call_id":null,"generated_under":null,"kept_notice":null,"kind":"EntryFacts","legacy_view_seq":null,"marks":null,"mid":"mid#3","named_speaker":null,"native":true,"no_display_facts":null,"notice":null,"notices":[],"ordinal":4,"reasoning_summaries":[],"render_tags":false,"rich_ui":null,"run_id":"r1","runner_tag_base":0,"send_id":null,"sender":null,"tag_base":0,"usage":null,"written_at_ms":"<normalized>"}}
+{"EntryFacts":{"clean_reply":false,"client_message_id":null,"created_at_ms":null,"delivery_mode":null,"delivery_tool_call_id":null,"generated_under":null,"kept_notice":null,"kind":"EntryFacts","legacy_view_seq":null,"marks":null,"mid":"mid#3","named_speaker":null,"native":true,"no_display_facts":null,"notice":null,"notices":[],"ordinal":4,"reasoning_summaries":[],"render_tags":false,"rich_ui":null,"run_id":"r1","runner_tag_base":0,"send_id":null,"sender":null,"tag_base":0,"turn_end_word":"","usage":null,"written_at_ms":"<normalized>"}}
 {"RunEnd":{"error":null,"interrupt_reason":null,"kind":"RunEnd","reason":"completed","retries_used":0,"run_id":"r1","ts_ms":"<normalized>","usage":{"input_tokens":200,"output_tokens":40}}}
 == cut after record 15 of 20: tool calls
 []
@@ -221,7 +221,7 @@ sha256:eeeded59540d9981d2f5dbaecadee1462a4d05676647e70680ef3f7990018e48 (5251 by
 {"StepStart":{"kind":"StepStart","mid":"mid#3","run_id":"r1","step_id":2}}
 {"Assistant":{"budget_finalize":null,"kind":"Assistant","last_content_at_ms":null,"message":{"content":[{"text":"done, review me [reviewed by the harness hook]","type":"text"}],"origin":{"model_id":"m","provider_module_id":"stub"},"role":"assistant"},"provider_message_id":"a2","pruned":[],"run_id":"r1","step_id":2,"tags_v1":null,"usage":{"input_tokens":100,"output_tokens":20},"written_at_ms":"<normalized>"}}
 {"StepEnd":{"budget_finalize":null,"by_model":[{"model":"m","provider":"stub","usage":{"input_tokens":100,"output_tokens":20},"variant":null}],"call_count":0,"fallback":null,"finish_reason":"stop","hooks":{"ops":[{"block":0,"hook":"post_assistant","module":"p0","op":"append","phase":null}],"original":{"content":[{"text":"done, review me","type":"text"}],"message_id":"a2"}},"kind":"StepEnd","limiting_stop_met":null,"retries_used":0,"run_id":"r1","service_tier_used":null,"speed_used":null,"step_id":2,"stop_met":null,"total_usage":null,"usage":{"input_tokens":100,"output_tokens":20}}}
-{"EntryFacts":{"clean_reply":false,"client_message_id":null,"created_at_ms":null,"delivery_mode":null,"delivery_tool_call_id":null,"generated_under":null,"kept_notice":null,"kind":"EntryFacts","legacy_view_seq":null,"marks":null,"mid":"mid#3","named_speaker":null,"native":true,"no_display_facts":null,"notice":null,"notices":[],"ordinal":4,"reasoning_summaries":[],"render_tags":false,"rich_ui":null,"run_id":"r1","runner_tag_base":0,"send_id":null,"sender":null,"tag_base":0,"usage":null,"written_at_ms":"<normalized>"}}
+{"EntryFacts":{"clean_reply":false,"client_message_id":null,"created_at_ms":null,"delivery_mode":null,"delivery_tool_call_id":null,"generated_under":null,"kept_notice":null,"kind":"EntryFacts","legacy_view_seq":null,"marks":null,"mid":"mid#3","named_speaker":null,"native":true,"no_display_facts":null,"notice":null,"notices":[],"ordinal":4,"reasoning_summaries":[],"render_tags":false,"rich_ui":null,"run_id":"r1","runner_tag_base":0,"send_id":null,"sender":null,"tag_base":0,"turn_end_word":"","usage":null,"written_at_ms":"<normalized>"}}
 {"RunEnd":{"error":null,"interrupt_reason":null,"kind":"RunEnd","reason":"completed","retries_used":0,"run_id":"r1","ts_ms":"<normalized>","usage":{"input_tokens":200,"output_tokens":40}}}
 == cut after record 16 of 20: tool calls
 []
@@ -243,7 +243,7 @@ sha256:2a1d634475049740c71e7efff68674d77860383ec34e5055b4a665cf253bd91b (5751 by
 == cut after record 4 of 20: record count
 17
 == cut after record 4 of 20: records
-sha256:76a0fd10af9cb7162db996291ea08448a2c7520399e91e344dcde55bb783a65b (5574 bytes)
+sha256:7a5ce6547b86f198624166c9cc397712a52bf870a6679a0c7dcabca61417cad9 (5612 bytes)
 == cut after record 4 of 20: tool calls
 [
     "\"batch_started_guarded [\\\"c1\\\"]\"",
@@ -260,7 +260,7 @@ sha256:2a1d634475049740c71e7efff68674d77860383ec34e5055b4a665cf253bd91b (5751 by
 == cut after record 5 of 20: record count
 17
 == cut after record 5 of 20: records
-sha256:76a0fd10af9cb7162db996291ea08448a2c7520399e91e344dcde55bb783a65b (5574 bytes)
+sha256:7a5ce6547b86f198624166c9cc397712a52bf870a6679a0c7dcabca61417cad9 (5612 bytes)
 == cut after record 5 of 20: tool calls
 [
     "\"batch_started_guarded [\\\"c1\\\"]\"",
@@ -275,7 +275,7 @@ sha256:2a1d634475049740c71e7efff68674d77860383ec34e5055b4a665cf253bd91b (5751 by
 == cut after record 8 of 20: record count
 13
 == cut after record 8 of 20: records
-sha256:a5959d4abf1f4ef87f6eddba0312e0c47698560d91cf3c619ca06d8f18dae041 (4018 bytes)
+sha256:cb5aa44a0986bd163a5abff2c4d957a321b9bfa7f14e2876e76d2adb949338d0 (4037 bytes)
 == cut after record 8 of 20: tool calls
 [
     "\"batch_started_guarded [\\\"c1\\\"]\"",
@@ -304,7 +304,7 @@ sha256:2a1d634475049740c71e7efff68674d77860383ec34e5055b4a665cf253bd91b (5751 by
 == cut after record 14 of 20: record count
 7
 == cut after record 14 of 20: records
-sha256:872968ffc55e4672746fbaeac09400e81963b64412814e9571ae1a39e362a93a (2120 bytes)
+sha256:a45a04e194d6558d8d7c360924c6d16d920fbc08712c605076982860094bc950 (2139 bytes)
 == cut after record 14 of 20: tool calls
 []
 == cut after record 15 of 20: request count
@@ -314,7 +314,7 @@ sha256:2a1d634475049740c71e7efff68674d77860383ec34e5055b4a665cf253bd91b (5751 by
 == cut after record 15 of 20: record count
 6
 == cut after record 15 of 20: records
-sha256:b5323f90a8c48707458a4c386a055f630ad77a6a8de9bd374b00e4779d922776 (2087 bytes)
+sha256:093dede12df21830a1d3c012e08b16456a9d364aec72b3b2408c42139e3af470 (2106 bytes)
 == cut after record 15 of 20: tool calls
 []
 == cut after record 16 of 20: request count
@@ -324,7 +324,7 @@ sha256:2a1d634475049740c71e7efff68674d77860383ec34e5055b4a665cf253bd91b (5751 by
 == cut after record 16 of 20: record count
 6
 == cut after record 16 of 20: records
-sha256:b5323f90a8c48707458a4c386a055f630ad77a6a8de9bd374b00e4779d922776 (2087 bytes)
+sha256:093dede12df21830a1d3c012e08b16456a9d364aec72b3b2408c42139e3af470 (2106 bytes)
 == cut after record 16 of 20: tool calls
 []
 == cut after record 19 of 20: request count
@@ -345,7 +345,7 @@ sha256:2a1d634475049740c71e7efff68674d77860383ec34e5055b4a665cf253bd91b (5751 by
 == cut after record 4 of 20: record count
 17
 == cut after record 4 of 20: records
-sha256:76a0fd10af9cb7162db996291ea08448a2c7520399e91e344dcde55bb783a65b (5574 bytes)
+sha256:7a5ce6547b86f198624166c9cc397712a52bf870a6679a0c7dcabca61417cad9 (5612 bytes)
 == cut after record 4 of 20: tool calls
 [
     "\"batch_started_guarded [\\\"c1\\\"]\"",
@@ -362,7 +362,7 @@ sha256:2a1d634475049740c71e7efff68674d77860383ec34e5055b4a665cf253bd91b (5751 by
 == cut after record 5 of 20: record count
 17
 == cut after record 5 of 20: records
-sha256:76a0fd10af9cb7162db996291ea08448a2c7520399e91e344dcde55bb783a65b (5574 bytes)
+sha256:7a5ce6547b86f198624166c9cc397712a52bf870a6679a0c7dcabca61417cad9 (5612 bytes)
 == cut after record 5 of 20: tool calls
 [
     "\"batch_started_guarded [\\\"c1\\\"]\"",
@@ -377,7 +377,7 @@ sha256:2a1d634475049740c71e7efff68674d77860383ec34e5055b4a665cf253bd91b (5751 by
 == cut after record 8 of 20: record count
 13
 == cut after record 8 of 20: records
-sha256:a5959d4abf1f4ef87f6eddba0312e0c47698560d91cf3c619ca06d8f18dae041 (4018 bytes)
+sha256:cb5aa44a0986bd163a5abff2c4d957a321b9bfa7f14e2876e76d2adb949338d0 (4037 bytes)
 == cut after record 8 of 20: tool calls
 [
     "\"batch_started_guarded [\\\"c1\\\"]\"",
@@ -406,7 +406,7 @@ sha256:2a1d634475049740c71e7efff68674d77860383ec34e5055b4a665cf253bd91b (5751 by
 == cut after record 14 of 20: record count
 7
 == cut after record 14 of 20: records
-sha256:872968ffc55e4672746fbaeac09400e81963b64412814e9571ae1a39e362a93a (2120 bytes)
+sha256:a45a04e194d6558d8d7c360924c6d16d920fbc08712c605076982860094bc950 (2139 bytes)
 == cut after record 14 of 20: tool calls
 []
 == cut after record 15 of 20: request count
@@ -416,7 +416,7 @@ sha256:2a1d634475049740c71e7efff68674d77860383ec34e5055b4a665cf253bd91b (5751 by
 == cut after record 15 of 20: record count
 6
 == cut after record 15 of 20: records
-sha256:b5323f90a8c48707458a4c386a055f630ad77a6a8de9bd374b00e4779d922776 (2087 bytes)
+sha256:093dede12df21830a1d3c012e08b16456a9d364aec72b3b2408c42139e3af470 (2106 bytes)
 == cut after record 15 of 20: tool calls
 []
 == cut after record 16 of 20: request count
@@ -426,7 +426,7 @@ sha256:2a1d634475049740c71e7efff68674d77860383ec34e5055b4a665cf253bd91b (5751 by
 == cut after record 16 of 20: record count
 6
 == cut after record 16 of 20: records
-sha256:b5323f90a8c48707458a4c386a055f630ad77a6a8de9bd374b00e4779d922776 (2087 bytes)
+sha256:093dede12df21830a1d3c012e08b16456a9d364aec72b3b2408c42139e3af470 (2106 bytes)
 == cut after record 16 of 20: tool calls
 []
 == cut after record 19 of 20: request count

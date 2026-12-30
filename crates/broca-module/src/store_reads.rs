@@ -252,11 +252,12 @@ pub struct PageRequest {
     pub from_ordinal: Option<u64>,
     pub limit: Option<u64>,
     /// What the read opts into: each message's display facts, the latest run's tools, and each
-    /// assistant message's Rich UI stamp.
+    /// assistant message's Rich UI stamp, reply method and end-of-turn word.
     pub include_display_facts: bool,
     pub include_tools: bool,
     pub include_rich_ui: bool,
     pub include_reply_method: bool,
+    pub include_turn_end_word: bool,
     /// The reader knows pages of closed rows, which another module wrote (see `chat_parts`).
     pub include_sealed: bool,
     /// Leave out what only a row that came with its chat says beside its message. An export adds
@@ -276,6 +277,7 @@ impl PageRequest {
             include_tools: req.include_tools,
             include_rich_ui: req.include_rich_ui,
             include_reply_method: req.include_reply_method,
+            include_turn_end_word: req.include_turn_end_word,
             include_sealed: req.include_sealed,
             without_imported_facts: false,
         }

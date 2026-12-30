@@ -1045,8 +1045,6 @@ async fn exported_again(rig: &Rig, key: &BindIdentity) {
 #[tokio::test]
 async fn the_wire_forms_are_the_contracts() {
     let rig = brief("export-wire").await;
-    let switch = crate::sealed_history::offer::HarnessSwitch::reading(&[]);
-    rig.registry.offer_harness_switch(switch);
     let key = rig.key("chat");
     seed(&rig, &key).await;
     let ask = async |method: &str, principal: &BindPrincipal, params: serde_json::Value| {

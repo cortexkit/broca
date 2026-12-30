@@ -476,10 +476,11 @@ fn only_declared_versions_are_reproduced() {
             reproduces_renderer_version(family, current + 1),
             audio_version || family == WireFamilyId::AnthropicMessages
         );
-        // The two Responses families also declare a persistent-reasoning version after audio's.
+        // The two Responses families also declare a persistent-reasoning version after audio's,
+        // and Anthropic Messages the version whose runs follow the catalog's facts.
         assert_eq!(
             reproduces_renderer_version(family, current + 2),
-            audio_version
+            audio_version || family == WireFamilyId::AnthropicMessages
         );
         assert!(!reproduces_renderer_version(family, current + 3));
         assert!(!reproduces_renderer_version(family, 0));

@@ -13,6 +13,7 @@ mod calls;
 mod chat;
 mod cuts;
 mod formats;
+mod gap;
 mod head;
 mod joined_sends;
 mod left_out;
@@ -58,6 +59,23 @@ async fn history(side: &Side, key: &BindIdentity, request: Value) -> Value {
 }
 
 async fn entries(side: &Side, key: &BindIdentity, select: Value) -> Result<Value, Value> {
+    // The sample archive includes an unlisted row whose original part numbers are unknown.
+    // To compare all rows, declare support for `numbers_unknown`. The gap test also checks
+    // that a caller without this declaration gets a refusal instead of an incomplete page.
+    let before = PROVIDES.get();
+    if before.is_empty() {
+        PROVIDES.set(&[broca_core::compaction_v2::protocol::COMPACTION_NUMBERS_UNKNOWN_PROVIDES]);
+    }
+    let reply = entries_as_declared(side, key, select).await;
+    PROVIDES.set(before);
+    reply
+}
+
+async fn entries_as_declared(
+    side: &Side,
+    key: &BindIdentity,
+    select: Value,
+) -> Result<Value, Value> {
     let params = json!({"select": select, "detail": "full"});
     let params = serde_json::value::to_raw_value(&params).unwrap();
     let registry = &side.registry;

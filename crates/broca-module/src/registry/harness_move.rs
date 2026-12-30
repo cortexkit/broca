@@ -1,21 +1,15 @@
 use super::*;
 use crate::actor::LineageCmd;
 use crate::harness_move::{check_caller, MoveAnswer, MoveCaller, MoveRefusal, MoveRequest};
-use crate::sealed_history::offer::HarnessSwitch;
+use crate::sealed_history::offer::HistoryStores;
 
 fn unavailable(error: OpenError) -> MoveRefusal {
     MoveRefusal::Unavailable(error.to_string())
 }
 
 impl LineageRegistry {
-    /// Offers to move chats between harnesses from now on. The first call decides.
-    pub fn offer_harness_switch(&self, switch: HarnessSwitch) {
-        let _ = self.inner.harness_switch.set(switch);
-    }
-
-    /// The offer to move chats between harnesses, or `None` while there is none.
-    pub fn harness_switch(&self) -> Option<&HarnessSwitch> {
-        self.inner.harness_switch.get()
+    pub(crate) fn history_stores(&self) -> &HistoryStores {
+        &self.inner.history_stores
     }
 
     /// Freezes a session for a move to another harness, or aborts a move: lifts the freeze, or

@@ -1,48 +1,44 @@
 use super::with_account_service_tiers;
+use broca_module::chat_parts::PartFolder;
+use broca_module::sealed_history::offer::HistoryStores;
+
+fn stores() -> HistoryStores {
+    HistoryStores::reading(&[PartFolder {
+        store: "thalamus-harness",
+        root: "/data".into(),
+    }])
+}
 
 #[test]
 fn served_role_description_pins_the_complete_writer_reply() {
-    let reply = with_account_service_tiers(broca_wire::broca_role_describe_with_writers(
+    let mut reply = with_account_service_tiers(broca_wire::broca_role_describe_with_writers(
         "0.0.0-writer-golden",
         true,
         crate::RETENTION_WRITER_ENABLED,
         true,
     ));
+    reply.role = stores().declare(reply.role);
     let bytes = serde_json::to_string(&reply).unwrap();
     let golden = include_str!("../../tests/golden/served_role_describe.json");
     assert_eq!(bytes, golden);
 }
 
-/// What the module declares once it offers to move chats: today's answer with both groups, their
-/// members and their operations added, in the contract's own form.
+/// Offering `harness_move` and `sealed_history` leaves the other declarations unchanged.
 #[test]
 fn the_offer_to_move_chats_adds_only_its_two_groups() {
-    use broca_module::chat_parts::PartFolder;
-    use broca_module::sealed_history::offer::HarnessSwitch;
     use cortexkit_role_llm_runner::capabilities::{group_ops, HARNESS_MOVE, SEALED_HISTORY};
     use cortexkit_role_llm_runner::describe::check_describe;
     use serde_json::{json, Value};
 
-    let today: Value =
-        serde_json::from_str(include_str!("../../tests/golden/served_role_describe.json")).unwrap();
-    let checked = check_describe(&today).unwrap();
-    assert!(checked.harness_move.is_none() && checked.sealed_history.is_none());
-    for group in [HARNESS_MOVE, SEALED_HISTORY] {
-        assert!(!checked.capabilities.iter().any(|name| name == group));
-    }
-
-    let mut offered = with_account_service_tiers(broca_wire::broca_role_describe_with_writers(
+    let base = with_account_service_tiers(broca_wire::broca_role_describe_with_writers(
         "0.0.0-writer-golden",
         true,
         crate::RETENTION_WRITER_ENABLED,
         true,
     ));
-    let folders = [PartFolder {
-        store: "thalamus-harness",
-        root: "/data".into(),
-    }];
-    offered.role = HarnessSwitch::reading(&folders).declare(offered.role);
-    let mut offered = serde_json::to_value(offered).unwrap();
+    let today = serde_json::to_value(base).unwrap();
+    let mut offered: Value =
+        serde_json::from_str(include_str!("../../tests/golden/served_role_describe.json")).unwrap();
     check_describe(&offered).unwrap_or_else(|problems| panic!("{problems:?}"));
 
     let members = offered.as_object_mut().unwrap();
@@ -108,10 +104,18 @@ fn only_a_missing_provider_map_falls_back_to_the_older_speeds() {
     assert_eq!(offered(&empty, "openai-platform"), [Standard]);
 }
 
-/// The served reply is the older reply plus the provider map, byte for byte.
+/// Declaring service tiers adds only the provider map.
 #[test]
-fn the_provider_map_is_all_the_served_description_adds() {
-    let served = include_str!("../../tests/golden/served_role_describe.json");
+fn the_provider_map_is_all_the_tier_declaration_adds() {
+    let served = serde_json::to_string(&with_account_service_tiers(
+        broca_wire::broca_role_describe_with_writers(
+            "0.0.0-writer-golden",
+            true,
+            crate::RETENTION_WRITER_ENABLED,
+            true,
+        ),
+    ))
+    .unwrap();
     let older = include_str!("../../../broca-wire/tests/golden/role_describe.json");
     let map = served.find(r#""service_tiers_by_provider":"#).unwrap();
     let after = map + served[map..].find(r#""session_class":"#).unwrap();

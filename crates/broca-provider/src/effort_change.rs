@@ -18,6 +18,7 @@
 
 use broca_protocol::request::CallOptions;
 
+use crate::families::anthropic_messages::follows_catalog_facts;
 use crate::policy::{ReasoningPolicy, SystemPromptPolicy};
 use crate::spec::WireFamilyId;
 use crate::variant::{FrozenVariant, VariantRequest};
@@ -37,9 +38,15 @@ pub fn keeps_cache(frozen: &FrozenRenderConfig) -> bool {
 
 /// Whether an Anthropic run sends its effort change as a per-message `output_config`. Anthropic
 /// takes one only while the request thinks adaptively (Sonnet 5.5 under `between_tools` and
-/// Haiku 5.5 with thinking disabled answer 400), and only with its beta: a Claude Code persona
-/// request on a model its requests send `per-turn-control` for, or an api-key request, which adds
-/// [`PER_MESSAGE_EFFORT_BETA`].
+/// Haiku 5.5 with thinking disabled answer 400), and only with its beta, which every request of
+/// such a run names: `per-turn-control` for a Claude Code persona, [`PER_MESSAGE_EFFORT_BETA`]
+/// with an api key.
+///
+/// The catalog alone decides for a run frozen at
+/// [`ANTHROPIC_CATALOG_FACTS_RENDERER_VERSION`](crate::families::ANTHROPIC_CATALOG_FACTS_RENDERER_VERSION).
+/// An earlier run also asks for the persona and for a model on the persona's own list, because
+/// that is how its requests were sent. The history a request is rendered from holds each earlier
+/// run's shared config without its persona, so on a Claude sign-in those runs answer `false`.
 pub(crate) fn per_message_effort(frozen: &FrozenRenderConfig) -> bool {
     let adaptive = matches!(
         &frozen.variant,
@@ -49,6 +56,7 @@ pub(crate) fn per_message_effort(frozen: &FrozenRenderConfig) -> bool {
         }) if thinking["type"] == "adaptive"
     );
     let beta = match frozen.system_prompt {
+        _ if follows_catalog_facts(frozen) => true,
         SystemPromptPolicy::RequiredIdentityLead { .. } => {
             frozen.claude_code_persona.is_some()
                 && crate::claude_code_persona::sends_per_turn_control(&frozen.wire_model_id)
@@ -101,17 +109,23 @@ fn same_anthropic_thinking(before: &FrozenRenderConfig, after: &FrozenRenderConf
 
 /// Whether the next Anthropic config can keep the top-level thinking and effort and every
 /// earlier per-message effort. If it can, a different effort is appended at the new user turn.
+///
+/// A run that follows the catalog can continue one that sent its own effort at the top level, or
+/// none: it leaves the top level as it was and sends only its change with the new message.
 pub fn anthropic_keeps_effort_prefix(
     before: &FrozenRenderConfig,
     after: &FrozenRenderConfig,
 ) -> bool {
     same_anthropic_thinking(before, after) && {
-        let messages = per_message_effort(before);
-        messages == per_message_effort(after)
+        let messages = per_message_effort(after);
+        let follows_catalog = messages && follows_catalog_facts(after);
+        (follows_catalog || messages == per_message_effort(before))
             && match (anthropic_effort(before), anthropic_effort(after)) {
                 (Some(old), Some(new)) => old == new || messages,
                 (None, None) => true,
-                _ => false,
+                (None, Some(_)) => follows_catalog,
+                // No per-message effort stands for "the model's own default".
+                (Some(_), None) => false,
             }
     }
 }
@@ -157,8 +171,9 @@ pub(crate) struct EffortMessage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct EffortPlan {
     /// The effort in force when the newest run of cache-keeping changes began: the top level
-    /// keeps it, so the cached prefix doesn't move.
-    pub top_level: String,
+    /// keeps it, so the cached prefix doesn't move. `None` when that run named no effort, which
+    /// leaves the top level without one.
+    pub top_level: Option<String>,
     pub messages: Vec<EffortMessage>,
 }
 
@@ -168,9 +183,10 @@ pub(crate) struct EffortPlan {
 ///
 /// Walking the runs, a run on another model, with other thinking, or whose own config can't send
 /// a per-message effort, starts again from its own effort: that change was sent at the top level.
-/// A run without an Anthropic effort (another family, or no effort variant) starts again too, and
-/// the next run with an effort anchors the top level. Each later run whose effort differs from the
-/// one in force adds a per-message effort. A config that doesn't read gives no plan.
+/// A run without an Anthropic effort (another family, or no effort variant) starts again too. The
+/// next run with an effort anchors the top level, unless it follows the catalog and only its
+/// effort is new: then the top level stays without one. Each later run whose effort differs from
+/// the one in force adds a per-message effort. A config that doesn't read gives no plan.
 pub(crate) fn anthropic_plan(
     frozen: &FrozenRenderConfig,
     opts: &CallOptions,
@@ -190,7 +206,10 @@ pub(crate) fn anthropic_plan(
     for (index, episode) in opts.render_episodes.episodes.iter().enumerate() {
         let config = &configs[index];
         let Some(effort) = anthropic_effort(config) else {
-            plan = None;
+            plan = Some(EffortPlan {
+                top_level: None,
+                messages: Vec::new(),
+            });
             continue;
         };
         let same_route = index > 0
@@ -205,10 +224,9 @@ pub(crate) fn anthropic_plan(
                 let in_force = current
                     .messages
                     .last()
-                    .map_or(current.top_level.as_str(), |message| {
-                        message.effort.as_str()
-                    });
-                if effort == in_force {
+                    .map(|message| message.effort.as_str())
+                    .or(current.top_level.as_deref());
+                if Some(effort) == in_force {
                     continue;
                 }
                 if per_message_effort(config) {
@@ -222,7 +240,7 @@ pub(crate) fn anthropic_plan(
             _ => {}
         }
         plan = Some(EffortPlan {
-            top_level: effort.to_owned(),
+            top_level: Some(effort.to_owned()),
             messages: Vec::new(),
         });
     }

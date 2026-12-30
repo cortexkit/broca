@@ -20,15 +20,8 @@ use cortexkit_role_llm_runner::sealed::{
 use super::unreadable::broken;
 use super::*;
 use crate::harness_move::{MoveAnswer, MoveCaller, MoveRefusal, MoveRequest};
-use crate::sealed_history::offer::HarnessSwitch;
 
 const THEIRS: &str = "thalamus-harness";
-
-fn offer(chat: &Chat) -> HarnessSwitch {
-    let switch = HarnessSwitch::reading(&chat.store().chat_parts.folders);
-    chat.side.registry.offer_harness_switch(switch.clone());
-    switch
-}
 
 async fn head_of(side: &Side, key: &BindIdentity) -> Value {
     json!(side.registry.head(key).await.unwrap())
@@ -123,20 +116,16 @@ fn a_head_and_a_freeze_name_the_formats_of_every_part() {
         assert!(!ours.contains(ROUTING_ADMISSION_FEATURE), "{ours:?}");
         ours.extend([HARNESS_FREEZE_FEATURE, HARNESS_EXPORT_FEATURE].map(str::to_owned));
 
-        let before = head_of(side, key).await;
-        assert_eq!(before.get("sealed_formats"), None, "no chat can move");
-        offer(&chat);
         let reads = Arc::clone(&chat.store().chat_parts.reads);
         chat.store().chat_parts.opened.forget();
         reads.store(0, Ordering::Relaxed);
-        let mut now = head_of(side, key).await;
+        let now = head_of(side, key).await;
         // One in each folder of this module's store until the part is found, and one for each other
         // part.
         let read = reads.swap(0, Ordering::Relaxed);
         assert!((3..=StorageClass::ALL.len() + 2).contains(&read), "{read}");
-        let said = now.as_object_mut().unwrap().remove("sealed_formats");
-        assert_eq!(now, before);
-        let said = said.unwrap();
+        assert_eq!(head_of(side, key).await, now);
+        let said = now["sealed_formats"].clone();
         check_formats(&serde_json::from_value(said.clone()).unwrap()).unwrap();
         assert_eq!(said.as_object().unwrap().len(), 2, "{said}");
         assert_eq!(list(&said, "broca"), ours);
@@ -185,11 +174,11 @@ fn a_part_whose_head_cant_be_read_leaves_no_formats() {
             let parts = [chat.parts[0].clone(), part];
             let key = chat::started(&mut chat, &parts, name).await;
             let before = head_of(&chat.side, &key).await;
+            assert!(before.get("sealed_formats").is_none(), "{name}");
             chats.push((name, key, before));
         }
         let parts = chat.parts.clone();
         let away = chat::started(&mut chat, &parts, "away").await;
-        offer(&chat);
         let side = &chat.side;
         for (name, key, before) in chats {
             assert_eq!(head_of(side, &key).await, before, "{name}");
@@ -216,7 +205,13 @@ fn the_described_formats_are_those_a_part_opens_with() {
     on_a_large_stack("the_described_formats", || async {
         let chat = chat(vec![]).await;
         let role = broca_wire::broca_role_describe("test").role;
-        let described = offer(&chat).declare(role).sealed_history.unwrap();
+        let described = chat
+            .side
+            .registry
+            .history_stores()
+            .declare(role)
+            .sealed_history
+            .unwrap();
         described.check().unwrap();
         let formats = described.formats.unwrap();
         assert_eq!(formats.len(), 2);

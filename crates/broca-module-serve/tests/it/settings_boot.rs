@@ -214,6 +214,31 @@ fn a_broca_config_path_file_is_read_where_it_is_and_never_copied() {
     assert_eq!(snapshot_tree(&named_dir), named_before);
 }
 
+#[test]
+fn ungated_start_accepts_only_boolean_values_of_the_old_transfer_switch() {
+    for (value, expected) in [
+        ("true", "max_same_account_wait"),
+        ("false", "max_same_account_wait"),
+        ("null", "harness_switch"),
+        ("1", "harness_switch"),
+        (r#""on""#, "harness_switch"),
+        ("{}", "harness_switch"),
+        ("[]", "harness_switch"),
+    ] {
+        let rig = Rig::new("transfer-value");
+        // A later refusal lets a valid old setting pass without starting a long-lived service.
+        let text = format!(r#"{{"harness_switch": {value}, "max_same_account_wait": 61}}"#);
+        std::fs::write(rig.service_file(), &text).unwrap();
+        let output = rig.boot_ck_broca("transfer-value", |_| {});
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && stderr.contains(expected),
+            "{value}: expected {expected}, got {stderr}"
+        );
+        assert_eq!(std::fs::read_to_string(rig.service_file()).unwrap(), text);
+    }
+}
+
 /// Without the gate, a start with no `BROCA_CONFIG_PATH` reads the current settings file at
 /// `<config home>/cortexkit/broca.jsonc` — the path the service reads — and ignores whatever
 /// sits in the former `cortexkit/broca/` folder.

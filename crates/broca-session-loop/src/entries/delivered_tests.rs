@@ -1,4 +1,5 @@
 use broca_protocol::content::{ContentBlock, Message, Role, ToolCall};
+use broca_protocol::turn_end_stamp::PlanReply;
 use broca_protocol::ToolCallId;
 use broca_session_store::fold::operations::{PendingInput, Run};
 use broca_session_store::record::{Assistant, Delivery, Input, StepStart};
@@ -134,7 +135,7 @@ fn written(batch: Vec<Record>, operations: &Operations) -> Vec<Record> {
         tags: Tags::default(),
         view: None,
         rich_ui: None,
-        reply_method: None,
+        reply: &PlanReply::default(),
         runner: None,
     };
     with_facts(batch, &at).unwrap()

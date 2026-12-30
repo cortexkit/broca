@@ -223,7 +223,8 @@ pub struct StoreControl {
     assistant_mid: Option<String>,
     /// Whether the current step's start announced its message, so its end finishes it.
     step_started: bool,
-    /// A step with a pending plan waits to announce its message until the reply method is known.
+    /// A step with a pending plan waits to announce its message until it is known what the
+    /// plan says about replies.
     deferred_step_start: Option<u64>,
     /// The id of the open batch's tool-results message, while its assistant message is held.
     results_mid: Option<String>,
@@ -514,7 +515,9 @@ impl StoreControl {
         Ok(())
     }
 
-    fn mid_run_reply_method_change(&self, generation: u64, units: &mut Units<'_>) {
+    /// The events of a mid-run apply that changes what the plan says about replies: one for each
+    /// value that changed.
+    fn mid_run_reply_change(&self, generation: u64, units: &mut Units<'_>) {
         let Some(plan) = &self.operations.plan else {
             return;
         };
@@ -528,11 +531,24 @@ impl StoreControl {
         let previous = plan
             .current
             .as_ref()
-            .and_then(|manifest| manifest.reply_method());
-        let method = pending.manifest.reply_method();
-        if previous != method {
-            let event = cortexkit_role_llm_runner::live::ReplyMethodChanged::new(method);
+            .map(|manifest| manifest.reply())
+            .unwrap_or_default();
+        let next = pending.manifest.reply();
+        if previous.reply_method != next.reply_method {
+            let event = cortexkit_role_llm_runner::live::ReplyMethodChanged::new(next.reply_method);
             units.push_visible(None, Some(LiveEvent::ReplyMethodChanged(event)), true);
+        }
+        if previous.turn_end_word != next.turn_end_word {
+            if let Some(word) = next.turn_end_word {
+                let event = cortexkit_role_llm_runner::live::TurnEndWordChanged::new(word);
+                // Count the event even when a build does not advertise turn_end_stamp.
+                // Otherwise a saved cursor would point at a different event after an upgrade.
+                units.push_visible(
+                    None,
+                    Some(LiveEvent::TurnEndWordChanged(event)),
+                    broca_protocol::TURN_END_STAMP_SERVED,
+                );
+            }
         }
     }
 
@@ -663,9 +679,9 @@ impl StoreControl {
                         .clone()
                         .map(broca_protocol::SubmissionId),
                     rich_ui,
-                    manifest.and_then(
-                        broca_session_store::fold::operations::ManifestRef::reply_method_in,
-                    ),
+                    manifest
+                        .map(broca_session_store::fold::operations::ManifestRef::reply_in)
+                        .unwrap_or_default(),
                 );
                 units.push(unit, event);
             }
@@ -678,17 +694,14 @@ impl StoreControl {
                 self.calls.clear();
                 self.carriers.clear();
                 self.held.step_started();
-                if broca_session_loop::run::defers_reply_method_start(
-                    &self.operations,
-                    start.step_id,
-                ) {
+                if broca_session_loop::run::defers_reply_start(&self.operations, start.step_id) {
                     self.deferred_step_start = Some(start.step_id);
                 } else {
                     self.announce_step_start(start.step_id, units);
                 }
             }
             Record::RefreshApplied(applied) if applied.at_step.is_some_and(|step| step > 1) => {
-                self.mid_run_reply_method_change(applied.generation, units);
+                self.mid_run_reply_change(applied.generation, units);
                 if let Some(step) = self
                     .deferred_step_start
                     .filter(|step| Some(*step) == applied.at_step)
@@ -890,7 +903,7 @@ impl StoreControl {
                             retraction.submission_id.clone(),
                         )),
                         None,
-                        None,
+                        Default::default(),
                     );
                     units.push(unit, event);
                     units.plain(ControlUnit::Error {

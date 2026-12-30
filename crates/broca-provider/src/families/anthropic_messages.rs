@@ -114,6 +114,26 @@ fn anthropic_header_policy(frozen: &FrozenRenderConfig) -> HeaderPolicy {
 /// build refuses to resume a run frozen here rather than send it without the binding.
 pub const ANTHROPIC_THINKING_BINDING_RENDERER_VERSION: u32 = 6;
 
+/// The Anthropic renderer version of a run whose request choices follow the model catalog's facts
+/// and no model name: `effort_change_cache` decides the per-message effort and its beta, and
+/// `preserved_reasoning` the binding of signed reasoning. It renders everything else as version 5
+/// does. Versions 5 and 6 keep their model names, so a recorded run renders the bytes it sent, and
+/// an older build refuses to resume a run frozen here.
+pub const ANTHROPIC_CATALOG_FACTS_RENDERER_VERSION: u32 = 7;
+
+/// Whether `frozen` is an Anthropic run at [`ANTHROPIC_CATALOG_FACTS_RENDERER_VERSION`].
+pub(crate) fn follows_catalog_facts(frozen: &FrozenRenderConfig) -> bool {
+    frozen.family_id == crate::spec::WireFamilyId::AnthropicMessages
+        && frozen.renderer_version == ANTHROPIC_CATALOG_FACTS_RENDERER_VERSION
+}
+
+/// [`ANTHROPIC_CATALOG_FACTS_RENDERER_VERSION`] on Anthropic Messages, which
+/// [`super::reproduces_renderer_version`] accepts besides the family's default.
+pub(crate) fn catalog_facts_renderer_version(family: crate::spec::WireFamilyId) -> Option<u32> {
+    (family == crate::spec::WireFamilyId::AnthropicMessages)
+        .then_some(ANTHROPIC_CATALOG_FACTS_RENDERER_VERSION)
+}
+
 /// The capability-specific version [`super::reproduces_renderer_version`] accepts besides the
 /// family's default: [`ANTHROPIC_THINKING_BINDING_RENDERER_VERSION`] on Anthropic Messages.
 pub(crate) fn thinking_binding_renderer_version(family: crate::spec::WireFamilyId) -> Option<u32> {
@@ -128,8 +148,11 @@ pub fn binds_signed_thinking_model(wire_model_id: &str) -> bool {
 }
 
 /// Whether requests rendered from `frozen` bind the signed reasoning they send back. The model
-/// is checked as well as the version, so no other model's request can change.
+/// is checked as well as version 6, so no other model's request can change.
 fn binds_signed_thinking(frozen: &FrozenRenderConfig) -> bool {
+    if follows_catalog_facts(frozen) {
+        return frozen.preserved_reasoning == Some(true);
+    }
     frozen.family_id == crate::spec::WireFamilyId::AnthropicMessages
         && frozen.renderer_version == ANTHROPIC_THINKING_BINDING_RENDERER_VERSION
         && binds_signed_thinking_model(&frozen.wire_model_id)
@@ -181,10 +204,16 @@ fn persona_betas(frozen: &FrozenRenderConfig, persona: &ClaudeCodePersona, body:
     } else {
         &[]
     };
+    let per_turn_control = if follows_catalog_facts(frozen) {
+        crate::effort_change::keeps_cache(frozen)
+    } else {
+        persona_rules::sends_per_turn_control(&frozen.wire_model_id)
+    };
     persona_rules::select_betas(
         PersonaFormat::of(&persona.version),
         body,
         &frozen.wire_model_id,
+        per_turn_control,
         host,
     )
 }
@@ -1028,8 +1057,11 @@ fn render_placed<R>(
             }
         }
         // With per-message efforts, the top level keeps the effort they change from.
-        let top_level = effort_plan.as_ref().map(|plan| &plan.top_level);
-        if let Some(effort) = top_level.or(effort.as_ref()) {
+        let top_level = match &effort_plan {
+            Some(plan) => plan.top_level.as_ref(),
+            None => effort.as_ref(),
+        };
+        if let Some(effort) = top_level {
             rest["output_config"] = json!({ "effort": effort });
         }
     }

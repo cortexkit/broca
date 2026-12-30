@@ -5,7 +5,7 @@ sha256:0b64420c5484abd580f405650389bc30b507cd9fa4a355742748295e012e85f0 (2542 by
 == cut after record 4 of 16: record count
 13
 == cut after record 4 of 16: records
-sha256:f3eee986d53dda582ede6124b5359448328afdfd3a56ce3079be540c646e7d48 (3649 bytes)
+sha256:4dcd4789067a74b6f980899882bb10d5cd848ab011d8fa7ade4dc7a70c7085ed (3668 bytes)
 == cut after record 4 of 16: tool calls
 []
 == cut after record 5 of 16: request count
@@ -15,7 +15,7 @@ sha256:0b64420c5484abd580f405650389bc30b507cd9fa4a355742748295e012e85f0 (2542 by
 == cut after record 5 of 16: record count
 13
 == cut after record 5 of 16: records
-sha256:f3eee986d53dda582ede6124b5359448328afdfd3a56ce3079be540c646e7d48 (3649 bytes)
+sha256:4dcd4789067a74b6f980899882bb10d5cd848ab011d8fa7ade4dc7a70c7085ed (3668 bytes)
 == cut after record 5 of 16: tool calls
 []
 == cut after record 8 of 16: request count
@@ -25,7 +25,7 @@ sha256:8afd95db9ad8a7a8eb7f7d57237f3aa677f5d3ef02214b1c24ec33897e29ae24 (5379 by
 == cut after record 8 of 16: record count
 13
 == cut after record 8 of 16: records
-sha256:3ee8ba4b6c051397c7ab95b127ced83b92268c802195771b7a3527960586266c (3708 bytes)
+sha256:8ec2774ab598023cc6fb0415b937fc3c44428cdc43699c0b71b643c0b4747bc1 (3727 bytes)
 == cut after record 8 of 16: tool calls
 [
     "\"batch_started_guarded [\\\"c1\\\"]\"",
@@ -40,7 +40,7 @@ sha256:0b64420c5484abd580f405650389bc30b507cd9fa4a355742748295e012e85f0 (2542 by
 == cut after record 4 of 16: record count
 13
 == cut after record 4 of 16: records
-sha256:f3eee986d53dda582ede6124b5359448328afdfd3a56ce3079be540c646e7d48 (3649 bytes)
+sha256:4dcd4789067a74b6f980899882bb10d5cd848ab011d8fa7ade4dc7a70c7085ed (3668 bytes)
 == cut after record 4 of 16: tool calls
 []
 == cut after record 5 of 16: request count
@@ -50,7 +50,7 @@ sha256:0b64420c5484abd580f405650389bc30b507cd9fa4a355742748295e012e85f0 (2542 by
 == cut after record 5 of 16: record count
 13
 == cut after record 5 of 16: records
-sha256:f3eee986d53dda582ede6124b5359448328afdfd3a56ce3079be540c646e7d48 (3649 bytes)
+sha256:4dcd4789067a74b6f980899882bb10d5cd848ab011d8fa7ade4dc7a70c7085ed (3668 bytes)
 == cut after record 5 of 16: tool calls
 []
 == cut after record 8 of 16: request count
@@ -60,7 +60,7 @@ sha256:8afd95db9ad8a7a8eb7f7d57237f3aa677f5d3ef02214b1c24ec33897e29ae24 (5379 by
 == cut after record 8 of 16: record count
 13
 == cut after record 8 of 16: records
-sha256:3ee8ba4b6c051397c7ab95b127ced83b92268c802195771b7a3527960586266c (3708 bytes)
+sha256:8ec2774ab598023cc6fb0415b937fc3c44428cdc43699c0b71b643c0b4747bc1 (3727 bytes)
 == cut after record 8 of 16: tool calls
 [
     "\"batch_started_guarded [\\\"c1\\\"]\"",
@@ -75,7 +75,7 @@ sha256:fec787971a783d440dd7784dc165e5ea1838d990475f1369efe2a41f8adf7cdd (3040 by
 == cut after record 4 of 16: record count
 13
 == cut after record 4 of 16: records
-sha256:4ebb6f6a20c00e7001c2fd79e091614eb7a175a167838e1e501e35f27c79f330 (3760 bytes)
+sha256:2172a77358f77a7ba7de24b81d22e5d9814e4f9edd9247d3350d9673b6072a2b (3779 bytes)
 == cut after record 4 of 16: tool calls
 []
 == cut after record 5 of 16: request count
@@ -85,7 +85,7 @@ sha256:fec787971a783d440dd7784dc165e5ea1838d990475f1369efe2a41f8adf7cdd (3040 by
 == cut after record 5 of 16: record count
 13
 == cut after record 5 of 16: records
-sha256:4ebb6f6a20c00e7001c2fd79e091614eb7a175a167838e1e501e35f27c79f330 (3760 bytes)
+sha256:2172a77358f77a7ba7de24b81d22e5d9814e4f9edd9247d3350d9673b6072a2b (3779 bytes)
 == cut after record 5 of 16: tool calls
 []
 == cut after record 8 of 16: request count
@@ -95,7 +95,7 @@ sha256:74cb3816c31192b34e4beaf2e0e6e9b5eaa194021360d2c39865f59d44bcd38e (5879 by
 == cut after record 8 of 16: record count
 13
 == cut after record 8 of 16: records
-sha256:2dd76a405aadee8c4dede3a0c61a9b1ed7e1e755655d64f5302294672076abd1 (3819 bytes)
+sha256:b1265b4cabfa5b1911bd81477715db6c4df336a1b10bb77e07cbe553ff6284e7 (3838 bytes)
 == cut after record 8 of 16: tool calls
 [
     "\"batch_started_guarded [\\\"c1\\\"]\"",
@@ -110,7 +110,7 @@ sha256:fec787971a783d440dd7784dc165e5ea1838d990475f1369efe2a41f8adf7cdd (3040 by
 == cut after record 4 of 16: record count
 13
 == cut after record 4 of 16: records
-sha256:4ebb6f6a20c00e7001c2fd79e091614eb7a175a167838e1e501e35f27c79f330 (3760 bytes)
+sha256:2172a77358f77a7ba7de24b81d22e5d9814e4f9edd9247d3350d9673b6072a2b (3779 bytes)
 == cut after record 4 of 16: tool calls
 []
 == cut after record 5 of 16: request count
@@ -120,7 +120,7 @@ sha256:fec787971a783d440dd7784dc165e5ea1838d990475f1369efe2a41f8adf7cdd (3040 by
 == cut after record 5 of 16: record count
 13
 == cut after record 5 of 16: records
-sha256:4ebb6f6a20c00e7001c2fd79e091614eb7a175a167838e1e501e35f27c79f330 (3760 bytes)
+sha256:2172a77358f77a7ba7de24b81d22e5d9814e4f9edd9247d3350d9673b6072a2b (3779 bytes)
 == cut after record 5 of 16: tool calls
 []
 == cut after record 8 of 16: request count
@@ -130,7 +130,7 @@ sha256:74cb3816c31192b34e4beaf2e0e6e9b5eaa194021360d2c39865f59d44bcd38e (5879 by
 == cut after record 8 of 16: record count
 13
 == cut after record 8 of 16: records
-sha256:2dd76a405aadee8c4dede3a0c61a9b1ed7e1e755655d64f5302294672076abd1 (3819 bytes)
+sha256:b1265b4cabfa5b1911bd81477715db6c4df336a1b10bb77e07cbe553ff6284e7 (3838 bytes)
 == cut after record 8 of 16: tool calls
 [
     "\"batch_started_guarded [\\\"c1\\\"]\"",

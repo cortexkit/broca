@@ -214,8 +214,11 @@ async fn real_bus_headers_digest_sequence_and_ack_retention() {
     let store = Arc::new(SqliteStore::open(temp.path().join("run-index.db")).unwrap());
     store.enable_bus_events(names.account()).unwrap();
     record(&store, &session, run_events(&session, "bus-run"));
-    let registry =
-        broca_module::LineageRegistry::new_with_run_index(Arc::new(NoActor), Some(store.clone()));
+    let registry = broca_module::LineageRegistry::new_with_run_index(
+        Arc::new(NoActor),
+        Some(store.clone()),
+        &[],
+    );
     let mut cursor = bus
         .stream
         .consumer(DurableOwner::Module("prefrontal-core"))

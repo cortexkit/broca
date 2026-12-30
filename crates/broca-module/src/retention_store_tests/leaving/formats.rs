@@ -51,10 +51,6 @@ async fn a_chat_names_its_formats_before_it_moves() {
     let key = rig.key("chat");
     seed_chat(&rig, &key, &[]).await;
     add_name(&rig, &key, ROUTED_CONTEXT_WINDOW_FEATURE).await;
-    assert_eq!(said(&rig, &key).await, None, "no chat can move");
-
-    let switch = crate::sealed_history::offer::HarnessSwitch::reading(&[]);
-    rig.registry.offer_harness_switch(switch);
     let before = said(&rig, &key).await.unwrap();
     let mut names = [
         HARNESS_FREEZE_FEATURE,
@@ -85,8 +81,6 @@ async fn a_part_in_this_store_adds_its_formats() {
     let part = seed_chat(&rig, &first, &[freeze()]).await;
     add_name(&rig, &first, ROUTED_CONTEXT_WINDOW_FEATURE).await;
     seed_continuing(&rig, &second, &part).await;
-    let switch = crate::sealed_history::offer::HarnessSwitch::reading(&[]);
-    rig.registry.offer_harness_switch(switch);
 
     let before = said(&rig, &second).await.unwrap();
     let mut names = [
@@ -119,8 +113,6 @@ async fn a_part_that_names_no_format_needs_the_stores_own() {
     let part = seed_chat(&rig, &first, &[]).await;
     assert!(named_in_the_head(&rig, &first).is_empty());
     seed_continuing(&rig, &second, &part).await;
-    let switch = crate::sealed_history::offer::HarnessSwitch::reading(&[]);
-    rig.registry.offer_harness_switch(switch);
 
     let before = said(&rig, &second).await.unwrap();
     let storage = SESSION_STORAGE_FEATURE.to_owned();
@@ -139,8 +131,6 @@ async fn a_session_made_anew_names_the_formats_of_its_own_parts() {
     add_name(&rig, &first, ROUTED_CONTEXT_WINDOW_FEATURE).await;
     let other_part = seed_chat(&rig, &other, &[]).await;
     add_name(&rig, &other, ROUTING_ADMISSION_FEATURE).await;
-    let switch = crate::sealed_history::offer::HarnessSwitch::reading(&[]);
-    rig.registry.offer_harness_switch(switch);
 
     let named = async || {
         let said = said(&rig, &chat).await.unwrap();

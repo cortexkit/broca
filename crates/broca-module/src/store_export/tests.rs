@@ -101,6 +101,7 @@ async fn same_as_read<B: SessionBackend>(
         request.include_display_facts = true;
         request.include_rich_ui = true;
         request.include_reply_method = true;
+        request.include_turn_end_word = true;
         let page = crate::store_read::serve_view(session, parts, &request);
         let page = page.await.unwrap();
         for read in &page.messages {

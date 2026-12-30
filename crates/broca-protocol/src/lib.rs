@@ -131,6 +131,11 @@ pub const FORK_ANSWER_SERVED: bool = true;
 pub const REPLY_METHOD_SERVED: bool = true;
 
 pub mod reply_method;
+
+/// A reply keeps the word its plan used when the step began. Readers of stamped
+/// replies also learn the current plan's reply settings through `session.head`.
+pub const TURN_END_STAMP_SERVED: bool = true;
+
 pub mod turn_end_stamp;
 
 /// Whether admission accepts new plans with per-tool-item routing.

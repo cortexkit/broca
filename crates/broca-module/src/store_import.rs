@@ -1051,8 +1051,8 @@ pub(crate) fn seed_with_source_map(
     let mut media = Vec::new();
     let mut ids = Vec::new();
     let mut high = floor;
-    let reply_methods = source
-        .map(move_list::SourceMap::reply_methods)
+    let reply_stamps = source
+        .map(move_list::SourceMap::reply_stamps)
         .unwrap_or_default();
     let mut time: Option<u64> = None;
     // The messages broca makes itself, by index, with the id each is stored under.
@@ -1142,6 +1142,13 @@ pub(crate) fn seed_with_source_map(
             .as_ref()
             .filter(|_| message.message.role == Role::User);
         let ride = message.rides.last();
+        let reply = message
+            .mid
+            .as_deref()
+            .filter(|_| message.message.role == Role::Assistant)
+            .and_then(|id| reply_stamps.get(id))
+            .copied()
+            .unwrap_or_default();
         records.push(Record::EntryFacts(std::sync::Arc::new(EntryFacts {
             send_id: send.map(|send| send.send_id.clone()),
             ordinal,
@@ -1185,16 +1192,8 @@ pub(crate) fn seed_with_source_map(
             rich_ui: None,
             imported_display: None,
             changed_by: Vec::new(),
-            turn_end_word: None,
-            reply_method: if message.message.role == Role::Assistant {
-                message
-                    .mid
-                    .as_deref()
-                    .and_then(|id| reply_methods.get(id))
-                    .map(|&method| method.into())
-            } else {
-                None
-            },
+            turn_end_word: reply.word.map(Into::into),
+            reply_method: reply.method.map(Into::into),
             // An imported message's rides keep only their delivery mode and carrying call.
             notices: Vec::new(),
             runner_tag_base: None,

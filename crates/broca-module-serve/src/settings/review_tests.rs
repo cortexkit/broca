@@ -168,13 +168,16 @@ mod requests {
     }
 
     #[test]
-    fn offering_to_move_chats_takes_a_restart() {
-        let file = user_file(Some(r#"{"harness_switch": true}"#));
-        let request = ConfigReviewRequest::new(1, vec![file], Some(approved(json!({}))));
-        let reply = review_request(&schema(), &request);
-        assert!(reply.refusals.is_empty(), "{:?}", reply.refusals);
-        assert_eq!(changed_paths(&reply), ["/harness_switch"]);
-        assert_eq!(reply.fields[0].apply, ApplyKind::ModuleRestart);
+    fn old_transfer_settings_are_accepted_without_a_restart() {
+        for value in [true, false] {
+            let text = json!({"harness_switch": value}).to_string();
+            let file = user_file(Some(&text));
+            let request = ConfigReviewRequest::new(1, vec![file], Some(approved(json!({}))));
+            let reply = review_request(&schema(), &request);
+            assert!(reply.refusals.is_empty(), "{:?}", reply.refusals);
+            assert_eq!(changed_paths(&reply), ["/harness_switch"]);
+            assert_eq!(reply.fields[0].apply, ApplyKind::Live);
+        }
     }
 
     #[test]

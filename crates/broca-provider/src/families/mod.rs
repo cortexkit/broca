@@ -552,6 +552,7 @@ pub fn reproduces_renderer_version(family: WireFamilyId, recorded: u32) -> bool 
     recorded == renderer_version_for(family)
         || responses_audio_renderer_version(family) == Some(recorded)
         || anthropic_messages::thinking_binding_renderer_version(family) == Some(recorded)
+        || anthropic_messages::catalog_facts_renderer_version(family) == Some(recorded)
         || crate::persistent_reasoning::renderer_version(family) == Some(recorded)
         || earlier_renderer_versions(family)
             .iter()
@@ -772,7 +773,8 @@ pub const ANTHROPIC_RENDERER_VERSION: u32 =
     broca_protocol::anthropic_tool_schema::ROOT_COMBINATOR_RENDERER_VERSION;
 
 pub use anthropic_messages::{
-    binds_signed_thinking_model, ANTHROPIC_THINKING_BINDING_RENDERER_VERSION,
+    binds_signed_thinking_model, ANTHROPIC_CATALOG_FACTS_RENDERER_VERSION,
+    ANTHROPIC_THINKING_BINDING_RENDERER_VERSION,
 };
 
 /// The original Anthropic ABI choice used by fixtures and historical config builders.

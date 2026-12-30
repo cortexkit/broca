@@ -139,8 +139,7 @@ async fn closed_chat_refuses_a_send() {
             json!({"run_id": "no-such-run"}),
             "unknown_run",
         ),
-        // This module doesn't offer to move chats. It still answers what ends the move that the
-        // chat was left by, for its owner, and this request names another one.
+        // Only the move that left this session can repeat its leave.
         (
             7,
             cortexkit_role_llm_runner::ops::SEALED_HISTORY_LEAVE,
@@ -157,13 +156,13 @@ async fn closed_chat_refuses_a_send() {
             9,
             cortexkit_role_llm_runner::ops::SEALED_HISTORY_RELEASE_PART,
             json!({}),
-            "unknown_method",
+            "invalid_params",
         ),
         (
             10,
             cortexkit_role_llm_runner::ops::HARNESS_MOVE_FREEZE,
             json!({"move_id":"m", "request_key":"k"}),
-            "unknown_method",
+            "session_left",
         ),
     ] {
         write_frame(

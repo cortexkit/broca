@@ -166,6 +166,12 @@ impl TestTrust {
         self.reader.save_observed_for_test().await;
     }
 
+    /// Waits until nothing writes into the state root any more. Call it before removing that folder:
+    /// what a check learned is saved in the background, after the check has its answer.
+    pub async fn writes_ended(&self) {
+        self.reader.writes_ended_for_test().await;
+    }
+
     /// End the verification requirement only when a verified record permits the installed catalog.
     pub fn follow_installed_list(&self) {
         self.reader.follow_saved_list(|| {

@@ -51,20 +51,33 @@ pub fn tests_mid_run_refresh(
 
 /// Whether to hold the step's message-start announcement until the pending plan is decided.
 /// The loop and the replay projection use the same test at the written StepStart boundary.
-pub fn defers_reply_method_start(
+///
+/// Logs already hold steps that were announced by this rule, so it can only grow by cases that no
+/// stored plan could be in before. The end-of-turn word is one: earlier builds kept it only in
+/// the plan part, so a pending plan that has it here was accepted by a build that knows this rule.
+pub fn defers_reply_start(
     operations: &broca_session_store::fold::operations::Operations,
     step: u64,
 ) -> bool {
-    tests_mid_run_refresh(operations, step)
-        && operations.plan.as_ref().is_some_and(|plan| {
-            plan.current
-                .as_ref()
-                .is_some_and(|manifest| manifest.reply_method().is_some())
-                || plan
-                    .pending
-                    .as_ref()
-                    .is_some_and(|pending| pending.manifest.reply_method().is_some())
-        })
+    if !tests_mid_run_refresh(operations, step) {
+        return false;
+    }
+    let Some(plan) = &operations.plan else {
+        return false;
+    };
+    let current = plan
+        .current
+        .as_ref()
+        .map(|manifest| manifest.reply())
+        .unwrap_or_default();
+    let pending = plan
+        .pending
+        .as_ref()
+        .map(|pending| pending.manifest.reply())
+        .unwrap_or_default();
+    current.reply_method.is_some()
+        || pending.reply_method.is_some()
+        || (pending.turn_end_word.is_some() && pending.turn_end_word != current.turn_end_word)
 }
 
 pub(super) async fn announce_request_ready<W: Writer>(

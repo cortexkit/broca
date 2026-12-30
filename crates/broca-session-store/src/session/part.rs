@@ -189,6 +189,25 @@ pub struct NumberedBlock {
     pub block: usize,
 }
 
+/// A hole in an explicit list (for example after Undo) is different from a
+/// number between checkpoints whose original block can no longer be identified.
+#[derive(Debug, Clone, PartialEq)]
+pub enum NumberLookup<T> {
+    Found(T),
+    Absent,
+    NumbersUnknown,
+}
+
+impl<T> NumberLookup<T> {
+    pub fn map<U>(self, f: impl FnOnce(T) -> U) -> NumberLookup<U> {
+        match self {
+            Self::Found(value) => NumberLookup::Found(f(value)),
+            Self::Absent => NumberLookup::Absent,
+            Self::NumbersUnknown => NumberLookup::NumbersUnknown,
+        }
+    }
+}
+
 /// A medium of a message.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PartMedia {
@@ -348,6 +367,18 @@ impl<B: SessionBackend> SealedPart<B> {
     /// when it isn't in the part. A binary search: it reads one block for each halving of the
     /// part's blocks.
     pub async fn block_by_number(&self, number: u64) -> Result<Option<NumberedBlock>, PartError> {
+        Ok(match self.lookup_number(number).await? {
+            NumberLookup::Found(found) => Some(found),
+            NumberLookup::Absent | NumberLookup::NumbersUnknown => None,
+        })
+    }
+
+    /// Like [`Self::block_by_number`], retaining why a number has no block for
+    /// callers that must refuse a read rather than leave out an unknown number.
+    pub async fn lookup_number(
+        &self,
+        number: u64,
+    ) -> Result<NumberLookup<NumberedBlock>, PartError> {
         read!(self, reader => reader.block_by_number(number))
     }
 

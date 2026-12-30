@@ -13,6 +13,7 @@ use crate::session::{numbered_part, NumberedPart};
 cipher_tests!(
     a_part_and_its_session_give_the_same_numbers,
     a_number_that_no_block_has_finds_no_message,
+    a_lost_stretch_can_store_either_checkpoint,
 );
 
 /// One row: its `tag_base`, its `runner_tag_base` (where it starts in the numbering of the
@@ -123,6 +124,70 @@ fn rows_of(rows: &[Row]) -> Rows {
         records,
         media: Vec::new(),
     }
+}
+
+fn a_lost_stretch_can_store_either_checkpoint(cipher: Cipher) {
+    block_on(async {
+        for leading in [false, true] {
+            for upper in [false, true] {
+                let backend = MemoryBackend::default();
+                let mut session = archive(&backend, cipher).await;
+                let mut rows = Vec::new();
+                let before = if leading {
+                    40
+                } else {
+                    // A hole inside a known row isn't one of the numbers lost after it.
+                    rows.push((40, None, 2, Some(json!({"part_numbers": [41, 43]})), 43));
+                    43
+                };
+                let checkpoint = if upper { 50 } else { before };
+                for _ in 0..3 {
+                    rows.push((
+                        checkpoint,
+                        None,
+                        1,
+                        Some(json!({"numbers_unknown": true})),
+                        checkpoint,
+                    ));
+                }
+                rows.push((50, None, 1, None, 51));
+                rows.push((52, None, 1, None, 53));
+                let ids = (FIRST..FIRST + rows.len() as u64)
+                    .map(|ordinal| (source_id(ordinal), ordinal))
+                    .collect();
+                rows_of(&rows).append(&mut session, ids).await.unwrap();
+                session.seal_import_end(1).await.unwrap();
+                let part = session.sealed_part().await.unwrap().unwrap();
+                let opened = open(&backend, cipher, &part).await.unwrap();
+                for number in 40..=54 {
+                    let result = opened.lookup_number(number).await.unwrap().map(|_| ());
+                    let expected = if (before + 1..=50).contains(&number) {
+                        NumberLookup::NumbersUnknown
+                    } else if matches!(number, 41 | 43 | 51 | 53) {
+                        NumberLookup::Found(())
+                    } else {
+                        NumberLookup::Absent
+                    };
+                    assert_eq!(
+                        result, expected,
+                        "leading={leading}, upper={upper}, number={number}"
+                    );
+                }
+                if upper {
+                    let cut = through(&session, FIRST + u64::from(!leading)).await;
+                    let partial = open(&backend, cipher, &cut).await.unwrap();
+                    assert_eq!(
+                        partial.lookup_number(50).await.unwrap(),
+                        NumberLookup::NumbersUnknown
+                    );
+                    assert_eq!(
+                        partial.lookup_number(51).await.unwrap(),
+                        NumberLookup::Absent
+                    );
+                }
+            }
+        }
+    });
 }
 
 /// Where `session` finds `number`. A row that lists no numbers is found for any number after its

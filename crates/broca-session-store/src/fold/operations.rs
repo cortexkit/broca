@@ -1483,17 +1483,15 @@ impl ManifestRef {
         }
     }
 
-    /// The display method kept beside the setup parts for projections that cannot open them.
-    pub fn reply_method(&self) -> Option<broca_protocol::reply_method::ReplyMethod> {
-        Self::reply_method_in(self.rest.as_ref()?)
+    /// What the plan says about replies, kept beside the setup parts for readers that don't open
+    /// them. A manifest stored before the end-of-turn word was kept here leaves the word unknown.
+    pub fn reply(&self) -> broca_protocol::turn_end_stamp::PlanReply {
+        self.rest.as_ref().map(Self::reply_in).unwrap_or_default()
     }
 
-    pub fn reply_method_in(
-        rest: &serde_json::Value,
-    ) -> Option<broca_protocol::reply_method::ReplyMethod> {
-        rest.get("reply_method")?
-            .as_str()
-            .and_then(broca_protocol::reply_method::from_name)
+    /// [`Self::reply`] of the members that stand beside a manifest's setup parts.
+    pub fn reply_in(rest: &serde_json::Value) -> broca_protocol::turn_end_stamp::PlanReply {
+        serde::Deserialize::deserialize(rest).unwrap_or_default()
     }
 
     /// The manifest `start` froze, as its setup parts from its plan on and the rest its choices

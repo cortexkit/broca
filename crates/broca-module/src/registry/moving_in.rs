@@ -75,6 +75,26 @@ impl From<MoveInError> for SealedHistoryError {
 
 impl From<ImportRefusal> for SealedHistoryError {
     fn from(refusal: ImportRefusal) -> Self {
+        use cortexkit_role_llm_runner::errors;
+
+        // The store also serves ordinary imports. Its internal errors do not tell the
+        // coordinator whether the destination was created. Retrying under the same key
+        // lets it recover the receipt without starting a second import.
+        let refusal = match refusal.code {
+            "owner_required" | "scope_required" => return Self::NotPermitted,
+            "session_exists" => {
+                return Self::InvalidParams {
+                    field: Some("session_name".into()),
+                    message: "The destination session name is already in use.".into(),
+                }
+            }
+            code if errors::CODES.contains(&code) => refusal,
+            cause => ImportRefusal::new(
+                errors::TRANSIENT,
+                "The chat import could not be confirmed. Try again.",
+            )
+            .with_detail(serde_json::json!({"cause": cause})),
+        };
         Self::Import(Box::new(refusal))
     }
 }
@@ -134,10 +154,7 @@ impl LineageRegistry {
         };
         match taken {
             StoreOutcome::MovedIn(reply) => Ok(reply),
-            StoreOutcome::Refused(refusal) => Err(match refusal.code {
-                "owner_required" | "scope_required" => SealedHistoryError::NotPermitted,
-                _ => refusal.into(),
-            }),
+            StoreOutcome::Refused(refusal) => Err(refusal.into()),
             StoreOutcome::ScopeRefused(_) => Err(SealedHistoryError::NotPermitted),
             StoreOutcome::Transient(message) => Err(SealedHistoryError::Transient(message)),
             other => {
@@ -174,5 +191,33 @@ impl LineageRegistry {
         let none = || PageError::Unavailable("the runner's packages can't be read here".into());
         let others = sources.others.get().ok_or_else(none)?;
         others.open(runner_module, key).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cortexkit_role_llm_runner::errors;
+
+    #[test]
+    fn a_private_import_error_is_not_a_final_move_refusal() {
+        for cause in ["session_busy", "internal_error", "other_store_error"] {
+            let error = SealedHistoryError::from(ImportRefusal::new(cause, "private detail"));
+            assert_eq!(error.code(), errors::TRANSIENT, "{cause}");
+            assert!(errors::is_retryable(error.code()));
+            assert_eq!(error.detail(), Some(serde_json::json!({"cause":cause})));
+        }
+    }
+
+    #[test]
+    fn transfer_imports_preserve_contract_errors_and_hide_owner_checks() {
+        for code in ["owner_required", "scope_required"] {
+            let error = SealedHistoryError::from(ImportRefusal::new(code, "private detail"));
+            assert_eq!(error.code(), errors::HARNESS_MOVE_NOT_PERMITTED);
+            assert_eq!(error.detail(), None);
+        }
+        let error = SealedHistoryError::from(move_in::numbering_differs(7));
+        assert_eq!(error.code(), errors::HARNESS_MOVE_NUMBERING_DIFFERS);
+        assert_eq!(error.detail(), Some(serde_json::json!({"source_entry":7})));
     }
 }

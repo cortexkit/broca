@@ -8,7 +8,8 @@
 
 use broca_protocol::tags::compaction::{numbered_parts, numbered_parts_of, NumberingKind};
 
-use crate::session::{highest_after, numbered_part, NumberedPart, StoredEntry};
+use crate::session::import::numbers::{listed_part, part_numbers, PartNumbers};
+use crate::session::{highest_after, NumberLookup, NumberedPart, StoredEntry};
 
 /// The highest part number given by the end of `entry`: its own highest one, or the one it
 /// counts from when none of its blocks has a number or its numbers were lost. `None` for an
@@ -20,19 +21,32 @@ pub(super) fn highest_number(entry: &StoredEntry) -> Option<u64> {
 
 /// The position of the block of `entry` that has part number `number`, where `entry` is the last
 /// one that counts from a lower number.
-pub(super) fn block_with_number(entry: &StoredEntry, number: u64) -> Option<usize> {
-    let facts = entry.state.facts.as_ref()?;
-    match numbered_part(facts, number) {
+pub(super) fn block_with_number(entry: &StoredEntry, number: u64) -> NumberLookup<usize> {
+    let Some(facts) = entry.state.facts.as_ref() else {
+        return NumberLookup::Absent;
+    };
+    let numbers = part_numbers(facts);
+    if numbers == PartNumbers::Unknown {
+        return NumberLookup::NumbersUnknown;
+    }
+    let block = match listed_part(numbers, number) {
         NumberedPart::Block(block) => Some(block),
         NumberedPart::Nothing => None,
         NumberedPart::Row => {
-            let nth = number.checked_sub(facts.tag_base)?.checked_sub(1)?;
+            let Some(nth) = number
+                .checked_sub(facts.tag_base)
+                .and_then(|n| n.checked_sub(1))
+                .and_then(|n| usize::try_from(n).ok())
+            else {
+                return NumberLookup::Absent;
+            };
             let role = entry.message.role;
             let blocks = entry.message.content.iter().enumerate();
             blocks
                 .filter(|(_, block)| numbered_parts_of(role, [NumberingKind::of(block)]) == 1)
-                .nth(usize::try_from(nth).ok()?)
+                .nth(nth)
                 .map(|(position, _)| position)
         }
-    }
+    };
+    block.map_or(NumberLookup::Absent, NumberLookup::Found)
 }

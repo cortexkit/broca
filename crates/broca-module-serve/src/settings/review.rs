@@ -33,8 +33,7 @@ macro_rules! reader {
     };
 }
 
-/// Every reader built at start. `chatgpt_force_https` has no reader here: it is a plain
-/// boolean, and the schema already checks that.
+/// Readers with derived checks. The schema alone checks simple booleans.
 const READERS: &[Reader] = &[
     reader!(
         ["account_selection"],
@@ -50,7 +49,6 @@ const READERS: &[Reader] = &[
         ["context_management"],
         crate::context_management::ContextManagementConfig
     ),
-    reader!(["harness_switch"], crate::config::HarnessSwitchConfig),
     reader!(["import"], crate::config::ImportConfig),
     reader!(["private_content_providers"], crate::config::LlmToolsConfig),
     reader!(
@@ -64,7 +62,7 @@ const READERS: &[Reader] = &[
 
 /// Keys the schema alone checks. Only the coverage test reads this list.
 #[cfg(test)]
-const SCHEMA_ONLY: &[&str] = &["chatgpt_force_https"];
+const SCHEMA_ONLY: &[&str] = &["chatgpt_force_https", "harness_switch"];
 
 /// The first top-level key whose derived configuration cannot be built, without logging the
 /// reader's error. Those errors may quote values; doctor returns only this fixed schema key.

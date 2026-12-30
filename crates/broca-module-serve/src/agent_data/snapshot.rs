@@ -94,6 +94,13 @@ async fn read_digest<B: SessionBackend>(
     Ok(broca_session_store::codec::hex(&hash.finalize()))
 }
 
+/// The other computer may run a build whose head doesn't have `plan_reply` yet, and different
+/// digests refuse the move. The plan that it comes from moves with the log, so it is left out here.
+fn head_digest(mut head: broca_wire::HeadResponse) -> String {
+    head.plan_reply = None;
+    sha256_hex(&serde_json::to_vec(&head).unwrap())
+}
+
 /// The digests of what `export` answers, read by the same store readers and renderer that serve
 /// the session. The scratch writer lives only in memory, so checking the next send never changes
 /// a file. A session that was left sends no next request, so its digests have none.
@@ -146,10 +153,7 @@ pub async fn store_snapshot(
     let built = broca_module::store_head::build(&view, &parts, true)
         .await
         .map_err(|e| format!("{e:?}"))?;
-    digests.insert(
-        HEAD.into(),
-        sha256_hex(&serde_json::to_vec(&built.reply).unwrap()),
-    );
+    digests.insert(HEAD.into(), head_digest(built.reply));
     let start = records.iter().rev().find_map(|(_, record)| match record {
         Record::RunStart(start) => Some((**start).clone()),
         _ => None,
@@ -254,7 +258,7 @@ pub async fn store_snapshot(
                     operations: writer.operations(),
                     calls: &calls,
                     rich_ui: None,
-                    reply_method: None,
+                    reply: &Default::default(),
                     runner: None,
                 },
             )?;
@@ -419,7 +423,7 @@ mod tests {
                 operations: session.operations(),
                 calls: &Default::default(),
                 rich_ui: None,
-                reply_method: None,
+                reply: &Default::default(),
                 runner: None,
             },
         )

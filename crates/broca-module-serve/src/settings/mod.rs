@@ -112,6 +112,13 @@ impl Settings {
                 "broca config {source}: unknown setting {key}{members}"
             ));
         }
+        // A switch can stay in older files after its runtime reader is gone. When the daemon
+        // doesn't manage settings, this is the only place left to check its type.
+        for (key, value) in &root {
+            if declared[key]["type"] == "boolean" && !value.is_boolean() {
+                return Err(format!("{key} must be true or false"));
+            }
+        }
         Ok(Self::from_root(root, source))
     }
 

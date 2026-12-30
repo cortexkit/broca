@@ -37,7 +37,8 @@ jobs:
     if: ${{ !cancelled() && needs.already_tested.outputs.already_tested != 'true' }}
     name: ${{ matrix.os_name }} (${{ matrix.part }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 150
+    # GitHub's Intel machines differ in speed by half; the slower ones need three hours.
+    timeout-minutes: ${{ matrix.arch == 'x86_64' && 240 || 150 }}
     strategy:
       fail-fast: false
       matrix:
@@ -144,6 +145,9 @@ jobs:
           CK_AUTH_BIN: ${{ github.workspace }}/bin/ck-auth
           CK_CLAUSTRUM_CHECKOUT: ${{ github.workspace }}/claustrum
           NEXTEST_PROFILE: ci
+          # Two of our largest crates compiled at once make the Intel machine swap: it then did 85
+          # seconds of work in 16 minutes, and the watchdog ended the step.
+          CARGO_BUILD_JOBS: ${{ matrix.arch == 'x86_64' && '1' || '2' }}
         run: |
           source scripts/rust-test-gate.sh
           run_phase 'integration tests' cargo nextest run --locked --workspace --tests --no-fail-fast "${cargo_feature_args[@]}" -P ci \

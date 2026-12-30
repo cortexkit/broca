@@ -119,9 +119,8 @@ saved while its call can't go on), and the fields that carry the freeze and the 
 a sealed checkpoint. An older build would admit messages or resume a paused run. This build writes
 all three records, and raises `record-fields/v17` in the state root and in the session head before
 the first freeze and the first saved result. A session is only ever frozen by
-`harness_move.freeze`, which is an unknown method unless the `harness_switch` setting is on
-(`broca_module::sealed_history::offer`). `record-fields/v17` stays in the session's head from the
-first freeze on, and that is how broca knows, with the setting off, that a move may still have to be ended there.
+`harness_move.freeze`. The session's head keeps `record-fields/v17` after the first freeze,
+including after the move ends.
 
 A saved result whose `post_tool` hooks were asked takes `record-fields/v19`: the member `hooked` of
 `HarnessHeldResult` holds what they did, and `result` is what they returned, cut to the model's
@@ -139,8 +138,7 @@ package's length, digest, totals and time.
 A record without one says that the package was released. A thaw drops all of them. The package's
 bytes are never stored: each page is cut from a package made again from the frozen session and
 compared with the receipt's digest. The store raises the name in the state root and the session
-head before the first such record. Only the export operations write one, and they are served only
-while the `harness_switch` setting is on.
+head before the first such record. Only the export operations write one.
 
 A session in which someone asked to move a queued message into the running turn takes
 `record-fields/v20`: the ledger record `SendPromoted` (kind 115) and the field `promoted_into` on a
@@ -198,12 +196,8 @@ it only doesn't say who changed the message. While a message waits for its place
 stand in the hooks of its record (`changed_by`) and in the optional member `changed_by` of a waiting
 send or steer in a checkpoint.
 
-This build reads `sealed-import/v2` and can also write it, in the same release. Only a chat that
-moves here from another harness brings such a message, and broca takes one in only while the
-`harness_switch` setting is on. The setting is off by default, so it is what holds the writer back:
-wherever it is off, this release is only a reader. Turn it on for real chats only once the release
-after this one runs on every computer. After a move that brought such a message, going back to a
-release that doesn't know the name is refused, as for any other name on the floor.
+Only a chat that moves here from another harness brings such a message. Once a move needs
+`sealed-import/v2`, you can't go back to a release that can't read that format.
 
 What a freeze does to work that the session had accepted before it is worked out from these records
 and the run's own, never from a further mark. An unfinished run goes on by itself, also after a

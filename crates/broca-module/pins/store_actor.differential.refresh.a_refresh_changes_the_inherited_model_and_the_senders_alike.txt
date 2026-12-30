@@ -44,6 +44,9 @@ Object {
         "model": String("m2"),
         "provider": String("stub"),
     },
+    "plan_reply": Object {
+        "turn_end_word": Null,
+    },
     "retention_policy": Object {
         "archive_after_days": Number(0),
         "backup": Bool(false),
@@ -52,6 +55,14 @@ Object {
     },
     "retention_state": Object {
         "source": String("runner"),
+    },
+    "sealed_formats": Object {
+        "broca": Array [
+            String("record-fields/v15"),
+            String("record-fields/v17"),
+            String("record-fields/v18"),
+            String("record-fields/v7"),
+        ],
     },
     "updated_at": Bool(true),
     "usage": Object {
@@ -81,127 +92,6 @@ Object {
     },
 }
 == head for Some(Reserved { module_id: "prefrontal-core" })
-Object {
-    "first_ordinal": Number(1),
-    "input": Object {
-        "attachments": String("unknown"),
-    },
-    "last_ordinal": Number(5),
-    "last_run_state": Object {
-        "reason": String("completed"),
-        "run_id": String("r2"),
-        "state": String("completed"),
-    },
-    "mode3": Bool(false),
-    "model": Object {
-        "model": String("m2"),
-        "provider": String("stub"),
-    },
-    "retention_policy": Object {
-        "archive_after_days": Number(0),
-        "backup": Bool(false),
-        "keep": String("forever"),
-        "request_dumps": Bool(false),
-    },
-    "retention_state": Object {
-        "source": String("runner"),
-    },
-    "sender": Object {
-        "interrupt": Bool(true),
-        "modes": Array [
-            String("tool_result"),
-            String("turn_system"),
-            String("steer"),
-            String("idle_start"),
-        ],
-        "owner": Bool(true),
-    },
-    "updated_at": Bool(true),
-    "usage": Object {
-        "by_model": Array [
-            Object {
-                "input_tokens": Number(100),
-                "model": String("m"),
-                "output_tokens": Number(20),
-                "provider": String("stub"),
-                "steps": Number(1),
-                "unreported_steps": Number(0),
-            },
-            Object {
-                "input_tokens": Number(100),
-                "model": String("m2"),
-                "output_tokens": Number(20),
-                "provider": String("stub"),
-                "steps": Number(1),
-                "unreported_steps": Number(0),
-            },
-        ],
-        "input_tokens": Number(200),
-        "output_tokens": Number(40),
-        "since": String("r1"),
-        "steps": Number(2),
-        "unreported_steps": Number(0),
-    },
-}
+sha256:ae265c793691a2595bd3bae791f1c30cc697e278f4187c2f4356c7af87a2b098 (2089 bytes)
 == head for Some(Reserved { module_id: "occipital" })
-Object {
-    "first_ordinal": Number(1),
-    "input": Object {
-        "attachments": String("unknown"),
-    },
-    "last_ordinal": Number(5),
-    "last_run_state": Object {
-        "reason": String("completed"),
-        "run_id": String("r2"),
-        "state": String("completed"),
-    },
-    "mode3": Bool(false),
-    "model": Object {
-        "model": String("m2"),
-        "provider": String("stub"),
-    },
-    "retention_policy": Object {
-        "archive_after_days": Number(0),
-        "backup": Bool(false),
-        "keep": String("forever"),
-        "request_dumps": Bool(false),
-    },
-    "retention_state": Object {
-        "source": String("runner"),
-    },
-    "sender": Object {
-        "interrupt": Bool(true),
-        "modes": Array [
-            String("tool_result"),
-            String("turn_system"),
-            String("steer"),
-            String("idle_start"),
-        ],
-    },
-    "updated_at": Bool(true),
-    "usage": Object {
-        "by_model": Array [
-            Object {
-                "input_tokens": Number(100),
-                "model": String("m"),
-                "output_tokens": Number(20),
-                "provider": String("stub"),
-                "steps": Number(1),
-                "unreported_steps": Number(0),
-            },
-            Object {
-                "input_tokens": Number(100),
-                "model": String("m2"),
-                "output_tokens": Number(20),
-                "provider": String("stub"),
-                "steps": Number(1),
-                "unreported_steps": Number(0),
-            },
-        ],
-        "input_tokens": Number(200),
-        "output_tokens": Number(40),
-        "since": String("r1"),
-        "steps": Number(2),
-        "unreported_steps": Number(0),
-    },
-}
+sha256:b259f61194804b944adf459371ce2be067b95499ad1792874094e725ab888a7a (2060 bytes)

@@ -348,6 +348,9 @@ pub(crate) async fn serve_compaction_with_actor<B: SessionBackend>(
                         .map_err(internal)?,
                 ),
             };
+            if page.entries.iter().any(|entry| entry.numbers_unknown) {
+                earlier::check_number_support(store, caller).await?;
+            }
             // Admission let only the provider the plan in force names through, so the caller
             // is that provider.
             let declared = match caller {

@@ -1398,11 +1398,14 @@ async fn heads_after_a_held_actor_closes_load_no_view_and_match_fresh_bytes() {
     assert_eq!(last.state, "active");
     assert_eq!(last.reason.as_deref(), Some("tool_held"));
     assert!(last.awaits.is_some());
-    let bytes = serde_json::to_vec(&fresh.reply).unwrap();
-    for mut head in kept {
-        head.sender = None;
-        head.input = None;
-        head.cache = None;
+    // Both paths add the caller's permissions and the chat's storage formats
+    // when serving the head. Compare the finished replies, not the raw view.
+    let served =
+        crate::store_head::finish_head(&side.registry, &runtime, &side.key, *fresh, None, &scope)
+            .await;
+    assert!(served.sealed_formats.is_some());
+    let bytes = serde_json::to_vec(&served).unwrap();
+    for head in kept {
         assert_eq!(serde_json::to_vec(&head).unwrap(), bytes);
     }
     assert!(side.registry.stop_and_seal().await);

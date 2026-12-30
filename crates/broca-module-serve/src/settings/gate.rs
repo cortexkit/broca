@@ -13,7 +13,7 @@
 //! `ready: true` in one request, and acknowledges the view with `config.applied`
 //! ([`Gate::finish_start`]).
 //!
-//! Later views: one that changes only fields applied in place (today `chatgpt_force_https`) is
+//! Later views: one that changes only fields applied in place is
 //! applied and acknowledged. One that changes a field read at start is left alone: the daemon
 //! restarts broca once it approves that view, and the new process starts from it.
 //!

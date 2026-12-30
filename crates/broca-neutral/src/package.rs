@@ -17,8 +17,6 @@
 //!
 //! - `§N§` numbers, and that a message's numbers are unknown. The other runner counts its own, and
 //!   the move's list translates them.
-//! - The word of its plan that a reply could end with (`turn_end_word`), for now: runners in use
-//!   refuse a package with a fact that they don't know.
 //! - `usage` and `generated_under` of a reply, and the template of a notice. They are about
 //!   requests that the source sent.
 //! - The sender of a note that a runner wrote itself. No read serves it. The note stays marked as
@@ -67,20 +65,8 @@ const NUMBERED: [&str; 7] = [
 /// The fact that says which word of its plan a reply could end with.
 const TURN_END_WORD: &str = "turn_end_word";
 
-/// Whether a package made here says it. A runner that doesn't know a fact refuses the whole
-/// package, so this stays off until every runner that a chat can move to reads the fact.
-const CARRIES_TURN_END_WORD: bool = false;
-
 /// A page of messages as package entries.
 pub fn to_package(messages: &[NeutralMessage]) -> Result<Vec<package::Entry>, ConvertError> {
-    to_package_with(messages, CARRIES_TURN_END_WORD)
-}
-
-/// [`to_package`], with the fact [`TURN_END_WORD`] or without it.
-pub(crate) fn to_package_with(
-    messages: &[NeutralMessage],
-    carries_turn_end_word: bool,
-) -> Result<Vec<package::Entry>, ConvertError> {
     // Where the results of a message's calls stand, by the call's id and in their order.
     let mut slots = HashMap::<(u64, String), Vec<package::ResultSlot>>::new();
     for message in messages.iter().rev() {
@@ -95,9 +81,6 @@ pub(crate) fn to_package_with(
     let mut entries = Vec::with_capacity(messages.len());
     for message in messages {
         let mut facts = facts_to(message)?;
-        if !carries_turn_end_word {
-            facts.remove(TURN_END_WORD);
-        }
         let numbers = numbers_of(message);
         let parts = message
             .entry

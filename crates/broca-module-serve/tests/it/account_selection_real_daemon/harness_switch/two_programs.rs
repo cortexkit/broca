@@ -382,7 +382,7 @@ impl Both {
     async fn start() -> Option<Self> {
         let program = thalamus_program()?;
         let key = SourceRunner::recorded().key;
-        let settings = json!({"harness_switch": true, "session_storage": {"encryption": "on"}});
+        let settings = json!({"session_storage": {"encryption": "on"}});
         let modules = |root: &Path, config: &mut Value| {
             // The other runner looks for this module's sessions where a real one keeps them.
             let state = root.join("data-home/cortexkit/broca");

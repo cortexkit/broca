@@ -98,9 +98,18 @@ async fn run_status(commands: &Commands) -> Value {
     serde_json::to_value(status.unwrap()).unwrap()
 }
 
-/// Waits until `run.status` shows that the step waits for a saved reset.
-async fn wait_shown(commands: &Commands) {
+/// Waits until the step has taken an answer, so that `left` of routing's scripted ones remain, and
+/// `run.status` shows that it waits for a saved reset.
+///
+/// The step works out when to ask again as it takes the answer. A clock moved between the question
+/// and its answer would put the next question a second after the new time, which a clock that
+/// stands still never reaches.
+async fn wait_shown(run: &SavedResetRun, commands: &Commands, left: usize) {
     broca_test_support::wait_until("run.status shows the wait", || async {
+        let unread = run.rig.routing.replies.lock().unwrap().len();
+        if unread > left {
+            return Err(format!("{unread} answers are left, want {left}"));
+        }
         let status = run_status(commands).await;
         if status["state"] == "active"
             && status["awaits"]["reason"] == "rate_limited"
@@ -138,7 +147,7 @@ async fn a_question_after_a_long_wait_still_has_time_to_be_answered() {
     send_signed_out(&commands).await;
     for (asked, secs) in [(1, 5), (2, 10)] {
         wait_questions(&run.rig, asked).await;
-        wait_shown(&commands).await;
+        wait_shown(&run, &commands, 3 - asked).await;
         // The question was answered and the step waits. Now its time limit passes, by the
         // clock that measures it.
         tokio::time::pause();
@@ -186,8 +195,10 @@ async fn a_run_waits_for_a_saved_reset_and_goes_on_with_its_own_account() {
         broca_module::actor::SendOutcome::Active { .. }
     ));
     wait_questions(&run.rig, 1).await;
+    wait_shown(&run, &commands, 2).await;
     run.set_clock(5);
     wait_questions(&run.rig, 2).await;
+    wait_shown(&run, &commands, 1).await;
     // The saved reset was used: the account takes requests again.
     run.rig.status_a.store(200, Ordering::SeqCst);
     run.set_clock(10);
@@ -314,17 +325,25 @@ async fn a_queued_message_waits_for_a_saved_reset_and_its_turn_runs_once() {
         matches!(outcome, broca_module::actor::SendOutcome::Pending { .. }),
         "{outcome:?}"
     );
-    for (asked, secs) in [(1, 5), (2, 10), (3, 10)] {
+    let mut began = 0;
+    for (asked, secs) in [(1, 5), (2, 10), (3, 13)] {
+        // Nothing shows when the queued message has taken an answer. A clock moved before that
+        // puts the next question a second after the new time, so a late one is waited for with
+        // the clock going on by up to three seconds.
+        let polls = std::sync::atomic::AtomicU64::new(0);
         broca_test_support::wait_until("the account is asked for", || async {
             let admissions = run.admissions().len();
             if admissions == asked {
-                Ok(())
-            } else {
-                Err(format!("asked {admissions} times"))
+                return Ok(());
             }
+            if asked > 1 {
+                run.set_clock(began + polls.fetch_add(1, Ordering::SeqCst).min(3));
+            }
+            Err(format!("asked {admissions} times"))
         })
         .await;
         run.set_clock(secs);
+        began = secs;
     }
     actor_idle(&commands).await;
     drop(commands);

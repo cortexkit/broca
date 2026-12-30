@@ -9,7 +9,9 @@ use std::sync::{Arc, Mutex};
 use broca_session_store::backend::SessionBackend;
 use broca_session_store::idindex::IdKind;
 use broca_session_store::record::{Record, RunStart};
-use broca_session_store::session::{PageDirection, PartError, Session, SessionError, StoredEntry};
+use broca_session_store::session::{
+    NumberLookup, PageDirection, PartError, Session, SessionError, StoredEntry,
+};
 use cortexkit_role_llm_runner::sealed::SealedThrough;
 
 use super::opened::{Medium, OpenPart};
@@ -156,6 +158,15 @@ pub(crate) struct PartRows {
 }
 
 impl PartRows {
+    /// Keep a lost numbering distinct from a skipped number on both read routes.
+    pub(crate) async fn lookup_number(
+        &self,
+        number: u64,
+    ) -> Result<NumberLookup<(u64, usize)>, SessionError> {
+        let found = self.told(self.open.part.lookup_number(number).await)?;
+        Ok(found.map(|numbered| (numbered.entry.ordinal, numbered.block)))
+    }
+
     pub(super) fn new(open: Arc<OpenPart>, through: SealedThrough, closed: bool) -> Self {
         Self {
             open,

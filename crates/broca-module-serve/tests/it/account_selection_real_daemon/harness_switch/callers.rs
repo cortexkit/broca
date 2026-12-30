@@ -3,55 +3,11 @@
 
 use super::*;
 
-impl Switch {
-    fn broca_process_stamp(&self) -> Result<(u64, u64), String> {
-        let path = self
-            .rig
-            .root
-            .join("data-home/cortexkit/run/live-children.json");
-        let bytes = std::fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
-        let roster: Value = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
-        let child = roster["children"]
-            .as_array()
-            .ok_or("supervisor roster has no children array")?
-            .iter()
-            .find(|child| child["module_id"] == "broca")
-            .ok_or("supervisor roster has no broca child")?;
-        let pid = child["pid"]
-            .as_u64()
-            .ok_or("broca has no PID in the roster")?;
-        let start = child["start_time"]
-            .as_u64()
-            .ok_or("broca has no start time in the roster")?;
-        Ok((pid, start))
-    }
-
-    async fn restart_after_refusal(&self) {
-        let old = self.broca_process_stamp().expect("broca is supervised");
-        self.kill();
-        // Wait for the replacement process, not another reply from the old one.
-        broca_test_support::wait_until(
-            "replacement broca process after a refused import",
-            || async {
-                if self.broca_process_stamp()? == old {
-                    Err(format!(
-                        "the supervisor still names the old broca child {old:?}"
-                    ))
-                } else {
-                    Ok(())
-                }
-            },
-        )
-        .await;
-        self.rig.wait_for_initial_ready().await;
-    }
-}
-
 /// A refused import leaves an empty session. The coordinator cancels on its own
 /// management route, without a scope, even if the runner has since restarted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn abort_after_refused_import_is_a_no_op_for_the_coordinator_only() {
-    let Some(switch) = Switch::start().await else {
+    let Some(switch) = Switch::start_with(json!({"harness_switch":true}), None).await else {
         return;
     };
     let session = "destination";
@@ -67,7 +23,7 @@ async fn abort_after_refused_import_is_a_no_op_for_the_coordinator_only() {
     let stranger = switch.connect_as(STRANGER).await;
     for restart in [false, true] {
         if restart {
-            switch.restart_after_refusal().await;
+            switch.restart_with_legacy_setting(Some(true)).await;
         }
         for scoped in [false, true] {
             let denied = switch
@@ -101,7 +57,7 @@ async fn abort_after_refused_import_is_a_no_op_for_the_coordinator_only() {
 }
 
 /// The refusal says that the caller may not ask, and nothing about the chat.
-fn assert_not_permitted(answer: Result<Value, Value>, what: &str) {
+pub(super) fn assert_not_permitted(answer: Result<Value, Value>, what: &str) {
     let refusal = answer.expect_err(what);
     assert_eq!(
         refusal["code"],

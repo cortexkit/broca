@@ -49,6 +49,11 @@ struct SourceRow {
         deserialize_with = "broca_protocol::reply_method::deserialize_optional"
     )]
     reply_method: Option<broca_protocol::reply_method::ReplyMethod>,
+    #[serde(
+        default,
+        deserialize_with = "broca_protocol::turn_end_stamp::deserialize_optional"
+    )]
+    turn_end_word: Option<broca_protocol::turn_end_stamp::TurnEndStamp>,
     // Only the Oh My Pi reader can supply these journal facts, never a caller's source map.
     #[serde(skip_deserializing)]
     source_parts: Option<Vec<u32>>,
@@ -115,17 +120,28 @@ pub(super) fn read_source_map(
     Ok((read, map))
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct ReplyStamp<'a> {
+    pub method: Option<&'static str>,
+    pub word: Option<&'a str>,
+}
+
 impl SourceMap {
-    pub(super) fn reply_methods(&self) -> HashMap<&str, &'static str> {
+    pub(super) fn reply_stamps(&self) -> HashMap<&str, ReplyStamp<'_>> {
         self.rows
             .iter()
             .filter_map(|row| {
-                // A folded row has no export id. Its method describes neither the merge
-                // target's assistant reply nor the generated tool-result entry.
-                Some((
-                    row.id.as_deref()?,
-                    broca_protocol::reply_method::name(row.reply_method?)?,
-                ))
+                // A folded row has no export id. Its stamp cannot describe the reply
+                // it merged into or the tool-result entry the importer creates.
+                let id = row.id.as_deref()?;
+                let method = row
+                    .reply_method
+                    .and_then(broca_protocol::reply_method::name);
+                let word = row
+                    .turn_end_word
+                    .as_ref()
+                    .map(broca_protocol::turn_end_stamp::stored);
+                (method.is_some() || word.is_some()).then_some((id, ReplyStamp { method, word }))
             })
             .collect()
     }

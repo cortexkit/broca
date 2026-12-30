@@ -23,6 +23,14 @@ Object {
     "retention_state": Object {
         "source": String("runner"),
     },
+    "sealed_formats": Object {
+        "broca": Array [
+            String("record-fields/v15"),
+            String("record-fields/v17"),
+            String("record-fields/v18"),
+            String("record-fields/v7"),
+        ],
+    },
     "sender": Object {
         "interrupt": Bool(true),
         "modes": Array [
@@ -61,6 +69,14 @@ Object {
     "retention_state": Object {
         "source": String("runner"),
     },
+    "sealed_formats": Object {
+        "broca": Array [
+            String("record-fields/v15"),
+            String("record-fields/v17"),
+            String("record-fields/v18"),
+            String("record-fields/v7"),
+        ],
+    },
     "sender": Object {
         "interrupt": Bool(true),
         "modes": Array [
@@ -98,6 +114,14 @@ Object {
     },
     "retention_state": Object {
         "source": String("runner"),
+    },
+    "sealed_formats": Object {
+        "broca": Array [
+            String("record-fields/v15"),
+            String("record-fields/v17"),
+            String("record-fields/v18"),
+            String("record-fields/v7"),
+        ],
     },
     "sender": Object {
         "interrupt": Bool(true),
@@ -482,6 +506,14 @@ Object {
     "retention_state": Object {
         "source": String("runner"),
     },
+    "sealed_formats": Object {
+        "broca": Array [
+            String("record-fields/v15"),
+            String("record-fields/v17"),
+            String("record-fields/v18"),
+            String("record-fields/v7"),
+        ],
+    },
     "sender": Object {
         "interrupt": Bool(true),
         "modes": Array [
@@ -538,6 +570,14 @@ Object {
     "retention_state": Object {
         "source": String("runner"),
     },
+    "sealed_formats": Object {
+        "broca": Array [
+            String("record-fields/v15"),
+            String("record-fields/v17"),
+            String("record-fields/v18"),
+            String("record-fields/v7"),
+        ],
+    },
     "sender": Object {
         "interrupt": Bool(true),
         "modes": Array [
@@ -593,6 +633,14 @@ Object {
     },
     "retention_state": Object {
         "source": String("runner"),
+    },
+    "sealed_formats": Object {
+        "broca": Array [
+            String("record-fields/v15"),
+            String("record-fields/v17"),
+            String("record-fields/v18"),
+            String("record-fields/v7"),
+        ],
     },
     "sender": Object {
         "interrupt": Bool(true),

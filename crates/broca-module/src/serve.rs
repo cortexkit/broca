@@ -47,6 +47,7 @@ pub struct SessionReadRequest {
     pub include_tools: bool,
     pub include_rich_ui: bool,
     pub include_reply_method: bool,
+    pub include_turn_end_word: bool,
     pub include_display_facts: bool,
     /// The caller reads pages of closed rows too, which another module wrote.
     pub include_sealed: bool,
@@ -75,6 +76,7 @@ impl SessionReadRequest {
             include_tools: false,
             include_rich_ui: false,
             include_reply_method: false,
+            include_turn_end_word: false,
             include_display_facts: false,
             include_sealed: false,
             after_mid: None,
@@ -691,6 +693,7 @@ pub fn session_read_response(
                 tool_times: Vec::new(),
                 rich_ui: None,
                 reply_method: None,
+                turn_end_word: None,
                 model_fallback: None,
                 reply_model: None,
                 written_at: message.written_at,
@@ -1300,6 +1303,7 @@ pub enum ServeError {
     TagReadRefused {
         code: &'static str,
         message: String,
+        cause: Option<&'static str>,
     },
     /// A deterministic send identity was reused with a different frozen request field.
     SendIdReuse {
@@ -1691,9 +1695,8 @@ pub trait ServeHandler: Send + Sync {
     async fn check_release_migration(&self, session: &LineageKey) -> Result<(), ServeError> {
         self.check_migration(session, true).await
     }
-    /// The offer to move chats between harnesses, which `role.describe` declares, or `None`
-    /// while the module makes none.
-    fn harness_switch(&self) -> Option<&crate::sealed_history::offer::HarnessSwitch> {
+    /// Stores read by this handler. Handlers without chat transfer methods declare none.
+    fn history_stores(&self) -> Option<&crate::sealed_history::offer::HistoryStores> {
         None
     }
     /// Answers `method` when it belongs to a move of a chat between harnesses, or `None` when it
@@ -2761,8 +2764,8 @@ impl ServeHandler for crate::LineageRegistry {
             crate::sealed_history::answer(self, session, principal, scope, project, method, params);
         Box::pin(answer).await
     }
-    fn harness_switch(&self) -> Option<&crate::sealed_history::offer::HarnessSwitch> {
-        crate::LineageRegistry::harness_switch(self)
+    fn history_stores(&self) -> Option<&crate::sealed_history::offer::HistoryStores> {
+        Some(crate::LineageRegistry::history_stores(self))
     }
     async fn check_release_migration(&self, session: &LineageKey) -> Result<(), ServeError> {
         match self.check_move(session, true) {
@@ -3440,6 +3443,7 @@ impl ServeHandler for crate::LineageRegistry {
             return Err(ServeError::TagReadRefused {
                 code: cortexkit_role_llm_runner::errors::UNKNOWN_CALL,
                 message: format!("no call has key {}", request.call_key),
+                cause: None,
             });
         };
         crate::store_tag_read::check_owner(self, session, request, principal, scope).await?;
@@ -3447,6 +3451,7 @@ impl ServeHandler for crate::LineageRegistry {
             return Err(ServeError::TagReadRefused {
                 code: cortexkit_role_llm_runner::errors::UNKNOWN_CALL,
                 message: format!("no call has key {}", request.call_key),
+                cause: None,
             });
         };
         let resolved = crate::store_tag_read::resolve(&view, Some(&store), request).await?;

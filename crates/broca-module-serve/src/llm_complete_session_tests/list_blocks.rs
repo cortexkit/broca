@@ -147,6 +147,7 @@ async fn llm_complete_reports_spend_only_for_attempts_that_were_not_blocked() {
         assert_eq!(stored(&root).spent_nanos, debit);
         drop(tool);
         rig.close().await;
+        trust.writes_ended().await;
         broca_test_support::remove_rig_dir(root);
     }
 }
@@ -300,5 +301,6 @@ async fn llm_complete_rejoins_the_original_run_after_the_list_is_replaced() {
     assert!(restarted_http.requests.lock().unwrap().is_empty());
     drop(tool);
     reopened.close().await;
+    trust.writes_ended().await;
     broca_test_support::remove_rig_dir(root);
 }

@@ -922,13 +922,13 @@ async fn repeated_closed_paused_heads_load_no_view_and_match_fresh_bytes() {
             loads() > before,
             "the comparison must come from a whole view"
         );
-        let mut repeated = repeated.unwrap();
-        repeated.sender = None;
-        repeated.input = None;
-        repeated.cache = None;
+        let repeated = repeated.unwrap();
+        let expected =
+            crate::store_head::finish_head(&registry, &runtime, &key, *fresh, None, &scope).await;
+        assert!(expected.sealed_formats.is_some());
         assert_eq!(
             serde_json::to_vec(&repeated).unwrap(),
-            serde_json::to_vec(&fresh.reply).unwrap()
+            serde_json::to_vec(&expected).unwrap()
         );
         drop(registry);
         drop(runtime);

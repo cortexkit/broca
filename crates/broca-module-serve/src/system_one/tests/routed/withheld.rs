@@ -150,6 +150,7 @@ async fn a_request_held_back_is_no_attempt_and_costs_nothing() {
         let journal: Value = serde_json::from_str(&routing.runs).unwrap();
         assert_eq!(journal["runs"][0]["dispatched"], sent, "{journal}");
         drop((service, store));
+        trust.writes_ended().await;
         broca_test_support::remove_rig_dir(root);
     }
 }

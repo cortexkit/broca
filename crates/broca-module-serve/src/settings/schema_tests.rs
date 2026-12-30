@@ -6,8 +6,7 @@ use subc_config::{Layer, Schema, ValidationContext};
 
 use super::{Settings, SCHEMA};
 use crate::config::{
-    AnthropicFallbackConfig, HarnessSwitchConfig, ImportConfig, SessionStorageConfig,
-    StorageSyncConfig,
+    AnthropicFallbackConfig, ImportConfig, SessionStorageConfig, StorageSyncConfig,
 };
 
 fn schema() -> Schema {
@@ -51,7 +50,6 @@ fn the_schema_defaults_are_the_readers_defaults() {
         )+};
     }
     same!(
-        HarnessSwitchConfig,
         StorageSyncConfig,
         SessionStorageConfig,
         AnthropicFallbackConfig,
@@ -238,13 +236,6 @@ fn visible_settings_carry_their_level_section_order_and_plain_title() {
             1,
         ),
         (
-            "/harness_switch",
-            "Move chats between Model Runner and other harnesses (trial)",
-            "expert",
-            "Importing chats",
-            2,
-        ),
-        (
             "/account_selection/routing_module",
             "Routing module to use when several are installed",
             "expert",
@@ -281,6 +272,28 @@ fn visible_settings_carry_their_level_section_order_and_plain_title() {
         assert_eq!(setting["x-ck-level"], level, "{path}");
         assert_eq!(setting["x-ck-section"], section, "{path}");
         assert_eq!(setting["x-ck-order"], order, "{path}");
+    }
+}
+
+#[test]
+fn old_transfer_switch_is_hidden_and_never_controls_the_offer() {
+    let schema = schema();
+    let property = &schema.normalized()["properties"]["harness_switch"];
+    assert_eq!(property["x-ck-hidden"], true);
+    assert_eq!(property["x-ck-guards"], false);
+    assert_eq!(schema.defaults()["harness_switch"], true);
+    for value in [true, false] {
+        let file = json!({"harness_switch": value});
+        let settings = Settings::parse(&file.to_string()).unwrap();
+        assert!(settings.accepted_by_declared_schema());
+    }
+    for value in [json!(null), json!(1), json!("on"), json!({}), json!([])] {
+        let file = json!({"harness_switch": value});
+        let error = Settings::parse(&file.to_string()).unwrap_err();
+        assert_eq!(error, "harness_switch must be true or false");
+        assert!(schema
+            .validate_layer(Layer::User, &file, &context())
+            .is_err());
     }
 }
 

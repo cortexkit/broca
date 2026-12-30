@@ -146,6 +146,7 @@ fn each_vector_beta_list_follows_from_its_body_model_and_host_betas() {
                 persona::PersonaFormat::Current,
                 &body,
                 case["input"]["model"].as_str().unwrap(),
+                persona::sends_per_turn_control(case["input"]["model"].as_str().unwrap()),
                 &host
             ),
             header(&case, "anthropic-beta").unwrap(),
@@ -575,6 +576,7 @@ fn broca_renders_each_vectors_persona_exactly() {
                 persona::PersonaFormat::Current,
                 &ours,
                 &frozen.wire_model_id,
+                persona::sends_per_turn_control(&frozen.wire_model_id),
                 &[]
             ),
             "{id}: betas follow from the sent body"

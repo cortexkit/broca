@@ -111,7 +111,11 @@ pub enum NumberedPart {
 /// [`Session::tagged_entry`]: crate::session::Session::tagged_entry
 /// [`Session::compaction_tagged_entry`]: crate::session::Session::compaction_tagged_entry
 pub fn numbered_part(facts: &EntryFacts, number: u64) -> NumberedPart {
-    match part_numbers(facts) {
+    listed_part(part_numbers(facts), number)
+}
+
+pub(in crate::session) fn listed_part(numbers: PartNumbers, number: u64) -> NumberedPart {
+    match numbers {
         PartNumbers::Implicit => NumberedPart::Row,
         PartNumbers::Explicit(numbers) => numbers
             .iter()

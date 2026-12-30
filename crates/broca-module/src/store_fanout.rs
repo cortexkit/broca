@@ -148,11 +148,14 @@ impl LiveProjection {
                     Record::RefreshApplied(apply)
                         if matches!(
                             event.2,
-                            Some(cortexkit_role_llm_runner::live::LiveEvent::ReplyMethodChanged(_))
+                            Some(
+                                cortexkit_role_llm_runner::live::LiveEvent::ReplyMethodChanged(_)
+                                    | cortexkit_role_llm_runner::live::LiveEvent::TurnEndWordChanged(_)
+                            )
                         ) =>
                     {
-                        self.step.apply_reply_method(
-                            apply.at_step.expect("a method change has a step"),
+                        self.step.apply_reply_change(
+                            apply.at_step.expect("a change of the reply has a step"),
                             Arc::clone(&event),
                         );
                     }
@@ -458,6 +461,7 @@ fn publish(
                 Some(
                     cortexkit_role_llm_runner::live::LiveEvent::RichUiChanged(_)
                         | cortexkit_role_llm_runner::live::LiveEvent::ReplyMethodChanged(_)
+                        | cortexkit_role_llm_runner::live::LiveEvent::TurnEndWordChanged(_)
                 )
             )
         });

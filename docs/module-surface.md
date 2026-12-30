@@ -435,6 +435,7 @@ session.head {} → { incarnation, history_version, first_ordinal?, last_ordinal
                        fallback?: { requested, answered, since_ms, until, until_ms?, category?, remaining_replies? },
                        title?, model?: { provider, model, variant? }, usage?,
                        sender?: { modes, interrupt, owner?: true }, last_run_rich_ui?,
+                       last_run_reply_method?, plan_reply?: { reply_method?, turn_end_word },
                        sealed_formats?: { <store>: [name] } }
 session.warm { lineage_id? } (owner only)
     → { request_body_sha256, warm_body_sha256, cache_read_tokens?, cache_write_tokens?,
@@ -2576,7 +2577,7 @@ it was before the move, whether broca or another runner wrote it: with its `run`
 `part_orders`, `rich_ui`, `model_fallback`, `delivered_as`, calls, times and notices, and with what
 only another runner records (`host_parts`, `host_frames`, `runner_entry`, `file_names`, a call's
 shown name). Each member needs the same opt-in as on broca's own messages: `run`, `delivered_as` and
-`tool_calls` none, `rich_ui` and `reply_method` their own, every other one
+`tool_calls` none, `rich_ui`, `reply_method` and `turn_end_word` their own, every other one
 `include_display_facts`. `file_names` needs it too, except on a page of closed rows.
 
 - `run` names the run that wrote the message in the session it came from. The new session never ran
@@ -2730,13 +2731,14 @@ Broca declares `turn_end_word`. A plan, on a first send, a queued send or a
 leading or trailing whitespace, no control character and no line break. Any
 other value refuses `invalid_params` with `detail.field: "plan.turn_end_word"`
 before anything is fetched or written. The word is kept in the plan as admitted,
-so it is part of the plan's identity, and no record gains a field for it.
+so it is part of the plan's identity.
 
 The word is display data. Broca never sends it to the model and never matches it
 against a reply, so request bytes are the same with or without it. A refresh that
 changes only the word applies at the next run start like any refresh, and
 applying it does not by itself make that run a prefix rebuild: the run keeps the
-session's tool definitions and its prompt cache.
+session's tool definitions and its prompt cache. Where a waiting refresh may
+apply between two steps of a run, one that changes the word may too.
 
 ### How the reply reached the person
 
@@ -2759,6 +2761,42 @@ applied plan's method, not a pending plan's. These members are omitted when
 unknown. A mid-run apply that changes the method sends a durable
 `reply_method_changed` control before the new step's message starts, with
 `reply_method: null` if it cleared the method.
+
+### The word each reply could end with
+
+A reader that hides a closing line needs the word of the plan that the reply was
+written under, which today's plan may no longer have. So broca stamps the word
+on each reply, beside the reply method. Every place below gives one of three
+answers in `turn_end_word`: the word, `null` when the plan had none, or no
+member when it isn't known.
+
+Broca stores the stamp with every assistant message that a model step writes
+under a plan, taken from the plan in force when that step's request was sent.
+A later plan or a restart doesn't change it. A reply written without a plan has
+no stamp, and neither has one from before broca stored them: broca doesn't fill
+those in. User, steered and tool messages never have one. A chat that moves to
+another computer keeps its stamps, since they are part of its log. An import
+takes a stamp only from the reply's own source row, a word or `null`. A move
+package made here doesn't carry the word yet, because runners in use refuse a
+package with a fact they don't know. One that arrives with it is read.
+
+The rest is served when `role.describe` declares `turn_end_stamp`. A build that
+doesn't declare it stores the stamps and serves none of these members, and
+refuses `include_turn_end_word` as `invalid_params` with that field's name:
+
+- display rows of assistant messages have `turn_end_word`, and `session.read`
+  serves it beside `mid` with `include_turn_end_word: true`. Without the flag a
+  page has the same bytes as before;
+- `run_started` names what the plan the run started with says;
+- a mid-run apply that changes the word sends the durable control
+  `turn_end_word_changed` before the new step's message starts, with
+  `turn_end_word: null` if the new plan has none. It is separate from
+  `reply_method_changed`: each is sent only when its own value changed;
+- `session.head` has `plan_reply: {reply_method?, turn_end_word}`, what the plan
+  in force says about replies. It is absent without a plan. A waiting plan isn't
+  in it, and during a run it speaks for the run's next words. A change of it
+  moves neither `history_version` nor `updated_at`. It says nothing about stored
+  replies, which have their own stamps.
 
 ## 15b. Plan-named readers
 
@@ -3680,10 +3718,9 @@ being mistaken for a real import reply, and contains no message content. `--tag-
 
 ### Moving a chat between harnesses without copying its closed history
 
-With the `harness_switch` setting on ([settings](settings.md#harness_switch)), broca serves the
-`harness_move` and `sealed_history` groups of the `llm-runner/v1` role (sections 9.29 and 9.31 of the role's
-contract, `CONTRACT.md` of the `cortexkit-role-llm-runner` crate).
-`role.describe` then lists both groups and their nine operations, with the members
+Model Runner serves the `harness_move` and `sealed_history` groups of `llm-runner/v1`
+(sections 9.29 and 9.31 of `CONTRACT.md` in the `cortexkit-role-llm-runner` crate).
+`role.describe` lists both groups and their nine operations:
 
 ```json
 {"harness_move": {"format": "harness-move/v1", "exports": ["broca"], "imports": ["broca"]},
@@ -3691,11 +3728,8 @@ contract, `CONTRACT.md` of the `cortexkit-role-llm-runner` crate).
                     "formats": {"broca": ["record-fields/v1", …], "thalamus-harness": […]}}}
 ```
 
-`formats` lists the names of all storage formats this build reads in a part, for each store in `reads`.
-
-With the setting off, the answer has none of this and the operations are unknown methods, except
-where one ends a move that began while the setting was on (below). The manifest never names them,
-because it is sent before broca has its settings.
+`formats` lists the storage formats this build can read for each store in `reads`.
+The destination must be able to read every part the source names.
 
 The module that owns a chat moves it. It freezes the chat's session, exports the messages in use
 for the runner that takes them, and has that runner import them. The closed messages stay where
@@ -3725,7 +3759,7 @@ principal and the scope that the daemon stamped on the route.
 
 **What the operations rely on.**
 
-- While the setting is on, `session.head` carries `sealed_formats`: the names of the storage formats that another
+- `session.head` carries `sealed_formats`: the names of the storage formats that another
   runner has to know to go on with the chat, for broca's own store and for each store of the chat's
   earlier parts, including those that the move itself adds. It is absent while the head of one
   earlier part can't be read. A freeze with `sealed` answers the same as `sealed.formats`, and is
@@ -3767,14 +3801,6 @@ principal and the scope that the daemon stamped on the route.
   are in [parts of a chat](agent-data-inventory.md#parts-of-a-chat), and
   `crates/broca-module-serve/tests/samples/broca-move-with-parts-v1` has the recorded requests and
   answers of a whole move.
-
-**With the setting off,** broca still answers what ends a move: `harness_move.abort` for a session
-that a move has ever frozen or that a move has brought to broca, `sealed_history.leave` for a
-session that a move has ever frozen, and `sealed_history.release_part` for a part whose session was
-left. These aren't declared then, and a caller who may not use them gets `unknown_method`, like
-everyone for every other chat. A package that is being read when the setting is turned off can't be
-read further, so its move has to be aborted. Reads across a chat's parts, the refusals of a frozen
-or left session, and the keeping of parts don't depend on the setting.
 
 ### Restoring the new storage from a backup
 

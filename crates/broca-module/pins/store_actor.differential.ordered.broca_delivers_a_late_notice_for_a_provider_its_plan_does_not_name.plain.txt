@@ -44,6 +44,7 @@ DeliveryRefused {
   {
     "event": {
       "run_id": "r1",
+      "turn_end_word": null,
       "type": "run_started"
     },
     "unit": {

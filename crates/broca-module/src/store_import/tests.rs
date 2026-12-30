@@ -344,6 +344,14 @@ fn history() -> HeadHistory {
 }
 
 fn seeded(history: HeadHistory, floor: Option<u64>) -> Result<Seed, ImportRefusal> {
+    seeded_with_map(history, floor, None)
+}
+
+fn seeded_with_map(
+    history: HeadHistory,
+    floor: Option<u64>,
+    source: Option<&move_list::SourceMap>,
+) -> Result<Seed, ImportRefusal> {
     let mut params = params(ImportHarness::OpenCode2, Path::new("/x"), "ab".into());
     params.tag_floor = floor;
     let scope = SessionScope {
@@ -356,7 +364,7 @@ fn seeded(history: HeadHistory, floor: Option<u64>) -> Result<Seed, ImportRefusa
         run_id: None,
         agent_id_frozen: false,
     };
-    seed(
+    seed_with_source_map(
         history,
         &SeedFacts {
             params: &params,
@@ -368,7 +376,51 @@ fn seeded(history: HeadHistory, floor: Option<u64>) -> Result<Seed, ImportRefusa
             first_ordinal: 1,
             tag_before: 0,
         },
+        source,
     )
+}
+
+#[test]
+fn only_the_matching_assistant_keeps_its_source_word() {
+    use broca_protocol::turn_end_stamp::TurnEndStamp;
+    use serde_json::json;
+
+    let mut map = json!({
+        "source": {"harness":"opencode2", "session":"old-chat"},
+        "rows":[
+            {"id":"u1", "source_mid":"user", "source_entry":1, "turn_end_word":"ignore"},
+            {"id":"a1", "source_mid":"assistant", "source_entry":2},
+            {"id":null, "source_mid":"folded", "source_entry":3, "merged_into":"a1", "turn_end_word":"ignore"}
+        ]
+    });
+    for (word, expected) in [
+        (None, None),
+        (Some(json!(null)), Some(TurnEndStamp::NoWord)),
+        (Some(json!("sent")), Some(TurnEndStamp::Word("sent".into()))),
+        (Some(json!(" sent")), None),
+        (Some(json!("")), None),
+    ] {
+        if let Some(word) = word {
+            map["rows"][1]["turn_end_word"] = word;
+        }
+        let source = serde_json::from_value(map.clone()).unwrap();
+        let seed = seeded_with_map(history(), None, Some(&source)).unwrap();
+        let replies = facts(&seed);
+        assert_eq!(replies.len(), 5);
+        assert_eq!(replies[3].mid, "a1");
+        assert_eq!(replies[3].reply().turn_end_word, expected);
+        assert!(replies
+            .iter()
+            .enumerate()
+            .all(|(index, facts)| index == 3 || facts.turn_end_word.is_none()));
+    }
+    for bad in [json!(false), json!(1), json!([]), json!({})] {
+        map["rows"][1]["turn_end_word"] = bad;
+        assert!(serde_json::from_value::<move_list::SourceMap>(map.clone()).is_err());
+    }
+    map["rows"][1]["turn_end_word"] = json!("sent");
+    map["rows"][1]["unrecognized"] = json!(true);
+    assert!(serde_json::from_value::<move_list::SourceMap>(map).is_err());
 }
 
 #[test]

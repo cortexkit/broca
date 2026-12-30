@@ -91,10 +91,11 @@ pub fn manifest_parts(
         };
         put(kind, &plan)?;
     }
-    // Keep a copy with the manifest reference so live controls can read it without opening
-    // the opaque plan part. The plan itself remains the source of the step's stamp on replay.
-    if let Some(method) = manifest.reply_method() {
-        members.insert("reply_method".into(), serde_json::json!(method));
+    // What the plan says about replies is copied beside the manifest reference, so live controls
+    // and `session.head` read it without opening the opaque plan part. The plan itself remains the
+    // source of the step's stamps on replay.
+    if let Ok(Value::Object(reply)) = serde_json::to_value(manifest.reply()) {
+        members.extend(reply);
     }
     if let Some(Value::Array(fetches)) = members.remove("fetches") {
         for fetch in &fetches {

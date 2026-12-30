@@ -1622,6 +1622,18 @@ where
                 )
                 .await;
             }
+            if params.include_turn_end_word && !broca_protocol::TURN_END_STAMP_SERVED {
+                return send_invalid_params(
+                    writer,
+                    ver,
+                    channel,
+                    epoch,
+                    corr,
+                    Some("include_turn_end_word".into()),
+                    "this runner does not declare turn_end_stamp",
+                )
+                .await;
+            }
             let media = params.media.unwrap_or_default();
             // Tool media references ride only on a media_refs read.
             if params.tool_media.is_some()
@@ -1673,6 +1685,7 @@ where
                 include_tools: params.include_tools,
                 include_rich_ui: params.include_rich_ui,
                 include_reply_method: params.include_reply_method,
+                include_turn_end_word: params.include_turn_end_word,
                 include_display_facts: params.include_display_facts,
                 include_sealed: params.include_sealed,
                 after_mid: params.after_mid,

@@ -23,7 +23,7 @@
 use broca_session_store::backend::SessionBackend;
 use broca_session_store::idindex::IdKind;
 use broca_session_store::record::{Record, TagRange, ToolIntent};
-use broca_session_store::session::{Session, SessionError};
+use broca_session_store::session::{NumberLookup, Session, SessionError};
 use cortexkit_role_llm_runner::errors::{UNKNOWN_CALL, UNKNOWN_TAG};
 use cortexkit_role_llm_runner::tag_read::{TagReadRequest, TagWindow};
 
@@ -301,8 +301,15 @@ async fn part_numbered_earlier(
         return Ok(None);
     };
     let rows = earlier.open(named).await?;
-    let found = rows.by_number(tag).await.map_err(|_| rows.refused())?;
-    found.map(resolved_at).transpose()
+    match rows.lookup_number(tag).await.map_err(|_| rows.refused())? {
+        NumberLookup::Found(at) => resolved_at(at).map(Some),
+        NumberLookup::Absent => Ok(None),
+        NumberLookup::NumbersUnknown => Err(ServeError::TagReadRefused {
+            code: UNKNOWN_TAG,
+            message: format!("the session cannot establish which part had number {tag}"),
+            cause: Some("numbers_unknown"),
+        }),
+    }
 }
 
 fn resolved_at((ordinal, block): (u64, usize)) -> Result<Resolved, ServeError> {
@@ -357,7 +364,11 @@ pub(crate) async fn check_owner(
 }
 
 fn refused(code: &'static str, message: String) -> ServeError {
-    ServeError::TagReadRefused { code, message }
+    ServeError::TagReadRefused {
+        code,
+        message,
+        cause: None,
+    }
 }
 
 /// A refusal for records the session holds that can't be read as written.

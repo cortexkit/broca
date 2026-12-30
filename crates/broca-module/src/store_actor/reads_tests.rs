@@ -1452,41 +1452,31 @@ async fn an_open_paused_head_with_a_sealed_run_start_loads_no_view() {
         .unwrap();
     assert_eq!(m.registry.slot_state(&m.key), Some("open"));
 
-    let StoreReadReply::Head(Ok(expected)) = m.fresh(&StoreReadRequest::Head).await else {
+    let StoreReadReply::Head(Ok(fresh)) = m.fresh(&StoreReadRequest::Head).await else {
         panic!("a fresh view can read the paused head");
     };
     let runtime = m.runtime();
+    let scope = broca_protocol::SendScope::default();
     let loads = || runtime.views().memory(|_| 0).loads;
     let before = loads();
-    let mut reply = m
-        .registry
-        .head_for(&m.key, None, &Default::default())
-        .await
-        .unwrap();
+    let reply = m.registry.head_for(&m.key, None, &scope).await.unwrap();
     assert_eq!(loads(), before, "the open actor's head loaded a whole view");
-    reply.sender = None;
-    reply.input = None;
-    reply.cache = None;
+    let expected =
+        crate::store_head::finish_head(&m.registry, &runtime, &m.key, *fresh, None, &scope).await;
+    assert!(expected.sealed_formats.is_some());
     assert_eq!(
         serde_json::to_vec(&reply).unwrap(),
-        serde_json::to_vec(&expected.reply).unwrap()
+        serde_json::to_vec(&expected).unwrap()
     );
     assert_eq!(reply.last_run_state.as_ref().unwrap().state, "paused");
 
     m.close().await;
-    let mut parked = m
-        .registry
-        .head_for(&m.key, None, &Default::default())
-        .await
-        .unwrap();
+    let parked = m.registry.head_for(&m.key, None, &scope).await.unwrap();
     assert_eq!(
         loads(),
         before,
         "parking did not keep the head of the sealed pause"
     );
-    parked.sender = None;
-    parked.input = None;
-    parked.cache = None;
     assert_eq!(
         serde_json::to_vec(&parked).unwrap(),
         serde_json::to_vec(&reply).unwrap()
@@ -2472,17 +2462,14 @@ async fn the_first_head_after_an_idle_close_reads_no_log() {
         let StoreReadReply::Head(Ok(fresh)) = m.fresh(&StoreReadRequest::Head).await else {
             panic!("{run}: a fresh head builds");
         };
-        // What `session.head` adds for its caller (who may send, the input profile and the
-        // prompt-cache clock) isn't part of the kept head.
-        let unadorned = |mut reply: broca_wire::HeadResponse| {
-            reply.sender = Default::default();
-            reply.input = None;
-            reply.cache = None;
-            reply
-        };
+        // Compare both heads as served, including the formats needed to read the chat.
+        let expected =
+            crate::store_head::finish_head(&m.registry, &runtime, &m.key, *fresh, None, &scope)
+                .await;
+        assert!(expected.sealed_formats.is_some());
         assert_eq!(
-            serde_json::to_vec(&unadorned(served)).unwrap(),
-            serde_json::to_vec(&unadorned(fresh.reply)).unwrap(),
+            serde_json::to_vec(&served).unwrap(),
+            serde_json::to_vec(&expected).unwrap(),
             "{run}"
         );
     }

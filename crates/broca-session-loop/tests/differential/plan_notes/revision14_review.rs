@@ -611,3 +611,115 @@ async fn a_transient_signing_config_read_takes_the_run_start_cut_and_sends() {
         Some(3)
     );
 }
+
+/// A direct Claude Opus 5.6 run under adaptive thinking. `effort` is `None` for a send that names
+/// no reasoning level. `persona` renders it as a Claude Code sign-in, otherwise as an API key.
+fn opus_5_6(effort: Option<&str>, persona: bool) -> (ModelHandle, FrozenRenderConfig) {
+    let mut run = route("claude-opus-5-6", 7);
+    run.1.effort_change_cache = true;
+    run.1.preserved_reasoning = Some(true);
+    if persona {
+        run.1.claude_code_persona = Some(broca_provider::wire::ClaudeCodePersona {
+            version: "2.1.358".into(),
+            device_id: "0".repeat(64),
+            account_uuid: None,
+            session_id: "11111111-1111-4111-8111-111111111111".into(),
+            prompt_id: Some("22222222-2222-4222-8222-222222222222".into()),
+            cc_version_suffix: Some("e29".into()),
+            prompt_ordinal: Some(1),
+        });
+    } else {
+        run.1.system_prompt = broca_provider::policy::SystemPromptPolicy::TopLevelField;
+    }
+    run.1.variant = Some(broca_provider::variant::FrozenVariant {
+        name: effort.unwrap_or("adaptive").into(),
+        request: VariantRequest::Anthropic {
+            thinking: Some(json!({"type": "adaptive", "display": "summarized"})),
+            effort: effort.map(Into::into),
+        },
+    });
+    run
+}
+
+/// The first request of a run at high effort that follows one run at `before`.
+async fn raised_to_high(before: Option<&str>, persona: bool) -> (String, String) {
+    let earlier = opus_5_6(before, persona);
+    let a = send("r1", earlier.clone(), None, vec![signed("before", false)]).await;
+    let first = body(&earlier.1, &a.outcome.requests[0]);
+    let raised = opus_5_6(Some("high"), persona);
+    let b = send(
+        "r2",
+        raised.clone(),
+        Some(start(a)),
+        vec![signed("after", false)],
+    )
+    .await;
+    (first, body(&raised.1, &b.outcome.requests[0]))
+}
+
+fn assert_keeps_the_prefix(first: &str, second: &str) {
+    let first: Value = serde_json::from_str(first).unwrap();
+    let sent: Value = serde_json::from_str(second).unwrap();
+    assert!(
+        second.contains("signature-before"),
+        "the earlier signed reasoning is dropped: {second}"
+    );
+    assert_eq!(
+        sent.get("output_config"),
+        first.get("output_config"),
+        "the request's own effort changed"
+    );
+    assert!(
+        second.contains(r#""content":[],"output_config":{"effort":"high"}"#),
+        "the new effort is not sent with the new message: {second}"
+    );
+}
+
+#[tokio::test]
+async fn raising_a_named_effort_keeps_the_prefix_with_an_api_key() {
+    let (first, second) = raised_to_high(Some("medium"), false).await;
+    assert_keeps_the_prefix(&first, &second);
+}
+
+#[tokio::test]
+async fn raising_a_named_effort_keeps_the_prefix_on_a_claude_sign_in() {
+    let (first, second) = raised_to_high(Some("medium"), true).await;
+    assert_keeps_the_prefix(&first, &second);
+}
+
+#[tokio::test]
+async fn raising_the_models_default_effort_keeps_the_prefix_with_an_api_key() {
+    let (first, second) = raised_to_high(None, false).await;
+    assert_keeps_the_prefix(&first, &second);
+}
+
+#[tokio::test]
+async fn raising_the_models_default_effort_keeps_the_prefix_on_a_claude_sign_in() {
+    let (first, second) = raised_to_high(None, true).await;
+    assert_keeps_the_prefix(&first, &second);
+}
+
+/// Changing the effort of an agent also refreshes its plan. The refreshed plan has the same
+/// tools and system text, so applying it changes no earlier byte of the request.
+#[tokio::test]
+async fn raising_a_named_effort_with_an_unchanged_plan_refresh_keeps_the_prefix() {
+    use super::conservative::{apply, refresh, APPLY};
+    for persona in [false, true] {
+        let earlier = opus_5_6(Some("medium"), persona);
+        let a = send("r1", earlier.clone(), None, vec![signed("before", false)]).await;
+        let first = body(&earlier.1, &a.outcome.requests[0]);
+        let raised = opus_5_6(Some("high"), persona);
+        let b = APPLY
+            .scope(
+                apply(1, None),
+                Box::pin(send(
+                    "r2",
+                    raised.clone(),
+                    Some(refresh(a, 1)),
+                    vec![signed("after", false)],
+                )),
+            )
+            .await;
+        assert_keeps_the_prefix(&first, &body(&raised.1, &b.outcome.requests[0]));
+    }
+}

@@ -363,12 +363,15 @@ pub fn run_started_unit(
     run_id: &RunId,
     submission_id: Option<broca_protocol::SubmissionId>,
     rich_ui: Option<broca_protocol::RichUiStamp>,
-    reply_method: Option<broca_protocol::reply_method::ReplyMethod>,
+    reply: broca_protocol::turn_end_stamp::PlanReply,
 ) -> (ControlUnit, cortexkit_role_llm_runner::live::LiveEvent) {
     use cortexkit_role_llm_runner::live::{self, LiveEvent};
     let mut started = live::RunStarted::new(run_id.0.clone());
     started.rich_ui = rich_ui;
-    started.reply_method = reply_method;
+    started.reply_method = reply.reply_method;
+    started.turn_end_word = reply
+        .turn_end_word
+        .filter(|_| broca_protocol::TURN_END_STAMP_SERVED);
     (
         ControlUnit::RunStarted {
             run_id: run_id.clone(),
@@ -546,5 +549,40 @@ mod schema_pin_tests {
         bad.schema_digest = "not hex".into();
         assert_eq!(schema_pin_text("work", &bad), None);
         assert_eq!(schema_pin_text("", &pin(None)), None);
+    }
+}
+
+#[cfg(test)]
+mod run_start_tests {
+    use super::run_started_unit;
+    use broca_protocol::{turn_end_stamp::PlanReply, RunId, TURN_END_STAMP_SERVED};
+    use serde_json::{json, Value};
+
+    /// The contract's run starts, made by this runner from what their plans say.
+    #[test]
+    fn a_run_start_names_the_word_of_its_plan_or_that_it_has_none() {
+        let file = cortexkit_role_llm_runner::vectors::file("turn-end-stamp.json").unwrap();
+        let samples: Value = serde_json::from_str(file).unwrap();
+        let events = samples["events"].as_array().unwrap().iter();
+        let starts: Vec<_> = events
+            .map(|case| &case["event"])
+            .filter(|event| event["type"] == "run_started")
+            .collect();
+        assert_eq!(starts.len(), 2);
+        let started = |run_id: &Value, reply| {
+            let run_id = RunId(run_id.as_str().unwrap().into());
+            json!(run_started_unit(&run_id, None, None, reply).1)
+        };
+        for sample in starts {
+            // The two members of the event are the ones a plan's reply has.
+            let reply: PlanReply = serde_json::from_value(sample.clone()).unwrap();
+            let mut expected = sample.clone();
+            if !TURN_END_STAMP_SERVED {
+                expected.as_object_mut().unwrap().remove("turn_end_word");
+            }
+            assert_eq!(started(&sample["run_id"], reply), expected);
+        }
+        let unknown = started(&json!("run-9"), PlanReply::default());
+        assert_eq!(unknown, json!({"type": "run_started", "run_id": "run-9"}));
     }
 }

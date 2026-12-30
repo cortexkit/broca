@@ -175,6 +175,7 @@ async fn run_event_get_uses_stamped_module_and_stored_subject_after_session_chec
     let registry = Arc::new(LineageRegistry::new_with_run_index(
         Arc::new(NoActor),
         Some(store.clone()),
+        &[],
     ));
     registry.set_session_address_inventory(store);
     let (client, server) = tokio::io::duplex(64 * 1024);

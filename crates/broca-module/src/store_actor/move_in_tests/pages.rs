@@ -5,9 +5,9 @@
 //!
 //! # What may differ
 //!
-//! [`moved`] and [`sealed`] are the only places that let something differ. All of it stands in the
-//! message itself, not beside it, and either says how a request is built or has no place in the
-//! package that a chat moves in:
+//! [`moved`] and [`sealed`] are the only places that let something differ. Nearly all of it stands
+//! in the message itself, not beside it. It either says how a request is built or has no place in
+//! the package that a chat moves in:
 //!
 //! - `turn_system` of a system message says where the next request puts it. A system message that
 //!   came along stays at its place.
@@ -61,6 +61,7 @@ async fn said_on_pages_of<B: SessionBackend>(
             request.include_display_facts = everything;
             request.include_rich_ui = everything;
             request.include_reply_method = everything;
+            request.include_turn_end_word = everything;
             let page = crate::store_read::serve_view(session, parts, &request).await;
             let page = page.unwrap();
             from = page.messages.last().unwrap().ordinal + 1;
@@ -118,6 +119,10 @@ fn is_providers_own(kind: &Value) -> bool {
 fn moved(before: &mut Said, after: &mut Said, twins: bool) {
     let cut = blocks(before).count() != blocks(after).count();
     let mut names = BTreeSet::new();
+    assert_eq!(
+        before["read"].get("turn_end_word"),
+        after["read"].get("turn_end_word")
+    );
     for (own, came) in blocks(before).zip(blocks(after)).filter(|_| !cut) {
         let text = |block: &Value| block["output"]["message"].as_str().map(str::to_owned);
         if own["output"]["code"].is_string() {
@@ -236,6 +241,7 @@ async fn same_when_closed<B: SessionBackend>(session: &Session<B>, open: &BTreeM
         include_display_facts: true,
         include_rich_ui: true,
         include_reply_method: true,
+        include_turn_end_word: true,
         without_imported_facts: true,
         ..Default::default()
     };
@@ -299,6 +305,7 @@ fn carried_on(came: &[Entry], leaves: &[Entry]) {
         let own_row = |part: &Part| matches!(part, Part::Tool(tool) if tool.result_entry.is_some());
         let split = leaves.parts.iter().any(own_row) && !came.parts.iter().any(own_row);
         let [mut came, mut leaves] = [came, leaves].map(|entry| json!(entry.facts));
+        assert_eq!(came.get("turn_end_word"), leaves.get("turn_end_word"));
         if split {
             // The results got a row of their own, which is the run's last one now.
             for facts in [&mut came, &mut leaves] {
@@ -424,7 +431,7 @@ fn from_another_runner(picture: &[u8]) -> Vec<Entry> {
                 {"kind": "tool", "id": "1", "call_id": "t-2", "name": "read", "input": {},
                     "status": "error"},
                 {"kind": "text", "id": "2", "text": "I looked."}],
-            "facts": {"written_at": 3, "completed_at": 4,
+            "facts": {"written_at": 3, "completed_at": 4, "turn_end_word": "sent",
                 "run": {"run_id": "their-run", "episode": "their-run", "final": true},
                 "part_orders": [{"part": "0", "order": 0}, {"part": "1", "order": 1},
                     {"part": "2", "order": 2}],
@@ -442,7 +449,8 @@ fn from_another_runner(picture: &[u8]) -> Vec<Entry> {
             "facts": {"written_at": 5, "sender": "example-module", "delivered_as":
                 {"mode": "tool_result", "call_key": "k-1", "call_carrier": "their-runner"}}},
         {"role": "assistant", "parts": [{"kind": "text", "id": "0", "text": "Stopped."}],
-            "facts": {"written_at": 6, "runner_entry": {"code": "host_stored_no_reply"}}},
+            "facts": {"written_at": 6, "turn_end_word": null,
+                "runner_entry": {"code": "host_stored_no_reply"}}},
     ]);
     let numbered = entries.as_array().unwrap().iter().zip(1..);
     let numbered = numbered.map(|(entry, number)| {
@@ -645,13 +653,29 @@ async fn a_moved_chat_reads_as_it_did() {
     let form = Some(SignatureForm::OpenAiResponses);
     let (mut actor, _) = taken_in(packed, form).await;
     // Nothing has run here yet, and the chat could go straight back. Their pages are the measure.
-    carried_on(&theirs, &entries_of(&actor.session).await);
+    let leaves = entries_of(&actor.session).await;
+    carried_on(&theirs, &leaves);
+    let stamps: Vec<_> = leaves
+        .iter()
+        .filter_map(|entry| json!(entry.facts).get("turn_end_word").cloned())
+        .collect();
+    assert_eq!(stamps, [json!("sent"), Value::Null]);
     let taken = said(&actor.session, &MemoryParts::default()).await;
     let first = &taken[&1]["read"];
     assert_eq!(first["delivered_as"], json!({"mode": "idle_start"}));
     let reply = &taken[&3]["read"];
     assert_eq!(reply["run"]["run_id"], "their-run");
     assert_eq!(reply["completed_at"], 4);
+    // Read from the package: a word, a plan without one, and nothing recorded.
+    let word = |ordinal: u64, place| taken[&ordinal][place].get("turn_end_word");
+    let by_the_host = |said: &&Said| said["read"].get("runner_entry").is_some();
+    let by_the_host = taken.values().find(by_the_host).unwrap();
+    for place in ["read", "display"] {
+        assert_eq!(word(3, place), Some(&json!("sent")));
+        assert_eq!(by_the_host[place].get("turn_end_word"), Some(&Value::Null));
+        assert_eq!(word(1, place), None);
+    }
+    assert_eq!(word(3, "plain"), None);
     assert_eq!(reply["part_orders"][2], json!({"part": "m2#2", "order": 2}));
 
     let mut parts = MemoryParts::default();

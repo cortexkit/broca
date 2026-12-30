@@ -1079,6 +1079,10 @@ pub struct ReadParams {
     /// Expose the assistant message's stored reply method beside its mid.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub include_reply_method: bool,
+    /// Expose, beside its mid, what the plan of an assistant message said about its end-of-turn
+    /// word.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_turn_end_word: bool,
     /// Opt in to stored client identity and per-call timing beside each message, never in it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub include_display_facts: bool,
@@ -1241,6 +1245,12 @@ pub struct SessionReadMessage {
         deserialize_with = "broca_protocol::reply_method::deserialize_optional"
     )]
     pub reply_method: Option<broca_protocol::reply_method::ReplyMethod>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "broca_protocol::turn_end_stamp::deserialize_optional"
+    )]
+    pub turn_end_word: Option<broca_protocol::turn_end_stamp::TurnEndStamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_fallback: Option<cortexkit_role_llm_runner::display::ModelFallback>,
     /// The model that wrote an assistant message, as recorded with it. Absent when unknown.
@@ -1347,6 +1357,8 @@ impl Serialize for SessionReadMessage {
             mid: &'a str,
             #[serde(skip_serializing_if = "Option::is_none")]
             reply_method: Option<broca_protocol::reply_method::ReplyMethod>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            turn_end_word: &'a Option<broca_protocol::turn_end_stamp::TurnEndStamp>,
             message: Body<'a>,
             #[serde(
                 skip_serializing_if = "Option::is_none",
@@ -1406,6 +1418,7 @@ impl Serialize for SessionReadMessage {
             ordinal: self.ordinal,
             mid: &self.mid,
             reply_method: self.reply_method,
+            turn_end_word: &self.turn_end_word,
             message: Body(&self.message, self.described.as_ref()),
             run: &self.run,
             tool_calls: &self.tool_calls,

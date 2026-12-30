@@ -60,18 +60,29 @@ async fn how_a_reply_is_shown_travels() {
                 facts.rich_ui = Some(stamp.into());
             } else {
                 facts.reply_method = Some("say".into());
+                facts.turn_end_word = Some("".into());
             }
         }
     }
     assert_eq!(replies, 2);
     let session = session(batches).await;
     let exported = check(&session, &MemoryParts::default()).await.unwrap();
+    // The export knows that the plan of the last reply had no end-of-turn word, and that nobody
+    // recorded it for the first. The package must preserve that difference.
+    let words: Vec<_> = exported
+        .iter()
+        .filter(|message| message.entry.role == NeutralRole::Assistant)
+        .map(|message| message.facts.get("turn_end_word"))
+        .collect();
+    assert_eq!(words, [None, Some(&Value::Null)]);
     let entries = encoded(to_package(&exported).unwrap());
     let facts: Vec<_> = entries.iter().map(|entry| json!(entry.facts)).collect();
     assert_eq!(facts[1]["rich_ui"]["catalog_digest"], json!(digest));
     assert_eq!(facts[1].get("reply_method"), None);
+    assert_eq!(facts[1].get("turn_end_word"), None);
     let last = facts.last().unwrap();
     assert_eq!(last["reply_method"], "say");
+    assert_eq!(last.get("turn_end_word"), Some(&Value::Null));
     assert_eq!(last.get("rich_ui"), None);
 }
 

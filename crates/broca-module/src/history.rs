@@ -130,6 +130,7 @@ pub fn project(entry: &SessionReadMessage, limits: Option<&Limits>) -> DisplayRo
     row.changed_by.clone_from(&entry.changed_by);
     if entry.message.role == Role::Assistant {
         row.reply_method = entry.reply_method;
+        row.turn_end_word.clone_from(&entry.turn_end_word);
     }
     row
 }
@@ -326,6 +327,8 @@ pub async fn read<H: ServeHandler + ?Sized>(
         read.history_version = Some(head.history_version);
         read.include_rich_ui = request.form() == HistoryForm::Display;
         read.include_reply_method = request.form() == HistoryForm::Display;
+        read.include_turn_end_word =
+            request.form() == HistoryForm::Display && broca_protocol::TURN_END_STAMP_SERVED;
         // Raw history also reports positive sender evidence, but no other opt-in envelope facts.
         read.include_display_facts = true;
         read.include_sealed = request.include_sealed;

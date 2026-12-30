@@ -741,6 +741,7 @@ mod tests {
                 tool_times: Vec::new(),
                 rich_ui: None,
                 reply_method: None,
+                turn_end_word: None,
                 model_fallback: None,
                 reply_model: None,
                 written_at: None,

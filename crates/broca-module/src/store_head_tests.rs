@@ -3,6 +3,8 @@ use serde_json::json;
 
 #[path = "store_head_tests/mid_run.rs"]
 mod mid_run;
+#[path = "store_head_tests/plan_reply.rs"]
+mod plan_reply;
 
 fn facts(selection: Option<PlanModel>, run_model: Option<HeadModel>) -> HeadFacts {
     HeadFacts {

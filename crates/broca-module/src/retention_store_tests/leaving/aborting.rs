@@ -1,9 +1,7 @@
-//! Aborting a move in the session it brought the chat to, and ending moves in a module that doesn't
-//! offer them any more.
+//! Cancelling a transfer before the new session starts and finishing a transfer after restart.
 
 use super::*;
 use crate::harness_move::{AbortRequest, MoveAnswer, MoveCaller, MoveRefusal, MoveRequest};
-use crate::sealed_history::offer::HarnessSwitch;
 use broca_session_store::record::HarnessThawed;
 use cortexkit_role_llm_runner::ops;
 
@@ -233,12 +231,40 @@ async fn an_abort_stopped_at_any_step_is_finished() {
     }
 }
 
-/// A module that doesn't offer to move chats still ends what a move began: it lifts a freeze,
-/// drops a session that a move brought, leaves one, and releases its part. To anybody else, for
-/// any other chat and for every other operation the methods are unknown.
+/// If the destination cannot apply the initial view, the coordinator can prepare the same frozen chat again.
+/// A delayed abort of the first destination must not delete the second one.
 #[tokio::test]
-async fn without_the_offer_only_the_ends_of_a_move_are_answered() {
-    let chat = Move::new("unoffered").await;
+async fn a_second_import_after_abort_is_independent_of_the_first_destination() {
+    let chat = Move::new("second-import").await;
+    let rig = &chat.rig;
+    let mut request = chat.request.clone();
+    request.move_id = MOVE.into();
+    chat.ask(rig, &request).await.unwrap();
+    assert_eq!(chat.held(rig).await, 1);
+    assert_eq!(rig.abort(&chat.second).await, Ok(MoveAnswer::Dropped));
+    assert!(!rig.stored(&chat.second));
+    let retry = rig.key("retry");
+    request.session_name = Some(retry.session.clone());
+    request.request_key = "second-import".into();
+    let imported = take(rig, &retry, &request).await.unwrap();
+    assert_eq!(rig.abort(&chat.second).await, Ok(MoveAnswer::Aborted));
+    assert!(rig.stored(&retry));
+    assert_eq!(take(rig, &retry, &request).await.unwrap(), imported);
+    let view = rig.runtime.current_view(&retry).await.unwrap().unwrap();
+    assert_eq!(view.head().earlier()[0].part, chat.part);
+    let source = rig
+        .runtime
+        .current_view(&chat.first)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(source.operations.harness_freeze.is_some());
+}
+
+/// The session owner can finish a transfer after a restart. Another caller cannot.
+#[tokio::test]
+async fn only_the_owner_can_finish_a_move_after_restart() {
+    let chat = Move::new("after-restart").await;
     let (first, second) = (&chat.first, &chat.second);
     let mut request = chat.request.clone();
     request.move_id = MOVE.into();
@@ -252,29 +278,20 @@ async fn without_the_offer_only_the_ends_of_a_move_are_answered() {
     let ending = json!({"move_id": MOVE, "request_key": "end"});
     let release = serde_json::to_value(release_request(&chat.part)).unwrap();
 
-    for method in crate::sealed_history::offer::operations() {
-        let params = match method {
-            ops::SEALED_HISTORY_RELEASE_PART => release.clone(),
-            _ => ending.clone(),
-        };
-        // Neither a chat that no move touched, nor a session that isn't there, nor a caller who
-        // may not ask. The part's session wasn't left yet.
-        for key in [&plain, &from_a_file, &rig.key("nowhere")] {
-            let answer = rig.asked(key, &me, method, params.clone()).await;
-            assert_eq!(answer, None, "{method}");
-        }
+    let denied = Some(Err("harness_move_not_permitted"));
+    for method in [ops::HARNESS_MOVE_ABORT, ops::SEALED_HISTORY_LEAVE] {
         for key in [first, second] {
-            let answer = rig.asked(key, &stranger, method, params.clone()).await;
-            assert_eq!(answer, None, "{method}");
-        }
-        if !matches!(method, ops::HARNESS_MOVE_ABORT | ops::SEALED_HISTORY_LEAVE) {
-            let answer = rig.asked(first, &me, method, params).await;
-            assert_eq!(answer, None, "{method}");
+            let answer = rig.asked(key, &stranger, method, ending.clone()).await;
+            assert_eq!(answer, denied, "{method}");
         }
     }
-    // A chat that a move brought and none has frozen can only have that move aborted.
-    let leave = rig.asked(second, &me, ops::SEALED_HISTORY_LEAVE, ending.clone());
-    assert_eq!(leave.await, None);
+    for key in [&plain, &from_a_file, &rig.key("nowhere"), second] {
+        let answer = rig
+            .asked(key, &me, ops::SEALED_HISTORY_LEAVE, ending.clone())
+            .await;
+        assert_eq!(answer, Some(Err("session_not_frozen")));
+    }
+    assert!(rig.stored(&plain) && rig.stored(&from_a_file));
     let dropped = rig.asked(second, &me, ops::HARNESS_MOVE_ABORT, ending.clone());
     assert_eq!(dropped.await, Some(Ok(json!({}))));
     assert!(!rig.stored(second));
@@ -307,21 +324,22 @@ async fn without_the_offer_only_the_ends_of_a_move_are_answered() {
     }
     let method = ops::SEALED_HISTORY_RELEASE_PART;
     let refused = rig.asked(&plain, &stranger, method, release.clone()).await;
-    assert_eq!(refused, None);
+    assert_eq!(refused, denied);
     let mut elsewhere = release.clone();
     elsewhere["part"]["store"] = json!("thalamus-harness");
-    assert_eq!(rig.asked(&plain, &me, method, elsewhere).await, None);
+    assert_eq!(
+        rig.asked(&plain, &me, method, elsewhere).await,
+        Some(Err("invalid_params"))
+    );
     let released = rig.asked(&plain, &me, method, release.clone()).await;
     assert_eq!(released, Some(Ok(json!({"released": true}))));
 }
 
-/// With the offer every operation answers, whoever asks, and says itself who may.
+/// Every transfer method checks its own parameters, even on a newly started runner.
 #[tokio::test]
-async fn with_the_offer_every_operation_is_answered() {
+async fn every_transfer_operation_is_answered() {
     let chat = Move::new("offered").await;
     let rig = &chat.rig;
-    rig.registry
-        .offer_harness_switch(HarnessSwitch::reading(&[]));
     for method in crate::sealed_history::offer::operations() {
         let me = owner();
         let answer = rig.asked(&chat.first, &me, method, json!({"later": 1}));

@@ -35,10 +35,7 @@ pub fn checks_its_caller(method: &str) -> bool {
     offer::operations().any(|operation| operation == method)
 }
 
-/// Answers `method` for the caller of a route bound to `session`, which is in `project`, or
-/// `None` when it is a method this module doesn't know: any other one, and each of these while
-/// the module doesn't offer to move chats and nothing of a move is there to end
-/// ([`offer::ends_a_move`]).
+/// Answers a transfer operation, or returns `None` for an unrelated method.
 pub async fn answer(
     registry: &LineageRegistry,
     session: &LineageKey,
@@ -49,15 +46,6 @@ pub async fn answer(
     params: &Value,
 ) -> Option<Result<Value, SealedHistoryError>> {
     let decoded = decode(method, params)?;
-    if registry.harness_switch().is_none() {
-        let request = decoded.as_ref().ok();
-        let ends = offer::ends_a_move(registry, session, principal, scope, method, request);
-        match ends.await {
-            Ok(true) => {}
-            Ok(false) => return None,
-            Err(error) => return Some(Err(error)),
-        }
-    }
     Some(match decoded {
         Ok(operation) => run(registry, session, principal, scope, project, operation).await,
         Err(error) => Err(error),

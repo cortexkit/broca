@@ -4063,6 +4063,12 @@ async fn send_serve_error(
         }
     };
     let mut body = ErrorBody::new(code, err.to_string());
+    if let ServeError::TagReadRefused {
+        cause: Some(cause), ..
+    } = err
+    {
+        body = body.with_detail(serde_json::json!({"cause": cause}));
+    }
     if matches!(err, ServeError::HistoryRewriting) {
         body = body.with_detail(serde_json::json!({"class": HISTORY_REWRITING_REFUSAL.1}));
     }

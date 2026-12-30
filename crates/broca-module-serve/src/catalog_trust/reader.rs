@@ -294,6 +294,14 @@ impl CatalogTrustReader {
         let _ = saved.wait_for(|saved| *saved >= revision).await.unwrap();
     }
 
+    /// Waits until the newest state is on disk and no write of an older one still runs.
+    #[cfg(any(test, feature = "test-clock"))]
+    pub(super) async fn writes_ended_for_test(&self) {
+        self.save_observed_for_test().await;
+        let mut running = self.writer.running();
+        let _ = running.wait_for(|writes| *writes == 0).await.unwrap();
+    }
+
     /// A reader whose process-open marker is on disk before it starts, for tests that are not
     /// about writing the marker.
     #[cfg(any(test, feature = "test-clock"))]

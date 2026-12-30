@@ -160,6 +160,11 @@ impl Rig {
     fn sent(&self) -> usize {
         self.cloudflare.received().len()
     }
+
+    async fn remove(self) {
+        self.trust.writes_ended().await;
+        broca_test_support::remove_rig_dir(&self.root);
+    }
 }
 
 fn floor(root: &Path) -> std::path::PathBuf {
@@ -276,7 +281,7 @@ async fn blocked_item_spend(kind: Kind) {
         assert_eq!(rig.sent(), 2 + sends);
         assert_eq!(spent(&reopened.store), 1_100);
         drop(reopened);
-        broca_test_support::remove_rig_dir(&rig.root);
+        rig.remove().await;
     }
 }
 
@@ -325,7 +330,7 @@ async fn resumed_under_another_list(kind: Kind) {
                 "The model list changed while this run was active."
             );
         }
-        broca_test_support::remove_rig_dir(&rig.root);
+        rig.remove().await;
     }
 }
 
@@ -390,7 +395,7 @@ async fn tool_stops_with_its_list(kind: Kind) {
     assert!(refusal.message.contains("withdrawn"), "{refusal:?}");
     assert_eq!(refusal_spend(&refusal), Ok(RefusalSpend::NoSpend));
     drop(tools);
-    broca_test_support::remove_rig_dir(&rig.root);
+    rig.remove().await;
 }
 
 #[tokio::test]

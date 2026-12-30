@@ -134,7 +134,8 @@ pub(crate) struct StepReplay<T> {
     current: Option<Vec<T>>,
     /// The stamp change still applies to another attempt of this same logical step.
     stamp: Option<(u64, T)>,
-    reply_method: Option<(u64, T)>,
+    /// The same for a change of what the plan says about replies, one for each value.
+    reply_changes: Vec<(u64, T)>,
 }
 
 impl<T> Default for StepReplay<T> {
@@ -142,7 +143,7 @@ impl<T> Default for StepReplay<T> {
         Self {
             current: None,
             stamp: None,
-            reply_method: None,
+            reply_changes: Vec::new(),
         }
     }
 }
@@ -153,10 +154,10 @@ impl<T: Clone> StepReplay<T> {
         match record {
             S::StepStart(start) => {
                 self.stamp.take_if(|(step, _)| *step != start.step_id);
-                self.reply_method
-                    .take_if(|(step, _)| *step != start.step_id);
+                self.reply_changes
+                    .retain(|(step, _)| *step == start.step_id);
                 self.current = Some(
-                    self.reply_method
+                    self.reply_changes
                         .iter()
                         .chain(&self.stamp)
                         .map(|(_, value)| value.clone())
@@ -166,7 +167,7 @@ impl<T: Clone> StepReplay<T> {
             S::RunStart(_) | S::RunEnd(_) => {
                 self.current = None;
                 self.stamp = None;
-                self.reply_method = None;
+                self.reply_changes.clear();
             }
             S::BatchEnd(_) | S::Pause(_) => {
                 self.current = None;
@@ -187,8 +188,8 @@ impl<T: Clone> StepReplay<T> {
         self.current.get_or_insert_with(Vec::new).push(value);
     }
 
-    pub(crate) fn apply_reply_method(&mut self, step: u64, value: T) {
-        self.reply_method = Some((step, value.clone()));
+    pub(crate) fn apply_reply_change(&mut self, step: u64, value: T) {
+        self.reply_changes.push((step, value.clone()));
         self.current.get_or_insert_with(Vec::new).push(value);
     }
 
