@@ -234,7 +234,10 @@ fn doctor_log_manifest_passes_the_pinned_generators_check() {
         stored_metadata, metadata,
         "doctor-manifest.json names another module, repository or log glob"
     );
-    let cargo_metadata = Command::new(env!("CARGO"))
+    // Cargo names itself to what it runs. The path from the build can be missing: CI compiles these
+    // tests for Intel Macs on another machine, with another toolchain.
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| env!("CARGO").into());
+    let cargo_metadata = Command::new(cargo)
         .current_dir(crate_dir)
         // Without `--no-deps`, Cargo reads every dependency's own manifest, and a CI job that runs
         // prebuilt tests has downloaded none of them.
