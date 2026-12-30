@@ -1330,6 +1330,46 @@ class WorkflowGraph(unittest.TestCase):
         self.assertEqual(cache['with']['shared-key'],
                          "oldest-macos-${{ matrix.arch }}-${{ matrix.part == 'libraries' && 'libraries' || 'service' }}")
 
+    def test_mac_fixtures_share_a_fresh_build_directory_outside_the_runner_cache(self):
+        steps = self.workflow('oldest-macos.yml')['jobs']['tests']['steps']
+        build, = [step for step in steps if step.get('name') == 'Build the service, the vault and the stand-in tools']
+        self.assertEqual(build['if'], "matrix.part == 'real service'")
+        self.assertEqual(build['working-directory'], '.')
+        # Exercise the actual copy commands with the outputs of each build, not a
+        # directory already populated with programs from some earlier job.
+        stub = '''cargo() {
+    test "$1 $2 $3" = 'build --locked --manifest-path'
+    printf '%s\\n' "$CARGO_TARGET_DIR" >> targets
+    case "$4" in
+        subconscious/Cargo.toml)
+            test "$*" = "build --locked --manifest-path $4 -p subc-core --features test-support --bins"
+            set -- ck-subc fake-aft-stub ck ;;
+        claustrum/Cargo.toml)
+            test "$*" = "build --locked --manifest-path $4 -p credentials-module --bins"
+            set -- ck-claustrum ck-auth ;;
+        broca/crates/broca-module-serve/tests/support/fake-surface/Cargo.toml) set -- fake-surface ;;
+        *) exit 2 ;;
+    esac
+    mkdir -p "$CARGO_TARGET_DIR/debug"
+    for program; do echo "$program" > "$CARGO_TARGET_DIR/debug/$program"; done
+}
+'''
+        with tempfile.TemporaryDirectory(prefix='mac fixtures ') as tmp:
+            root = Path(tmp).resolve()
+            scratch = root / 'job temp'
+            scratch.mkdir()
+            result = subprocess.run(['bash', '-ec', stub + build['run']], cwd=root, text=True,
+                                    capture_output=True, env={**os.environ, 'RUNNER_TEMP': scratch.name,
+                                                              'CARGO_TARGET_DIR': 'runner'})
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            targets = (root / 'targets').read_text().splitlines()
+            self.assertEqual(len(targets), 3)
+            self.assertEqual(len(set(targets)), 1)
+            self.assertEqual((root / targets[0]).parent, scratch)
+            self.assertFalse((root / targets[0]).exists())
+            for name in ('ck-subc', 'fake-aft-stub', 'ck', 'ck-claustrum', 'ck-auth', 'fake-surface'):
+                self.assertEqual((root / 'bin' / name).read_text().strip(), name)
+
     def test_oldest_macos_refuses_a_mismatched_runner_architecture(self):
         steps = self.workflow('oldest-macos.yml')['jobs']['tests']['steps']
         guard, = [step for step in steps if step.get('name') == 'Require the native runner architecture']

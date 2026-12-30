@@ -100,15 +100,19 @@ jobs:
         if: matrix.part == 'real service'
         working-directory: .
         run: |
+          # Reuse common dependencies across the three locked builds. Keep their
+          # products out of the runner's build cache and free the space before tests.
+          fixtures=$(mktemp -d "$RUNNER_TEMP/fixtures.XXXXXX")
+          export CARGO_TARGET_DIR="$fixtures"
           mkdir -p bin
           # With its test support, which the tests of protected settings need.
           cargo build --locked --manifest-path subconscious/Cargo.toml -p subc-core --features test-support --bins
-          cp subconscious/target/debug/{ck-subc,fake-aft-stub,ck} bin/
+          cp "$fixtures"/debug/{ck-subc,fake-aft-stub,ck} bin/
           cargo build --locked --manifest-path claustrum/Cargo.toml -p credentials-module --bins
-          cp claustrum/target/debug/{ck-claustrum,ck-auth} bin/
-          cargo build --locked --manifest-path broca/crates/broca-module-serve/tests/support/fake-surface/Cargo.toml --target-dir fake-surface-target
-          cp fake-surface-target/debug/fake-surface bin/
-          rm -rf subconscious/target claustrum/target/debug/{deps,build} fake-surface-target
+          cp "$fixtures"/debug/{ck-claustrum,ck-auth} bin/
+          cargo build --locked --manifest-path broca/crates/broca-module-serve/tests/support/fake-surface/Cargo.toml
+          cp "$fixtures"/debug/fake-surface bin/
+          rm -rf "$fixtures"
       - name: Install the pinned bus server for the tests
         if: matrix.part == 'real service'
         run: python3 scripts/install-ci-nats.py
