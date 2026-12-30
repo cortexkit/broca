@@ -10,6 +10,8 @@ on:
 
 permissions:
   contents: read
+  # The Intel machine downloads what another job of this run has built for it.
+  actions: read
 
 concurrency:
   group: oldest-macos-${{ github.ref }}${{ !startsWith(github.ref, 'refs/heads/train/') && format('-{0}', github.sha) || '' }}
@@ -32,6 +34,61 @@ jobs:
     with:
       workflow_file: oldest-macos.yml
 
+  # GitHub's Intel machines can run these tests but not compile them: see scripts/mac-service-tests.sh.
+  intel-programs:
+    needs: [already_tested]
+    if: ${{ !cancelled() && needs.already_tested.outputs.already_tested != 'true' }}
+    name: Programs for macOS 15 Intel
+    runs-on: macos-15
+    timeout-minutes: 120
+    defaults:
+      run:
+        working-directory: broca
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          path: broca
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable branch, given the version
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: x86_64-apple-darwin
+      - uses: taiki-e/install-action@2eb6de229bc778f7df20e106e4b34e9a364c73e6 # nextest
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: broca -> target
+          shared-key: oldest-macos-intel-programs
+          cache-on-failure: 'true'
+      - name: Load the pinned revisions of the service and the vault
+        run: grep -E '^(SUBC_REV|CLAUSTRUM_REV)=' scripts/ci-fixture-revisions.conf >> "$GITHUB_ENV"
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          repository: cortexkit/subconscious
+          ref: ${{ env.SUBC_REV }}
+          path: subconscious
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          repository: cortexkit/claustrum
+          ref: ${{ env.CLAUSTRUM_REV }}
+          path: claustrum
+      - name: Build the service, the vault and the stand-in tools
+        working-directory: .
+        run: bash broca/scripts/build-mac-fixtures.sh "$RUNNER_TEMP/intel/bin" x86_64-apple-darwin
+      - name: Compile the integration tests
+        env:
+          NEXTEST_PROFILE: ci
+        run: bash scripts/mac-service-tests.sh archive "$RUNNER_TEMP/intel/tests" x86_64-apple-darwin
+      # An archive of its own, because an artifact doesn't keep that a file is a program.
+      - run: tar -C "$RUNNER_TEMP/intel" -cf "$RUNNER_TEMP/intel.tar" bin tests
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: oldest-macos-intel-programs
+          path: ${{ runner.temp }}/intel.tar
+          compression-level: 0
+          retention-days: 3
+
   tests:
     needs: [already_tested]
     if: ${{ !cancelled() && needs.already_tested.outputs.already_tested != 'true' }}
@@ -42,19 +99,23 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [libraries, real service]
-        arch: [arm64, x86_64]
         include:
-          - arch: arm64
+          - part: libraries
+            arch: arm64
             runner: macos-15
             os_name: macOS 15
-          - arch: x86_64
+          - part: real service
+            arch: arm64
+            runner: macos-15
+            os_name: macOS 15
+          - part: libraries
+            arch: x86_64
             runner: macos-15-intel
             os_name: macOS 15 Intel
     defaults:
       run:
         working-directory: broca
-    steps:
+    steps: &test_steps
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
@@ -73,6 +134,7 @@ jobs:
           toolchain: ${{ env.RUST_VERSION }}
       - uses: taiki-e/install-action@2eb6de229bc778f7df20e106e4b34e9a364c73e6 # nextest
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: matrix.part == 'libraries' || matrix.arch == 'arm64'
         with:
           workspaces: broca -> target
           shared-key: oldest-macos-${{ matrix.arch }}-${{ matrix.part == 'libraries' && 'libraries' || 'service' }}
@@ -98,22 +160,19 @@ jobs:
           ref: ${{ env.CLAUSTRUM_REV }}
           path: claustrum
       - name: Build the service, the vault and the stand-in tools
-        if: matrix.part == 'real service'
+        if: matrix.part == 'real service' && matrix.arch == 'arm64'
         working-directory: .
+        run: bash broca/scripts/build-mac-fixtures.sh "$GITHUB_WORKSPACE/bin"
+      - name: Take the programs that were built for Intel
+        if: matrix.part == 'real service' && matrix.arch == 'x86_64'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          # Reuse common dependencies across the three locked builds. Keep their
-          # products out of the runner's build cache and free the space before tests.
-          fixtures=$(mktemp -d "$RUNNER_TEMP/fixtures.XXXXXX")
-          export CARGO_TARGET_DIR="$fixtures"
-          mkdir -p bin
-          # With its test support, which the tests of protected settings need.
-          cargo build --locked --manifest-path subconscious/Cargo.toml -p subc-core --features test-support --bins
-          cp "$fixtures"/debug/{ck-subc,fake-aft-stub,ck} bin/
-          cargo build --locked --manifest-path claustrum/Cargo.toml -p credentials-module --bins
-          cp "$fixtures"/debug/{ck-claustrum,ck-auth} bin/
-          cargo build --locked --manifest-path broca/crates/broca-module-serve/tests/support/fake-surface/Cargo.toml
-          cp "$fixtures"/debug/fake-surface bin/
-          rm -rf "$fixtures"
+          python3 -B scripts/download-ci-artifact.py oldest-macos-intel-programs "$RUNNER_TEMP/download"
+          mkdir "$RUNNER_TEMP/intel"
+          tar -xf "$RUNNER_TEMP/download/intel.tar" -C "$RUNNER_TEMP/intel"
+          rm -rf "$RUNNER_TEMP/download"
+          mv "$RUNNER_TEMP/intel/bin" "$GITHUB_WORKSPACE/bin"
       - name: Install the pinned bus server for the tests
         if: matrix.part == 'real service'
         run: python3 scripts/install-ci-nats.py
@@ -145,21 +204,28 @@ jobs:
           CK_AUTH_BIN: ${{ github.workspace }}/bin/ck-auth
           CK_CLAUSTRUM_CHECKOUT: ${{ github.workspace }}/claustrum
           NEXTEST_PROFILE: ci
-          # Two of our largest crates compiled at once make the Intel machine swap: it then did 85
-          # seconds of work in 16 minutes, and the watchdog ended the step.
-          CARGO_BUILD_JOBS: ${{ matrix.arch == 'x86_64' && '1' || '2' }}
         run: |
-          source scripts/rust-test-gate.sh
-          # `--test '*'` instead of `--tests`, which would also compile every crate's own unit tests.
-          # They are the largest programs of all, the other part runs them, and even one of them at a
-          # time made the Intel machine swap.
-          run_phase 'integration tests' cargo nextest run --locked --workspace --test '*' --no-fail-fast "${cargo_feature_args[@]}" -P ci \
-            -E "$nextest_filter"
-          # The one unit test that needs the real service.
-          run_phase 'the service test inside ck-broca' cargo nextest run --locked -p broca-module-serve --bin ck-broca --no-fail-fast \
-            "${cargo_feature_args[@]}" -P ci -E 'test(/::session_close_releases_hook_and_compaction_routes$/)'
-          # The runner contract once more with pictures, as the Mac release lanes run it.
-          run_phase 'tests with pictures' cargo nextest run --locked -p broca-module-serve --no-fail-fast "${cargo_feature_args[@]}" \
-            -F broca-module-serve/test-attachments -P ci --test it --test llm_runner_conformance \
-            -E '(binary(it) and test(media_)) or test(=ck_broca_passes_the_llm_runner_conformance_suite)'
-          BROCA_EXIT_GUARD_FINISHED=1
+          if [ "$(uname -m)" = x86_64 ]; then
+            bash scripts/mac-service-tests.sh replay "$RUNNER_TEMP/intel/tests"
+          else
+            bash scripts/mac-service-tests.sh run
+          fi
+
+  # Apart from the others, because it can start only when its programs are compiled.
+  intel-service-tests:
+    needs: [already_tested, intel-programs]
+    if: ${{ !cancelled() && needs.already_tested.outputs.already_tested != 'true' && needs.intel-programs.result == 'success' }}
+    name: ${{ matrix.os_name }} (${{ matrix.part }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 150
+    strategy:
+      matrix:
+        include:
+          - part: real service
+            arch: x86_64
+            runner: macos-15-intel
+            os_name: macOS 15 Intel
+    defaults:
+      run:
+        working-directory: broca
+    steps: *test_steps

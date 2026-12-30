@@ -1192,7 +1192,8 @@ class WorkflowGraph(unittest.TestCase):
         self.assertEqual(consumers, {('ci.yml', name) for name in (
             'integration', 'linux-deploy', 'production-features', 'unit',
         )} | {('release.yml', 'verify-assets'), ('release.yml', 'publish'),
-              ('release-build.yml', 'starts-on-macos-15')})
+              ('release-build.yml', 'starts-on-macos-15'), ('oldest-macos.yml', 'tests'),
+              ('oldest-macos.yml', 'intel-service-tests')})
 
     def test_release_downloads_each_platform_artifact_into_the_shared_asset_directory(self):
         jobs = self.workflow('release.yml')['jobs']
@@ -1303,15 +1304,17 @@ class WorkflowGraph(unittest.TestCase):
                             for step in jobs['unit']['steps']))
 
     def test_oldest_macos_runs_both_suites_on_each_native_runner(self):
-        job = self.workflow('oldest-macos.yml')['jobs']['tests']
-        matrix = job['strategy']['matrix']
+        jobs = self.workflow('oldest-macos.yml')['jobs']
+        job, intel = jobs['tests'], jobs['intel-service-tests']
         self.assertEqual(job['strategy']['fail-fast'], 'false')
-        self.assertCountEqual(matrix['part'], ['libraries', 'real service'])
-        self.assertCountEqual(matrix['arch'], ['arm64', 'x86_64'])
-        self.assertCountEqual(matrix['include'], [
-            {'arch': 'arm64', 'runner': 'macos-15', 'os_name': 'macOS 15'},
-            {'arch': 'x86_64', 'runner': 'macos-15-intel', 'os_name': 'macOS 15 Intel'},
-        ])
+        rows = [*job['strategy']['matrix']['include'], *intel['strategy']['matrix']['include']]
+        self.assertCountEqual(rows, [
+            {'part': part, 'arch': arch, 'runner': runner, 'os_name': os_name}
+            for part in ('libraries', 'real service')
+            for arch, runner, os_name in (('arm64', 'macos-15', 'macOS 15'),
+                                          ('x86_64', 'macos-15-intel', 'macOS 15 Intel'))])
+        for same in ('name', 'runs-on', 'defaults', 'steps'):
+            self.assertEqual(job[same], intel[same])
         self.assertEqual(job['name'], '${{ matrix.os_name }} (${{ matrix.part }})')
         self.assertEqual(job['runs-on'], '${{ matrix.runner }}')
         steps = {step['name']: step for step in job['steps'] if 'name' in step}
@@ -1320,11 +1323,7 @@ class WorkflowGraph(unittest.TestCase):
         self.assertIn('cargo nextest run --locked --workspace --lib --bins', libraries['run'])
         service = steps['Integration tests against the real service']
         self.assertEqual(service['if'], "matrix.part == 'real service'")
-        # Compiling the unit tests too makes the Intel machine run out of memory.
-        self.assertIn("cargo nextest run --locked --workspace --test '*'", service['run'])
-        self.assertNotIn('--workspace --tests', service['run'])
-        self.assertIn('session_close_releases_hook_and_compaction_routes', service['run'])
-        self.assertIn('ck_broca_passes_the_llm_runner_conformance_suite', service['run'])
+        self.assertIn('scripts/mac-service-tests.sh run', service['run'])
         broker = steps['Install the pinned bus server for the tests']
         self.assertEqual(broker['if'], service['if'])
         self.assertEqual(broker['run'], 'python3 scripts/install-ci-nats.py')
@@ -1333,45 +1332,125 @@ class WorkflowGraph(unittest.TestCase):
         self.assertEqual(cache['with']['shared-key'],
                          "oldest-macos-${{ matrix.arch }}-${{ matrix.part == 'libraries' && 'libraries' || 'service' }}")
 
+    def test_the_intel_machine_runs_what_another_job_compiled_for_it(self):
+        jobs = self.workflow('oldest-macos.yml')['jobs']
+        build, tests = jobs['intel-programs'], jobs['intel-service-tests']
+        self.assertIn('intel-programs', tests['needs'])
+        self.assertEqual(tests['if'], "${{ !cancelled() && needs.already_tested.outputs.already_tested != 'true' && needs.intel-programs.result == 'success' }}")
+        self.assertEqual(build['runs-on'], 'macos-15')
+        toolchain, = [step for step in build['steps'] if step.get('uses', '').startswith('dtolnay/rust-toolchain@')]
+        self.assertEqual(toolchain['with']['targets'], 'x86_64-apple-darwin')
+        runs = [step.get('run', '') for step in build['steps']]
+        self.assertIn('bash broca/scripts/build-mac-fixtures.sh "$RUNNER_TEMP/intel/bin" x86_64-apple-darwin', runs)
+        self.assertIn('bash scripts/mac-service-tests.sh archive "$RUNNER_TEMP/intel/tests" x86_64-apple-darwin', runs)
+        upload = build['steps'][-1]
+        self.assertEqual(upload['with']['name'], 'oldest-macos-intel-programs')
+
+        steps = {step['name']: step for step in tests['steps'] if 'name' in step}
+        native = steps['Build the service, the vault and the stand-in tools']
+        self.assertEqual(native['if'], "matrix.part == 'real service' && matrix.arch == 'arm64'")
+        self.assertEqual(native['working-directory'], '.')
+        self.assertEqual(native['run'], 'bash broca/scripts/build-mac-fixtures.sh "$GITHUB_WORKSPACE/bin"')
+        taken = steps['Take the programs that were built for Intel']
+        self.assertEqual(taken['if'], "matrix.part == 'real service' && matrix.arch == 'x86_64'")
+        self.assertIn('scripts/download-ci-artifact.py ' + upload['with']['name'], taken['run'])
+        service = steps['Integration tests against the real service']
+        self.assertLess(tests['steps'].index(taken), tests['steps'].index(service))
+        for machine, expected in (('x86_64', 'replay {}/intel/tests'), ('arm64', 'run')):
+            with self.subTest(machine=machine), tempfile.TemporaryDirectory(prefix='mac tests ') as tmp:
+                stub = f'uname() {{ echo {machine}; }}\nbash() {{ echo "$*"; }}\n'
+                result = subprocess.run(['bash', '-ec', stub + service['run']], text=True, capture_output=True,
+                                        env={**os.environ, 'RUNNER_TEMP': tmp})
+                self.assertEqual(result.stdout.strip(), 'scripts/mac-service-tests.sh ' + expected.format(tmp))
+
+    def test_mac_service_tests_run_the_same_phases_wherever_they_are_compiled(self):
+        with tempfile.TemporaryDirectory(prefix='mac phases ') as tmp:
+            root = Path(tmp).resolve()
+            (root / 'scripts').mkdir()
+            shutil.copy(ROOT / 'scripts/mac-service-tests.sh', root / 'scripts')
+            # Stands in for the shared gate: the same names, and it only notes what would run.
+            (root / 'scripts/rust-test-gate.sh').write_text(
+                f"cd '{root}'\nrepo_root='{root}'\ncargo_feature_args=(-F some/feature)\n"
+                "nextest_filter='kind(test) and not binary(=live)'\n"
+                "run_phase() { printf '%s\\t' \"$@\" >> calls; echo >> calls; }\n")
+
+            def calls(*args):
+                (root / 'calls').unlink(missing_ok=True)
+                result = subprocess.run(['bash', str(root / 'scripts/mac-service-tests.sh'), *args],
+                                        text=True, capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return [line.rstrip('\t').split('\t') for line in (root / 'calls').read_text().splitlines()]
+
+            def after(call, option):
+                return call[call.index(option) + 1]
+
+            native, built, replayed = calls('run'), calls('archive', str(root / 'out'), 'x86_64-apple-darwin'), \
+                calls('replay', str(root / 'out'))
+            self.assertEqual([call[0] for call in native],
+                             ['integration tests', 'the service test inside ck-broca', 'tests with pictures'])
+            self.assertEqual([call[0] for call in native], [call[0] for call in built])
+            self.assertEqual([call[0] for call in native], [call[0] for call in replayed])
+            for here, there, again in zip(native, built, replayed):
+                self.assertEqual(here[1:5], ['cargo', 'nextest', 'run', '--locked'])
+                self.assertEqual(there[1:5], ['cargo', 'nextest', 'archive', '--locked'])
+                # The same programs with the same features, and then the same tests of them.
+                self.assertEqual(here[5:here.index('-P')], there[5:there.index('--target')])
+                self.assertEqual(after(there, '--target'), 'x86_64-apple-darwin')
+                self.assertEqual(after(there, '--archive-file'), after(again, '--archive-file'))
+                self.assertEqual(after(here, '-E'), after(again, '-E'))
+                for call in (here, again):
+                    self.assertEqual(after(call, '-P'), 'ci')
+                    self.assertIn('--no-fail-fast', call)
+            self.assertEqual(len({after(call, '--archive-file') for call in built}), 3)
+            self.assertIn('--test\t*', '\t'.join(native[0]))
+            self.assertIn('session_close_releases_hook_and_compaction_routes', after(native[1], '-E'))
+            self.assertIn('ck_broca_passes_the_llm_runner_conformance_suite', after(native[2], '-E'))
+            self.assertIn('broca-module-serve/test-attachments', native[2])
+
     def test_mac_fixtures_share_a_fresh_build_directory_outside_the_runner_cache(self):
-        steps = self.workflow('oldest-macos.yml')['jobs']['tests']['steps']
-        build, = [step for step in steps if step.get('name') == 'Build the service, the vault and the stand-in tools']
-        self.assertEqual(build['if'], "matrix.part == 'real service'")
-        self.assertEqual(build['working-directory'], '.')
         # Exercise the actual copy commands with the outputs of each build, not a
         # directory already populated with programs from some earlier job.
         stub = '''cargo() {
     test "$1 $2 $3" = 'build --locked --manifest-path'
     printf '%s\\n' "$CARGO_TARGET_DIR" >> targets
-    case "$4" in
+    manifest=$4 rest=${*:5} out="$CARGO_TARGET_DIR/debug"
+    if [ -n "$FIXTURE_TARGET" ]; then
+        test "${rest%"--target $FIXTURE_TARGET"}" != "$rest"
+        rest=${rest%"--target $FIXTURE_TARGET"} out="$CARGO_TARGET_DIR/$FIXTURE_TARGET/debug"
+    fi
+    case "$manifest" in
         subconscious/Cargo.toml)
-            test "$*" = "build --locked --manifest-path $4 -p subc-core --features test-support --bins"
+            test "${rest% }" = '-p subc-core --features test-support --bins'
             set -- ck-subc fake-aft-stub ck ;;
         claustrum/Cargo.toml)
-            test "$*" = "build --locked --manifest-path $4 -p credentials-module --bins"
+            test "${rest% }" = '-p credentials-module --bins'
             set -- ck-claustrum ck-auth ;;
         broca/crates/broca-module-serve/tests/support/fake-surface/Cargo.toml) set -- fake-surface ;;
         *) exit 2 ;;
     esac
-    mkdir -p "$CARGO_TARGET_DIR/debug"
-    for program; do echo "$program" > "$CARGO_TARGET_DIR/debug/$program"; done
+    mkdir -p "$out"
+    for program; do echo "$program" > "$out/$program"; done
 }
+export -f cargo
 '''
-        with tempfile.TemporaryDirectory(prefix='mac fixtures ') as tmp:
-            root = Path(tmp).resolve()
-            scratch = root / 'job temp'
-            scratch.mkdir()
-            result = subprocess.run(['bash', '-ec', stub + build['run']], cwd=root, text=True,
-                                    capture_output=True, env={**os.environ, 'RUNNER_TEMP': scratch.name,
-                                                              'CARGO_TARGET_DIR': 'runner'})
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            targets = (root / 'targets').read_text().splitlines()
-            self.assertEqual(len(targets), 3)
-            self.assertEqual(len(set(targets)), 1)
-            self.assertEqual((root / targets[0]).parent, scratch)
-            self.assertFalse((root / targets[0]).exists())
-            for name in ('ck-subc', 'fake-aft-stub', 'ck', 'ck-claustrum', 'ck-auth', 'fake-surface'):
-                self.assertEqual((root / 'bin' / name).read_text().strip(), name)
+        script = ROOT / 'scripts/build-mac-fixtures.sh'
+        for target in ('', 'x86_64-apple-darwin'):
+            with self.subTest(target=target), tempfile.TemporaryDirectory(prefix='mac fixtures ') as tmp:
+                root = Path(tmp).resolve()
+                scratch = root / 'job temp'
+                scratch.mkdir()
+                command = shlex.join(['bash', str(script), 'bin', *([target] if target else [])])
+                result = subprocess.run(['bash', '-ec', stub + command], cwd=root, text=True, capture_output=True,
+                                        env={**os.environ, 'RUNNER_TEMP': scratch.name,
+                                             'CARGO_TARGET_DIR': 'runner', 'FIXTURE_TARGET': target})
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                targets = (root / 'targets').read_text().splitlines()
+                self.assertEqual(len(targets), 3)
+                self.assertEqual(len(set(targets)), 1)
+                self.assertEqual((root / targets[0]).parent, scratch)
+                self.assertFalse((root / targets[0]).exists())
+                for name in ('ck-subc', 'fake-aft-stub', 'ck', 'ck-claustrum', 'ck-auth', 'fake-surface'):
+                    self.assertEqual((root / 'bin' / name).read_text().strip(), name)
 
     def test_oldest_macos_refuses_a_mismatched_runner_architecture(self):
         steps = self.workflow('oldest-macos.yml')['jobs']['tests']['steps']
@@ -1517,7 +1596,7 @@ class AlreadyTestedWiring(unittest.TestCase):
         self.assertEqual(set(self.workflows['native-release-windows.yml']['jobs']),
                          {'already_tested', 'native'})
         self.assertEqual(set(self.workflows['oldest-macos.yml']['jobs']),
-                         {'already_tested', 'tests'})
+                         {'already_tested', 'intel-programs', 'tests', 'intel-service-tests'})
 
     def test_a_starting_job_that_does_not_wait_for_the_question_is_caught(self):
         for workflow_name in self.NAMES:
