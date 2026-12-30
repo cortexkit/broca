@@ -6,7 +6,11 @@
 use super::*;
 use broca_subc::{RouteHandle, RouteOpenRetry, SubcConnection};
 use broca_test_support::{event_timeout, wait_until, EVENT_HANG_GUARD};
-use std::{path::Path, time::Duration};
+use std::{
+    fmt::Write as _,
+    path::Path,
+    time::{Duration, Instant},
+};
 use subc_control::ConsumerIdentity;
 use subc_protocol::manifest::{InternalTransport, ModuleManifest, ProviderRole};
 
@@ -153,24 +157,61 @@ fn live_logs(state_root: &Path) -> String {
     logs
 }
 
-struct LiveLogGuard([PathBuf; 2]);
+struct LiveLogGuard {
+    roots: Option<[PathBuf; 2]>,
+    started: Instant,
+    phases: Mutex<Vec<(&'static str, Duration)>>,
+}
 impl LiveLogGuard {
+    fn new() -> Self {
+        Self {
+            roots: None,
+            started: Instant::now(),
+            phases: Mutex::default(),
+        }
+    }
+    fn mark(&self, phase: &'static str) {
+        self.phases
+            .lock()
+            .unwrap()
+            .push((phase, self.started.elapsed()));
+    }
     fn diagnostics(&self) -> String {
-        self.0.iter().map(|root| live_logs(root)).collect()
+        let mut output = String::new();
+        let phases = self.phases.lock().unwrap();
+        if !phases.is_empty() {
+            writeln!(output, "\nAgent-data fixture phases:").unwrap();
+            for (phase, elapsed) in phases.iter() {
+                writeln!(output, "  +{} ms: {phase}", elapsed.as_millis()).unwrap();
+            }
+        }
+        drop(phases);
+        if let Some(roots) = &self.roots {
+            for root in roots {
+                output.push_str(&live_logs(root));
+            }
+        }
+        output
     }
 }
 impl Drop for LiveLogGuard {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            eprintln!("{}", self.diagnostics());
+            let diagnostics = self.diagnostics();
+            if !diagnostics.is_empty() {
+                eprintln!("{diagnostics}");
+            }
         }
     }
 }
 
 #[test]
 fn real_daemon_failure_diagnostics_include_each_module_and_daemon() {
-    let logs = LiveLogGuard([root("source-logs"), root("receiver-logs")]);
-    for (index, state_root) in logs.0.iter().enumerate() {
+    let mut logs = LiveLogGuard::new();
+    logs.mark("program staging");
+    logs.mark("source startup and routes");
+    let roots = [root("source-logs"), root("receiver-logs")];
+    for (index, state_root) in roots.iter().enumerate() {
         let directory = state_root.join("supervisor/data/cortexkit/run/logs");
         std::fs::create_dir_all(&directory).unwrap();
         for module in ["broca", "engram", "entorhinal"] {
@@ -186,7 +227,16 @@ fn real_daemon_failure_diagnostics_include_each_module_and_daemon() {
         )
         .unwrap();
     }
+    logs.roots = Some(roots);
     let diagnostics = logs.diagnostics();
+    assert!(
+        diagnostics.contains(" ms: program staging\n"),
+        "{diagnostics}"
+    );
+    assert!(
+        diagnostics.contains(" ms: source startup and routes\n"),
+        "{diagnostics}"
+    );
     for index in 0..2 {
         for module in ["broca", "engram", "entorhinal"] {
             assert!(
@@ -199,6 +249,13 @@ fn real_daemon_failure_diagnostics_include_each_module_and_daemon() {
             "{diagnostics}"
         );
     }
+}
+
+struct DaemonPrograms {
+    daemon: PathBuf,
+    fake_aft: PathBuf,
+    broca: PathBuf,
+    door: PathBuf,
 }
 
 /// One computer: a daemon with broca, a session door, and the two modules that ask for things here,
@@ -236,8 +293,7 @@ fn patience() -> RouteOpenRetry {
 impl Live {
     /// Starts the computer `name`, one hexadecimal digit. `shared` is the folder of the test, with
     /// the hub that its computers reach.
-    async fn start(rig: &Rig, shared: &Path, name: &str, rigs: &(PathBuf, PathBuf)) -> Self {
-        let (daemon_bin, fake_bin) = rigs;
+    async fn start(rig: &Rig, shared: &Path, name: &str, programs: &DaemonPrograms) -> Self {
         let (door, hub) = (shared.join(name), shared.join("hub"));
         std::fs::create_dir_all(&door).unwrap();
         let computer = name.repeat(32);
@@ -253,24 +309,18 @@ impl Live {
         let connection = runtime.join("subc-connection.json");
         let nonce = root.join("entorhinal.nonce");
         let owner_nonce = root.join("owner.nonce");
-        // The build directory may be on removable storage, where macOS can block exec
-        // before the fake module can register or write any diagnostics.
-        let executable = broca_test_support::ckdev_binary(
-            std::env::current_exe().unwrap(),
-            broca_test_support::scratch_root(),
-        );
         #[cfg(unix)]
         let (door_program, door_args) = {
             use std::os::unix::fs::PermissionsExt;
             let script = root.join("fake-engram.sh");
-            let quoted = executable.to_string_lossy().replace('\'', "'\\''");
+            let quoted = programs.door.to_string_lossy().replace('\'', "'\\''");
             std::fs::write(&script,format!("#!/bin/sh\nexec '{quoted}' --exact real_daemon::supervised_fake_session_door --ignored --nocapture\n")).unwrap();
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
             (script, Vec::<&str>::new())
         };
         #[cfg(windows)]
         let (door_program, door_args) = (
-            executable,
+            &programs.door,
             vec![
                 "--exact",
                 "real_daemon::supervised_fake_session_door",
@@ -287,24 +337,18 @@ impl Live {
         )
         .unwrap();
         let config_file = config.join("cortexkit/subc.jsonc");
-        // Launch broca under its dev name, as every test rig does, never the production
-        // `ck-broca` name that operator tools and process lists treat as the live module.
-        let broca = broca_test_support::ckdev_binary(
-            env!("CARGO_BIN_EXE_ck-broca"),
-            broca_test_support::scratch_root(),
-        );
         std::fs::write(&config_file,serde_json::to_vec_pretty(&json!({"version":1,"modules":{
-            "broca":{"program":broca,"args":[],"enabled":true,"reserved":true,"env":{
+            "broca":{"program":programs.broca,"args":[],"enabled":true,"reserved":true,"env":{
                 "BROCA_STATE_ROOT":rig.root,"BROCA_PROVIDER_BASE_URL":"http://127.0.0.1:9","XDG_DATA_HOME":data}},
-            "entorhinal":{"program":fake_bin,"args":[],"enabled":true,"reserved":true,"env":{
+            "entorhinal":{"program":programs.fake_aft,"args":[],"enabled":true,"reserved":true,"env":{
                 "FAKE_AFT_MODULE_ID":"entorhinal","FAKE_AFT_LAUNCH_NONCE_PATH":nonce}},
-            OWNER:{"program":fake_bin,"args":[],"enabled":true,"reserved":true,"env":{
+            OWNER:{"program":programs.fake_aft,"args":[],"enabled":true,"reserved":true,"env":{
                 "FAKE_AFT_MODULE_ID":OWNER,"FAKE_AFT_LAUNCH_NONCE_PATH":owner_nonce}},
             "engram":{"program":door_program,"args":door_args,"enabled":true,"reserved":true,"env":{
                 "BROCA_TEST_CONNECTION_FILE":connection,"BROCA_TEST_DOOR_FOLDER":door,
                 "BROCA_TEST_DOOR_HUB":hub,"BROCA_TEST_DOOR_COMPUTER":computer}}
         }})).unwrap()).unwrap();
-        let child = broca_test_support::tokio_rig_command(daemon_bin, &root, "daemon")
+        let child = broca_test_support::tokio_rig_command(&programs.daemon, &root, "daemon")
             .unwrap()
             .env("XDG_CONFIG_HOME", &config)
             .env("XDG_RUNTIME_DIR", &runtime)
@@ -437,8 +481,8 @@ async fn end_cut(from: &Live, to: &Live, cut: &str, releases: bool) {
     }
 }
 
-/// The daemon and the module stand-in, or `None` where they are absent and nothing requires them.
-fn daemon_rigs() -> Option<(PathBuf, PathBuf)> {
+/// Prepare the programs both computers launch, unless the optional daemon fixtures are absent.
+fn daemon_rigs(logs: &LiveLogGuard) -> Option<DaemonPrograms> {
     let daemon_bin = broca_test_support::subc_bin("ck-subc", "SUBC_CORE_BIN");
     let fake_bin = broca_test_support::subc_bin("fake-aft-stub", "FAKE_AFT_STUB_BIN");
     if !daemon_bin.exists() || !fake_bin.exists() {
@@ -449,7 +493,19 @@ fn daemon_rigs() -> Option<(PathBuf, PathBuf)> {
         eprintln!("SKIP real agent-data lane: daemon rigs are absent");
         return None;
     }
-    Some((daemon_bin, fake_bin))
+    // Both computers use the same staged executables. Re-resolving them hashes the builds again.
+    logs.mark("program staging");
+    let scratch = broca_test_support::scratch_root();
+    let programs = DaemonPrograms {
+        daemon: daemon_bin,
+        fake_aft: fake_bin,
+        // Use the dev name so operator tools don't confuse the fixture with the installed module.
+        broca: broca_test_support::ckdev_binary(env!("CARGO_BIN_EXE_ck-broca"), &scratch),
+        // The build directory may be on removable storage, where macOS can block the door's exec.
+        door: broca_test_support::ckdev_binary(std::env::current_exe().unwrap(), &scratch),
+    };
+    logs.mark("program staging complete");
+    Some(programs)
 }
 
 /// The two computers' state roots, `tag`-source and `tag`-receiver.
@@ -468,24 +524,29 @@ async fn computers(tag: &str) -> [Rig; 2] {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_real_daemons_move_and_move_back_through_the_attested_door() {
-    let Some(rigs) = daemon_rigs() else {
+    let mut logs = LiveLogGuard::new();
+    let Some(programs) = daemon_rigs(&logs) else {
         return;
     };
     let shared = root("real-door");
     let [source, receiver] = computers("real").await;
     // Keep the log paths outside the timed future: cancelling startup must not
     // discard the only diagnostics for a module that never registered.
-    let logs = LiveLogGuard([source.root.clone(), receiver.root.clone()]);
+    logs.roots = Some([source.root.clone(), receiver.root.clone()]);
     event_timeout(
         "two real agent-data daemons move and move back",
         async {
+            logs.mark("source seed");
             let session = source.session("real-move");
             source.seed(&session, true).await;
             let params = source.params(CUT, std::slice::from_ref(&session));
             let reference = params["refs"][0]["ref"].as_str().unwrap();
             let before = source.stored(&session);
-            let from = Live::start(&source, &shared, "a", &rigs).await;
-            let to = Live::start(&receiver, &shared, "b", &rigs).await;
+            logs.mark("source startup and routes");
+            let from = Live::start(&source, &shared, "a", &programs).await;
+            logs.mark("receiver startup and routes");
+            let to = Live::start(&receiver, &shared, "b", &programs).await;
+            logs.mark("outbound move");
             let prepared = from.call("prepare", params.clone()).await.unwrap();
             let exported = from.call("export", params.clone()).await.unwrap();
             assert_eq!(from.call("export", params.clone()).await.unwrap(), exported);
@@ -516,6 +577,7 @@ async fn two_real_daemons_move_and_move_back_through_the_attested_door() {
             assert!(source.registry.check_move(&session, false).is_err());
             assert_ne!(source.stored(&session), before);
             end_cut(&from, &to, CUT, true).await;
+            logs.mark("return move");
             receiver.extend(&session).await;
             let back = receiver.params(BACK, std::slice::from_ref(&session));
             let prepared = to.call("prepare", back.clone()).await.unwrap();
@@ -553,7 +615,9 @@ async fn two_real_daemons_move_and_move_back_through_the_attested_door() {
                 std::fs::read_to_string(shared.join("a/broca-principal-observed")).unwrap(),
                 "reserved:broca"
             );
+            logs.mark("source stop");
             from.stop().await;
+            logs.mark("receiver stop");
             to.stop().await;
         },
         || logs.diagnostics(),
@@ -719,16 +783,21 @@ fn assert_deleted(rig: &Rig, session: &BindIdentity) {
 /// Each computer's session door has the part's stream of its own, so the copy that comes back meets
 /// what became of the first copy where it leaves and where it arrives.
 async fn a_chat_goes_there_and_back_with_its_part(tag: &str, first_copy: FirstCopy) {
-    let Some(rigs) = daemon_rigs() else {
+    let mut logs = LiveLogGuard::new();
+    let Some(programs) = daemon_rigs(&logs) else {
         return;
     };
     let shared = root(&format!("{tag}-door"));
     let [home, away] = computers(tag).await;
-    let _logs = LiveLogGuard([home.root.clone(), away.root.clone()]);
+    logs.roots = Some([home.root.clone(), away.root.clone()]);
+    logs.mark("source seed");
     let chat = parts::switched_once(&home).await;
     let part = parts::part_ref(&chat.lived);
-    let at_home = Live::start(&home, &shared, "a", &rigs).await;
-    let there = Live::start(&away, &shared, "b", &rigs).await;
+    logs.mark("source startup and routes");
+    let at_home = Live::start(&home, &shared, "a", &programs).await;
+    logs.mark("receiver startup and routes");
+    let there = Live::start(&away, &shared, "b", &programs).await;
+    logs.mark("outbound move");
     let before = opened(&at_home, &chat.now).await;
     assert_whole(&before.0, &[]);
     assert_eq!(before.1, parts::PHOTO);
@@ -751,6 +820,7 @@ async fn a_chat_goes_there_and_back_with_its_part(tag: &str, first_copy: FirstCo
     assert_eq!(after.0[..before.0.len()], before.0);
     assert_whole(&after.0, &["said there"]);
 
+    logs.mark("return move");
     let second = move_with_part(&there, &at_home, BACK, &chat, true).await;
     let stream = part_stream(&there, &part).await;
     let bytes = unhex(stream["bytes"].as_str().unwrap());
@@ -781,7 +851,9 @@ async fn a_chat_goes_there_and_back_with_its_part(tag: &str, first_copy: FirstCo
     for computer in [&at_home, &there] {
         discarded(computer, &part).await;
     }
+    logs.mark("source stop");
     at_home.stop().await;
+    logs.mark("receiver stop");
     there.stop().await;
 }
 
