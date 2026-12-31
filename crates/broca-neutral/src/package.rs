@@ -131,6 +131,9 @@ pub fn to_package(messages: &[NeutralMessage]) -> Result<Vec<package::Entry>, Co
     Ok(entries)
 }
 
+/// Stands for the position behind everything that a message has, until its parts are counted.
+const AFTER_ALL: usize = usize::MAX;
+
 /// Package entries as messages, for [`crate::convert`]. `media` gives what reads the bytes of a
 /// `media_ref`; they are read only when their row is stored.
 ///
@@ -142,6 +145,7 @@ pub fn from_package(
 ) -> Result<Vec<NeutralMessage>, ConvertError> {
     let mut results = HashMap::<u64, Vec<ResultPlace>>::new();
     let mut messages = Vec::with_capacity(entries.len());
+    let mut unclaimed = empty_answers(&entries);
     for mut entry in entries {
         let ordinal = entry.source_entry;
         let facts = match entry.facts.take().map(serde_json::to_value) {
@@ -169,6 +173,12 @@ pub fn from_package(
             signatures: Vec::new(),
         };
         message.results.sort_by_key(|place| place.index);
+        let own_parts = entry.parts.len();
+        for (nth, place) in message.results.iter_mut().enumerate() {
+            if place.index == AFTER_ALL {
+                place.index = own_parts + nth;
+            }
+        }
         let ids: Vec<_> = entry
             .parts
             .iter()
@@ -176,16 +186,16 @@ pub fn from_package(
             .collect();
         facts_from(&mut message, &ids)?;
         message.entry.notice = notice(&message);
-        let mut later = 0;
-        let mut inline = 0;
+        // The answered calls in order, and the messages with the results that don't stand here.
+        let mut answered = Vec::new();
         for part in entry.parts {
             let part = part_from(&mut message, part, media)?;
             if let Some((call_id, slot)) = part {
+                let later = slot.as_ref().map(|slot| slot.source_entry);
+                answered.push((call_id.clone(), later));
                 let Some(slot) = slot else {
-                    inline += 1;
                     continue;
                 };
-                later += 1;
                 let index = usize::try_from(slot.index)
                     .map_err(|_| unsupported(ordinal, "a result's position is out of range"))?;
                 if slot.source_entry <= ordinal {
@@ -201,13 +211,33 @@ pub fn from_package(
                     });
             }
         }
-        if later > 0 && inline > 0 {
-            return Err(unsupported(
-                ordinal,
-                "a message has some results at its calls and others in later messages",
-            ));
+        // A row has the results of all its calls or of none. When only some stand at their calls,
+        // these go to the later messages, too, so no message is added and no number changes.
+        let apart = answered.iter().filter(|(_, later)| later.is_some());
+        let apart: Vec<_> = apart.cloned().collect();
+        message.results_inline = apart.is_empty() && !answered.is_empty();
+        if let Some(first) = apart.iter().filter_map(|(_, later)| *later).min() {
+            for at in 0..answered.len() {
+                let (call_id, None) = answered[at].clone() else {
+                    continue;
+                };
+                if apart.iter().any(|(id, _)| *id == call_id) {
+                    // Results with one id are told apart only by the order of their calls.
+                    return Err(unsupported(
+                        ordinal,
+                        "calls with the same id have their results in different places",
+                    ));
+                }
+                let own = answer_between(&mut unclaimed, ordinal, &answered, at);
+                answered[at].1 = own;
+                let entry = results.entry(own.unwrap_or(first)).or_default();
+                entry.push(ResultPlace {
+                    call: ordinal,
+                    call_id,
+                    index: AFTER_ALL,
+                });
+            }
         }
-        message.results_inline = inline > 0;
         message.facts.remove("file_names");
         if let Some(Value::Array(marks)) = message.facts.get_mut("host_parts") {
             // Reading the parts appended a mark for each text that only its part calls the host's.
@@ -227,6 +257,43 @@ pub fn from_package(
         ));
     }
     Ok(messages)
+}
+
+/// The messages with nothing in them that no call names. A harness can keep an empty answer as such
+/// a message, among those of the other calls, and say only at the call that it was answered.
+fn empty_answers(entries: &[package::Entry]) -> BTreeSet<u64> {
+    let is_empty = |entry: &&package::Entry| {
+        let role = matches!(entry.role, package::Role::User | package::Role::Tool);
+        role && entry.parts.is_empty()
+    };
+    let empty = entries.iter().filter(is_empty);
+    let mut empty: BTreeSet<_> = empty.map(|entry| entry.source_entry).collect();
+    for part in entries.iter().flat_map(|entry| &entry.parts) {
+        if let package::Part::Tool(call) = part {
+            if let Ok(Some(slot)) = call.result_slot() {
+                empty.remove(&slot.source_entry);
+            }
+        }
+    }
+    empty
+}
+
+/// The one of these messages that stands between the results of the calls around `answered[at]`,
+/// where the result of that call would be. It is taken out of `empty`.
+fn answer_between(
+    empty: &mut BTreeSet<u64>,
+    calls: u64,
+    answered: &[(String, Option<u64>)],
+    at: usize,
+) -> Option<u64> {
+    let before = answered[..at].iter().rev().find_map(|(_, later)| *later);
+    let from = before.unwrap_or(calls) + 1;
+    let after = answered[at + 1..].iter().find_map(|(_, later)| *later);
+    // Behind the last result only the very next message can be meant.
+    let to = after.unwrap_or(from + 1);
+    let found = (from < to).then(|| empty.range(from..to).next().copied())??;
+    empty.remove(&found);
+    Some(found)
 }
 
 /// The facts as the contract's type. A refusal names the first that it has no place for.

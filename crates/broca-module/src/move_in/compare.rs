@@ -6,7 +6,7 @@
 
 use std::collections::HashSet;
 
-use broca_neutral::{BlockPlace, Converted, LeftOutKind, MessagePlace, PartPlace};
+use broca_neutral::{BlockPlace, CarriedPlace, Converted, LeftOutKind, MessagePlace, PartPlace};
 use broca_protocol::content::{ContentBlock, ToolOutput, ToolOutputPart};
 use broca_session_store::session::StoredEntry;
 use cortexkit_role_llm_runner::harness_move::{
@@ -185,7 +185,8 @@ fn stored_files(output: &ToolOutput) -> Vec<&str> {
 }
 
 /// Whether the results of earlier calls that the message carried stand in the order they had, each
-/// at the place that its call names.
+/// at the place that its call names. Behind them can be results that stood at their calls, while
+/// others of the same calls stood in later messages.
 fn results(decoded: &DecodedEntry, place: &MessagePlace, places: &[MessagePlace]) -> bool {
     let carried = decoded.slots.iter().enumerate();
     let carried: Vec<_> = carried
@@ -194,27 +195,34 @@ fn results(decoded: &DecodedEntry, place: &MessagePlace, places: &[MessagePlace]
             _ => None,
         })
         .collect();
-    if carried.len() != place.results.len() {
+    let Some((own, joined)) = place.results.split_at_checked(carried.len()) else {
         return false;
-    }
+    };
+    let at = |source: u64| places.binary_search_by_key(&source, |place| place.source);
     let mut last = None;
-    carried
-        .iter()
-        .zip(&place.results)
-        .all(|((index, call), to)| {
-            let caller = places
-                .binary_search_by_key(&call.source_entry, |place| place.source)
-                .ok()
-                .and_then(|at| {
-                    places[at]
-                        .parts
-                        .iter()
-                        .find(|part| part.part == call.part_id)
-                });
-            let follows = last < Some((to.block.row, to.block.block));
-            last = Some((to.block.row, to.block.block));
-            follows && to.index == *index && caller.and_then(|part| part.result) == Some(to.block)
-        })
+    let mut follows = |to: &CarriedPlace| {
+        let at = Some((to.block.row, to.block.block));
+        std::mem::replace(&mut last, at) < at
+    };
+    let own = carried.iter().zip(own).all(|((index, call), to)| {
+        let caller = at(call.source_entry).map_or(&[][..], |at| &places[at].parts);
+        let part = caller.iter().find(|part| part.part == call.part_id);
+        follows(to) && to.index == *index && part.and_then(|part| part.result) == Some(to.block)
+    });
+    if !own || joined.is_empty() {
+        return own;
+    }
+    // Which call each of these belongs to was checked with the call's own part.
+    let before = at(place.source).map_or(&[][..], |at| &places[..at]);
+    let results = |place: &MessagePlace| place.parts.iter().any(|part| part.result.is_some());
+    let calls = before.iter().rev().find(|place| results(place));
+    let Some(calls) = calls else {
+        return false;
+    };
+    joined.iter().zip(decoded.slots.len()..).all(|(to, index)| {
+        let mut results = calls.parts.iter().filter_map(|part| part.result);
+        follows(to) && to.index == index && results.any(|result| result == to.block)
+    })
 }
 
 /// Whether the session has every text that went out with a result of the message's calls, for the

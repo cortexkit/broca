@@ -479,9 +479,9 @@ fn a_result_of_another_runner_is_understood() {
     assert!(nowhere.contains("isn't in the page"), "{nowhere}");
     let mixed = refused(json!([
         tool("a", slot),
-        tool("b", json!({"status": "completed"}))
+        tool("a", json!({"status": "completed"}))
     ]));
-    assert!(mixed.contains("others in later messages"), "{mixed}");
+    assert!(mixed.contains("the same id"), "{mixed}");
     let half = refused(json!([tool(
         "a",
         json!({"status": "error", "result_index": 0})
@@ -494,6 +494,161 @@ fn a_result_of_another_runner_is_understood() {
         let before = refused(json!([tool("a", slot)]));
         assert!(before.contains("stands before its call"), "{before}");
     }
+}
+
+/// Antigravity keeps the result of one call beside it and the next one's in a message of its own.
+/// The store has no such mixture, so the results at their calls join the first of the others.
+#[test]
+fn results_at_their_calls_join_those_in_a_later_message() {
+    let result = |id: &str, call_id: &str, more: Value| {
+        let mut part = json!({"kind": "tool", "id": id, "call_id": call_id, "name": "find",
+            "input": {}, "status": "completed"});
+        let more = more.as_object().unwrap().clone();
+        part.as_object_mut().unwrap().extend(more);
+        part
+    };
+    let said = |words: &str| json!({"output": words, "output_format": "text"});
+    let apart = |words: &str, entry: u64, index: u64| {
+        json!({"output": words, "output_format": "text", "result_entry": entry,
+            "result_index": index})
+    };
+    let entry = |number: u64, role: &str, parts: Value| {
+        let entry = json!({"source_entry": number, "source_mid": format!("m{number}"),
+            "role": role, "at_ms": number, "parts": parts});
+        serde_json::from_value::<harness_move::Entry>(entry).unwrap()
+    };
+    let entries = vec![
+        entry(
+            1,
+            "user",
+            json!([{"kind": "text", "id": "q", "text": "look"}]),
+        ),
+        entry(
+            2,
+            "assistant",
+            json!([
+                result("0", "here", said("beside")),
+                result("1", "last", apart("two later", 4, 0)),
+                // Completed without a word: its empty result stands beside it, too.
+                result("2", "silent", json!({})),
+                result("3", "next", apart("one later", 3, 1)),
+            ]),
+        ),
+        // The first of the others has words of its own as well.
+        entry(
+            3,
+            "user",
+            json!([{"kind": "text", "id": "w", "text": "and this"}]),
+        ),
+        entry(4, "tool", json!([])),
+    ];
+    let messages = from_package(entries, &|_| unreachable!("no media")).unwrap();
+    assert!(!messages[1].results_inline);
+    let places = |at: usize| {
+        let places = messages[at].results.iter();
+        let places = places.map(|place| (place.call, place.call_id.as_str(), place.index));
+        places.collect::<Vec<_>>()
+    };
+    assert_eq!(
+        places(2),
+        [(2, "next", 1), (2, "here", 2), (2, "silent", 3)]
+    );
+    assert_eq!(places(3), [(2, "last", 0)]);
+
+    let mut id = |row: u64, _: &str| format!("added-{row}");
+    let options = Options {
+        first: 1,
+        tag_before: 0,
+        results: Results::OwnRow { id: &mut id },
+        signatures: Signatures::Drop,
+        unstored: Unstored::Refuse,
+    };
+    let converted = convert(messages, options).unwrap();
+    let results: Vec<_> = converted
+        .rows
+        .iter()
+        .flat_map(|row| &row.message.content)
+        .filter_map(|block| match block {
+            ContentBlock::ToolResult(result) => Some(result.tool_call_id.0.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results, ["next", "here", "silent", "last"]);
+    // Each call knows where its result went.
+    let calls = &converted.places.messages[1].parts;
+    assert!(calls.iter().all(|part| part.result.is_some()), "{calls:?}");
+}
+
+/// Antigravity keeps an empty answer as a message with nothing in it, in its place among those of
+/// the other calls, and names it nowhere. The empty result goes there, because a row without any
+/// result between the others would end them.
+#[test]
+fn an_empty_answer_at_its_call_goes_to_its_own_empty_message() {
+    let call = |id: &str, more: Value| {
+        let mut part = json!({"kind": "tool", "id": id, "call_id": id, "name": "find",
+            "input": {}, "status": "completed", "output_format": "text"});
+        let more = more.as_object().unwrap().clone();
+        part.as_object_mut().unwrap().extend(more);
+        part
+    };
+    let apart = |entry: u64| json!({"output": "x", "result_entry": entry, "result_index": 0});
+    let here = || json!({"output": "", "output_bytes": 0});
+    let entry = |number: u64, role: &str, parts: Value| {
+        let entry = json!({"source_entry": number, "source_mid": format!("m{number}"),
+            "role": role, "at_ms": number, "parts": parts});
+        serde_json::from_value::<harness_move::Entry>(entry).unwrap()
+    };
+    let calls = |parts: Value| entry(2, "assistant", parts);
+    let page = |calls: harness_move::Entry, empty: &[u64], next: Value| {
+        let question = json!([{"kind": "text", "id": "q", "text": "look"}]);
+        let mut entries = vec![entry(1, "user", question), calls];
+        entries.extend((3..=5).map(|number| {
+            let role = if empty.contains(&number) {
+                "user"
+            } else {
+                "tool"
+            };
+            entry(number, role, json!([]))
+        }));
+        entries.push(entry(6, "assistant", next));
+        from_package(entries, &|_| unreachable!("no media")).unwrap()
+    };
+    let places = |messages: &[NeutralMessage]| -> Vec<Vec<String>> {
+        let places = messages[2..5].iter();
+        places
+            .map(|message| message.results.iter().map(|r| r.call_id.clone()).collect())
+            .collect()
+    };
+    let done = || json!([{"kind": "text", "id": "t", "text": "done"}]);
+    // Between two others, as the first of all, and behind the last.
+    let between = json!([call("a", apart(3)), call("b", here()), call("c", apart(5))]);
+    let first = json!([call("a", here()), call("b", apart(4)), call("c", apart(5))]);
+    let last = json!([call("a", apart(3)), call("b", apart(4)), call("c", here())]);
+    for (parts, empty) in [(between, 4), (first, 3), (last, 5)] {
+        let messages = page(calls(parts), &[empty], done());
+        assert_eq!(places(&messages), [["a"], ["b"], ["c"]], "{empty}");
+        assert!(messages[2..5]
+            .iter()
+            .all(|message| message.results[0].index == 0));
+
+        let mut id = |row: u64, _: &str| format!("added-{row}");
+        let options = Options {
+            first: 1,
+            tag_before: 0,
+            results: Results::OwnRow { id: &mut id },
+            signatures: Signatures::Drop,
+            unstored: Unstored::Refuse,
+        };
+        let converted = convert(messages, options).unwrap();
+        // Every message keeps its number, and none is added.
+        let rows = converted.places.messages.iter();
+        let rows: Vec<_> = rows.map(|place| (place.row, place.added_row)).collect();
+        assert_eq!(rows, (1..=6).map(|n| (Some(n), None)).collect::<Vec<_>>());
+    }
+    // An empty message that isn't in the place of the answer is none.
+    let parts = json!([call("a", here()), call("b", apart(3)), call("c", apart(4))]);
+    let messages = page(calls(parts), &[5], done());
+    assert_eq!(places(&messages), [vec!["b", "a"], vec!["c"], vec![]]);
 }
 
 /// The package names a result's place at its call. Without the call in the page, the result would

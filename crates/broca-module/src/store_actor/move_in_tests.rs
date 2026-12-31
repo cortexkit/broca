@@ -40,6 +40,7 @@ mod changed_by;
 mod costs;
 mod gone_media;
 mod list;
+mod mixed_results;
 mod pages;
 mod refusals;
 mod reply_model;
@@ -112,6 +113,8 @@ enum Fault {
     Short,
     /// A media page is refused with `invalid_params` rather than a missing-media refusal.
     NoMedia,
+    /// The source looked for each medium and has it no more.
+    MediaGone,
 }
 
 /// A package held in memory, served in small pages.
@@ -139,6 +142,12 @@ impl PackageSource for Packed {
                 return Err(PageError::Refused {
                     code: "invalid_params".into(),
                     message: "no such medium".into(),
+                })
+            }
+            Some(_) if *fault == Some(Fault::MediaGone) => {
+                return Err(PageError::Refused {
+                    code: cortexkit_role_llm_runner::errors::HARNESS_MOVE_MEDIA_GONE.into(),
+                    message: "gone".into(),
                 })
             }
             Some(named) => &self.media[named],
