@@ -32,6 +32,9 @@ sha2.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 
+[features]
+test-answer-check = []
+
 [dev-dependencies]
 # The synthetic session the memory budget tests load.
 broca-session-store = { path = "../broca-session-store", features = ["synthetic"] }

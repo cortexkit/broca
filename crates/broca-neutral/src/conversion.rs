@@ -13,7 +13,7 @@ use broca_protocol::content::{ContentBlock, Message, Role as StoredRole, ToolRes
 use broca_protocol::request::ModelHandle;
 use broca_protocol::tags::compaction::{numbered_parts_of, NumberingKind};
 use broca_session_store::record::{EntryFacts, Input, Placement, Record, TurnFacts};
-use broca_session_store::session::NewInputMedia;
+use broca_session_store::session::{ImportMedia, NewInputMedia};
 use cortexkit_role_compaction::part::{body_digest, Part, PartBody, ToolPart};
 use cortexkit_role_compaction::read::{entry_digest, Entry, Role};
 use serde_json::{Map, Value};
@@ -84,20 +84,25 @@ impl Row {
 
     /// Add the row's records to `records` and its media to `media`, as an import of the session
     /// store takes them. Media that aren't in memory are fetched here, so a caller that turns
-    /// one page of rows after the other into records holds one page's media at a time.
+    /// one page of rows after the other into records holds one page's media at a time. Those that
+    /// are gone are named as lost.
     pub fn into_records(
         self,
         run_id: &str,
         records: &mut Vec<Record>,
-        media: &mut Vec<NewInputMedia>,
+        media: &mut ImportMedia,
     ) -> Result<(), ConvertError> {
         let at = records.len();
         let ordinal = self.facts.ordinal;
         for medium in self.media {
+            if medium.bytes.is_gone() {
+                media.lost.insert(medium.bytes.sha256());
+                continue;
+            }
             let bytes = medium.bytes.read();
             let bytes = bytes.map_err(|error| ConvertError::Media { ordinal, error })?;
             drop(medium.bytes);
-            media.push(NewInputMedia {
+            media.brought.push(NewInputMedia {
                 record: at,
                 message: 0,
                 block: medium.block,

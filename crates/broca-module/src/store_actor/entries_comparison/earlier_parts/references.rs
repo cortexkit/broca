@@ -351,6 +351,7 @@ async fn a_reply_under_a_legacy_view(side: &Side, text: &str) -> u64 {
         placed(&asked, 1, "viewed", 3),
         Record::StepStart(StepStart {
             run_id: "viewed".into(),
+            answer_check: None,
             step_id: 1,
             mid: None,
             started_at_ms: None,

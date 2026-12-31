@@ -76,6 +76,7 @@ impl Seeded {
             .route_submission(
                 &key,
                 crate::session_cmd::ActorSend {
+                    opening_agent_id: None,
                     list_wait: Default::default(),
                     session_class: Some("head".into()),
                     retention: None,

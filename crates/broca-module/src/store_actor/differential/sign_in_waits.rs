@@ -21,6 +21,7 @@ async fn a_closed_chat_goes_on_when_the_sign_ins_change() {
             .route_submission(
                 &store.key,
                 crate::session_cmd::ActorSend {
+                    opening_agent_id: None,
                     list_wait: Default::default(),
                     session_class: class.map(str::to_owned),
                     retention: None,

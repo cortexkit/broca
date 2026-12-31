@@ -120,6 +120,18 @@ pub trait BeforeAttempt: Send + Sync {
     /// attempt is recorded for the request that was held back.
     /// `Ok` must still hold as it returns, since the request follows without another await.
     async fn check(&self) -> Result<(), broca_protocol::ProviderError>;
+
+    /// Whether this request may wait out a network outage or retry a connection that could
+    /// not be made. Returning `false` does not withhold the first send or disable ordinary
+    /// attempt retries.
+    fn allows_network_wait(&self) -> bool {
+        true
+    }
+
+    /// Whether a provider may name a retry delay longer than the ordinary short backoff.
+    fn allows_long_retry_wait(&self) -> bool {
+        true
+    }
 }
 
 /// Why ChatGPT's models endpoint couldn't be read ([`Provider::read_chatgpt_models`]): it was

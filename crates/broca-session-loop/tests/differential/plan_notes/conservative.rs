@@ -32,6 +32,7 @@ pub(super) fn refresh(source: Source, generation: u64) -> Start {
         refetch: vec![],
         system_note: None,
         accepted_at_ms: None,
+        model_timing: None,
     }));
     Start {
         records,

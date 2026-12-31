@@ -228,6 +228,7 @@ pub async fn decide<W: Writer>(writer: &W, tag_floor: u64) -> Result<Decided, Lo
             (true, true, Some(_)) => Some(Notice {
                 sender: "broca".into(),
                 template: None,
+                answer_check: None,
             }),
             (true, false, Some(facts)) => match (input_of, facts.run_id.as_deref()) {
                 (Some(run), Some(own)) if run == own && facts.delivery_mode.is_none() => {

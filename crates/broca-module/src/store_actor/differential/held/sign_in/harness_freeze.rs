@@ -86,6 +86,7 @@ async fn harness_freeze_keeps_a_sign_in_pause_whose_resume_was_cut() {
         tool_results: 0,
         redone: vec![],
         indeterminate: vec![],
+        terminal_batch: None,
     });
     seed(&side, &[resumed, freeze()]).await;
     assert_paused(&side, 0).await;

@@ -45,6 +45,15 @@ pub const MAX_BLOCK: usize = 64 << 20;
 /// results) can't be sealed: the reader would refuse the block it made.
 const MAX_GROUP: usize = MAX_BLOCK - (64 << 10);
 
+fn record_group_bytes(body: usize) -> usize {
+    body + 16
+}
+
+/// A ledger group contains one record, which must fit both the open log and a sealed block.
+pub(crate) fn ledger_body_fits(body: usize) -> bool {
+    crate::frame::body_fits(body) && record_group_bytes(body) <= MAX_GROUP
+}
+
 crate::message! {
     /// One record inside a block.
     #[derive(Debug, Clone, PartialEq)]
@@ -347,7 +356,7 @@ fn build_blocks(
     for range in ranges {
         let group_bytes: usize = stored[range.clone()]
             .iter()
-            .map(|record| record.body.0.len() + 16)
+            .map(|record| record_group_bytes(record.body.0.len()))
             .sum();
         if group_bytes > MAX_GROUP {
             return Err(SegmentError::BadRecords(

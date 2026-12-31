@@ -1389,6 +1389,7 @@ async fn caller_cancel_during_pre_user_discards_send_without_interrupting_run() 
             .route_submission(
                 &key,
                 broca_module::session_cmd::ActorSend {
+                    opening_agent_id: None,
                     list_wait: Default::default(),
                     session_class: None,
                     retention: None,

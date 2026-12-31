@@ -62,7 +62,7 @@ impl Dial for Tcp {
 pub(super) type ProxyOf = Box<dyn Fn(&reqwest::Url) -> Option<(String, u16)> + Send + Sync>;
 
 /// The answer for a computer without a proxy.
-#[cfg(any(test, feature = "test-clock"))]
+#[cfg(any(test, feature = "test-clock", feature = "test-harness"))]
 pub(super) fn no_proxy() -> ProxyOf {
     Box::new(|_| None)
 }
@@ -233,7 +233,7 @@ fn is_local(url: &reqwest::Url) -> bool {
     }
 }
 
-#[cfg(feature = "test-clock")]
+#[cfg(any(test, feature = "test-clock", feature = "test-harness"))]
 #[path = "scripted_network.rs"]
 mod scripted;
 

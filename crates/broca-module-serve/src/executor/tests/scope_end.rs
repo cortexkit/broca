@@ -175,7 +175,7 @@ async fn a_run_that_gave_up_its_scope_ends_while_the_vault_is_locked() {
         cancel: Default::default(),
         stop: Default::default(),
         held: None,
-        approval: &AllowAll,
+        approval: &broca_core::capability::AllowAll,
         hook_plane: None,
         now_ms: &|| 1,
         session_address: None,

@@ -6,6 +6,82 @@ use super::*;
 use broca_session_store::record::{Retention, RetentionEvent};
 use cortexkit_role_llm_runner::session_retention::{Keep, RetentionPolicy};
 
+#[tokio::test]
+async fn an_arriving_part_is_left_in_the_history_of_its_arriving_head() {
+    use broca_session_store::{backend::SessionBackend, codec::Id128, head, keys::Cipher};
+
+    for cipher in [Cipher::None, Cipher::XChaCha20Poly1305] {
+        for history in [None, Some(Id128([46; 16]))] {
+            let door = Arc::new(FakeDoor::default());
+            let source = rig(
+                root("part-history-source"),
+                door.clone(),
+                deployment_key().creating(cipher),
+            )
+            .await;
+            let target = rig(
+                root("part-history-target"),
+                door.clone(),
+                deployment_key().creating(cipher),
+            )
+            .await;
+            let chat = switched_once(&source).await;
+            let address = addr(&chat.lived);
+            let history_hex = history.map(|id| hex(&id.0));
+            let legacy = left::read_left(&source.root, &address.0).unwrap().unwrap();
+            let mark = legacy.with_history(history_hex.as_deref());
+            if history.is_some() {
+                let backend = store(&source);
+                let deployment = deployment_key();
+                let (stored, version) = backend.read_stored_head(&address).unwrap().unwrap();
+                let (mut head, encryption) = head::open(&stored, &deployment).unwrap();
+                head.history_identity = history;
+                let feature = broca_records::floor::REPLACED_HISTORY_FEATURE;
+                head.features.push(feature.into());
+                head.features.sort_unstable();
+                backend.require_features(&[feature]).unwrap();
+                backend
+                    .write_head(
+                        &address,
+                        &head::seal(&head, &encryption),
+                        Some(version),
+                        version + 1,
+                    )
+                    .await
+                    .unwrap();
+                left::remove_left(&source.root, &address.0).unwrap();
+                left::write_left(&source.root, &address.0, &mark).unwrap();
+            }
+            let runtime = source.registry.store_runtime().unwrap();
+            let refs = [part_ref(&chat.lived), session_ref(&chat.now)];
+            for (reference, session) in refs.iter().zip([&chat.lived, &chat.now]) {
+                let bytes = part::export(&runtime, session).await.unwrap();
+                door.plant(
+                    BACK,
+                    &contract::stream_ref(&reference.ref_kind, &reference.r#ref),
+                    bytes,
+                );
+            }
+            let params = json!({"cutId": BACK, "refs": refs});
+            let mut receiver = Wire::new(&target, entorhinal(), true).await;
+            receiver.call("import", params.clone()).await.unwrap();
+            receiver.call("activate", params).await.unwrap();
+            assert_eq!(
+                left::read_history(&target.root, &address.0, history_hex.as_deref()).unwrap(),
+                Some(mark)
+            );
+            assert_eq!(
+                left::left_path(&target.root, &address.0).exists(),
+                history.is_none()
+            );
+            assert!(matches!(
+                target.registry.check_move(&chat.lived, false),
+                Err(OpenError::SessionLeft)
+            ));
+        }
+    }
+}
+
 /// An older copy of a session, from before its chat went on in another one, doesn't start it
 /// again where it was left.
 #[tokio::test]

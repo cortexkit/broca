@@ -658,7 +658,7 @@ async fn read_and_subscribe_bytes_without_new_params_are_pinned() {
     let intent_seq = page["messages"][1]["tool_calls"][0]["call_key"]
         .as_str()
         .and_then(|key| key.rsplit_once(':'))
-        .map(|(_, seq)| seq.to_owned())
+        .map(|(_, seq)| seq.parse::<u64>().unwrap())
         .expect("the call has a key");
     let attribution = format!(
         r#","tool_calls":[{{"tool_call_id":"call-1","call_key":"@SESSION_ID@:{intent_seq}","dispatched_to":"{WORK_MODULE}","indeterminate":false}}]"#

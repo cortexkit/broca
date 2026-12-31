@@ -4,17 +4,30 @@ use std::path::{Path, PathBuf};
 use broca_protocol::caller::RunFinishReason;
 use broca_protocol::content::{ContentBlock, MediaRef, Message, Role};
 use broca_protocol::request::ModelHandle;
+use broca_records::floor::{FEATURE_FLOOR_FILENAME, ROUTING_ADMISSION_FEATURE};
 use futures::executor::block_on;
 use sha2::{Digest as _, Sha256};
 
-use super::{check, restore, restore_with, Finding, Restored};
-use crate::backend::{LocalBackend, SessionAddr, SessionBackend, HEAD_VERSION_KEEP_MS};
+#[path = "restore_drops_latch.rs"]
+mod restore_drops_latch;
+
+use super::{
+    check, restore, restore_for_replacement, restore_with, Finding, RestoreError, RestoreMode,
+    Restored,
+};
+use crate::backend::{
+    head_file_reads, BackendError, LocalBackend, SessionAddr, SessionBackend, Version,
+    HEAD_VERSION_KEEP_MS,
+};
 use crate::codec::{hex, Message as _};
-use crate::head::SessionTriple;
+use crate::head::{self, SessionTriple};
 use crate::keys::{Cipher, DeploymentKey};
 use crate::record::{Input, PartKind, PartRef, Placement, QueuedSend, Record, RunEnd, RunStart};
+use crate::session::tests::billing_binding::{assert_binding, named_link};
+use crate::session::tests::session_hold::Root as BillingRoot;
 use crate::session::{NewInputMedia, Session, SessionError, StoredLedger};
-use crate::setup::SetupStore;
+use crate::setup::{LookupError, SetupError, SetupStore};
+use broca_records::floor::BILLING_BINDING_FEATURE;
 
 cipher_tests!(
     a_walk_that_passed_a_seal_rolls_back_to_the_version_before_it,
@@ -27,11 +40,16 @@ cipher_tests!(
     a_waiting_send_without_its_plan_costs_the_log_nothing,
     a_log_read_in_the_middle_of_a_batch_is_kept_as_a_torn_tail,
     a_complete_session_is_kept_and_nothing_is_written,
+    billing_binding_restore_keeps_a_complete_open_log,
+    billing_binding_survives_restore_of_a_complete_store_cut,
     a_file_every_version_names_leaves_the_session_unrecoverable_and_unchanged,
     damage_that_is_not_a_lacking_file_is_refused_and_unchanged,
+    replacement_refuses_missing_setup_in_a_sealed_version,
+    replacement_only_selects_a_version_older_than_the_published_head,
+    replacement_keeps_healthy_history_above_newer_versions,
 );
 
-fn triple() -> SessionTriple {
+pub(super) fn triple() -> SessionTriple {
     SessionTriple {
         project_root: "/project".into(),
         harness: "broca".into(),
@@ -39,19 +57,19 @@ fn triple() -> SessionTriple {
     }
 }
 
-fn deployment(cipher: Cipher) -> DeploymentKey {
+pub(super) fn deployment(cipher: Cipher) -> DeploymentKey {
     DeploymentKey::new(1, &[5; 32]).creating(cipher)
 }
 
-fn addr() -> SessionAddr {
+pub(super) fn addr() -> SessionAddr {
     SessionAddr("0123456789abcdef".into())
 }
 
 /// A store root of its own, removed when the test ends.
-struct Root(PathBuf);
+pub(super) struct Root(pub(super) PathBuf);
 
 impl Root {
-    fn new(name: &str) -> Self {
+    pub(super) fn new(name: &str) -> Self {
         Self(std::env::temp_dir().join(format!(
             "broca-restore-{name}-{}",
             hex(&crate::keys::random_id().0)
@@ -87,7 +105,7 @@ fn files(root: &Path) -> Vec<PathBuf> {
 }
 
 /// Every file under `root` with its bytes, to compare a store before and after.
-fn snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+pub(super) fn snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     files(root)
         .into_iter()
         .map(|file| {
@@ -132,12 +150,14 @@ fn model() -> ModelHandle {
     serde_json::from_value(serde_json::json!({"provider_module_id": "p", "model_id": "m"})).unwrap()
 }
 
-fn start(run: &str, setup: Vec<crate::record::PartRef>) -> Record {
+pub(super) fn start(run: &str, setup: Vec<crate::record::PartRef>) -> Record {
     Record::RunStart(Box::new(RunStart {
         named_speaker: None,
         kept_notice: None,
         imported_ids: None,
         render_identity: None,
+        model_follow: None,
+        refuse_spend_limit: None,
         message_marks: None,
         run_id: run.into(),
         model: model(),
@@ -224,7 +244,7 @@ fn repaired_state<B: SessionBackend>(session: &Session<B>) -> (Vec<u8>, Vec<u8>)
 }
 
 /// Two finished runs, the second's input carrying an image.
-async fn history(backend: &LocalBackend, cipher: Cipher) -> Session<&LocalBackend> {
+pub(super) async fn history(backend: &LocalBackend, cipher: Cipher) -> Session<&LocalBackend> {
     let mut session = Session::create(backend, addr(), triple(), &deployment(cipher), false)
         .await
         .unwrap();
@@ -432,12 +452,13 @@ fn a_walk_that_passed_a_new_medium_cuts_the_log_before_its_record(cipher: Cipher
     let copied_log = std::fs::read(copy.0.join(&log_path)).unwrap();
 
     let uncut_backend = LocalBackend::new(&uncut.0);
-    let Restored::Unrecoverable { lacking } = block_on(restore_with(
+    let (Restored::Unrecoverable { lacking }, None) = block_on(restore_with(
         &uncut_backend,
         &addr(),
         &deployment(cipher),
         42,
         false,
+        RestoreMode::Ordinary,
     ))
     .unwrap() else {
         panic!("only a cut drops the input naming the medium");
@@ -478,6 +499,33 @@ fn a_walk_that_passed_a_new_medium_cuts_the_log_before_its_record(cipher: Cipher
     );
     let loaded = load(&copy.0, cipher).unwrap();
     assert_eq!(loaded, before);
+
+    let replacement = Root::new("medium-cut-replacement");
+    walk.restore_into(&replacement.0);
+    let store = LocalBackend::new(&replacement.0);
+    let key = deployment(cipher);
+    let (selected, _) = store.read_stored_head(&addr()).unwrap().unwrap();
+    let (selected, _) = head::open(&selected, &key).unwrap();
+    let other_versions = store
+        .head_versions(&addr())
+        .unwrap()
+        .into_iter()
+        .filter(|&kept| kept != version)
+        .count() as u64;
+    let reads = head_file_reads();
+    let (restored, evidence) =
+        block_on(restore_for_replacement(&store, &addr(), &key, 42)).unwrap();
+    // Read the current head, bound the repair with kept heads, publish, and check the new head.
+    assert_eq!(head_file_reads() - reads, other_versions + 3);
+    let Restored::Repaired { cut: Some(cut), .. } = restored else {
+        panic!("a missing medium still permits a cut");
+    };
+    assert_eq!((cut.log, cut.record, cut.at), (log, seq, at));
+    let evidence = evidence.unwrap();
+    assert_eq!(evidence.head, selected);
+    assert_eq!(evidence.open_log_len, copied_log.len() as u64);
+    assert_eq!(cut.was, evidence.open_log_len);
+    assert_eq!(load(&replacement.0, cipher).unwrap(), before);
 }
 
 // Tool dispatch keys include the log sequence. The reopened writer must start above even
@@ -657,12 +705,13 @@ fn a_walk_that_passed_a_new_setup_part_cuts_the_log_before_its_record(cipher: Ci
     walk.restore_into(&uncut.0);
 
     let uncut_backend = LocalBackend::new(&uncut.0);
-    let Restored::Unrecoverable { lacking } = block_on(restore_with(
+    let (Restored::Unrecoverable { lacking }, None) = block_on(restore_with(
         &uncut_backend,
         &addr(),
         &deployment(cipher),
         42,
         false,
+        RestoreMode::Ordinary,
     ))
     .unwrap() else {
         panic!("only a cut drops the start naming the part");
@@ -684,6 +733,456 @@ fn a_walk_that_passed_a_new_setup_part_cuts_the_log_before_its_record(cipher: Ci
     assert!(cut.lacking.starts_with("setup part "), "{cut:?}");
     let loaded = load(&copy.0, cipher).unwrap();
     assert_eq!(loaded, before);
+
+    let replacement = Root::new("missing-current-setup");
+    walk.restore_into(&replacement.0);
+    assert_replacement_setup_refused(&replacement.0, cipher);
+
+    // The setup file is present but no longer authenticates under its stored name.
+    let corrupt = Root::new("corrupt-current-setup");
+    Walk::list(&live.0).restore_into(&corrupt.0);
+    std::fs::write(setup_file(&corrupt.0, cipher), b"corrupt setup bytes").unwrap();
+    assert_replacement_setup_refused(&corrupt.0, cipher);
+
+    let ordinary_corrupt = Root::new("ordinary-corrupt-setup");
+    Walk::list(&corrupt.0).restore_into(&ordinary_corrupt.0);
+    let Restored::Repaired {
+        cut: Some(corrupt_cut),
+        ..
+    } = restore_at(&ordinary_corrupt.0, cipher)
+    else {
+        panic!("ordinary restore can cut away a corrupt setup part");
+    };
+    assert_eq!(corrupt_cut.lacking, cut.lacking);
+}
+
+fn setup_file(root: &Path, cipher: Cipher) -> PathBuf {
+    let folder = root.join(match cipher {
+        Cipher::XChaCha20Poly1305 => "setup",
+        Cipher::None => "setup-plain",
+    });
+    let mut entries = std::fs::read_dir(folder).unwrap();
+    let file = entries.next().unwrap().unwrap().path();
+    assert!(entries.next().is_none());
+    file
+}
+
+fn assert_replacement_setup_refused(root: &Path, cipher: Cipher) {
+    let before = snapshot(root);
+    let store = LocalBackend::new(root);
+    assert!(matches!(
+        block_on(restore_for_replacement(
+            &store,
+            &addr(),
+            &deployment(cipher),
+            42
+        )),
+        Err(RestoreError::Backend(BackendError::Corrupt(
+            "a required setup part is unavailable"
+        )))
+    ));
+    assert_eq!(snapshot(root), before);
+}
+
+#[test]
+fn replacement_maps_typed_setup_corruption_without_a_lacking_diagnostic() {
+    let part = PartRef {
+        kind: PartKind::SystemText,
+        digest: crate::setup::digest(b"setup"),
+    };
+    let corrupt = || LookupError::Store(SetupError::Corrupt(part.clone()));
+    assert!(matches!(
+        super::setup_lacking(&part, corrupt(), RestoreMode::Replacement),
+        Err(super::Stop::Error(RestoreError::Backend(
+            BackendError::Corrupt("a required setup part is unavailable")
+        )))
+    ));
+    assert!(matches!(
+        super::setup_lacking(&part, corrupt(), RestoreMode::Ordinary),
+        Ok(Some(what)) if what == format!("setup part {}", hex(&part.digest.0))
+    ));
+}
+
+#[test]
+fn replacement_keeps_setup_key_unavailability_and_io_errors_typed() {
+    block_on(async {
+        let live = Root::new("granted-setup-key");
+        let store = LocalBackend::new(&live.0);
+        let cipher = Cipher::XChaCha20Poly1305;
+        let key = deployment(cipher);
+        let setup_key = DeploymentKey::new(2, &[6; 32]).setup_key();
+        let mut session = history(&store, cipher).await;
+        let (part, _) = SetupStore::new(&store, &setup_key)
+            .put(PartKind::SystemText, b"setup under a different grant")
+            .await
+            .unwrap();
+        session
+            .append(&[start("c", vec![part])], true)
+            .await
+            .unwrap();
+        session.close().await.unwrap();
+        drop(store);
+
+        let copy = Root::new("setup-key-pending");
+        Walk::list(&live.0).restore_into(&copy.0);
+        key.set_granted([1, 2].into());
+        let before = snapshot(&copy.0);
+        let store = LocalBackend::new(&copy.0);
+        assert!(matches!(
+            restore_for_replacement(&store, &addr(), &key, 42).await,
+            Err(RestoreError::KeyUnavailable)
+        ));
+        assert_eq!(snapshot(&copy.0), before);
+
+        let io_copy = Root::new("setup-io-failure");
+        Walk::list(&live.0).restore_into(&io_copy.0);
+        let file = setup_file(&io_copy.0, cipher);
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let expected = std::fs::read(file).unwrap_err().kind();
+        assert!(key.install(DeploymentKey::new(2, &[6; 32])));
+        let store = LocalBackend::new(&io_copy.0);
+        assert!(matches!(
+            restore_for_replacement(&store, &addr(), &key, 42).await,
+            Err(RestoreError::Backend(BackendError::Io(error))) if error.kind() == expected
+        ));
+    });
+}
+
+fn heads(root: &Path) -> PathBuf {
+    root.join("heads").join(&addr().0)
+}
+
+pub(super) fn kept_head(root: &Path, version: Version) -> PathBuf {
+    heads(root).join("v").join(version.to_string())
+}
+
+fn replacement_refuses_missing_setup_in_a_sealed_version(cipher: Cipher) {
+    let live = Root::new("sealed-setup");
+    let backend = LocalBackend::new(&live.0);
+    let key = deployment(cipher);
+    let (older, intermediate, sealed) = block_on(async {
+        let mut session = history(&backend, cipher).await;
+        let older = backend.read_stored_head(&addr()).unwrap().unwrap().1;
+        session.seal(None, 1_000).await.unwrap();
+        let intermediate = backend.read_stored_head(&addr()).unwrap().unwrap().1;
+        let setup_key = key.setup_key_for(cipher).unwrap();
+        let (part, _) = SetupStore::new(&backend, &setup_key)
+            .put(PartKind::SystemText, b"late sealed setup")
+            .await
+            .unwrap();
+        session
+            .append(
+                &[start("c", vec![part]), input("c", text("ask c")), end("c")],
+                true,
+            )
+            .await
+            .unwrap();
+        session.seal(None, 2_000).await.unwrap();
+        session.close().await.unwrap();
+        let sealed = backend.read_stored_head(&addr()).unwrap().unwrap().1;
+        (older, intermediate, sealed)
+    });
+    drop(backend);
+
+    for skip_sealed in [false, true] {
+        let source = if skip_sealed {
+            // A newer head that names a log not copied with it makes the sealed backup a
+            // rollback candidate rather than the current version.
+            let backend = LocalBackend::new(&live.0);
+            let (bytes, _) = backend.read_stored_head(&addr()).unwrap().unwrap();
+            let (mut head, key) = head::open(&bytes, &key).unwrap();
+            head.open_log.as_mut().unwrap().change = crate::keys::random_id();
+            block_on(backend.write_head(
+                &addr(),
+                &head::seal(&head, &key),
+                Some(sealed),
+                sealed + 1,
+            ))
+            .unwrap()
+        } else {
+            sealed
+        };
+
+        for replacement in [false, true] {
+            let copy = Root::new("sealed-setup-copy");
+            // Keep the new sealed objects and logs but leave out the setup file and the
+            // intermediate head whose open log (as opposed to sealed history) names it.
+            Walk::list(&live.0).restore_into(&copy.0);
+            std::fs::remove_file(setup_file(&copy.0, cipher)).unwrap();
+            std::fs::remove_file(kept_head(&copy.0, intermediate)).unwrap();
+            if replacement {
+                assert_replacement_setup_refused(&copy.0, cipher);
+            } else {
+                assert_eq!(
+                    restore_at(&copy.0, cipher),
+                    Restored::Repaired {
+                        from: source,
+                        to: older,
+                        written: Some(source + 1),
+                        cut: None,
+                    }
+                );
+            }
+        }
+    }
+}
+
+pub(super) fn publish_kept_as_current(root: &Path, version: Version) {
+    std::fs::copy(kept_head(root, version), heads(root).join("head")).unwrap();
+}
+
+fn replacement_only_selects_a_version_older_than_the_published_head(cipher: Cipher) {
+    let live = Root::new("mixed-time-versions");
+    let store = LocalBackend::new(&live.0);
+    let key = deployment(cipher);
+    let (older, selected, newer, len, absent) = block_on(async {
+        let session = history(&store, cipher).await;
+        let (log, len) = session.open_log();
+        drop(session);
+        let (bytes, older) = store.read_stored_head(&addr()).unwrap().unwrap();
+        let (selected, data_key) = head::open(&bytes, &key).unwrap();
+        let mut missing = selected.clone();
+        let absent = crate::keys::random_id();
+        missing.open_log.as_mut().unwrap().change = absent;
+        let missing = head::seal(&missing, &data_key);
+        for v in [4, 5] {
+            let previous = if v == 4 { older } else { 4 };
+            store
+                .write_head(&addr(), &missing, Some(previous), v)
+                .await
+                .unwrap();
+        }
+        let mut newer = selected.clone();
+        newer.history_version += 40;
+        newer.next_seq += 400;
+        assert_eq!(newer.open_log.as_ref().unwrap().change, log);
+        store
+            .write_head(&addr(), &head::seal(&newer, &data_key), Some(5), 9)
+            .await
+            .unwrap();
+        (older, selected, newer, len, absent)
+    });
+    drop(store);
+    let walk = Walk::list(&live.0);
+
+    for keep_older in [true, false] {
+        for replacement in [true, false] {
+            let copy = Root::new("mixed-time-copy");
+            walk.restore_into(&copy.0);
+            publish_kept_as_current(&copy.0, 5);
+            if !keep_older {
+                std::fs::remove_file(kept_head(&copy.0, older)).unwrap();
+            }
+            if !replacement {
+                assert_eq!(
+                    restore_at(&copy.0, cipher),
+                    Restored::Repaired {
+                        from: 5,
+                        to: 9,
+                        written: Some(10),
+                        cut: None,
+                    }
+                );
+                continue;
+            }
+            let before = snapshot(&copy.0);
+            let store = LocalBackend::new(&copy.0);
+            let (outcome, evidence) =
+                block_on(restore_for_replacement(&store, &addr(), &key, 42)).unwrap();
+            if keep_older {
+                assert_eq!(
+                    outcome,
+                    Restored::Repaired {
+                        from: 5,
+                        to: older,
+                        written: Some(10),
+                        cut: None,
+                    }
+                );
+                let evidence = evidence.unwrap();
+                assert_eq!(evidence.head, selected);
+                assert_eq!(evidence.open_log_len, len);
+                let (bytes, _) = store.read_stored_head(&addr()).unwrap().unwrap();
+                let (repaired, _) = head::open(&bytes, &key).unwrap();
+                assert_eq!(repaired.history_version, newer.history_version + 1);
+                assert_eq!(repaired.next_seq, newer.next_seq);
+                assert_ne!(repaired.incarnation, selected.incarnation);
+            } else {
+                let Restored::Unrecoverable { lacking } = outcome else {
+                    panic!("without an older candidate, the set must not use a newer head");
+                };
+                assert_eq!(
+                    lacking[..2],
+                    [
+                        (5, format!("log {}", hex(&absent.0))),
+                        (4, format!("log {}", hex(&absent.0)))
+                    ]
+                );
+                assert!(lacking.iter().all(|(version, _)| *version <= 5));
+                assert!(evidence.is_none());
+                assert_eq!(snapshot(&copy.0), before);
+            }
+        }
+    }
+}
+
+fn replacement_keeps_healthy_history_above_newer_versions(cipher: Cipher) {
+    let live = Root::new("healthy-mixed-time-versions");
+    let store = LocalBackend::new(&live.0);
+    let key = deployment(cipher);
+    let (selected, log, torn_len) = block_on(async {
+        let mut session = history(&store, cipher).await;
+        let (log, before) = session.open_log();
+        session
+            .append(
+                &[start("c", Vec::new()), input("c", text("ask c")), end("c")],
+                true,
+            )
+            .await
+            .unwrap();
+        let torn_len = before + (session.open_log().1 - before) / 2;
+        drop(session);
+
+        let (bytes, version) = store.read_stored_head(&addr()).unwrap().unwrap();
+        let (mut selected, data_key) = head::open(&bytes, &key).unwrap();
+        selected.features.push(ROUTING_ADMISSION_FEATURE.into());
+        selected.features.sort_unstable();
+        store
+            .require_features(&[ROUTING_ADMISSION_FEATURE])
+            .unwrap();
+        store
+            .write_head(&addr(), &head::seal(&selected, &data_key), Some(version), 5)
+            .await
+            .unwrap();
+        let mut later = selected.clone();
+        later.next_seq += 400;
+        later.history_version += 40;
+        let later_bytes = head::seal(&later, &data_key);
+        store
+            .write_head(&addr(), &later_bytes, Some(5), 6)
+            .await
+            .unwrap();
+        store
+            .write_head(&addr(), &later_bytes, Some(6), 9)
+            .await
+            .unwrap();
+        (selected, log, torn_len)
+    });
+    drop(store);
+    publish_kept_as_current(&live.0, 5);
+    std::fs::File::options()
+        .write(true)
+        .open(live.0.join("logs").join(&addr().0).join(hex(&log.0)))
+        .unwrap()
+        .set_len(torn_len)
+        .unwrap();
+    let walk = Walk::list(&live.0);
+
+    for (newer, missing_floor) in [(true, true), (true, false), (false, true), (false, false)] {
+        for replacement in [true, false] {
+            let copy = Root::new("healthy-mixed-time-copy");
+            walk.restore_into(&copy.0);
+            let floor = copy.0.join(FEATURE_FLOOR_FILENAME);
+            if missing_floor {
+                std::fs::remove_file(&floor).unwrap();
+            }
+            let versions = [6, 9].map(|v| kept_head(&copy.0, v));
+            if !newer {
+                for version in &versions {
+                    std::fs::remove_file(version).unwrap();
+                }
+            }
+            let before = snapshot(&copy.0);
+            let store = LocalBackend::new(&copy.0);
+            let republished = newer && replacement;
+            if replacement {
+                let reads = head_file_reads();
+                let (outcome, evidence) =
+                    block_on(restore_for_replacement(&store, &addr(), &key, 42)).unwrap();
+                // Republishing reads the prior head for the write and the new head for the
+                // closing check. A floor-only repair should not run that second walk.
+                assert_eq!(head_file_reads() - reads, if republished { 3 } else { 1 });
+                if missing_floor || republished {
+                    assert_eq!(
+                        outcome,
+                        Restored::Repaired {
+                            from: 5,
+                            to: 5,
+                            written: republished.then_some(10),
+                            cut: None,
+                        }
+                    );
+                    let evidence = evidence.unwrap();
+                    assert_eq!(evidence.head, selected);
+                    assert_eq!(evidence.open_log_len, torn_len);
+                } else {
+                    assert_eq!(outcome, Restored::Kept { version: 5 });
+                    assert!(evidence.is_none());
+                }
+            } else {
+                let expected = if missing_floor {
+                    Restored::Repaired {
+                        from: 5,
+                        to: 5,
+                        written: None,
+                        cut: None,
+                    }
+                } else {
+                    Restored::Kept { version: 5 }
+                };
+                assert_eq!(restore_at(&copy.0, cipher), expected);
+            }
+            let (bytes, current) = store.read_stored_head(&addr()).unwrap().unwrap();
+            assert_eq!(current, if republished { 10 } else { 5 });
+            assert_eq!(head::open(&bytes, &key).unwrap().0, selected);
+            assert!(broca_records::floor::read_floor(&floor)
+                .unwrap()
+                .contains(ROUTING_ADMISSION_FEATURE));
+            let mut after = snapshot(&copy.0);
+            if missing_floor {
+                after.remove(Path::new(FEATURE_FLOOR_FILENAME));
+            }
+            if republished {
+                after.remove(&kept_head(Path::new(""), 10));
+                after.insert(
+                    heads(Path::new("")).join("head"),
+                    before[&heads(Path::new("")).join("head")].clone(),
+                );
+            }
+            assert_eq!(after, before);
+        }
+    }
+
+    let exhausted = Root::new("replacement-version-exhausted");
+    walk.restore_into(&exhausted.0);
+    std::fs::write(kept_head(&exhausted.0, Version::MAX), b"kept number only").unwrap();
+    let before = snapshot(&exhausted.0);
+    let store = LocalBackend::new(&exhausted.0);
+    assert!(matches!(
+        block_on(restore_for_replacement(&store, &addr(), &key, 42)),
+        Err(RestoreError::Backend(BackendError::Corrupt(
+            "the restore head version is exhausted"
+        )))
+    ));
+    assert_eq!(snapshot(&exhausted.0), before);
+
+    let cached = Root::new("replacement-cached-floor");
+    walk.restore_into(&cached.0);
+    for version in [6, 9] {
+        std::fs::remove_file(kept_head(&cached.0, version)).unwrap();
+    }
+    let store = LocalBackend::new(&cached.0);
+    store
+        .require_features(&[ROUTING_ADMISSION_FEATURE])
+        .unwrap();
+    std::fs::remove_file(cached.0.join(FEATURE_FLOOR_FILENAME)).unwrap();
+    assert!(matches!(
+        block_on(restore_for_replacement(&store, &addr(), &key, 42)),
+        Err(RestoreError::Backend(BackendError::Corrupt(
+            "the saved spending request format marker was not installed"
+        )))
+    ));
 }
 
 /// A message that waits in the queue. Its receipt keeps the plan it was admitted with, which no
@@ -691,6 +1190,9 @@ fn a_walk_that_passed_a_new_setup_part_cuts_the_log_before_its_record(cipher: Ci
 fn queued(plan: &PartRef) -> Record {
     let manifest = serde_json::json!({"parts": [plan], "rest": null});
     Record::QueuedSend(QueuedSend {
+        wait_for_account: None,
+        replaces_send_id: None,
+        refuse_spend_limit: None,
         submission_id: "waiting".into(),
         send_id: Some("waiting".into()),
         input: vec![text("ask when you can")],
@@ -753,6 +1255,21 @@ fn a_waiting_send_without_its_plan_costs_the_log_nothing(cipher: Cipher) {
         assert_eq!(snapshot(&copy.0), stored);
         assert_eq!(load(&copy.0, cipher).unwrap(), expected);
         assert_eq!(queue_at(&copy.0, cipher), ["waiting"]);
+
+        let replacement = Root::new("queued-plan-replacement");
+        walk.restore_into(&replacement.0);
+        let stored = snapshot(&replacement.0);
+        let copied = LocalBackend::new(&replacement.0);
+        assert!(matches!(
+            block_on(restore_for_replacement(
+                &copied,
+                &addr(),
+                &deployment(cipher),
+                42
+            )),
+            Ok((Restored::Kept { .. }, None))
+        ));
+        assert_eq!(snapshot(&replacement.0), stored);
     }
 }
 
@@ -819,6 +1336,89 @@ fn a_complete_session_is_kept_and_nothing_is_written(cipher: Cipher) {
     assert_eq!(snapshot(&copy.0), stored);
     let loaded = load(&copy.0, cipher).unwrap();
     assert_eq!(loaded, written);
+}
+
+fn billing_binding_restore_keeps_a_complete_open_log(cipher: Cipher) {
+    let root = Root::new("complete-open-log");
+    let backend = LocalBackend::new(&root.0);
+    let key = deployment(cipher);
+    let latch = named_link(true);
+    block_on(async {
+        let mut session = Session::create(&backend, addr(), triple(), &key, false)
+            .await
+            .unwrap();
+        session
+            .append(&[named_link(false), start("a", Vec::new())], true)
+            .await
+            .unwrap();
+        session
+            .append_input_media(
+                &[input("a", photo("before the latch", b"medium"))],
+                vec![image_bytes(b"medium")],
+                true,
+            )
+            .await
+            .unwrap();
+        session
+            .append(&[end("a"), latch.clone()], true)
+            .await
+            .unwrap();
+        session.close().await.unwrap();
+    });
+    let (_, version) = backend.read_stored_head(&addr()).unwrap().unwrap();
+    let stored = snapshot(&root.0);
+    assert_eq!(restore_at(&root.0, cipher), Restored::Kept { version });
+    assert_eq!(snapshot(&root.0), stored);
+    block_on(async {
+        let session = Session::load(&backend, addr(), &triple(), &key)
+            .await
+            .unwrap();
+        assert_binding(&session.operations.owner, &latch);
+        assert!(session.head().names(BILLING_BINDING_FEATURE));
+    });
+}
+
+fn billing_binding_survives_restore_of_a_complete_store_cut(cipher: Cipher) {
+    let live = BillingRoot::new();
+    let store = LocalBackend::new(&live.0);
+    let key = deployment(cipher);
+    let latch = named_link(true);
+    block_on(async {
+        let mut session = Session::create(&store, addr(), triple(), &key, false)
+            .await
+            .unwrap();
+        session
+            .append(
+                &[
+                    named_link(false),
+                    start("a", Vec::new()),
+                    input("a", text("before the cut")),
+                    end("a"),
+                    latch.clone(),
+                ],
+                true,
+            )
+            .await
+            .unwrap();
+        session.seal(None, 100).await.unwrap();
+        session.close().await.unwrap();
+    });
+    let (_, version) = store.read_stored_head(&addr()).unwrap().unwrap();
+    let copy = BillingRoot::new();
+    Walk::list(&live.0).restore_into(&copy.0);
+    let stored = snapshot(&copy.0);
+    assert_eq!(restore_at(&copy.0, cipher), Restored::Kept { version });
+    assert_eq!(snapshot(&copy.0), stored);
+    assert_eq!(copy.features(), [BILLING_BINDING_FEATURE]);
+    block_on(async {
+        let restored = LocalBackend::new(&copy.0);
+        let reopened = Session::load(&restored, addr(), &triple(), &key)
+            .await
+            .unwrap();
+        assert_binding(&reopened.operations.owner, &latch);
+        assert!(reopened.head().names(BILLING_BINDING_FEATURE));
+        reopened.close().await.unwrap();
+    });
 }
 
 /// A file every kept version names, such as a sealed segment once the versions before its seal

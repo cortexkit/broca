@@ -9,7 +9,7 @@ use crate::serve::ServeError;
 use crate::upload_links::{self, UploadResolution};
 
 pub(super) struct SendMedia {
-    media: StagedMedia,
+    pub(super) media: StagedMedia,
     verified: Option<MediaObject>,
 }
 
@@ -22,12 +22,7 @@ impl SendMedia {
     }
 
     pub(super) fn hold(&self, held: &mut broca_session_loop::HeldInputMedia) {
-        let bytes = Arc::clone(&self.media.bytes);
-        if let Some(object) = &self.verified {
-            held.hold_verified(&self.media.reference, bytes, object.clone());
-        } else {
-            held.hold(&self.media.reference, bytes);
-        }
+        held.hold_upload(&self.media, self.verified.as_ref());
     }
 }
 
@@ -46,6 +41,17 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 SendOutcome::SessionMoving { .. } => Some("session_moving"),
                 SendOutcome::SessionMoved { .. } => Some("session_moved"),
                 SendOutcome::SessionArchived { .. } => Some("session_archived"),
+                SendOutcome::Upload(error) => {
+                    tracing::warn!(
+                        target: "broca.store_actor",
+                        session = ?self.key,
+                        run_id = ?self.run.as_ref().map(|run| run.run_id.0.as_str()),
+                        code = error.code,
+                        operation = "read the send's attachments",
+                        "store actor operation failed",
+                    );
+                    return;
+                }
                 _ => None,
             };
             if let Some(kind) = kind {
@@ -89,10 +95,16 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         &self,
         request: &mut SubmissionRequest,
     ) -> Result<Vec<SendMedia>, SendOutcome> {
-        let staged =
+        let (staged, append_references) =
             match person_media::stage_source(&self.key, request).map_err(person_media::outcome)? {
                 StageSource::Skip => return Ok(Vec::new()),
-                StageSource::Held(items) => items.into_iter().map(SendMedia::staged).collect(),
+                StageSource::Held {
+                    items,
+                    append_references,
+                } => (
+                    items.into_iter().map(SendMedia::staged).collect(),
+                    append_references,
+                ),
                 StageSource::Uploads => {
                     let uploads = person_media::staging_store(self.uploads.as_ref())
                         .map_err(person_media::outcome)?;
@@ -103,13 +115,15 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                                 .await?,
                         );
                     }
-                    staged
+                    (staged, true)
                 }
             };
-        // Only preflight caches staged bytes on a request. A verified link belongs to this
-        // chat part, not just to the bind identity that a later chat part could share.
-        person_media::put_references(request, staged.iter().map(|item| &item.media))
-            .map_err(person_media::outcome)?;
+        // Never cache a verified link on the request. A new session can reuse the same
+        // project folder, harness and session name without owning the original upload.
+        if append_references {
+            person_media::put_references(request, staged.iter().map(|item| &item.media))
+                .map_err(person_media::outcome)?;
+        }
         Ok(staged)
     }
 
@@ -120,7 +134,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         id: &str,
     ) -> Result<SendMedia, SendOutcome> {
         let staging =
-            match uploads.read_committed_with_link(&self.key, id, person_media::now_seconds()) {
+            match uploads.read_committed_for_send(&self.key, id, person_media::now_seconds()) {
                 UploadStaging::Answer(staging)
                 | UploadStaging::Miss {
                     tag: None, staging, ..
@@ -154,10 +168,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         match resolved {
                             UploadResolution::Verified(verified) => {
                                 return Ok(SendMedia {
-                                    media: StagedMedia {
-                                        reference: verified.reference,
-                                        bytes: Arc::new(verified.bytes),
-                                    },
+                                    media: StagedMedia::from_verified(
+                                        verified.reference,
+                                        verified.bytes,
+                                        id.to_owned(),
+                                        tag,
+                                        verified.link.mime,
+                                    ),
                                     verified: Some(verified.object),
                                 })
                             }
@@ -173,8 +190,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     staging
                 }
             };
-        let (mime, bytes) = staging.map_err(SendOutcome::Upload)?;
-        person_media::inspect(request, &mime, bytes)
+        person_media::inspect(request, id, staging.map_err(SendOutcome::Upload)?)
             .map(SendMedia::staged)
             .map_err(person_media::outcome)
     }

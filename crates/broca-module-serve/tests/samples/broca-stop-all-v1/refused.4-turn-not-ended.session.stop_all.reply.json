@@ -1,0 +1,1 @@
+{"code":"stop_all_turn_not_ended","message":"the running turn did not end in time, so nothing else was stopped; send the same request again","detail":{"class":"transient"}}

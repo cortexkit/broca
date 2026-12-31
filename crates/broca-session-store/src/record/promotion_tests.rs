@@ -16,6 +16,9 @@ use serde_json::json;
 
 fn queued(id: &str, delivery: Option<&str>) -> Record {
     Record::QueuedSend(QueuedSend {
+        wait_for_account: None,
+        replaces_send_id: None,
+        refuse_spend_limit: None,
         media: Vec::new(),
         named_speaker: None,
         kept_notice: None,

@@ -30,6 +30,7 @@ use broca_session_store::fold::conversation::{ChangeMark, Conversation};
 use broca_session_store::session::EnrollmentOverlay;
 
 use super::window::Content;
+use crate::entries::{is_answer_check, project_answer_check};
 use crate::run::LoopError;
 use crate::writer::Writer;
 
@@ -128,17 +129,28 @@ pub(crate) fn contract_prompt(
     )?;
     // Each message keeps its place in the session, which the window starts after once history
     // is sealed: the window's first message has the 0-based position `window_start - 1`.
+    let mut reminders = Vec::new();
     for (index, message) in prompt.iter_mut().enumerate() {
         let position = first + index as u64;
         if enrollment.is_some_and(|overlay| overlay.suppressed(position + 1)) {
             *message = suppressed_placeholder(position);
         } else {
             message.ordinal = Some(position);
+            if let Some(facts) = conversation
+                .window_entry(position + 1)
+                .and_then(|(_, state)| state.facts.as_deref())
+                .filter(|facts| facts.notice.as_deref().is_some_and(is_answer_check))
+            {
+                reminders.push((index, facts));
+            }
         }
     }
     contract_numbering()
         .number_new(&mut prompt)
         .map_err(overflow)?;
+    for (index, facts) in reminders {
+        project_answer_check(&mut prompt[index], first + index as u64 + 1, Some(facts));
+    }
     Ok(prompt)
 }
 
@@ -342,6 +354,7 @@ impl KeptPrompt {
                 .collect::<Vec<_>>()
         });
         let start = conversation.window_start();
+        let mut reminders = Vec::new();
         for (index, placed) in conversation.messages.iter().enumerate().skip(from) {
             let content = Content::of(placed);
             let placed = placed
@@ -364,6 +377,12 @@ impl KeptPrompt {
             kept.contents.push(content);
             if enrollment.is_some_and(|overlay| overlay.suppressed(position + 1)) {
                 message = suppressed_placeholder(position);
+            } else if let Some(facts) = conversation
+                .window_entry(position + 1)
+                .and_then(|(_, state)| state.facts.as_deref())
+                .filter(|facts| facts.notice.as_deref().is_some_and(is_answer_check))
+            {
+                reminders.push((index, facts));
             }
             kept.prompt.push(message);
         }
@@ -372,6 +391,13 @@ impl KeptPrompt {
         kept.numbering
             .number_new(&mut kept.prompt[front..])
             .map_err(overflow)?;
+        for (index, facts) in reminders {
+            project_answer_check(
+                &mut kept.prompt[front + index],
+                start + index as u64,
+                Some(facts),
+            );
+        }
         // Once content is released the kept prompt holds released blocks and the window can't
         // be derived without reading back, so the check compares only while all is held.
         #[cfg(debug_assertions)]

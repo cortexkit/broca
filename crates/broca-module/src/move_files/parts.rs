@@ -215,12 +215,12 @@ impl FileCutArtifacts {
         for plan in plans {
             let addr = SessionAddr(broca_core::session_addr(&plan.session));
             let export = self.store_export(plan)?;
+            let (head, _) = export.head(&addr, deployment).map_err(failure)?;
             if let Some(mark) = &export.header.left {
                 moves::activation_step(&self.state_root).map_err(unavailable)?;
-                let mark = mark.mark(&export.header.triple);
+                let mark = mark.mark(&head);
                 left::write_left(&self.state_root, &addr.0, &mark).map_err(unavailable)?;
             }
-            let (head, _) = export.head(&addr, deployment).map_err(failure)?;
             if !head.earlier().is_empty() {
                 needs.push((addr, head.earlier().to_vec()));
             }

@@ -24,6 +24,7 @@ async fn keyed(pair: &Pair, request: SubmissionRequest, order: Value, id: &str) 
     pair.commands
         .send(LineageCmd::Send {
             send: crate::session_cmd::ActorSend {
+                opening_agent_id: None,
                 list_wait: Default::default(),
                 session_class: None,
                 retention: None,
@@ -434,10 +435,13 @@ async fn harness_freeze_refuses_attachments_before_staging_on_both_paths() {
             serde_json::from_value(json!([{"type":"upload", "upload_id":"pixel"}])).unwrap();
         request.staged_uploads = Some(Arc::new(StagedUploads {
             identity: store::bind(),
-            items: vec![StagedUpload {
+            items: vec![StagedUpload::from_verified(
                 reference,
-                bytes: Arc::new(bytes),
-            }],
+                bytes,
+                "pixel".into(),
+                "a".repeat(64),
+                "image/png".into(),
+            )],
             profile: None,
         }));
         request

@@ -198,6 +198,8 @@ mod tests {
             assigned: None,
             send_id,
             principal: None,
+            include_replaced: false,
+            recheck_access: false,
         };
         let short = request("short".into());
         memo.keep(&key, &short, (), 0);

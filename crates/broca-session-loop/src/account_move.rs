@@ -669,7 +669,7 @@ pub(crate) async fn record_move<W: Writer, P, T>(
     if let Some(reports) = &seams.account_reports {
         let seq = first_seq + records.len() as u64 - 1;
         reports.account_moved(
-            &format!("{}:{seq}", writer.session_id()),
+            &format!("{}:{seq}", writer.account_report_prefix()),
             seq,
             &moved.selection,
         );
@@ -724,33 +724,8 @@ fn retry_after_seconds(secs: Option<f64>) -> Option<u64> {
 }
 
 /// Whether run `run_id` moved to another account at a quota wall, read from its records.
-///
-/// Two writers record `AuthRefrozen` for a run: a move at a wall, and the resume of a paused
-/// run that routing gave another account than the one it froze. A resume writes its refreezes
-/// in one append together with its `Resumed` record, whose `resumed_from_seq` is the seq just
-/// before that append, so a refreeze inside a resume's append lies after some `Resumed`'s
-/// `resumed_from_seq` and before that `Resumed`. A move writes no `Resumed`. So an
-/// `AuthRefrozen` of the run that no `Resumed` encloses this way is a move at a wall.
-///
-/// `records` must hold the run's records, as the open log of a session holds an unfinished
-/// run's. A move that is not among them reads as no move: the run then keeps the account it
-/// recorded rather than asking routing again.
 pub fn moved_at_a_wall(run_id: &str, records: &[(u64, Record)]) -> bool {
-    let resumes: Vec<(u64, u64)> = records
-        .iter()
-        .filter_map(|(seq, record)| match record {
-            Record::Resumed(resumed) if resumed.run_id == run_id => {
-                Some((resumed.resumed_from_seq, *seq))
-            }
-            _ => None,
-        })
-        .collect();
-    records.iter().any(|(seq, record)| {
-        matches!(record, Record::AuthRefrozen(refrozen) if refrozen.run_id == run_id)
-            && !resumes
-                .iter()
-                .any(|(from, resumed)| from < seq && seq < resumed)
-    })
+    broca_session_store::record::moved_at_a_wall(run_id, records.iter().map(|(seq, r)| (*seq, r)))
 }
 
 /// Whether a resume of `run` can durably record a change of account before it calls the
@@ -870,6 +845,7 @@ mod tests {
             tool_results: 0,
             redone: Vec::new(),
             indeterminate: Vec::new(),
+            terminal_batch: None,
         })
     }
 

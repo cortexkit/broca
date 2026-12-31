@@ -87,11 +87,12 @@ async fn a_queued_send_outlasts_a_vault_that_stumbles_twice() {
     assert!(!second.is_empty() && !third.is_empty() && second != third);
     router.assert_none_live().await;
     let log = router.log();
-    let finished: Vec<_> = log
+    let released: Vec<_> = log
         .iter()
-        .filter_map(|line| line.strip_prefix("finished waits"))
+        .filter_map(|line| line.strip_prefix("released waits"))
         .collect();
-    assert_eq!(finished, ["", second, third]);
+    assert_eq!(released, ["", second]);
+    assert!(log.contains(&format!("finished waits{third}")), "{log:?}");
     stop(broca).await;
 }
 
@@ -115,7 +116,7 @@ async fn a_second_conflict_in_one_ask_ends_the_queued_send() {
     {
         let mut accounts = router.0.lock().unwrap();
         accounts.refusals = vec![conflict; 9].into();
-        accounts.answers_no_finish = true;
+        accounts.answers_no_release = true;
     }
     let logged = router.log().len();
     open.finish().await;
@@ -128,7 +129,7 @@ async fn a_second_conflict_in_one_ask_ends_the_queued_send() {
     );
     assert_eq!(error["class"], "permanent", "{status}");
     assert_eq!(router.0.lock().unwrap().refusals.len(), 7);
-    let given_back = "finished waits".to_owned();
+    let given_back = "released waits".to_owned();
     broca_test_support::wait_until("the first admission is given back", || async {
         let log = router.log();
         log.contains(&given_back)
@@ -184,6 +185,13 @@ async fn a_spending_limit_under_a_new_id_ends_the_queued_send() {
         .into_iter()
         .any(|record| matches!(record, Record::RunStart(start) if start.run_id == "waits"));
     assert!(!started);
+    let log = router.log();
+    let asked = log
+        .iter()
+        .find_map(|line| line.strip_prefix("asked waits:"))
+        .unwrap();
+    let released = format!("released waits:{asked}");
+    assert!(log.contains(&released), "{log:?}");
     model.assert_no_request();
     stop(broca).await;
 }

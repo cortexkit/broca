@@ -110,6 +110,7 @@ pub(super) async fn send(
         .route_submission(
             &module.key,
             crate::session_cmd::ActorSend {
+                opening_agent_id: None,
                 list_wait: Default::default(),
                 session_class: class.map(str::to_owned),
                 retention,
@@ -263,6 +264,101 @@ async fn a_head_starts_in_the_durable_root_of_the_new_storage_and_reopens_from_i
     assert_eq!(module.store_class(), Some(StorageClass::Durable));
 }
 
+#[tokio::test]
+async fn an_ordinary_named_head_keeps_the_release_layout_floor_and_run_id() {
+    use crate::serve::{SendRequest, ServeHandler};
+    use broca_session_store::record::Record;
+
+    let module = module(vec![text_step("a1", "hello")], None).await;
+    let names = || {
+        std::fs::read_dir(&module.dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let before = names();
+    let key = "first-send";
+    module
+        .registry
+        .send(SendRequest {
+            opening_agent_id: Some(
+                broca_session_store::OpeningAgentId::new("agent_0f1e2d3c4b5a6978").unwrap(),
+            ),
+            list_wait: Default::default(),
+            session_class: Some(HEAD_SESSION_CLASS.into()),
+            retention: None,
+            conversation_key: None,
+            session: module.key.clone(),
+            run_id: None,
+            send_id: Some(key.into()),
+            title: None,
+            request: Box::new(request("first")),
+            skip_materialization: false,
+            kind: RunKind::FreshOrResume,
+            delivery: broca_protocol::Delivery::Queue,
+            stop_sequences_named: false,
+            plan: None,
+            order: None,
+        })
+        .await
+        .unwrap();
+    module.closed().await;
+    let backend = broca_session_store::backend::LocalBackend::new(
+        StorageClass::Durable.store_root(&module.dir),
+    );
+    let view = broca_session_store::session::Session::view(
+        backend,
+        broca_session_store::backend::SessionAddr(broca_core::session_addr(&module.key)),
+        &crate::store_open::triple(&module.key),
+        &broca_session_store::keys::DeploymentKey::new(1, &[7; 32]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(view.head().replacement_history(), None);
+    let records = view.records_from(0).await.unwrap();
+    assert!(
+        matches!(records.first().map(|(_, record)| record), Some(Record::WriterOpened(opened)) if opened.opening_agent_id.is_none())
+    );
+    let run = records
+        .iter()
+        .find_map(|(_, record)| match record {
+            Record::RunStart(start) => Some(start.run_id.as_str()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        run,
+        crate::send_fate::legacy_keyed_run_id(view.head(), key).0
+    );
+    let floor = module.floor();
+    assert_eq!(
+        floor.lines().collect::<Vec<_>>(),
+        [
+            "record-fields/v1",
+            "record-fields/v15",
+            "record-fields/v2",
+            "record-fields/v3",
+            "record-fields/v4",
+            "record-fields/v7",
+            "record-fields/v8",
+            "session-storage/v1",
+        ]
+    );
+    let after = names();
+    assert_eq!(
+        after
+            .difference(&before)
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        [
+            "feature-floor",
+            "feature-floor.lock",
+            "format-floor.json",
+            "leases",
+        ]
+    );
+}
+
 /// [`send`] of a head's creating send, asking to be delivered as `delivery`, with the run kind
 /// `kind` and the ordered delivery `order` when given.
 async fn head_send(
@@ -277,6 +373,7 @@ async fn head_send(
         .route_submission(
             &module.key,
             crate::session_cmd::ActorSend {
+                opening_agent_id: None,
                 list_wait: Default::default(),
                 session_class: Some(HEAD_SESSION_CLASS.into()),
                 retention: None,
@@ -366,6 +463,7 @@ async fn a_started_head_answers_later_sends_from_its_history_not_its_reservation
         assert!(matches!(first, SendOutcome::Active { .. }), "{first:?}");
         module.closed().await;
         let later = SendRequest {
+            opening_agent_id: None,
             list_wait: Default::default(),
             session_class: None,
             retention: None,

@@ -31,6 +31,7 @@ mod exported;
 mod fork_media;
 mod link_outputs;
 mod linked_sends;
+mod upload_acceptance;
 
 cipher_tests!(
     a_photo_in_the_input_renders_alike,
@@ -94,6 +95,7 @@ fn refusal(code: String) -> broca_protocol::ProviderError {
         affordable_max_tokens: None,
         account_continue: None,
         media_failure: None,
+        pool_reset: None,
     }
 }
 
@@ -871,6 +873,7 @@ async fn send_ordered_image(
         .route_submission(
             &side.side.key,
             crate::session_cmd::ActorSend {
+                opening_agent_id: None,
                 list_wait: Default::default(),
                 session_class: None,
                 retention: None,
@@ -1185,6 +1188,7 @@ async fn send_planned(
         .route_submission(
             &side.side.key,
             crate::session_cmd::ActorSend {
+                opening_agent_id: None,
                 list_wait: Default::default(),
                 session_class: None,
                 retention: None,

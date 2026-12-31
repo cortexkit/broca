@@ -248,6 +248,9 @@ fn run_started(
     session: &BindIdentity,
     parts: &dyn Parts,
 ) -> Result<BillingEvent, String> {
+    let queued_placement_id = start
+        .queued_placement_id()
+        .map_err(|error| error.to_string())?;
     let (config, _) = crate::run::run_config_members(
         start,
         crate::run::SetupParts::All,
@@ -256,6 +259,7 @@ fn run_started(
     )?;
     Ok(BillingEvent::RunStarted {
         run_id: RunId(start.run_id.clone()),
+        queued_placement_id: queued_placement_id.map(str::to_owned),
         session: session.clone(),
         config: Box::new(decode(Value::Object(config), "a run's config")?),
         ts_ms: start.ts_ms,

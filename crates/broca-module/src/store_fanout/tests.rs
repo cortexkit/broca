@@ -96,6 +96,7 @@ async fn before_step_two() -> (Vec<Record>, Record) {
 }
 
 mod gone_listener;
+mod history_identity;
 mod ordered_lane;
 mod reply_method;
 mod rich_ui_control;
@@ -210,6 +211,7 @@ async fn before_reset(deliveries: &mut mpsc::Receiver<Delivery>) -> Vec<Arc<Cont
 fn step_start(step: u64) -> Record {
     Record::StepStart(broca_session_store::record::StepStart {
         run_id: "r1".into(),
+        answer_check: None,
         step_id: step,
         mid: Some(format!("m{step}")),
         started_at_ms: None,

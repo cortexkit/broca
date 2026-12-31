@@ -95,7 +95,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     }
 
     fn incarnation(&self) -> String {
-        broca_session_store::codec::hex(&self.session.head().incarnation.0)
+        broca_session_store::codec::hex(&self.session.head().served_incarnation().0)
     }
 
     /// The reply this session's import kept.

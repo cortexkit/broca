@@ -41,6 +41,7 @@ pub mod scope_describe;
 #[cfg(test)]
 mod scope_follow_test_support;
 pub mod session_door;
+pub mod stop_session;
 pub mod subc_plane;
 pub mod tcp_connect;
 pub mod tool_deadline;

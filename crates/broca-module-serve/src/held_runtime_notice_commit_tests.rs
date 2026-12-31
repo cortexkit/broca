@@ -134,6 +134,8 @@ fn handed_back_records() -> Vec<Record> {
             refusal_schedule: None,
             imported_ids: None,
             render_identity: None,
+            model_follow: None,
+            refuse_spend_limit: None,
             message_marks: None,
             named_speaker: None,
             kept_notice: None,
@@ -484,6 +486,7 @@ async fn registry(root: &std::path::Path, executor: Arc<dyn RunExecutor>) -> Arc
 async fn store_slot(root: &std::path::Path, executor: Arc<dyn RunExecutor>) -> Arc<StoreSlot> {
     let slot = Arc::new(StoreSlot::awaiting_key(root, None).creating(Cipher::None));
     slot.open_without_key(&StoreRuntimeSetup {
+        outgoing_receipts: None,
         state_root: root.to_path_buf(),
         executor,
         idle_ttl: std::time::Duration::from_secs(600),
@@ -1031,6 +1034,7 @@ mod saved_result {
                     .route_submission(
                         &self.bind,
                         broca_module::session_cmd::ActorSend {
+                            opening_agent_id: None,
                             list_wait: Default::default(),
                             session_class: None,
                             retention: None,

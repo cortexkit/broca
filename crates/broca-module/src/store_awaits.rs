@@ -10,6 +10,7 @@ use broca_records::record::AuthSelection;
 use broca_session_store::record::Record;
 use cortexkit_role_llm_runner::{
     awaits::{AwaitAction, AwaitParty, AwaitPerson, RunAwaits},
+    pool_reset::PoolReset,
     run::RunReason,
 };
 
@@ -46,6 +47,9 @@ pub struct RunWait {
     message: Option<cortexkit_role_llm_runner::awaits::AwaitMessage>,
     label: Option<String>,
     pause: Option<(PauseReason, Option<u64>, Option<u64>)>,
+    pool_reset: Option<Box<PoolReset>>,
+    refuse_at_limit: bool,
+    finished_step: bool,
     held: BTreeMap<(String, String), u64>,
     end: Option<(
         RunFinishReason,
@@ -147,6 +151,9 @@ impl RunWait {
             .sum::<usize>();
         self.selection.as_ref().map_or(0, serde_heap_bytes)
             + self.message.as_ref().map_or(0, serde_heap_bytes)
+            + self.pool_reset.as_deref().map_or(0, |reset| {
+                std::mem::size_of::<PoolReset>() + serde_heap_bytes(reset)
+            })
             + self.label.heap_bytes()
             + held
             + self
@@ -161,6 +168,7 @@ impl RunWait {
     }
     pub(crate) fn resumed(&mut self) {
         self.pause = None;
+        self.pool_reset = None;
     }
     pub(crate) fn record(&mut self, record: &Record) -> Result<(), String> {
         match record {
@@ -173,24 +181,27 @@ impl RunWait {
                     .as_ref()
                     .and_then(|selection| serde_json::from_value(selection.clone()).ok());
                 self.label = start.auth_selection.as_ref().and_then(account_label);
+                self.refuse_at_limit = start
+                    .run_choices
+                    .as_ref()
+                    .is_some_and(|choices| choices["config"]["on_spend_limit"] == "refuse");
             }
             Record::AuthRefrozen(auth) => {
                 self.selection = serde_json::from_value(auth.auth_selection.clone()).ok();
                 self.label = account_label(&auth.auth_selection);
             }
-            Record::StepStart(_) => self.pause = None,
+            Record::StepStart(_) => self.resumed(),
+            Record::StepEnd(_) => self.finished_step = true,
             Record::Pause(pause) => {
-                self.message = pause
-                    .error
-                    .as_ref()
-                    .and_then(|error| {
-                        serde_json::from_value::<broca_protocol::ProviderError>(
-                            error.clone().parse(),
-                        )
-                        .ok()
-                    })
+                let error = pause.error.as_ref().and_then(|error| {
+                    serde_json::from_str::<broca_protocol::ProviderError>(error.text()).ok()
+                });
+                self.message = error
                     .as_ref()
                     .and_then(broca_protocol::provider::await_message);
+                self.pool_reset = error
+                    .filter(|_| pause.reason == PauseReason::AccountLimit)
+                    .and_then(|error| error.pool_reset);
                 self.pause = Some((
                     pause.reason,
                     pause.ts_ms,
@@ -283,7 +294,7 @@ impl RunWait {
             wait_error
         });
         self.end = Some((reason, at_ms, error));
-        self.pause = None;
+        self.resumed();
         self.held.clear();
     }
 
@@ -326,6 +337,14 @@ impl RunWait {
                 wait.reason = Some(RunReason::from(reason.as_str().to_owned()));
                 if reason == PauseReason::AccountLimit {
                     wait.next_ms = next.filter(|next| *next > now);
+                    wait.pool_reset = self.pool_reset.as_deref().cloned();
+                }
+                if reason == PauseReason::SpendCheck {
+                    wait.deadline_ms = broca_session_loop::spend_limit::check_deadline(
+                        since,
+                        self.finished_step,
+                        self.refuse_at_limit,
+                    );
                 }
                 if reason == PauseReason::AuthRequired {
                     let mut person = AwaitPerson::new(AwaitAction::SignIn);
@@ -389,6 +408,104 @@ fn account_label(selection: &serde_json::Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pool_reset_survives_error_reads_without_becoming_the_provider_clock() {
+        use broca_protocol::{caller::SharedProviderError, ProviderError};
+        use serde_json::json;
+
+        for code in ["account_limit_exhausted", "account_selection_refused"] {
+            let original = json!({
+                "class":"transient", "message":"limited", "provider_code":code,
+                "retry_after_secs":2.0, "resets_at_ms":12000
+            });
+            let old: ProviderError = serde_json::from_value(original.clone()).unwrap();
+            assert_eq!(serde_json::to_value(old).unwrap(), original);
+            for (hint, valid) in [
+                (
+                    json!({"accounts":2,"resets_at_ms":5000,"limit_window":"future_window"}),
+                    true,
+                ),
+                (json!({"accounts":3}), true),
+                (json!({"accounts":0}), false),
+                (json!({"accounts":2,"resets_at_ms":5000}), false),
+                (json!("bad"), false),
+            ] {
+                let mut raw = original.clone();
+                raw["pool_reset"] = hint.clone();
+                let error: ProviderError = serde_json::from_value(raw).unwrap();
+                let head = crate::store_head::last_run_error(&error);
+                let shared = SharedProviderError::from(error);
+                for wire in [
+                    serde_json::to_value(head).unwrap(),
+                    serde_json::to_value(shared).unwrap(),
+                ] {
+                    assert_eq!(wire.get("pool_reset"), valid.then_some(&hint));
+                    assert_eq!(wire["resets_at_ms"], 12000);
+                    assert_eq!(wire["retry_after_secs"].as_f64(), Some(2.0));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pool_reset_belongs_to_one_pause_even_when_the_clock_moves_back() {
+        use broca_session_store::record::Pause;
+        use serde_json::json;
+        let display = json!({"accounts":2,"resets_at_ms":1500,"limit_window":"five_hour"});
+        let pause = |reason, hint: Option<serde_json::Value>| {
+            let mut error = json!({"class":"transient", "message":"limited", "provider_code":"account_limit_exhausted", "resets_at_ms":12000});
+            if let Some(value) = hint {
+                error["pool_reset"] = value;
+            }
+            Record::Pause(Pause {
+                run_id: "run".into(),
+                reason,
+                ts_ms: Some(1000),
+                error: Some(error.into()),
+                account_limit: (reason == PauseReason::AccountLimit)
+                    .then(|| json!({"resume_not_before_ms":3000}).into()),
+                spend_limit: None,
+                routing_admission: None,
+            })
+        };
+        let mut wait = RunWait::default();
+        let labels = Labels::default();
+        let first = pause(PauseReason::AccountLimit, Some(display.clone()));
+        wait.record(&first).unwrap();
+        let (snapshot, clock) = wait.clone().for_head(&labels, None, None, false);
+        let mut cached = snapshot.awaits.unwrap();
+        clock.clear(&mut cached);
+        for now in [1499, 1500, 2999, 3000, 3001, 1200] {
+            let live = wait.snapshot(now, None, None, None).awaits.unwrap();
+            clock.refresh(&mut cached, &labels, now);
+            assert_eq!(cached, live);
+            assert_eq!(live.next_ms, (now < 3000).then_some(3000));
+            assert_eq!(serde_json::to_value(live.pool_reset).unwrap(), display);
+        }
+        for answer in [Some(json!({"accounts":3})), None] {
+            wait.record(&pause(PauseReason::AccountLimit, answer.clone()))
+                .unwrap();
+            let live = wait.snapshot(1200, None, None, None).awaits.unwrap();
+            assert_eq!(live.next_ms, Some(3000));
+            assert_eq!(
+                serde_json::to_value(live).unwrap().get("pool_reset"),
+                answer.as_ref()
+            );
+        }
+        wait.record(&first).unwrap();
+        wait.record(&pause(PauseReason::AuthRequired, Some(display)))
+            .unwrap();
+        assert!(wait
+            .snapshot(1200, None, None, None)
+            .awaits
+            .unwrap()
+            .pool_reset
+            .is_none());
+        wait.record(&first).unwrap();
+        wait.resumed();
+        assert!(wait.snapshot(1200, None, None, None).awaits.is_none());
+    }
 
     #[test]
     fn terminal_wait_reads_the_clock_without_retyping_open_error_detail() {

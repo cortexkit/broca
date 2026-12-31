@@ -55,7 +55,7 @@ const STREAM_BACKOFF_FACTOR: f64 = 2.0;
 pub(super) const INITIAL_CONNECTION_RETRY_DELAY: Duration = Duration::from_secs(5);
 
 /// Whether `family` takes this module's retry decision.
-pub(super) fn applies(family: Option<crate::spec::WireFamilyId>) -> bool {
+pub(crate) fn applies(family: Option<crate::spec::WireFamilyId>) -> bool {
     matches!(
         family,
         Some(
@@ -63,6 +63,10 @@ pub(super) fn applies(family: Option<crate::spec::WireFamilyId>) -> bool {
                 | crate::spec::WireFamilyId::OpenAiResponsesChatgpt
         )
     )
+}
+
+pub(crate) fn longest_short_backoff() -> Duration {
+    stream_backoff(STREAM_MAX_RETRIES, 1.1).max(request_backoff(REQUEST_MAX_RETRIES, 1.1))
 }
 
 /// The jitter factor both Codex backoffs draw: uniform in `0.9..1.1`
@@ -378,6 +382,7 @@ mod tests {
             affordable_max_tokens: None,
             account_continue: None,
             media_failure: None,
+            pool_reset: None,
         }
     }
 

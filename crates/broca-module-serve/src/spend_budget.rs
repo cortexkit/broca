@@ -1,43 +1,81 @@
 use std::collections::HashMap;
-use std::future::Future;
+use std::future::{poll_fn, Future};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Duration;
 use tokio::time::Instant;
 
 use broca_catalog::runtime::CatalogSnapshot;
+use broca_core::payer_observation::PayerObservation;
 use broca_core::{AuthSelection, ChargeBasis};
 use broca_module_serve::account_routing::ListingCache;
 use broca_protocol::spend_budget::{
     self as wire, ReleaseReply, ReleaseRequest, UnpricedVerdictRequest, VerdictRequest,
+    WithdrawReply, WithdrawRequest,
 };
 use broca_protocol::{BindIdentity, SessionScope};
 use broca_provider::spec::CostSchedule;
-use broca_session_loop::spend_limit::{BudgetOwner, BudgetReply, Question, CHECK_BOUND};
-use broca_subc::{CatalogEntry, RouteHandle, RouteOpenRetry, ScopeDescriber, SubcConnection};
+use broca_session_loop::payer_confirmation::{ConfirmationGuard, PayerConfirmation, PayerPermit};
+use broca_session_loop::spend_limit::{
+    BudgetOwner, BudgetReply, CheckedNonpayment, CheckedQuestion, CheckedUnpricedReply,
+    PayerObservationSource, PricedPermit, Question, RecheckGuard, RecheckRequest, CHECK_BOUND,
+};
+use broca_subc::{
+    CatalogEntry, ConnError, RouteHandle, RouteOpenRetry, ScopeDescriber, SubcConnection,
+};
 use serde::Serialize;
 use serde_json::Value;
 use subc_protocol::scope::ScopeStatus;
 
+mod learned;
+
 static OUTAGE: Mutex<bool> = Mutex::new(false);
 
+mod recheck;
+
 pub(crate) struct Client {
+    learned: Option<learned::Learned>,
     conn: Arc<SubcConnection>,
     identity: BindIdentity,
     scope: Arc<dyn ScopeDescriber>,
+    billing_fields_declared: bool,
     listing: Arc<ListingCache>,
     confirmed: LastConfirmed,
     route: tokio::sync::Mutex<Option<(String, RouteHandle)>>,
     bound: Duration,
+    #[cfg(test)]
+    checked_outage: Option<Mutex<bool>>,
+    #[cfg(test)]
+    checked_events: Option<tokio::sync::mpsc::UnboundedSender<CheckedEvent>>,
+}
+
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CheckedEvent {
+    Observation(Box<SessionScope>, Instant),
+    Question(Instant),
+    Handoff(String, bool),
+    CleanupLookup(String, Option<String>),
 }
 
 /// The spending service's module, and what it declares that it takes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Owner {
     module: String,
+    reports_limits: bool,
     /// It takes a question without an estimate that places a new hold.
     accepts_unpriced: bool,
     /// It takes a question without an estimate that adds to a hold.
     extends_unpriced: bool,
+    withdraws_cards: bool,
+    /// A zero estimate with `card: never` looks up a hold without replacing a pending card.
+    replays_placement: bool,
+}
+
+impl Owner {
+    fn takes_unpriced(&self, extending: bool) -> bool {
+        self.accepts_unpriced && (!extending || self.extends_unpriced)
+    }
 }
 
 /// The agent and project a question is about, as far as the daemon confirms them.
@@ -89,6 +127,26 @@ enum Unanswered {
     Unavailable(String),
 }
 
+type TransportReply = Result<Result<Vec<u8>, subc_protocol::ErrorBody>, ConnError>;
+
+fn encode_call(method: &str, params: impl Serialize) -> Result<Vec<u8>, serde_json::Error> {
+    let envelope = Value::Object(serde_json::Map::from_iter([
+        ("method".into(), method.into()),
+        ("params".into(), serde_json::to_value(params)?),
+    ]));
+    serde_json::to_vec(&envelope)
+}
+
+fn decode_call<T>(
+    reply: TransportReply,
+    decode: impl FnOnce(&[u8]) -> Result<T, Unanswered>,
+) -> Result<T, Unanswered> {
+    let reply = reply
+        .map_err(unavailable)?
+        .map_err(|error| unavailable(error.code))?;
+    decode(&reply)
+}
+
 impl Client {
     pub(crate) fn new(
         conn: Arc<SubcConnection>,
@@ -97,13 +155,43 @@ impl Client {
         listing: Arc<ListingCache>,
     ) -> Self {
         Self {
+            learned: None,
             conn,
             identity,
             scope,
+            billing_fields_declared: false,
             listing,
             confirmed: Default::default(),
             route: Default::default(),
             bound: CHECK_BOUND,
+            #[cfg(test)]
+            checked_outage: None,
+            #[cfg(test)]
+            checked_events: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_declared_billing_fields(mut self) -> Self {
+        self.billing_fields_declared = true;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_checked_events(
+        mut self,
+        events: tokio::sync::mpsc::UnboundedSender<CheckedEvent>,
+    ) -> Self {
+        self.checked_events = Some(events);
+        self
+    }
+
+    #[cfg(test)]
+    fn note_checked_event(&self, event: impl FnOnce() -> CheckedEvent) {
+        if let Some(events) = self.checked_events.as_ref() {
+            events
+                .send(event())
+                .expect("checked event receiver dropped");
         }
     }
 
@@ -114,7 +202,103 @@ impl Client {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_isolated_checked_outage(mut self) -> Self {
+        self.checked_outage = Some(Mutex::new(false));
+        self
+    }
+
+    /// Consume the previous process's answer under the state-root lock, before
+    /// this client is shared with the executor and the decision service.
+    pub(crate) async fn start_locked(mut self, root: &std::path::Path) -> std::io::Result<Self> {
+        let root = root.to_path_buf();
+        let learned = tokio::task::spawn_blocking(move || learned::Learned::open_locked(&root))
+            .await
+            .map_err(std::io::Error::other)??;
+        self.learned = Some(learned);
+        Ok(self)
+    }
+
+    /// Save a previous “no limits” answer only after a clean stop. After a crash the
+    /// next process must ask again before spending while the Tracker is unavailable.
+    pub(crate) async fn save_after_drain(self: Arc<Self>) {
+        let result = tokio::task::spawn_blocking(move || {
+            self.learned.as_ref().expect("started client").close()
+        })
+        .await
+        .map_err(std::io::Error::other)
+        .and_then(|result| result);
+        if let Err(error) = result {
+            tracing::warn!(target: "budget", %error, "could not save the last spending check for the next start");
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn observe_limits(mut self, root: &std::path::Path) -> Self {
+        self.learned = Some(learned::Learned::open_locked(root).unwrap());
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn checked_outage_recorded(&self) -> bool {
+        *self.checked_outage_state().lock().unwrap()
+    }
+
+    fn checked_outage_state(&self) -> &Mutex<bool> {
+        #[cfg(test)]
+        if let Some(state) = &self.checked_outage {
+            return state;
+        }
+        &OUTAGE
+    }
+
+    #[cfg(test)]
+    pub(crate) fn must_wait(&self) -> bool {
+        self.learned.as_ref().unwrap().must_wait()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn close_observer(&self) {
+        self.learned.as_ref().unwrap().close().unwrap();
+    }
+
     async fn owner(&self) -> Result<Owner, Unanswered> {
+        self.owner_for(false).await
+    }
+
+    async fn owner_for(&self, confirm_removal: bool) -> Result<Owner, Unanswered> {
+        if confirm_removal {
+            let (entries, installed, complete) = self
+                .conn
+                .catalog_installation(wire::CONTRACT)
+                .await
+                .map_err(unavailable)?;
+            let result = owner(&entries);
+            return if matches!(result, Err(Unanswered::Removed))
+                && (installed || complete != Some(true))
+            {
+                Err(unavailable("the current catalog does not prove removal"))
+            } else {
+                result
+            };
+        }
+        if let Some(learned) = &self.learned {
+            let ticket = learned
+                .begin()
+                .ok_or_else(|| unavailable("the runner is stopping"))?;
+            let (entries, installed, complete) = self
+                .conn
+                .catalog_installation(wire::LIMITS_KNOWN_CAPABILITY)
+                .await
+                .map_err(unavailable)?;
+            ticket.roster(installed, complete);
+            let result = owner(&entries);
+            if matches!(result, Err(Unanswered::Removed)) && (installed || complete == Some(false))
+            {
+                return Err(unavailable("the current catalog does not prove removal"));
+            }
+            return result;
+        }
         let entries = self.conn.catalog_roster().await.map_err(unavailable)?;
         owner(&entries)
     }
@@ -130,15 +314,17 @@ impl Client {
             let _ = self.conn.route_close(&route).await;
         }
         // This is the runner's reserved principal, not a route acting as the spending agent.
-        let route = self
-            .conn
-            .route_open_spending_within(
-                module,
-                &self.identity,
-                RouteOpenRetry::within(Duration::ZERO, Duration::ZERO),
-            )
-            .await
-            .map_err(unavailable)?;
+        let retry = RouteOpenRetry::within(Duration::ZERO, Duration::ZERO);
+        let route = if self.learned.is_some() {
+            self.conn
+                .route_open_budget_within(module, &self.identity, retry)
+                .await
+        } else {
+            self.conn
+                .route_open_spending_within(module, &self.identity, retry)
+                .await
+        }
+        .map_err(unavailable)?;
         *cached = Some((module.to_owned(), route));
         Ok(route)
     }
@@ -220,15 +406,62 @@ impl Client {
         decode: fn(&[u8]) -> Result<T, Unanswered>,
     ) -> Result<T, Unanswered> {
         let route = self.route(module).await?;
-        let body = serde_json::to_vec(&serde_json::json!({"method": method, "params": params}))
-            .map_err(unavailable)?;
-        let reply = self
-            .conn
-            .route_unary_reply(&route, body, self.bound)
-            .await
-            .map_err(unavailable)?
-            .map_err(|error| unavailable(error.code))?;
-        decode(&reply)
+        let body = encode_call(method, params).map_err(unavailable)?;
+        decode_call(self.send(&route, body).await, decode)
+    }
+
+    async fn model_verdict(
+        &self,
+        owner: &Owner,
+        request: impl Serialize,
+    ) -> Result<wire::Verdict, Unanswered> {
+        let route = self.route(&owner.module).await?;
+        let body = encode_call(wire::VERDICT, request).map_err(unavailable)?;
+        let ticket = self.model_ticket(owner)?;
+        decode_call(self.send(&route, body).await, |bytes| {
+            decode_model_verdict(bytes, ticket)
+        })
+    }
+
+    fn model_ticket(&self, owner: &Owner) -> Result<Option<learned::Ticket<'_>>, Unanswered> {
+        Ok(
+            match self.learned.as_ref().filter(|_| owner.reports_limits) {
+                Some(learned) => Some(
+                    learned
+                        .begin()
+                        .ok_or_else(|| unavailable("the runner is stopping"))?,
+                ),
+                None => None,
+            },
+        )
+    }
+
+    fn send<'a>(
+        &'a self,
+        route: &'a RouteHandle,
+        body: Vec<u8>,
+    ) -> impl Future<Output = TransportReply> + 'a {
+        self.conn.route_unary_reply(route, body, self.bound)
+    }
+
+    /// Only the service that asked for spending approval can confirm the user no longer
+    /// has a question to answer. A different service may not know this request at all.
+    pub(crate) async fn withdraw(&self, issuer: &str, request_id: &str) -> bool {
+        if request_id.is_empty() || issuer.is_empty() {
+            return false;
+        }
+        let owner = match self.owner().await {
+            Ok(owner) if owner.withdraws_cards && owner.module == issuer => owner,
+            _ => return false,
+        };
+        self.call(
+            &owner.module,
+            wire::WITHDRAW,
+            WithdrawRequest::new(request_id),
+            decode_withdraw_reply,
+        )
+        .await
+        .is_ok()
     }
 }
 
@@ -255,8 +488,17 @@ fn owner(entries: &[CatalogEntry]) -> Result<Owner, Unanswered> {
         && broca_subc::catalog_entry_provides(owner, wire::BUDGET_UNPRICED_EXTEND_CAPABILITY);
     Ok(Owner {
         module: owner.module_id.clone(),
+        reports_limits: broca_subc::catalog_entry_provides(owner, wire::LIMITS_KNOWN_CAPABILITY),
         accepts_unpriced,
         extends_unpriced,
+        withdraws_cards: broca_subc::catalog_entry_provides(
+            owner,
+            wire::BUDGET_CARD_WAIT_CAPABILITY,
+        ),
+        replays_placement: broca_subc::catalog_entry_provides(
+            owner,
+            wire::BUDGET_RUN_ESTIMATE_CAPABILITY,
+        ),
     })
 }
 
@@ -268,8 +510,64 @@ fn decode_verdict_reply(reply: &[u8]) -> Result<wire::Verdict, Unanswered> {
     wire::decode_verdict_reply(reply).map_err(reply_unavailable)
 }
 
+fn decode_model_verdict(
+    reply: &[u8],
+    ticket: Option<learned::Ticket<'_>>,
+) -> Result<wire::Verdict, Unanswered> {
+    if let Some(ticket) = ticket {
+        let (verdict, limits) =
+            wire::decode_verdict_reply_with_limits(reply).map_err(reply_unavailable)?;
+        ticket.answered(&verdict, limits);
+        Ok(verdict)
+    } else {
+        decode_verdict_reply(reply)
+    }
+}
+
 fn decode_release_reply(reply: &[u8]) -> Result<ReleaseReply, Unanswered> {
     wire::decode_release_reply(reply).map_err(reply_unavailable)
+}
+
+fn decode_withdraw_reply(reply: &[u8]) -> Result<WithdrawReply, Unanswered> {
+    wire::decode_withdraw_reply(reply).map_err(reply_unavailable)
+}
+
+/// Route the recorded question back to the service that filed its card. Time limits cover
+/// discovery and route opening as well as the request itself.
+pub(crate) async fn withdraw_pause(
+    owner: Option<&dyn BudgetOwner>,
+    routing: Option<&broca_module_serve::account_routing::RoutingClient>,
+    issuer: &str,
+    pause: &broca_session_store::record::SpendLimitPause,
+) {
+    use broca_session_store::record::SpendLimitQuestion;
+
+    let owner = match pause.question {
+        SpendLimitQuestion::BudgetOwner => match owner {
+            Some(owner) => owner,
+            None => return,
+        },
+        SpendLimitQuestion::RoutingAdmission | SpendLimitQuestion::RoutingContinuation { .. } => {
+            if let Some(routing) = routing {
+                routing.release_with_retry(&pause.request_id).await;
+            }
+            return;
+        }
+    };
+    for delay_ms in [0, 100, 200] {
+        if delay_ms != 0 {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        }
+        let attempt = owner.withdraw(issuer, &pause.request_id);
+        if matches!(
+            tokio::time::timeout(Duration::from_secs(2), attempt).await,
+            Ok(true)
+        ) {
+            return;
+        }
+    }
+    tracing::warn!(target: "budget", request_id = %pause.request_id, question = ?pause.question,
+        "spending card withdrawal did not receive an answer");
 }
 
 fn reply_unavailable(error: wire::ReplyDecodeError) -> Unanswered {
@@ -297,25 +595,89 @@ async fn bounded_verdict(
     state: &Mutex<bool>,
     deadline: Instant,
 ) -> BudgetReply {
-    match tokio::time::timeout_at(deadline, call).await {
-        Ok(Ok(answer)) => {
+    let result = tokio::time::timeout_at(deadline, call)
+        .await
+        .unwrap_or_else(|_| Err(unavailable("no budget answer within 300 ms")));
+    verdict_reply(result, question, state)
+}
+
+fn verdict_reply(
+    result: Result<wire::Verdict, Unanswered>,
+    question: Question,
+    state: &Mutex<bool>,
+) -> BudgetReply {
+    match result {
+        Ok(answer) => {
             outage(state, true, "");
             BudgetReply::answer(answer)
         }
-        Ok(Err(Unanswered::Removed)) => {
+        Err(Unanswered::Removed) => {
             if question == Question::Dispatch {
                 outage(state, false, "no registered budget/v1 provider");
             }
             BudgetReply::Removed
         }
-        Ok(Err(Unanswered::Unavailable(reason))) => {
+        Err(Unanswered::Unavailable(reason)) => {
             outage(state, false, &reason);
             BudgetReply::Unavailable
         }
-        Err(_) => {
-            outage(state, false, "no budget answer within 300 ms");
-            BudgetReply::Unavailable
+    }
+}
+
+fn apply_completion_card_policy(session: &BindIdentity, card: &mut Option<wire::CardPolicy>) {
+    if broca_module::completion_session::is_completion_session(session) {
+        *card = Some(wire::CardPolicy::Never);
+    }
+}
+
+struct CheckedCall<'a> {
+    permit: &'a PayerPermit,
+    confirmation: &'a dyn PayerConfirmation,
+    question: CheckedQuestion<'a>,
+    deadline: Instant,
+}
+
+impl CheckedCall<'_> {
+    fn handoff_deadline(&self) -> Instant {
+        self.deadline.min(self.permit.deadline())
+    }
+
+    async fn before_handoff<T>(
+        &self,
+        future: impl Future<Output = T>,
+    ) -> Result<T, CheckedNonpayment> {
+        let until = self.handoff_deadline();
+        if Instant::now() >= until {
+            return Err(CheckedNonpayment::Expired);
         }
+        let result = tokio::time::timeout_at(until, future)
+            .await
+            .map_err(|_| CheckedNonpayment::Expired)?;
+        // A ready future can win Tokio's timeout on the same poll that reaches the deadline.
+        if Instant::now() >= until {
+            return Err(CheckedNonpayment::Expired);
+        }
+        Ok(result)
+    }
+
+    async fn confirm(&self) -> Result<ConfirmationGuard, CheckedNonpayment> {
+        self.before_handoff(self.confirmation.confirm_payer(self.permit))
+            .await?
+            .map_err(CheckedNonpayment::Confirmation)
+    }
+
+    fn apply_session_fields(
+        &self,
+        agent: &mut Option<String>,
+        project: &mut Option<String>,
+        card: &mut Option<wire::CardPolicy>,
+    ) {
+        let target = self.permit.triple();
+        let session = BindIdentity::new(&target.project_root, &target.harness, &target.session);
+        apply_completion_card_policy(&session, card);
+        let payer = self.permit.payer();
+        agent.clone_from(&payer.agent_id);
+        project.clone_from(&payer.project_id);
     }
 }
 
@@ -329,8 +691,32 @@ pub(crate) fn accelerated_rates(
     broca_catalog::live::reserved_rates(catalog, provider, model, render, context)
 }
 
+impl PayerObservationSource for Client {
+    async fn observe(&self, scope: &SessionScope, deadline: Instant) -> PayerObservation {
+        #[cfg(test)]
+        self.note_checked_event(|| CheckedEvent::Observation(Box::new(scope.clone()), deadline));
+        broca_subc::subc_plane::describe_payer(
+            self.scope.as_ref(),
+            scope,
+            self.billing_fields_declared,
+            deadline,
+        )
+        .await
+    }
+}
+
 #[async_trait::async_trait]
 impl BudgetOwner for Client {
+    fn must_wait_for_verdict(&self) -> bool {
+        self.learned
+            .as_ref()
+            .is_some_and(learned::Learned::must_wait)
+    }
+
+    async fn withdraw(&self, issuer: &str, request_id: &str) -> bool {
+        Client::withdraw(self, issuer, request_id).await
+    }
+
     fn bound(&self) -> Duration {
         self.bound
     }
@@ -355,6 +741,10 @@ impl BudgetOwner for Client {
         } else {
             false
         }
+    }
+
+    async fn confirmed_removed(&self) -> bool {
+        matches!(self.owner_for(true).await, Err(Unanswered::Removed))
     }
 
     /// From the newest list, also for a run frozen under another one: the provider bills each
@@ -393,32 +783,108 @@ impl BudgetOwner for Client {
         &self,
         session: &BindIdentity,
         scope: Option<&SessionScope>,
-        mut request: VerdictRequest,
+        request: VerdictRequest,
         question: Question,
         deadline: Instant,
     ) -> BudgetReply {
-        bounded_verdict(
-            async {
-                let owner = self.owner().await?;
-                let about = self.attribute(session, scope, deadline).await;
-                request.agent_id = about.agent_id;
-                request.project_id = about.project_id;
-                self.call(&owner.module, wire::VERDICT, request, decode_verdict_reply)
-                    .await
-            },
+        self.priced(session, scope, request, question, deadline)
+            .await
+            .unwrap_or(BudgetReply::Unavailable)
+    }
+
+    async fn recheck_verdict(
+        &self,
+        session: &BindIdentity,
+        scope: Option<&SessionScope>,
+        request: RecheckRequest,
+        guard: RecheckGuard<'_>,
+        deadline: Instant,
+    ) -> Option<BudgetReply> {
+        self.direct_recheck(session, scope, request, guard, deadline)
+            .await
+    }
+
+    async fn checked_verdict(
+        &self,
+        permit: PricedPermit,
+        confirmation: &dyn PayerConfirmation,
+        mut request: VerdictRequest,
+        question: CheckedQuestion<'_>,
+        deadline: Instant,
+    ) -> Result<BudgetReply, CheckedNonpayment> {
+        #[cfg(test)]
+        self.note_checked_event(|| CheckedEvent::Question(deadline));
+        let call = CheckedCall {
+            permit: permit.candidate(),
+            confirmation,
             question,
-            &OUTAGE,
             deadline,
-        )
-        .await
+        };
+        let owner = call.before_handoff(self.owner()).await?;
+        call.apply_session_fields(
+            &mut request.agent_id,
+            &mut request.project_id,
+            &mut request.card,
+        );
+        self.submit_checked(call, owner, &request, &request.request_id, false)
+            .await
+    }
+
+    async fn checked_unpriced_verdict(
+        &self,
+        permit: PayerPermit,
+        confirmation: &dyn PayerConfirmation,
+        mut request: UnpricedVerdictRequest,
+        question: CheckedQuestion<'_>,
+        deadline: Instant,
+    ) -> Result<CheckedUnpricedReply, CheckedNonpayment> {
+        #[cfg(test)]
+        self.note_checked_event(|| CheckedEvent::Question(deadline));
+        let call = CheckedCall {
+            permit: &permit,
+            confirmation,
+            question,
+            deadline,
+        };
+        let owner = call.before_handoff(self.owner()).await?;
+        if owner
+            .as_ref()
+            .is_ok_and(|owner| !owner.takes_unpriced(request.hold_id.is_some()))
+        {
+            // Confirm the payer did not change during owner discovery before returning a candidate.
+            drop(call.confirm().await?);
+            return Ok(CheckedUnpricedReply::NeedsPriced(permit.into()));
+        }
+        call.apply_session_fields(
+            &mut request.agent_id,
+            &mut request.project_id,
+            &mut request.card,
+        );
+        self.submit_checked(call, owner, &request, &request.request_id, true)
+            .await
+            .map(CheckedUnpricedReply::Reply)
+    }
+
+    async fn lookup_for_release(
+        &self,
+        session: &BindIdentity,
+        scope: Option<&SessionScope>,
+        request: VerdictRequest,
+        deadline: Instant,
+    ) -> Option<BudgetReply> {
+        #[cfg(test)]
+        self.note_checked_event(|| {
+            CheckedEvent::CleanupLookup(request.request_id.clone(), request.credential_id.clone())
+        });
+        self.priced(session, scope, request, Question::Release, deadline)
+            .await
     }
 
     async fn batch_verdict(&self, request: VerdictRequest, deadline: Instant) -> BudgetReply {
         bounded_verdict(
             async {
                 let owner = self.owner().await?;
-                self.call(&owner.module, wire::VERDICT, request, decode_verdict_reply)
-                    .await
+                self.model_verdict(&owner, request).await
             },
             Question::Dispatch,
             &OUTAGE,
@@ -486,6 +952,98 @@ impl BudgetOwner for Client {
 }
 
 impl Client {
+    async fn submit_checked(
+        &self,
+        call: CheckedCall<'_>,
+        owner: Result<Owner, Unanswered>,
+        request: &(impl Serialize + Sync),
+        request_id: &str,
+        unpriced: bool,
+    ) -> Result<BudgetReply, CheckedNonpayment> {
+        let route = match owner {
+            Ok(owner) => call.before_handoff(self.route(&owner.module)).await?,
+            Err(error) => Err(error),
+        };
+        let route = match route {
+            Ok(route) => route,
+            Err(error) => {
+                drop(call.confirm().await?);
+                return Ok(verdict_reply(
+                    Err(error),
+                    call.question.into(),
+                    self.checked_outage_state(),
+                ));
+            }
+        };
+        let body = encode_call(wire::VERDICT, request).map_err(|_| CheckedNonpayment::Encoding)?;
+        let transport = self.send(&route, body);
+        tokio::pin!(transport);
+        let held = call.confirm().await?;
+        // The first poll hands off the question. Drop the confirmation guard even if the
+        // transport is still waiting for queue space; a later billing lock cannot retract it.
+        let first = poll_fn(|cx| {
+            Poll::Ready(if Instant::now() >= call.handoff_deadline() {
+                Err(CheckedNonpayment::Expired)
+            } else {
+                call.question.handed_off(request_id, unpriced);
+                #[cfg(test)]
+                self.note_checked_event(|| CheckedEvent::Handoff(request_id.to_owned(), unpriced));
+                Ok(transport.as_mut().poll(cx))
+            })
+        })
+        .await;
+        drop(held);
+        let first = first?;
+        let answer = async {
+            let reply = match first {
+                Poll::Ready(reply) => reply,
+                Poll::Pending => transport.await,
+            };
+            decode_call(reply, decode_verdict_reply)
+        };
+        Ok(bounded_verdict(
+            answer,
+            call.question.into(),
+            self.checked_outage_state(),
+            call.deadline,
+        )
+        .await)
+    }
+
+    async fn priced(
+        &self,
+        session: &BindIdentity,
+        scope: Option<&SessionScope>,
+        mut request: VerdictRequest,
+        question: Question,
+        deadline: Instant,
+    ) -> Option<BudgetReply> {
+        let owner = tokio::time::timeout_at(deadline, self.owner())
+            .await
+            .unwrap_or_else(|_| Err(unavailable("no module roster in time")));
+        if question == Question::Release {
+            // An older budget owner can replace a pending approval with a hold for zero. Ask
+            // only an owner that looks up the original request first, even after a sign-in change.
+            if owner.as_ref().is_ok_and(|owner| !owner.replays_placement) {
+                return None;
+            }
+            request.credential_id = None;
+        }
+        if question == Question::Release {
+            request.card = Some(wire::CardPolicy::Never);
+        } else {
+            apply_completion_card_policy(session, &mut request.card);
+        }
+        let ask = async {
+            let owner = owner?;
+            let about = self.attribute(session, scope, deadline).await;
+            request.agent_id = about.agent_id;
+            request.project_id = about.project_id;
+            self.model_verdict(&owner, request).await
+        };
+        Some(bounded_verdict(ask, question, &OUTAGE, deadline).await)
+    }
+
     async fn unpriced(
         &self,
         session: Option<(&BindIdentity, Option<&SessionScope>)>,
@@ -496,20 +1054,21 @@ impl Client {
         let owner = tokio::time::timeout_at(deadline, self.owner())
             .await
             .unwrap_or_else(|_| Err(unavailable("no module roster in time")));
-        if owner.as_ref().is_ok_and(|owner| {
-            !owner.accepts_unpriced || (request.hold_id.is_some() && !owner.extends_unpriced)
-        }) {
+        if owner
+            .as_ref()
+            .is_ok_and(|owner| !owner.takes_unpriced(request.hold_id.is_some()))
+        {
             return None;
         }
         let ask = async {
             let owner = owner?;
             if let Some((session, scope)) = session {
+                apply_completion_card_policy(session, &mut request.card);
                 let about = self.attribute(session, scope, deadline).await;
                 request.agent_id = about.agent_id;
                 request.project_id = about.project_id;
             }
-            self.call(&owner.module, wire::VERDICT, request, decode_verdict_reply)
-                .await
+            self.model_verdict(&owner, request).await
         };
         Some(bounded_verdict(ask, question, &OUTAGE, deadline).await)
     }

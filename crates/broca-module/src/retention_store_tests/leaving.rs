@@ -39,6 +39,33 @@ mod unreadable_setup;
 const MOVE: &str = "move-one";
 const CLASS: StorageClass = StorageClass::Durable;
 
+async fn replace_identity(rig: &Rig, key: &BindIdentity) -> String {
+    use broca_session_store::{
+        backend::SessionBackend,
+        codec::{hex, Id128},
+        head,
+    };
+    let backend = rig.runtime.class_backend(CLASS);
+    let addr = addr(key);
+    let (bytes, version) = backend.read_stored_head(&addr).unwrap().unwrap();
+    let (mut head, encryption) = head::open(&bytes, rig.runtime.deployment()).unwrap();
+    let identity = Id128([42; 16]);
+    head.history_identity = Some(identity);
+    head.features
+        .push(broca_records::floor::REPLACED_HISTORY_FEATURE.into());
+    head.features.sort_unstable();
+    backend
+        .write_head(
+            &addr,
+            &head::seal(&head, &encryption),
+            Some(version),
+            version + 1,
+        )
+        .await
+        .unwrap();
+    hex(&identity.0)
+}
+
 fn module(id: &str) -> BindPrincipal {
     BindPrincipal::Reserved {
         module_id: id.into(),

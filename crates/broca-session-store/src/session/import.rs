@@ -26,6 +26,7 @@
 //! id so far; the next seal lets go of those a later import replaced, and they are deleted with
 //! the log it replaces, after the grace period.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use broca_protocol::json::Json;
@@ -33,11 +34,11 @@ use broca_records::floor::SEALED_IMPORT_FEATURE;
 
 use super::media::MediaError;
 use super::{AppendSource, Appended, Session, SessionError};
-use crate::backend::{SessionBackend, Version};
+use crate::backend::{SessionAddr, SessionBackend, Version};
 use crate::codec::{hex, Message as _};
 use crate::fold::conversation::Conversation;
-use crate::head::{EarlierParts, Head, PendingDeletion, Residence, SessionBeginning};
-use crate::keys::random_id;
+use crate::head::{self, EarlierParts, Head, PendingDeletion, Residence, SessionBeginning};
+use crate::keys::{random_id, DeploymentKey};
 use crate::record::{
     ImportReceipt, ImportedId, ImportedIdMap, ImportedIds, Placement, Record, SealedMove,
 };
@@ -130,6 +131,26 @@ pub(crate) fn move_list_name(ids: &ImportedIds, chunk: u64) -> String {
     format!("{}-move-list-{chunk}", receipt_name(ids))
 }
 
+/// The media of an import's messages: those it brings, and those nobody has any more.
+#[derive(Debug, Default)]
+pub struct ImportMedia {
+    pub brought: Vec<NewInputMedia>,
+    /// The SHA-256, in hex, of each medium whose bytes are gone for good, for example because
+    /// somebody deleted the harness's own file. Its message keeps the reference, and a read says
+    /// that there are no bytes. Leaving one out here refuses the import, so that a caller that
+    /// only forgot the bytes finds out.
+    pub lost: BTreeSet<String>,
+}
+
+impl From<Vec<NewInputMedia>> for ImportMedia {
+    fn from(brought: Vec<NewInputMedia>) -> Self {
+        Self {
+            brought,
+            lost: BTreeSet::new(),
+        }
+    }
+}
+
 /// An import ready to append (see [`Session::prepare_import`]).
 pub struct PreparedImport {
     /// The seq the import's first record takes.
@@ -151,6 +172,22 @@ pub(super) struct Checked {
 }
 
 /// Why an archive refuses an import, or a batch of one. Nothing was written.
+fn check_import_media_locations(
+    records: &[Record],
+    media: &[NewInputMedia],
+) -> Result<(), SessionError> {
+    if let Some(new) = media
+        .iter()
+        .find(|new| !matches!(records.get(new.record), Some(Record::Input(_))))
+    {
+        return Err(SessionError::Media(MediaError::NotMedia {
+            record: new.record,
+            part: new.block as usize,
+        }));
+    }
+    Ok(())
+}
+
 fn refused(reason: impl std::fmt::Display) -> SessionError {
     SessionError::Fold(format!(
         "the import can't be added to this archive: {reason}"
@@ -167,6 +204,36 @@ fn move_list_matches(receipt: &ImportReceipt, move_list: Option<&[u8]>) -> bool 
 }
 
 impl<B: SessionBackend> Session<B> {
+    /// Reads the authenticated staged head for publication, returning its exact bytes, its
+    /// version and whether it names selected turns. For a selected-turn head, also validate the
+    /// staged view under that same head before any of the staged data is installed.
+    pub async fn read_staged_import_head(
+        backend: B,
+        addr: SessionAddr,
+        deployment: &DeploymentKey,
+    ) -> Result<(Vec<u8>, Version, bool), SessionError> {
+        let (stored, version) = backend
+            .read_head(&addr)
+            .await?
+            .ok_or(SessionError::Missing)?;
+        let (head, key) = head::open(&stored, deployment).map_err(SessionError::Head)?;
+        let selected = head.names(broca_records::floor::SELECTED_TURN_FEATURE);
+        if selected {
+            if !matches!(head.residence, Residence::Local(())) {
+                return Err(refused("the staged session isn't held here"));
+            }
+            Box::pin(Self::read_under(
+                backend,
+                addr,
+                (head, key, version),
+                None,
+                false,
+            ))
+            .await?;
+        }
+        Ok((stored, version, selected))
+    }
+
     /// The name of the id map object `ids` points at.
     fn id_map_name(&self, ids: &ImportedIds) -> String {
         id_map_name(ids)
@@ -185,16 +252,18 @@ impl<B: SessionBackend> Session<B> {
     pub async fn append_import(
         &mut self,
         records: &[Record],
-        media: Vec<NewInputMedia>,
+        media: impl Into<ImportMedia>,
         ids: Vec<(String, u64)>,
         receipt: &ImportReceipt,
     ) -> Result<(u64, Vec<Record>), SessionError> {
+        let generation = self.take_payer_generation_for(records);
         let prepared = self
             .prepare_import(records, media, ids, receipt, None)
             .await?;
         for batch in prepared.records.chunks(MAX_BATCH_RECORDS) {
             self.append_import_batch(&prepared, batch).await?;
         }
+        self.payer_generation = generation;
         Ok((prepared.first, prepared.records))
     }
 
@@ -213,16 +282,17 @@ impl<B: SessionBackend> Session<B> {
     /// only where another message of the same import brings them, or one still in the open log
     /// has them. For a medium that only a sealed message has, the caller brings the bytes again:
     /// nothing but the messages themselves says which media sealed history holds, and the store
-    /// doesn't search a chat's whole history for an import. They are then stored again.
+    /// doesn't search a chat's whole history for an import. They are then stored again. A medium
+    /// whose bytes are gone for good is named in [`ImportMedia::lost`].
     pub async fn prepare_import(
         &mut self,
         records: &[Record],
-        media: Vec<NewInputMedia>,
+        media: impl Into<ImportMedia>,
         ids: Vec<(String, u64)>,
         receipt: &ImportReceipt,
         move_list: Option<&[u8]>,
     ) -> Result<PreparedImport, SessionError> {
-        self.prepare(records, media, ids, Some((receipt, move_list)))
+        self.prepare(records, media.into(), ids, Some((receipt, move_list)))
             .await
     }
 
@@ -233,10 +303,10 @@ impl<B: SessionBackend> Session<B> {
     pub async fn prepare_import_without_receipt(
         &mut self,
         records: &[Record],
-        media: Vec<NewInputMedia>,
+        media: impl Into<ImportMedia>,
         ids: Vec<(String, u64)>,
     ) -> Result<PreparedImport, SessionError> {
-        self.prepare(records, media, ids, None).await
+        self.prepare(records, media.into(), ids, None).await
     }
 
     /// Stores, synced, the receipt of the import whose records were appended last, and the sealed
@@ -288,13 +358,27 @@ impl<B: SessionBackend> Session<B> {
     async fn prepare(
         &mut self,
         records: &[Record],
-        media: Vec<NewInputMedia>,
+        media: ImportMedia,
         ids: Vec<(String, u64)>,
         receipt: Option<(&ImportReceipt, Option<&[u8]>)>,
     ) -> Result<PreparedImport, SessionError> {
+        let ImportMedia {
+            brought: media,
+            lost,
+        } = media;
         if self.poisoned {
             return Err(SessionError::Poisoned);
         }
+        super::store_features::reject_imported_step_spend_questions(records)?;
+        let (private, prepaid_refusal) = self.check_private_preparation(records, false, 0).await?;
+        if private {
+            super::media::check_input_media(records, &media)?;
+            check_import_media_locations(records, &media)?;
+        }
+        super::store_features::reject_spend_resume_marks(
+            records,
+            "an import cannot supply a spending-resume mark",
+        )?;
         let first = self.next_seq();
         let mut records = records.to_vec();
         let pointer = ImportedIds {
@@ -322,7 +406,7 @@ impl<B: SessionBackend> Session<B> {
                 }
             }
             super::media::check_input_media(&records, &media)?;
-            self.check_media_brought(&records, &media)?;
+            self.check_media_brought(&records, &media, &lost)?;
             if receipt.is_some_and(|(receipt, list)| !move_list_matches(receipt, list)) {
                 return Err(refused("the sealed move list doesn't match its receipt"));
             }
@@ -336,18 +420,14 @@ impl<B: SessionBackend> Session<B> {
         }
         // An import's media are its messages' only; the objects are synced with the id map's
         // and receipt's below.
-        if let Some(new) = media
-            .iter()
-            .find(|new| !matches!(records.get(new.record), Some(Record::Input(_))))
-        {
-            return Err(SessionError::Media(MediaError::NotMedia {
-                record: new.record,
-                part: new.block as usize,
-            }));
-        }
+        check_import_media_locations(&records, &media)?;
         if !archive {
             super::store_features::reject_imported_displays(&records)?;
+            // Legacy imports accept ledger records outside the archive's checked group shape.
+            // Check the whole import before it stores objects or publishes any of its chunks.
+            self.check_billing_bindings(&records)?;
         }
+        self.fence_prepaid_refusal_records(prepaid_refusal).await?;
         self.store_input_media(
             &mut records,
             first,
@@ -440,11 +520,12 @@ impl<B: SessionBackend> Session<B> {
     }
 
     /// Refuses an import into an archive that names a medium without bringing its bytes, unless
-    /// another of its messages brings them or the open log names them.
+    /// another of its messages brings them, the open log names them, or `lost` says they are gone.
     fn check_media_brought(
         &self,
         records: &[Record],
         media: &[NewInputMedia],
+        lost: &BTreeSet<String>,
     ) -> Result<(), SessionError> {
         let ordinal = |at: usize| {
             let rows = records[..=at].iter();
@@ -459,7 +540,7 @@ impl<B: SessionBackend> Session<B> {
                 ordinal(at)
             )));
         }
-        match self.medium_without_bytes(records, media)? {
+        match self.medium_without_bytes(records, media, lost)? {
             Some((at, digest)) => Err(refused(format!(
                 "message {} names the medium {digest} without its bytes",
                 ordinal(at)
@@ -555,12 +636,20 @@ impl<B: SessionBackend> Session<B> {
         prepared: &PreparedImport,
         batch: &[Record],
     ) -> Result<u64, SessionError> {
+        // Legacy imports do not compare the supplied batch with the records they prepared.
+        super::store_features::reject_imported_step_spend_questions(batch)?;
+        super::store_features::reject_spend_resume_marks(
+            batch,
+            "an import cannot supply a spending-resume mark",
+        )?;
+        let generation = self.take_payer_generation_for(batch);
         let at = if self.head.start.is_some() {
             self.append_checked_batch(prepared, batch).await?
         } else {
             self.append(batch, true).await?
         };
         *self.imported.lock().expect("id map cache") = Some(Arc::clone(&prepared.map));
+        self.payer_generation = generation;
         Ok(at)
     }
 
@@ -679,10 +768,15 @@ impl<B: SessionBackend> Session<B> {
             cipher: head.cipher,
             start,
             earlier,
+            billing_uncertain: head.billing_uncertain,
+            history_identity: head.history_identity,
         };
         let mut staged =
             Session::create_from_head(staging, self.addr.clone(), replacement, &self.key, log)
                 .await?;
+        if let Some(binding) = self.operations.owner.billing_binding() {
+            staged.append(&binding.replacement_records(), true).await?;
+        }
         // Its chat goes on here. An archive is written where it stays, never as a replacement.
         staged.goes_on = true;
         Ok(staged)
@@ -696,6 +790,7 @@ impl<B: SessionBackend> Session<B> {
     /// told the history was replaced, since none of the new history's records were appended through
     /// it.
     pub fn replace_with(&mut self, reloaded: Session<B>) {
+        drop(self.payer_generation.take());
         let observer = self.observer.take();
         let waits = std::mem::take(&mut self.append_waits);
         let floor = self.retired_tag_floor;

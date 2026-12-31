@@ -21,8 +21,8 @@
 //!
 //! The keys are the ones the store recorded: a moved session keeps its existing keys, and a
 //! session the session store started has its own. A cursor carries the store's seqs and names
-//! the session's log incarnation, so a cursor from a session that was created again is refused
-//! naming `after`.
+//! the served history incarnation. After history is replaced, a request using a previous
+//! cursor as `after` is refused.
 
 use broca_protocol::content::ContentBlock;
 use broca_session_store::backend::SessionBackend;
@@ -51,7 +51,7 @@ pub async fn run_tool_calls<B: SessionBackend>(
 ) -> Result<ToolCallsPage, ServeError> {
     let run_id = request.run_id.as_str();
     let limit = tool_calls_limit(request);
-    let incarnation = broca_session_store::codec::hex(&session.head().incarnation.0);
+    let incarnation = broca_session_store::codec::hex(&session.head().served_incarnation().0);
     let open_ordinal = session
         .conversation
         .open_entry()
@@ -86,7 +86,7 @@ pub async fn run_tool_calls<B: SessionBackend>(
             let cursor = checked_tool_calls_cursor(token, run_id)?;
             if cursor.lineage_id.as_deref() != Some(incarnation.as_str()) {
                 return Err(invalid_tool_call_cursor(
-                    "run.tool_calls.after belongs to another session log",
+                    "run.tool_calls.after belongs to another history incarnation",
                 ));
             }
             // The cursor's batch, from the record holding its step's assistant message.
@@ -114,7 +114,7 @@ pub async fn run_tool_calls<B: SessionBackend>(
 
 /// The records of the run `run_id`, from its start through its end, or through the session's
 /// last record while it runs. `None` when no run of the session has the id.
-async fn run_records<B: SessionBackend>(
+pub(crate) async fn run_records<B: SessionBackend>(
     session: &Session<B>,
     run_id: &str,
 ) -> Result<Option<Vec<(u64, Record)>>, SessionError> {

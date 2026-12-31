@@ -768,6 +768,7 @@ async fn admit_chatgpt_resume(
 
 #[derive(Default)]
 struct ChatgptResumeFixture {
+    model_decision: Option<&'static str>,
     moved: bool,
     records_change: bool,
     missing: Option<&'static str>,
@@ -829,6 +830,7 @@ async fn admit_chatgpt_resume_capturing_requests(
     ));
     let mut req = drift_request(&root);
     req.run_id = broca_protocol::RunId("chatgpt-run".into());
+    req.route_decision_id = fixture.model_decision.map(str::to_owned);
     req.model = broca_protocol::request::ModelHandle {
         provider_module_id: "openai".into(),
         model_id: "gpt-6.1".into(),
@@ -1262,6 +1264,41 @@ async fn a_moved_runs_resume_takes_the_account_routing_names_now() {
     assert_eq!(selection.account_ref.as_deref(), Some("chatgpt-b"));
 }
 
+#[tokio::test]
+async fn moved_resume_keeps_the_callers_question_but_takes_the_current_account_decision() {
+    for (name, id) in [
+        ("original", None),
+        ("second", Some("chatgpt-run:0123456789abcdef")),
+    ] {
+        let admission = id.unwrap_or("chatgpt-run");
+        let mut reply = chosen("chatgpt-b", "chatgpt:openai:second");
+        reply["result"]["admission"] = serde_json::json!({"id":admission,"state":"started"});
+        let (admitted, asks) = admit_chatgpt_resume_capturing_requests(
+            &format!("resume-decision-{name}"),
+            "chatgpt-b",
+            Ok(reply),
+            ChatgptResumeFixture {
+                model_decision: Some("caller-decision"),
+                moved: true,
+                records_change: true,
+                both_listed: true,
+                admission_id: id,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(asks.len(), 1);
+        assert_eq!(asks[0]["admission_id"], admission);
+        assert_eq!(asks[0]["decision_id"], "caller-decision");
+        assert!(asks[0].get("cost").is_none());
+        let selection = admitted.unwrap().resolution.selection.unwrap();
+        assert_eq!(selection.credential_id, "chatgpt:openai:second");
+        let serving = selection.account_decision.unwrap();
+        assert_eq!(serving.admission_id.as_deref(), Some(admission));
+        assert_eq!(serving.decision_id.as_deref(), Some("decision-chatgpt-b"));
+    }
+}
+
 /// The run started under a new admission id, because routing had finished the one with the run's
 /// own id. After its pause it asks under the id it started with, where routing keeps its account,
 /// and goes on reporting under it.
@@ -1655,6 +1692,7 @@ async fn a_routed_run_its_seal_ends_reports_its_end_to_routing() {
                 broca_session_store::record::Record::StepStart(
                     broca_session_store::record::StepStart {
                         run_id: "sealed-run".into(),
+                        answer_check: None,
                         step_id: 1,
                         mid: None,
                         started_at_ms: None,

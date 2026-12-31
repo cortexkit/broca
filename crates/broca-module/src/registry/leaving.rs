@@ -25,6 +25,9 @@ use crate::serve::ServeError;
 use crate::store_open::StoreRuntime;
 use crate::store_read::StoredLocalView;
 
+mod restored;
+pub(crate) use restored::unused_since_restore;
+
 /// The longest ids a request may carry, in characters.
 pub(super) const MAX_MOVE_ID: usize = 128;
 pub(super) const MAX_REQUEST_KEY: usize = 256;
@@ -192,8 +195,9 @@ impl LineageRegistry {
         }
     }
 
-    /// Ends the session `key` for good, for the move that has frozen it. From the answer on,
-    /// nothing writes the session, and it answers only what became of its messages and runs.
+    /// Ends the session `key` for good, for the move that froze it or that its owner confirms
+    /// immediately after a backup restore. After this succeeds, nothing writes the session.
+    /// It answers only what became of its messages and runs.
     ///
     /// Repeating it for the same move changes nothing. The session has to be idle: whoever moves
     /// a chat takes its messages only once every run has ended, and a run cut off here could
@@ -215,7 +219,10 @@ impl LineageRegistry {
             return Err(SealedHistoryError::NotPermitted);
         }
         for _ in 0..LEAVE_TRIES {
-            if self.try_leave(&runtime, key, request).await? {
+            if self
+                .try_leave(&runtime, key, request, principal.is_some())
+                .await?
+            {
                 return Ok(());
             }
             // The session closed owing the export of what its runs spent, which only it knows.
@@ -233,6 +240,7 @@ impl LineageRegistry {
         runtime: &StoreRuntime,
         key: &LineageKey,
         request: &LeaveRequest,
+        named_owner: bool,
     ) -> Result<bool, SealedHistoryError> {
         let addr = SessionAddr(broca_core::session_addr(key));
         if repeats(runtime, &addr, request)? {
@@ -244,7 +252,7 @@ impl LineageRegistry {
             .durable_view(runtime, key)
             .await?
             .ok_or(SealedHistoryError::NotFrozen)?;
-        check_frozen(&view.operations, request)?;
+        check_source(&view, request, named_owner).await?;
         drop(view);
         let guard = self
             .lock_move_sessions_with_mode(std::slice::from_ref(key), false, CutLockMode::Leave)
@@ -272,7 +280,7 @@ impl LineageRegistry {
             .current_view(key)
             .await?
             .ok_or(SealedHistoryError::NotFrozen)?;
-        check_frozen(&view.operations, request)?;
+        check_source(&view, request, named_owner).await?;
         if let Some(reason) = crate::store_open::left::unfinished(&view.operations) {
             return Err(not_idle(reason));
         }
@@ -306,7 +314,8 @@ impl LineageRegistry {
             self.now_ms(),
             hex(&view.head().incarnation.0),
             own_part,
-        );
+        )
+        .with_history(view.head().history_identity.map(|id| hex(&id.0)).as_deref());
         left::write_left(runtime.state_root(), &addr.0, &mark)
             .map_err(|error| not_written(&addr, &error))?;
         self.end_parked_subscribers(key);
@@ -623,16 +632,23 @@ fn repeats(
     Ok(true)
 }
 
-fn check_frozen(
-    operations: &broca_session_store::fold::operations::Operations,
+/// A backup can predate the freeze even though the coordinator already committed the switch.
+/// Only that session's owner can confirm it, before the restored session changes. Check the
+/// next sequence as well as the ledger: a newer transcript record also ends the exception.
+async fn check_source(
+    view: &StoredLocalView,
     request: &LeaveRequest,
+    named_owner: bool,
 ) -> Result<(), SealedHistoryError> {
-    operations
-        .harness_freeze
-        .as_ref()
-        .filter(|freeze| freeze.move_id() == request.move_id)
-        .map(|_| ())
-        .ok_or(SealedHistoryError::NotFrozen)
+    if let Some(freeze) = &view.operations.harness_freeze {
+        return (freeze.move_id() == request.move_id)
+            .then_some(())
+            .ok_or(SealedHistoryError::NotFrozen);
+    }
+    if named_owner && restored::untouched(view).await? {
+        return Ok(());
+    }
+    Err(SealedHistoryError::NotFrozen)
 }
 
 fn not_idle(reason: &str) -> SealedHistoryError {

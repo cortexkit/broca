@@ -202,7 +202,12 @@ where
                     }
                 };
             match handler
-                .send_status(session, &params.send_id, bind.principal.as_ref())
+                .send_status_with_opening_name(
+                    session,
+                    &params.send_id,
+                    bind.principal.as_ref(),
+                    bind.opening_agent_id.as_ref(),
+                )
                 .await
             {
                 Ok(reply) => send_json_response(writer, ver, channel, epoch, corr, &reply).await,
@@ -777,6 +782,7 @@ where
                 req.params.pointer("/generation/stop_sequences").is_some();
             send_req.request.principal = bind.principal.clone();
             send_req.request.scope = bind.scope.clone();
+            send_req.opening_agent_id = bind.opening_agent_id.clone();
             send_req.plan = plan;
             send_req.list_wait = list_wait;
             // Measured here, after every serve-side refusal, so only sends that reach the
@@ -2144,6 +2150,17 @@ where
             }
         }
         OP_SUBSCRIBE => unreachable!("prepare_route_request handles session.subscribe"),
+        cortexkit_role_llm_runner::ops::SESSION_STOP_ALL => {
+            super::serve_stop_all::serve_stop_all(
+                writer,
+                (ver, channel, epoch, corr),
+                session,
+                bind,
+                &**handler,
+                &req.params,
+            )
+            .await
+        }
         cortexkit_role_llm_runner::ops::SESSION_PROMOTE => {
             super::serve_promote::serve_promote(
                 writer,

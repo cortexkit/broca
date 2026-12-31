@@ -22,9 +22,7 @@ use cortexkit_role_llm_runner::sealed::{ExportAnswer, ExportMedia, ExportRequest
 use super::leaving::{may_move, MAX_MOVE_ID, MAX_REQUEST_KEY};
 use super::{LineageKey, LineageRegistry, OpenError, RegistryHandle};
 use crate::chat_border::Served;
-use crate::move_package::{
-    self, BuildError, Held, MadeFrom, Order, Package, PackageMedium, Packages, PAGE_MAX,
-};
+use crate::move_package::{self, BuildError, Held, MadeFrom, Order, Package, Packages, PAGE_MAX};
 use crate::serve::ServeError;
 use crate::store_export::ExportError;
 use crate::store_import::{RecordExportCommand, StoreCommand, StoreOutcome};
@@ -61,6 +59,10 @@ pub enum PackageError {
         newest_mid: String,
     },
     Gone,
+    /// The package names the medium, but no record stored its bytes.
+    MediaGone {
+        sha256: String,
+    },
     /// Older messages of the chat are in sealed parts, and the request doesn't say that they
     /// stay there.
     HistoryRequired,
@@ -82,6 +84,7 @@ impl PackageError {
             Self::NotFrozen(_) => errors::HARNESS_MOVE_NOT_FROZEN,
             Self::SourceAdvanced { .. } => errors::HARNESS_MOVE_SOURCE_ADVANCED,
             Self::Gone => errors::HARNESS_MOVE_PACKAGE_GONE,
+            Self::MediaGone { .. } => errors::HARNESS_MOVE_MEDIA_GONE,
             Self::HistoryRequired => errors::SEALED_HISTORY_REQUIRED,
             Self::HistoryUnavailable(_) => errors::SEALED_HISTORY_UNAVAILABLE,
             Self::SessionLeft => errors::SESSION_LEFT,
@@ -104,6 +107,7 @@ impl PackageError {
                 "the session's newest message isn't the one the export names".into()
             }
             Self::Gone => "the package isn't there any more; export the session again".into(),
+            Self::MediaGone { .. } => "the package's file has no stored bytes".into(),
             Self::HistoryRequired => {
                 "the chat's older messages are in sealed parts, which this export doesn't name"
                     .into()
@@ -122,6 +126,7 @@ impl PackageError {
             Self::Unsupported(_) => serde_json::json!({ "harness": move_package::HARNESS }),
             Self::OtherHarness(harness) => serde_json::json!({ "harness": harness }),
             Self::SourceAdvanced { newest_mid } => serde_json::json!({ "newest_mid": newest_mid }),
+            Self::MediaGone { sha256 } => serde_json::json!({ "sha256": sha256 }),
             Self::HistoryUnavailable(reason) => serde_json::json!({ "reason": reason }),
             _ => return None,
         })
@@ -224,7 +229,6 @@ impl LineageRegistry {
         let package = make(packages, &runtime, key, &view, &order)
             .await
             .map_err(cant_build)?;
-        check_media(&view, &package).await?;
         let checked = Arc::clone(&package);
         // Reading all lines again takes a processor for a while.
         tokio::task::spawn_blocking(move || checked.check())
@@ -330,7 +334,10 @@ impl LineageRegistry {
         let stored = crate::uploads::stored_medium(self, &store, key, &medium.sha256).await?;
         let unread = || PackageError::Transient("the file couldn't be read; try again".into());
         let stored = stored.ok_or_else(unread)?;
-        let bytes = stored.bytes.map_err(|error| {
+        let bytes = stored.bytes.ok_or_else(|| PackageError::MediaGone {
+            sha256: medium.sha256.clone(),
+        })?;
+        let bytes = bytes.map_err(|error| {
             tracing::warn!(session = ?key, digest = %medium.sha256, error, "read a file of an exported message");
             unread()
         })?;
@@ -650,35 +657,6 @@ async fn make(
     let room = |bytes| packages.make_room(bytes);
     let package = Box::pin(move_package::build(view, parts, order, &room)).await?;
     Ok(Arc::new(package))
-}
-
-/// Refuses a package with a file whose bytes were never stored: whoever takes the chat in would
-/// ask for it and never get it.
-async fn check_media(view: &View, package: &Package) -> Result<(), PackageError> {
-    // The open log's own records are in memory. Only for a file that they don't bring the bytes
-    // of are all records read, once, because an older message may have.
-    let missing = |medium: &&PackageMedium| {
-        let known = view.open_log_medium(&medium.sha256);
-        !known.is_some_and(|known| known.stored())
-    };
-    let mut unknown: Vec<_> = package.media.values().filter(missing).collect();
-    if unknown.is_empty() {
-        return Ok(());
-    }
-    let index = view.named_media_index().await;
-    let index = index.map_err(|error| cant_build(ExportError::Session(error).into()))?;
-    unknown.sort_by_key(|medium| medium.ordinal);
-    let stored = |medium: &&PackageMedium| {
-        let known = index.get(&medium.sha256);
-        known.is_some_and(|known| known.stored())
-    };
-    match unknown.iter().find(|medium| !stored(medium)) {
-        None => Ok(()),
-        Some(medium) => Err(PackageError::Unsupported(format!(
-            "message {} shows a file whose bytes were never stored",
-            medium.ordinal
-        ))),
-    }
 }
 
 async fn stored_position(

@@ -5,13 +5,11 @@ use super::*;
 use crate::actor::pre_user::SentWords;
 
 impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
-    /// Joins `start` to the running run as a steer. It is refused if it names a setting the run
-    /// froze; otherwise, it is queued as a steer if the run has already written its end, before
-    /// its transforms run, or while they run, and if it is stopped while they run. Otherwise, its
-    /// input goes through the session's `pre_user` transforms, and its record is written durably
-    /// before the reply; the run places its messages at its next step boundary. The actor writes nothing while the run
-    /// builds a batch, so the run either takes the steer or has ended before it. `reply` is the
-    /// sender's; the transforms stop for it when the sender stops waiting.
+    /// Joins `start` to the running run as a steer, refusing conflicting frozen settings. The
+    /// input goes through the session's `pre_user` transforms and is saved before the reply.
+    /// The run places the message at its next step boundary. The message queues instead if the
+    /// run has ended, it is stopped during the transforms, or a stop of everything is waiting for
+    /// its end. `reply` is the sender's; the transforms stop when the sender stops waiting.
     pub(super) async fn steer(
         &mut self,
         start: Start,
@@ -165,10 +163,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             return SendOutcome::PreUserUnavailable { provider };
         }
         // The run went on while the transforms ran, and may have ended meanwhile, or somebody may
-        // have stopped it, and it reads nothing more: the steer then queues with the input they
-        // left, as a steer that meets an ended run queues.
+        // have stopped it. A stop of everything can also already be waiting for this run's end.
+        // In these cases the run reads nothing more, so queue the input the transforms left.
         if self.session.operations().run.as_ref().is_some_and(|run| {
-            run.finished.is_some() || (run.cancel == Some(CancelPoint::Now) && !owed_a_stop)
+            run.finished.is_some()
+                || (run.cancel == Some(CancelPoint::Now)
+                    && (!owed_a_stop || self.stop_alls.waiting_for_run_end(&active)))
         }) {
             return self
                 .queue_late_steer(start, prepared, &staged, phases)

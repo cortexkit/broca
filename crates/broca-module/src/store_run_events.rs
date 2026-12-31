@@ -6,8 +6,9 @@
 //! ever names a record a crash could take back. Each event carries a body, a subject and a
 //! publication id:
 //!
-//! - `seq` is the record's seq, and `epoch` the session's incarnation in hex, the
-//!   `incarnation` reads serve. Readers dedupe on `(epoch, run_id, seq)`.
+//! - `seq` is the record's seq. `epoch` is the physical incarnation of the log holding that
+//!   record, in hex, not the history incarnation returned by `session.head`. Readers dedupe on
+//!   `(epoch, run_id, seq)`.
 //! - `at_ms` is the record's own timestamp, or the wall clock when the record has none.
 //! - A steer accepted into a running run is reported when the step that places it starts
 //!   (`run.steer_consumed`), also when the session was opened again in between.
@@ -58,7 +59,7 @@ pub trait RunEventSink: Send + Sync {
 /// The durable end of a run routing admitted: what its `run_finished` report names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoutedRunEnd {
-    /// The report's event id: the session id and the end record's seq, `<session id>:<seq>`,
+    /// The report's event id: the account history and the end record's sequence,
     /// as the run's own reporter names the same report.
     pub event_id: String,
     pub admission_id: String,
@@ -88,7 +89,7 @@ pub fn observe<B: SessionBackend>(
         sink,
         wall_now_ms,
     );
-    projector.session_id = hex(&session.head().session_id.0);
+    projector.account_history = hex(&session.head().account_history().0);
     projector.waits = session.append_waits();
     // A run open when the session opens (paused, or resumed after a restart) started before
     // this projector saw anything, so its admission and the steers that wait in it come from the
@@ -100,9 +101,9 @@ pub fn observe<B: SessionBackend>(
         .filter(|run| run.finished.is_none())
     {
         projector.admission = run
-            .start
-            .as_ref()
-            .and_then(|start| routed_admission(start.auth_selection.as_ref()))
+            .pending_prepaid_admission_id()
+            .map(str::to_owned)
+            .or_else(|| routed_admission(run.start.as_ref()?.auth_selection.as_ref()))
             .map(|admission| (run.run_id.clone(), admission));
         projector.steers = PendingSteers::of(&run.pending_steers);
     }
@@ -125,7 +126,7 @@ pub(crate) async fn tell_repaired<B: SessionBackend>(
         sink,
         wall_now_ms,
     );
-    projector.session_id = hex(&session.head().session_id.0);
+    projector.account_history = hex(&session.head().account_history().0);
     for (seq, record) in ended {
         let Record::RunEnd(end) = record else {
             continue;
@@ -226,7 +227,7 @@ struct Projector {
     steers: PendingSteers,
     structured: Option<StructuredOutputStatus>,
     /// The session's id, which names a routed run's end report (see [`RoutedRunEnd`]).
-    session_id: String,
+    account_history: String,
     /// The open run and the admission routing granted it, when routing chose its account.
     admission: Option<(String, String)>,
     /// Ends of routed runs appended without a barrier, released with the events.
@@ -252,7 +253,7 @@ impl Projector {
             run: None,
             steers: PendingSteers::default(),
             structured: None,
-            session_id: String::new(),
+            account_history: String::new(),
             admission: None,
             unsynced_ends: Vec::new(),
         }
@@ -383,7 +384,7 @@ impl Projector {
                     .filter(|(run_id, _)| *run_id == end.run_id)
                 {
                     self.unsynced_ends.push(RoutedRunEnd {
-                        event_id: format!("{}:{seq}", self.session_id),
+                        event_id: format!("{}:{seq}", self.account_history),
                         admission_id,
                         run_id: end.run_id.clone(),
                         reason: end.reason,
@@ -541,6 +542,7 @@ mod tests {
         });
         let step = |step_id, mid: Option<&str>| {
             Record::StepStart(StepStart {
+                answer_check: None,
                 run_id: "r1".into(),
                 step_id,
                 mid: None,

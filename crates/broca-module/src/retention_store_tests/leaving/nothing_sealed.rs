@@ -114,7 +114,7 @@ const LAST: &str = "m-syn-00000004";
 
 /// A chat of four messages, none of them sealed: a question, a call, its result with a file, and
 /// the answer.
-async fn seed_young(rig: &Rig, key: &BindIdentity) {
+async fn seed_young(rig: &Rig, key: &BindIdentity, store_file: bool) {
     let mut runs = Runs::new(&Shape::production(0), 0);
     let mut batches = runs.start("r1");
     batches.extend(runs.tool_step("r1", 1, 1));
@@ -143,11 +143,13 @@ async fn seed_young(rig: &Rig, key: &BindIdentity) {
             reply.result.output = ToolOutput::Parts {
                 parts: vec![ToolOutputPart::Text { text }, media_part],
             };
-            media.push(NewMedia {
-                record,
-                part: 1,
-                bytes,
-            });
+            if store_file {
+                media.push(NewMedia {
+                    record,
+                    part: 1,
+                    bytes,
+                });
+            }
         }
         session.append_media(&batch, media, true).await.unwrap();
     }
@@ -197,7 +199,7 @@ async fn mids(rig: &Rig, key: &BindIdentity) -> Vec<(u64, String)> {
 async fn a_chat_that_never_closed_a_message_moves_and_moves_again() {
     let rig = Rig::new("unsealed-moves", Duration::from_secs(600)).await;
     let [first, second, third] = ["first", "second", "third"].map(|name| rig.key(name));
-    seed_young(&rig, &first).await;
+    seed_young(&rig, &first, true).await;
     let none = frozen(&rig, &first).await.sealed.unwrap();
     assert!(none.parts.is_empty());
     let exported = handed_over(&rig, &first).await;
@@ -242,4 +244,36 @@ async fn a_chat_that_never_closed_a_message_moves_and_moves_again() {
     assert_eq!(mids(&rig, &third).await, before[3..]);
     let view = rig.runtime.current_view(&third).await.unwrap().unwrap();
     assert_eq!(view.head().earlier().len(), 1);
+}
+
+#[tokio::test]
+async fn a_chat_with_a_gone_result_file_can_move_there_and_back() {
+    let rig = Rig::new("moves-with-gone-file", Duration::from_secs(600)).await;
+    let [first, second, back] = ["first", "second", "back"].map(|name| rig.key(name));
+    seed_young(&rig, &first, false).await;
+    let before = mids(&rig, &first).await;
+    let picture = hex(&Sha256::digest(exporting::picture()));
+    let read = json!({"sha256": picture, "offset": 0, "length": 1});
+
+    for (from, to) in [(&first, &second), (&second, &back)] {
+        let parts = frozen(&rig, from).await.sealed.unwrap();
+        assert!(parts.parts.is_empty());
+        let exported = handed_over(&rig, from).await;
+        assert_eq!((exported.entries, exported.media.count), (4, 1));
+        take(&rig, exported, SealedParts::new(parts.parts), to).await;
+        assert_eq!(mids(&rig, to).await, before);
+        let view = rig.runtime.current_view(to).await.unwrap().unwrap();
+        let named = view.named_media(&picture).await.unwrap().unwrap();
+        assert!(!named.stored());
+        let result = view.entries(3, 1).await.unwrap().remove(0);
+        let result = serde_json::to_string(&*result.message).unwrap();
+        assert!(
+            result.contains("Here it is.") && result.contains(&picture),
+            "{result}"
+        );
+        let missing = crate::uploads::media_read(&rig.registry, to, read.clone())
+            .await
+            .unwrap_err();
+        assert!(matches!(missing, ServeError::Upload(error) if error.code == "unknown_media"));
+    }
 }

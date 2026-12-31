@@ -22,7 +22,7 @@ use crate::backend::{SessionAddr, SessionBackend};
 use crate::codec::{hex, Message as _};
 use crate::fold::operations::Enrollment;
 use crate::frame::FrameKey;
-use crate::record::{EnrolledEntries, EnrolledEntry, EnrollmentOverlayRef};
+use crate::record::{answer_check, EnrolledEntries, EnrolledEntry, EnrollmentOverlayRef};
 
 /// A session's enrollment decisions, once read and checked, with the object they were read from.
 /// The overlay is kept already checked, so a session that enrolled after many messages doesn't
@@ -56,16 +56,15 @@ impl EnrollmentOverlay {
     pub fn new(entries: Arc<EnrolledEntries>, first: u64) -> Result<Self, String> {
         #[cfg(test)]
         ORDINALS_CHECKED.with(|checked| checked.set(checked.get() + entries.entries.len() as u64));
-        if let Some((at, entry)) = entries
-            .entries
-            .iter()
-            .enumerate()
-            .find(|(at, entry)| entry.ordinal != first + *at as u64)
-        {
-            return Err(format!(
-                "its entry at position {at} names ordinal {}",
-                entry.ordinal
-            ));
+        for (at, entry) in entries.entries.iter().enumerate() {
+            if entry.ordinal != first + at as u64 {
+                return Err(format!(
+                    "its entry at position {at} names ordinal {}",
+                    entry.ordinal
+                ));
+            }
+            answer_check::validate_plain_notice(entry.notice.as_ref())
+                .map_err(|why| format!("ordinal {}: {why}", entry.ordinal))?;
         }
         Ok(Self { entries, first })
     }
@@ -88,7 +87,8 @@ impl EnrollmentOverlay {
 
     /// `stored` as `session.entries` serves it on the contract: an earlier message takes the
     /// enrollment's part number base, time and notice in place of its own facts' (recorded off
-    /// the contract, where nothing served them). A message placed since is unchanged.
+    /// the contract, where nothing served them). The stored answer-check notice is kept because
+    /// enrollment cannot replace its mark. A message placed since is unchanged.
     ///
     /// A suppressed global system message is still served, at its own ordinal and under its own
     /// id, but as a system message with no content, so its entry has no parts. The contract
@@ -104,7 +104,9 @@ impl EnrollmentOverlay {
         if let Some(facts) = stored.state.facts.as_mut().map(std::sync::Arc::make_mut) {
             facts.tag_base = decided.tag_base;
             facts.written_at_ms = Some(decided.written_at_ms);
-            facts.notice = decided.notice.clone().map(Into::into);
+            if !facts.has_answer_check_notice() {
+                facts.notice = decided.notice.clone().map(Into::into);
+            }
             if decided.suppressed {
                 // Nothing that could give the empty entry a notice origin, a speaker or usage.
                 facts.sender = None;

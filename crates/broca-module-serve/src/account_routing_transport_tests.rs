@@ -1039,6 +1039,47 @@ async fn stale_routing_reopen_stays_inside_the_original_admission_deadline() {
     assert!(daemon.request_bodies().is_empty());
 }
 
+#[tokio::test]
+async fn no_card_is_not_sent_to_a_router_that_lost_the_capability() {
+    use crate::routing_capabilities::CapabilitySupport;
+    use cortexkit_role_routing::capabilities::ACCOUNT_FOR_CARD;
+    for batch in [false, true] {
+        let daemon = RoutingDaemon::start(describe_reply(&[ACCOUNT_FOR_CARD]), false).await;
+        let client = daemon.client();
+        assert_eq!(
+            client.capability(ACCOUNT_FOR_CARD).await,
+            CapabilitySupport::Declared
+        );
+        *daemon.reply.lock().unwrap() = describe_reply(&[]);
+        daemon
+            .transport
+            .stale_before_checked_send_for_test
+            .store(true, Ordering::SeqCst);
+        if batch {
+            let result = client
+                .classifier_rpc::<Value>(ACCOUNT_FOR_OP, &json!({"card":"never"}))
+                .await;
+            assert!(matches!(result, Err(RoutingCallError::Unavailable(_))));
+        } else {
+            let result = client
+                .account_for_pinned(
+                    json!({}),
+                    tokio::time::Instant::now() + Duration::from_secs(5),
+                )
+                .await;
+            assert!(matches!(result, AccountForOutcome::Unreachable(_)));
+        }
+        let requests = daemon.request_bodies();
+        assert_eq!(requests.len(), 2);
+        for request in &requests {
+            assert_eq!(
+                serde_json::from_slice::<Value>(request).unwrap()["method"],
+                "role.describe"
+            );
+        }
+    }
+}
+
 /// A continue question whose route goes stale between the capability check and the send is
 /// sent again only after the reopened route's description is read: here the routing module
 /// behind it no longer declares continuation, so nothing is sent there and the answer is

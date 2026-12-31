@@ -80,7 +80,11 @@ impl RunExecutor for Routed {
                 parts: job.parts,
                 result: Err(StoreRunError::Admission(error)),
             },
-            None => self.inner.execute_on_store(job, out).await,
+            None => {
+                let mut job = job;
+                super::queue_identity::tests::allow_scripted_choice(&mut job).await;
+                self.inner.execute_on_store(job, out).await
+            }
         }
     }
 }
@@ -261,6 +265,7 @@ impl Serving {
         self.commands
             .send(LineageCmd::Send {
                 send: crate::session_cmd::ActorSend {
+                    opening_agent_id: None,
                     list_wait: Default::default(),
                     session_class: None,
                     retention: None,
@@ -308,6 +313,8 @@ impl Serving {
                     assigned: Some(RunId(run_id.into())),
                     send_id: format!("key-{run_id}"),
                     principal: None,
+                    include_replaced: false,
+                    recheck_access: false,
                 }),
                 reply,
             })
@@ -785,6 +792,7 @@ impl Direct<'_> {
         self.actor
             .handle(LineageCmd::Send {
                 send: crate::session_cmd::ActorSend {
+                    opening_agent_id: None,
                     list_wait: Default::default(),
                     session_class: None,
                     retention: None,

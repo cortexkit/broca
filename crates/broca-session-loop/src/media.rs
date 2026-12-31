@@ -12,12 +12,15 @@ use std::sync::Mutex;
 
 use broca_core::tool_media::{CaptureFailure, MediaCapture};
 use broca_protocol::content::{ToolOutput, ToolOutputPart};
+use broca_protocol::request::StagedUpload;
 use broca_protocol::{BatchId, MediaRef, ToolCallId};
 use broca_session_store::backend::SessionBackend;
 use broca_session_store::record::{InputMedia, MediaObject, Record, SendMedia};
 use broca_session_store::session::{NewInputMedia, NewMedia, Session, SessionError};
 
 use crate::writer::Writer;
+
+mod receipt;
 
 /// Each captured part's reference and bytes, in capture order.
 type Held = Vec<(MediaRef, Vec<u8>)>;
@@ -138,7 +141,7 @@ impl PendingMedia {
 /// before the records. A send whose media an earlier record already stored, as a queued send's
 /// record stores them, is held by where those objects are instead, and the messages that place
 /// it point at them.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct HeldInputMedia {
     /// Bytes no record stores yet, by digest.
     bytes: HashMap<String, std::sync::Arc<Vec<u8>>>,
@@ -146,6 +149,14 @@ pub struct HeldInputMedia {
     verified: HashMap<String, MediaObject>,
     /// Objects a record already stored, by digest.
     stored: HashMap<String, MediaObject>,
+    /// Proof belongs to an attachment position, not to the object shared by its digest.
+    uploads: Vec<receipt::PendingUpload>,
+}
+
+impl std::fmt::Debug for HeldInputMedia {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeldInputMedia").finish_non_exhaustive()
+    }
 }
 
 impl HeldInputMedia {
@@ -166,6 +177,20 @@ impl HeldInputMedia {
         self.verified.insert(reference.sha256.clone(), object);
     }
 
+    /// Holds a fresh attachment in send order, independently of by-digest object reuse.
+    pub fn hold_upload(&mut self, upload: &StagedUpload, verified: Option<&MediaObject>) {
+        let bytes = std::sync::Arc::clone(upload.bytes());
+        if let Some(object) = verified {
+            self.hold_verified(upload.reference(), bytes, object.clone());
+        } else {
+            self.hold(upload.reference(), bytes);
+        }
+        self.uploads.push(receipt::PendingUpload {
+            upload: upload.clone(),
+            verified: verified.cloned(),
+        });
+    }
+
     /// Holds the media `record` stored, by where their objects are.
     pub fn hold_stored(&mut self, record: &Record) {
         for (sha256, object) in broca_session_store::session::stored_media(record) {
@@ -174,7 +199,7 @@ impl HeldInputMedia {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.bytes.is_empty() && self.stored.is_empty()
+        self.bytes.is_empty() && self.stored.is_empty() && self.uploads.is_empty()
     }
 
     /// Lets go of everything held.
@@ -182,6 +207,7 @@ impl HeldInputMedia {
         self.bytes.clear();
         self.verified.clear();
         self.stored.clear();
+        self.uploads.clear();
     }
 
     /// For each medium `records`' messages hold that no record of theirs stores yet and that is
@@ -189,6 +215,9 @@ impl HeldInputMedia {
     /// held by its bytes, with the digests of the held media named. `None` when no held medium
     /// is named.
     fn prepare(&self, records: &[Record]) -> Option<Prepared> {
+        if self.is_empty() {
+            return None;
+        }
         let mut out = records.to_vec();
         let mut media = Vec::new();
         let mut named = Vec::new();
@@ -263,10 +292,40 @@ impl HeldInputMedia {
         records: &[Record],
         barrier: bool,
     ) -> Result<(u64, Vec<Record>), SessionError> {
+        if !self.uploads.is_empty() {
+            let prepared = match receipt::prepare(records, &self.uploads, &self.verified) {
+                Ok(Some(prepared)) => prepared,
+                Ok(None) => {
+                    // This batch does not accept the send. Even media it names by the
+                    // same digest must not borrow the pending send's bytes or proof.
+                    let first = writer.append(records, barrier).await?;
+                    return Ok((first, records.to_vec()));
+                }
+                Err(error) => {
+                    self.clear();
+                    return Err(error);
+                }
+            };
+            let appended = self.write_prepared(writer, prepared, barrier).await;
+            self.uploads.clear();
+            if appended.is_err() {
+                self.clear();
+            }
+            return appended;
+        }
         let Some(prepared) = self.prepare(records) else {
             let first = writer.append(records, barrier).await?;
             return Ok((first, records.to_vec()));
         };
+        self.write_prepared(writer, prepared, barrier).await
+    }
+
+    async fn write_prepared<W: Writer>(
+        &mut self,
+        writer: &mut W,
+        prepared: Prepared,
+        barrier: bool,
+    ) -> Result<(u64, Vec<Record>), SessionError> {
         let appended = if self.verified.is_empty() {
             writer
                 .append_input_media(&prepared.records, prepared.media, barrier)

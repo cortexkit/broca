@@ -66,10 +66,12 @@ impl AttemptTail {
 #[derive(Debug, Default)]
 pub(crate) struct OpenLogIndex {
     pub(super) attempts: AttemptTail,
-    /// The ordinal each `EntryFacts` record names, by that record's seq and, for a message whose
-    /// id an earlier record announced (a step's or a batch's start), by that record's seq too,
-    /// so `find_message` finds a new message's id before it's sealed.
-    pub facts: BTreeMap<u64, u64>,
+    /// The log supplies `EntryFacts` in sequence order. Keep the sequence and ordinal pairs
+    /// together rather than allocating tree nodes for every message in every open chat.
+    facts: Vec<(u64, u64)>,
+    /// A step or batch can announce an id before its facts arrive. Those earlier sequences
+    /// need not arrive in order, and the first message to claim one keeps it.
+    announced: BTreeMap<u64, u64>,
     /// The object each media digest the open log names is stored as.
     pub media: BTreeMap<String, MediaObject>,
     /// The attempts whose provider reported changing the request's input (see `input_reports`).
@@ -96,7 +98,15 @@ impl OpenLogIndex {
         }
     }
 
-    /// Takes in one record of the open log.
+    /// An actual facts record takes precedence over an announcement at the same sequence.
+    pub(super) fn facts_ordinal(&self, seq: u64) -> Option<u64> {
+        match self.facts.binary_search_by_key(&seq, |&(at, _)| at) {
+            Ok(index) => Some(self.facts[index].1),
+            Err(_) => self.announced.get(&seq).copied(),
+        }
+    }
+
+    /// Takes in one record of the open log, in sequence order.
     pub fn note(&mut self, seq: u64, record: &Record) {
         self.attempts.note(seq, record);
         self.cuts.note(seq, record);
@@ -108,12 +118,15 @@ impl OpenLogIndex {
                 self.repaired_at_ms = input.written_at_ms;
             }
             Record::EntryFacts(facts) => {
-                self.facts.insert(seq, facts.ordinal);
+                debug_assert!(self.facts.last().is_none_or(|&(at, _)| at < seq));
+                self.facts.push((seq, facts.ordinal));
                 // An imported message can have an id that another session minted, whose number
                 // is that session's.
                 if facts.native || facts.run_id.is_some() {
-                    if let Some(announced) = super::read::minted_seq(&facts.mid) {
-                        self.facts.entry(announced).or_insert(facts.ordinal);
+                    if let Some(announced) =
+                        super::read::minted_seq(&facts.mid).filter(|at| *at != seq)
+                    {
+                        self.announced.entry(announced).or_insert(facts.ordinal);
                     }
                 }
             }
@@ -255,6 +268,24 @@ pub enum MediaError {
     Corrupt(String),
     /// The writer asked to store media bytes keeps no media objects. Nothing was appended.
     NoStore,
+}
+
+fn check_tool_media<'a>(
+    records: &'a [Record],
+    new: &NewMedia,
+) -> Result<&'a MediaRef, SessionError> {
+    let (record, part) = (new.record, new.part);
+    let reference = records
+        .get(record)
+        .and_then(|record| match record {
+            Record::ToolReply(reply) => media_part(&reply.result, part as u32),
+            _ => None,
+        })
+        .ok_or(SessionError::Media(MediaError::NotMedia { record, part }))?;
+    if !matches(reference, &new.bytes) {
+        return Err(SessionError::Media(MediaError::Mismatch { record, part }));
+    }
+    Ok(reference)
 }
 
 fn media_part(result: &ToolResult, part: u32) -> Option<&MediaRef> {
@@ -594,12 +625,14 @@ pub(super) fn check_input_media(
 
 impl<B: SessionBackend> Session<B> {
     /// The first medium of `records`, an import's, whose bytes neither `media` brings, for any
-    /// of its messages, nor the open log names: the position of its record, and its digest.
+    /// of its messages, nor the open log names, and that `lost` doesn't list: the position of its
+    /// record, and its digest.
     /// Sealed messages aren't asked: only they themselves say which media they hold.
     pub(super) fn medium_without_bytes(
         &self,
         records: &[Record],
         media: &[super::NewInputMedia],
+        lost: &std::collections::BTreeSet<String>,
     ) -> Result<Option<(usize, String)>, SessionError> {
         let mut brought = std::collections::HashSet::new();
         for new in media {
@@ -611,7 +644,10 @@ impl<B: SessionBackend> Session<B> {
             };
             for (_, _, medium) in message_media(&input.message) {
                 let digest = medium.sha256.as_str();
-                if !brought.contains(digest) && !self.window.media.contains_key(digest) {
+                if !brought.contains(digest)
+                    && !self.window.media.contains_key(digest)
+                    && !lost.contains(digest)
+                {
                     return Ok(Some((at, digest.to_owned())));
                 }
             }
@@ -696,25 +732,27 @@ impl<B: SessionBackend> Session<B> {
             let first = self.append(records, barrier).await?;
             return Ok((first, records.to_vec()));
         }
+        let generation = self.take_payer_generation_for(records);
         if self.poisoned {
             return Err(SessionError::Poisoned);
         }
+        self.check_step_spend_append(super::AppendSource::Caller, records, barrier)?;
         super::store_features::reject_imported_displays(records)?;
         self.check_archive_append(records)?;
+        self.check_billing_bindings(records)?;
+        let (private, prepaid_refusal) = self.check_private_preparation(records, true, 0).await?;
+        if private {
+            for new in &media {
+                check_tool_media(records, new)?;
+            }
+        }
+        self.fence_prepaid_refusal_records(prepaid_refusal).await?;
         let first = self.next_seq();
         let mut records = records.to_vec();
         let mut written = false;
         for new in media {
             let (record, part) = (new.record, new.part);
-            let Some(Record::ToolReply(reply)) = records.get(record) else {
-                return Err(SessionError::Media(MediaError::NotMedia { record, part }));
-            };
-            let Some(reference) = media_part(&reply.result, part as u32).cloned() else {
-                return Err(SessionError::Media(MediaError::NotMedia { record, part }));
-            };
-            if !matches(&reference, &new.bytes) {
-                return Err(SessionError::Media(MediaError::Mismatch { record, part }));
-            }
+            let reference = check_tool_media(&records, &new)?;
             let object = match self.window.media.get(&reference.sha256) {
                 Some(stored) => MediaObject {
                     part: part as u32,
@@ -747,6 +785,7 @@ impl<B: SessionBackend> Session<B> {
                 .await?;
         }
         let first = self.append(&records, barrier).await?;
+        self.payer_generation = generation;
         Ok((first, records))
     }
 
@@ -776,11 +815,21 @@ impl<B: SessionBackend> Session<B> {
         verified: &HashMap<String, MediaObject>,
         barrier: bool,
     ) -> Result<(u64, Vec<Record>), SessionError> {
+        let generation = self.take_payer_generation_for(records);
         if self.poisoned {
             return Err(SessionError::Poisoned);
         }
+        self.check_step_spend_append(super::AppendSource::Caller, records, barrier)?;
         super::store_features::reject_imported_displays(records)?;
         self.check_archive_append(records)?;
+        if !media.is_empty() {
+            self.check_billing_bindings(records)?;
+        }
+        let (private, prepaid_refusal) = self.check_private_preparation(records, true, 0).await?;
+        if private {
+            check_input_media(records, &media)?;
+        }
+        self.fence_prepaid_refusal_records(prepaid_refusal).await?;
         let first = self.next_seq();
         let mut records = records.to_vec();
         if self
@@ -792,6 +841,7 @@ impl<B: SessionBackend> Session<B> {
                 .await?;
         }
         let at = self.append(&records, barrier).await?;
+        self.payer_generation = generation;
         Ok((at, records))
     }
 
@@ -1186,6 +1236,7 @@ impl<B: SessionBackend> Session<B> {
 impl crate::held::HeldBytes for OpenLogIndex {
     fn heap_bytes(&self) -> usize {
         self.facts.heap_bytes()
+            + self.announced.heap_bytes()
             + self.media.heap_bytes()
             + self.reports.heap_bytes()
             + self.cuts.heap_bytes()

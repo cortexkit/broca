@@ -727,56 +727,8 @@ async fn served_role_describe_declares_stopped_reply() {
     let checked = cortexkit_role_llm_runner::describe::check_describe(&reply)
         .unwrap_or_else(|errors| panic!("served role.describe refused: {errors:?}"));
     assert!(checked.declares(cortexkit_role_llm_runner::capabilities::STOPPED_REPLY));
-    rig.finish().await;
-}
-
-#[tokio::test]
-async fn session_stop_all_is_undeclared_and_stops_nothing() {
-    // Broca does not declare `stop_all` and refuses `session.stop_all` without cancelling
-    // anything, so no run can end `cancelled` through it. Keep this pinned: if a `stop_all`
-    // op is ever added, its stopped replies must be audited against `stopped_reply` too.
-    let mut rig = Rig::start("stopped-reply-no-stop-all").await;
-    let _diagnostics = rig.failure_diagnostics();
-    let describe = rpc(&mut rig, 7, "role.describe", json!({})).await;
-    let checked = cortexkit_role_llm_runner::describe::check_describe(&describe).unwrap();
-    assert!(!checked.declares("stop_all"));
-    assert!(!reply_ops(&describe).contains(&"session.stop_all"));
-
-    *rig.script.hold_stream.lock().unwrap() = true;
-    rig.script.push(&[Step::Stream(vec![ContentBlock::Text {
-        text: "zzStopAllStreamText".into(),
-    }])]);
-    let mut live = subscribe_inprocess(&rig, SubscribeFrom::Live).await;
-    let session = rig.session.clone();
-    let started = send_on(&mut rig, &session, 7, "sa-1", "work on it", None, json!({})).await;
-    let run_id = started["run_id"].as_str().unwrap().to_owned();
-    await_live_delta(&mut live, "zzStopAllStreamText").await;
-
-    let frame = rig
-        .request(
-            7,
-            json!({"method": "session.stop_all", "params": {"request_id": "stop-all-1"}}),
-        )
-        .await;
-    assert_eq!(frame.header.ty, FrameType::Error, "{frame:?}");
-    let error: Value = serde_json::from_slice(&frame.body).unwrap();
-    assert_eq!(error["code"], "unknown_method", "{error}");
-
-    let status = rpc(&mut rig, 7, "run.status", json!({"run_id": run_id})).await;
-    assert_eq!(
-        status["state"], "active",
-        "stop_all must not stop the run: {status}"
-    );
-    assert!(
-        !rig.records()
-            .await
-            .iter()
-            .any(|record| matches!(record, Record::CancelRequest(_))),
-        "stop_all must write no cancel request"
-    );
-
-    rig.script.hold_stream(false);
-    wait_run_state(&mut rig, 7, &run_id, "completed").await;
+    assert!(checked.declares(cortexkit_role_llm_runner::capabilities::STOP_ALL));
+    assert!(reply_ops(&reply).contains(&"session.stop_all"));
     rig.finish().await;
 }
 
@@ -785,6 +737,8 @@ enum StopHow {
     CancelOmittedAt,
     CancelNowAt,
     Interrupt,
+    /// `session.stop_all`, which ends the turn as `run.cancel` at `now` does.
+    StopAll,
 }
 
 impl StopHow {
@@ -793,6 +747,7 @@ impl StopHow {
             Self::CancelOmittedAt => "cancel-omitted",
             Self::CancelNowAt => "cancel-now",
             Self::Interrupt => "interrupt",
+            Self::StopAll => "stop-all",
         }
     }
 }
@@ -957,6 +912,15 @@ async fn dropped_midstream_case(how: StopHow, shape: &str) {
             let ack = rpc(&mut rig, 7, "run.cancel", params).await;
             assert_eq!(ack, json!("ack"));
         }
+        StopHow::StopAll => {
+            let params = json!({"request_id": "stop-everything", "run_id": stopped_run});
+            let reply = rpc(&mut rig, 7, "session.stop_all", params).await;
+            assert_eq!(
+                reply["providers"],
+                json!([]),
+                "the turn had no plan: {reply}"
+            );
+        }
         StopHow::Interrupt => {
             // The interrupting send is the person's next message; it must start the next
             // turn's reply script once the cancelled run ends.
@@ -1002,7 +966,7 @@ async fn dropped_midstream_case(how: StopHow, shape: &str) {
     // Let the rest of the dropped stream go nowhere (or finish sending to a closed reader).
     script_set_hold_stream(&rig, false);
 
-    if matches!(how, StopHow::CancelOmittedAt | StopHow::CancelNowAt) {
+    if !matches!(how, StopHow::Interrupt) {
         rig.script.push(&[Step::Text("zzAfterCancelAnswer")]);
         wait_idle_and_run_count(&mut rig, 1).await;
         send_on(
@@ -1192,6 +1156,22 @@ async fn run_cancel_at_now_drops_streamed_text() {
 #[tokio::test]
 async fn interrupt_drops_streamed_text() {
     dropped_midstream_case(StopHow::Interrupt, "text").await;
+}
+
+/// A turn that `session.stop_all` ended leaves what any other stopped turn leaves.
+#[tokio::test]
+async fn stop_all_drops_streamed_text() {
+    dropped_midstream_case(StopHow::StopAll, "text").await;
+}
+
+#[tokio::test]
+async fn stop_all_drops_tool_call_arguments_mid_json() {
+    dropped_midstream_case(StopHow::StopAll, "tool_args").await;
+}
+
+#[tokio::test]
+async fn stop_all_drops_streamed_reasoning_with_signature() {
+    dropped_midstream_case(StopHow::StopAll, "thinking").await;
 }
 
 #[tokio::test]
@@ -1660,7 +1640,14 @@ async fn started_tool_kept_case(how: StopHow) {
         "reply must be stored before tool dispatch: {read_before}"
     );
 
+    let mut stopping = None;
     match how {
+        StopHow::StopAll => {
+            // Answered only once the turn ended, which waits for the tool.
+            let request = json!({"method": "session.stop_all",
+                "params": {"request_id": "stop-everything"}});
+            stopping = Some(rig.request_open(7, request).await);
+        }
         StopHow::CancelNowAt | StopHow::CancelOmittedAt => {
             let mut params = json!({"run_id": run_id});
             if matches!(how, StopHow::CancelNowAt) {
@@ -1688,6 +1675,9 @@ async fn started_tool_kept_case(how: StopHow) {
         "cancel while an ordinary tool runs waits for its answer before ending"
     );
     rig.script.hold_tool(false);
+    if let Some(stopping) = stopping {
+        result(&rig.reply_to(stopping).await);
+    }
 
     let page_at_end = read_at_run_finished(&mut rig, &mut live, &run_id).await;
     let at_end = serde_json::to_string(&page_at_end).unwrap();
@@ -1782,6 +1772,11 @@ async fn started_tool_run_cancel_at_now_keeps_reply_call_and_result() {
 #[tokio::test]
 async fn started_tool_run_cancel_omitted_at_keeps_reply_call_and_result() {
     started_tool_kept_case(StopHow::CancelOmittedAt).await;
+}
+
+#[tokio::test]
+async fn started_tool_stop_all_keeps_reply_call_and_result() {
+    started_tool_kept_case(StopHow::StopAll).await;
 }
 
 #[tokio::test]

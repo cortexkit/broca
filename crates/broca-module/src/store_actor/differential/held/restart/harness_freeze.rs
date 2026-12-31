@@ -17,6 +17,7 @@ async fn harness_freeze_finishes_a_resumed_run_cut_before_its_step() {
         tool_results: 0,
         redone: vec![],
         indeterminate: vec![],
+        terminal_batch: None,
     })];
     let control = original.restarted().await;
     seed(&control, &records).await;

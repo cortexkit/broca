@@ -159,6 +159,58 @@ fn object_reads(reads: &[Read]) -> Vec<&str> {
         .collect()
 }
 
+#[tokio::test]
+async fn never_stored_media_render_a_marker_before_and_after_a_sealed_reopen() {
+    for cipher in [Cipher::None, Cipher::XChaCha20Poly1305] {
+        let mut fx = Fixture::new(cipher).await;
+        fx.store.run("gone", photo("look here", 1), None).await;
+        let (_, stored) = fx.photo("kept", 2).await;
+        let body = fx.store.render().unwrap();
+        let marker = broca_protocol::content::media_not_shown_marker(
+            &reference(1),
+            broca_protocol::MediaMarkerReason::Provenance,
+        );
+        assert!(body.contains(&marker), "{body}");
+        assert!(!shows(&body, 1));
+        assert!(shows(&body, 2));
+        fx.assert_body(&body);
+
+        // The same absence from a partial index is not evidence that no record stored it, whether
+        // a pinned copy or the live index is asked.
+        let live = Arc::clone(&fx.store.index.bytes);
+        assert!(live.never_stored(&reference(1)));
+        assert!(!live.never_stored(&reference(2)));
+        fx.store.index.slot().current = false;
+        assert!(!live.never_stored(&reference(1)));
+        assert!(fx
+            .store
+            .render()
+            .unwrap_err()
+            .contains("media_object_missing"));
+        fx.store.index.slot().current = true;
+
+        let through = fx.store.session.next_seq() - 1;
+        fx.store.seal().await;
+        let fx = fx.reopened().await;
+        fx.assert_body(&body);
+        let replay = SessionIndex::as_of(&fx.store.session, || fx.probe, through, &fx.store.parts)
+            .await
+            .unwrap();
+        let renderer = replay.for_run().renderer();
+        assert_eq!(
+            renderer(&image_render_config(), &fx.opts(), false, false, None).unwrap(),
+            body.as_bytes()
+        );
+
+        fx.remove(&stored).await;
+        assert!(fx
+            .store
+            .render()
+            .unwrap_err()
+            .contains("media_object_missing"));
+    }
+}
+
 fn walked_through(index: &SessionIndex) -> Option<u64> {
     locked(index.slot().notes.as_ref()?).walked_through()
 }
@@ -272,7 +324,10 @@ async fn refuses_backend_errors_pending_reads_and_wrong_requested_size() {
     fx.remove(&first).await;
     let projection = Projection::pin(&fx.store.index.slot(), &fx.store.index.objects).unwrap();
     let source = StoreMediaBytes {
-        objects: ObjectLookup::Pinned(projection.objects.clone()),
+        objects: ObjectLookup::Pinned {
+            objects: Arc::clone(&projection.objects),
+            complete: projection.complete,
+        },
         reader: fx.store.index.reader.as_ref().unwrap().objects.clone(),
         fallback: Some(std::panic::AssertUnwindSafe(Fallback::new(&projection))),
     };
@@ -309,6 +364,9 @@ impl Fixture {
         let names = self.media_names();
         let records = [
             Record::QueuedSend(QueuedSend {
+                wait_for_account: None,
+                replaces_send_id: None,
+                refuse_spend_limit: None,
                 named_speaker: None,
                 kept_notice: None,
                 media: Vec::new(),

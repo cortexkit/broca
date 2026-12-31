@@ -5,8 +5,8 @@ use std::io;
 use std::sync::Arc;
 
 use broca_neutral::{
-    convert, package::from_package, ConvertError, Converted, LeftOutKind, Options, Results, Ride,
-    SignatureForm, Signatures, Unstored,
+    convert, package::from_package, ConvertError, Converted, LeftOutKind, MediumBytes, Options,
+    Results, Ride, SignatureForm, Signatures, Unstored,
 };
 use broca_protocol::content::{ContentBlock, Role};
 use broca_protocol::{BindPrincipal, ModelHandle, SessionScope, ToolCallId};
@@ -14,23 +14,23 @@ use broca_session_store::head::SessionStart;
 use broca_session_store::record::{
     Notice, Record, ResultAppend, RideEnvelope, RideForm, RunEnd, TurnFacts,
 };
-use broca_session_store::session::NewInputMedia;
+use broca_session_store::session::ImportMedia;
 use cortexkit_role_llm_runner::harness_move::Part;
 use cortexkit_role_llm_runner::sealed::ImportRequest;
 use serde_json::Value;
 
-use super::package::Package;
+use super::package::{Media, Package};
 use super::{id_repeated, invalid_package, request_digest, MoveInError};
 use crate::store_import::{seed_run_id, seed_start, SeedRun};
 
-/// Turns the package's messages into rows that start at `start`. `media` holds the bytes of every
-/// medium by its digest, and `form` says how the requests that the chat goes on with send
+/// Turns the package's messages into rows that start at `start`. `media` holds the outcome for each
+/// digest, and `form` says how the requests that the chat goes on with send
 /// signatures back.
 pub(crate) fn rows(
     package: &Package,
     request: &ImportRequest,
     start: SessionStart,
-    media: BTreeMap<String, Vec<u8>>,
+    media: Media,
     form: Option<SignatureForm>,
 ) -> Result<Converted, MoveInError> {
     let mut taken = HashSet::new();
@@ -40,15 +40,21 @@ pub(crate) fn rows(
         }
     }
     let media = Arc::new(media);
-    let read = move |_: &str| -> broca_neutral::Fetch {
+    let read = |_: &str| -> broca_neutral::Fetch {
         let media = Arc::clone(&media);
         Arc::new(move |sha256: &str| {
-            let bytes = media.get(sha256).cloned();
+            let bytes = media.get(sha256).and_then(|bytes| bytes.clone());
             bytes.ok_or_else(|| io::ErrorKind::NotFound.into())
         })
     };
     let entries = package.entries.iter().map(|decoded| decoded.entry.clone());
-    let messages = from_package(entries.collect(), &read).map_err(not_converted)?;
+    let mut messages = from_package(entries.collect(), &read).map_err(not_converted)?;
+    for medium in messages.iter_mut().flat_map(|message| &mut message.media) {
+        let sha256 = medium.bytes.sha256();
+        if matches!(media.get(&sha256), Some(None)) {
+            medium.bytes = MediumBytes::gone(sha256, medium.bytes.size());
+        }
+    }
 
     // A row's number belongs to no other message of the chat, so an id made of it is new, unless
     // an earlier move of the same name gave it to a message that comes along now.
@@ -144,7 +150,7 @@ pub(crate) struct Importer<'a> {
 /// What the import writes.
 pub(crate) struct Records {
     pub records: Vec<Record>,
-    pub media: Vec<NewInputMedia>,
+    pub media: ImportMedia,
     pub ids: Vec<(String, u64)>,
 }
 
@@ -166,7 +172,7 @@ pub(crate) fn records(
     };
     let start = seed_start(&run_id, &request_digest(request), package.tag_floor, &run)?;
     let mut records = vec![Record::RunStart(Box::new(start))];
-    let mut media = Vec::new();
+    let mut media = ImportMedia::default();
     let mut ids = Vec::with_capacity(converted.rows.len());
     let mut rides = HashMap::<u64, Vec<&Ride>>::new();
     for ride in &converted.rides {
@@ -246,6 +252,7 @@ fn append(ride: &Ride, calls: Option<&TurnFacts>, run_id: &str) -> ResultAppend 
         notice: Some(Notice {
             sender: sent.sender.clone(),
             template: sent.template.clone(),
+            answer_check: None,
         }),
         written_at_ms: None,
         send_id: sent.send_id.clone(),

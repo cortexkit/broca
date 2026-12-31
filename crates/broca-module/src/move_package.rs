@@ -64,8 +64,6 @@ pub struct Order {
 pub struct PackageMedium {
     pub sha256: String,
     pub bytes: u64,
-    /// The first message that shows it.
-    pub ordinal: u64,
 }
 
 /// A package in memory.
@@ -293,7 +291,7 @@ impl Package {
 
     fn add(&mut self, entry: &Entry) -> Result<(), BuildError> {
         for part in &entry.parts {
-            self.name_media(entry.source_entry, part);
+            self.name_media(part);
         }
         let mut line = Limited(&mut self.entries);
         serde_json::to_writer(&mut line, entry).map_err(|_| BuildError::TooLarge)?;
@@ -302,14 +300,13 @@ impl Package {
         Ok(())
     }
 
-    fn name_media(&mut self, ordinal: u64, part: &Part) {
+    fn name_media(&mut self, part: &Part) {
         let mut name = |reference: &str, sha256: &str, bytes: u64| {
             if !self.media.contains_key(reference) {
                 self.media_bytes += bytes;
                 let medium = PackageMedium {
                     sha256: sha256.to_owned(),
                     bytes,
-                    ordinal,
                 };
                 self.media.insert(reference.to_owned(), medium);
             }

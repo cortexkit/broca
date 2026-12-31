@@ -127,7 +127,13 @@ impl Record {
             | Record::HarnessExported(_)
             | Record::SendPromoted(_)
             | Record::SendWaiting(_)
-            | Record::RestoreBoundary(_) => kept(&[]),
+            | Record::RestoreBoundary(_)
+            | Record::SessionHold(_)
+            | Record::AccountWait(_)
+            | Record::QueuedAdmission(_)
+            | Record::QueuedSpendRetry(_)
+            | Record::BillingBinding(_)
+            | Record::StepSpendQuestion(_) => kept(&[]),
         }
     }
 }

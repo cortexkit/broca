@@ -42,12 +42,17 @@ use crate::closed_view_load;
 use crate::executor::RunExecutor;
 use crate::registry::{ActorHandle, OpenError, RegistryHandle};
 use crate::store_actor::{Lifecycle, StoreActor};
+use crate::store_status::outgoing::Snapshot;
 
 /// The capacity of a store session's command channel.
 const COMMANDS: usize = 64;
 
 mod authorization;
+#[cfg(all(test, feature = "test-clock"))]
+pub(crate) use authorization::closed_position_test_hook;
+pub(crate) use authorization::OwnershipProbe;
 pub(crate) mod blocking;
+pub(crate) mod closed_payer;
 #[path = "store_expiry.rs"]
 mod expiry;
 #[path = "store_expiry_repair.rs"]
@@ -56,9 +61,11 @@ mod parked_status;
 pub use crate::closed_view_load::view as load_stored_view;
 mod held_calls;
 pub(crate) mod left;
-pub use left::{ref_of_part, MoveAccess, NotCarried, PartsNamed, PART_STORE};
+pub use left::{names_in_moves, ref_of_part, MoveAccess, NotCarried, PartsNamed, PART_STORE};
 mod plan_reads;
+pub mod replacement;
 pub(crate) use expiry::ExpiryRead;
+pub(crate) use expiry::{without_retention, DeadlineDecision};
 
 /// The pinned log length sizes the buffer freed while replaying the log. Wait until the
 /// projected ledger is also gone so the tick can reclaim both allocations.
@@ -110,6 +117,7 @@ pub(crate) type CheckedRead<A> =
 /// the shared runtime as they arrive, so already-open sessions see new setup name spaces too.
 pub struct StoreRuntime {
     state_root: PathBuf,
+    outgoing_receipts: Option<Arc<Snapshot>>,
     /// The mode of the sessions this runtime creates.
     new_sessions: Cipher,
     deployment: Arc<DeploymentKey>,
@@ -165,6 +173,8 @@ pub struct StoreRuntime {
     #[cfg(all(test, feature = "test-clock"))]
     pub(crate) head_reads: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(all(test, feature = "test-clock"))]
+    pub(crate) closed_payer_test: closed_payer::TestHooks,
+    #[cfg(all(test, feature = "test-clock"))]
     pub(crate) recovery_head_read_hook: OnceLock<RecoveryHeadReadHook>,
     #[cfg(all(test, feature = "test-clock"))]
     pub(crate) recovery_inventory_read_hook: OnceLock<RecoveryInventoryReadHook>,
@@ -196,6 +206,34 @@ struct RootParts {
     /// The plain sessions' setup parts, loaded from the root's setup store when the runtime
     /// opened.
     plain_parts: SharedParts,
+}
+
+impl RootParts {
+    /// Builds both setup readers for one class without running store startup work.
+    fn new(class_root: &Path, state_root: &Path, deployment: Arc<DeploymentKey>) -> Self {
+        Self {
+            parts: SharedParts::new(Box::new(EncryptedParts {
+                parts: DeploymentParts::stored(Arc::new(EncryptedSetupSource {
+                    backend: LocalBackend::for_state_root(class_root, state_root),
+                    deployment: Arc::clone(&deployment),
+                })),
+                deployment,
+            })),
+            plain_parts: SharedParts::new(Box::new(DeploymentParts::stored(Arc::new(
+                SetupSource {
+                    backend: LocalBackend::for_state_root(class_root, state_root),
+                    key: broca_session_store::setup::SetupKey::plain(),
+                },
+            )))),
+        }
+    }
+
+    fn for_cipher(&self, cipher: Cipher) -> &SharedParts {
+        match cipher {
+            Cipher::XChaCha20Poly1305 => &self.parts,
+            Cipher::None => &self.plain_parts,
+        }
+    }
 }
 
 struct EncryptedSetupSource {
@@ -356,27 +394,14 @@ impl StoreRuntime {
         let deployment = Arc::new(DeploymentKey::unloaded(configured_id).creating(new_sessions));
         let mut roots = Vec::with_capacity(StorageClass::ALL.len());
         for class in StorageClass::ALL {
-            let backend = LocalBackend::for_state_root(class.store_root(state_root), state_root);
-            recovery_index::prepare(&class.store_root(state_root))
+            let class_root = class.store_root(state_root);
+            recovery_index::prepare(&class_root)
                 .map_err(|error| format!("prepare {class} recovery candidates: {error}"))?;
-            roots.push(RootParts {
-                parts: SharedParts::new(Box::new(EncryptedParts {
-                    parts: DeploymentParts::stored(Arc::new(EncryptedSetupSource {
-                        backend: LocalBackend::for_state_root(
-                            class.store_root(state_root),
-                            state_root,
-                        ),
-                        deployment: Arc::clone(&deployment),
-                    })),
-                    deployment: Arc::clone(&deployment),
-                })),
-                plain_parts: SharedParts::new(Box::new(DeploymentParts::stored(Arc::new(
-                    SetupSource {
-                        backend,
-                        key: broca_session_store::setup::SetupKey::plain(),
-                    },
-                )))),
-            });
+            roots.push(RootParts::new(
+                &class_root,
+                state_root,
+                Arc::clone(&deployment),
+            ));
         }
         let roots: [RootParts; 3] = roots
             .try_into()
@@ -398,6 +423,7 @@ impl StoreRuntime {
         }
         Ok(Self {
             state_root: state_root.to_path_buf(),
+            outgoing_receipts: None,
             new_sessions,
             deployment,
             keys_loaded: tokio::sync::watch::Sender::new(()),
@@ -441,6 +467,8 @@ impl StoreRuntime {
             #[cfg(all(test, feature = "test-clock"))]
             head_reads: Arc::default(),
             #[cfg(all(test, feature = "test-clock"))]
+            closed_payer_test: closed_payer::TestHooks::default(),
+            #[cfg(all(test, feature = "test-clock"))]
             recovery_head_read_hook: OnceLock::new(),
             #[cfg(all(test, feature = "test-clock"))]
             recovery_inventory_read_hook: OnceLock::new(),
@@ -457,6 +485,34 @@ impl StoreRuntime {
             #[cfg(test)]
             summary_build_gate: None,
         })
+    }
+
+    /// Attach verified evidence before sharing the runtime. The caller must ensure each
+    /// history came from a chat copy that was replaced in this state root.
+    pub fn with_outgoing_receipts(mut self, snapshot: Snapshot) -> Self {
+        assert!(
+            self.outgoing_receipts.is_none(),
+            "outgoing receipts already attached"
+        );
+        self.outgoing_receipts = Some(Arc::new(snapshot));
+        self
+    }
+
+    pub(crate) fn has_outgoing_receipts(&self) -> bool {
+        self.outgoing_receipts().is_some()
+    }
+
+    pub(crate) fn outgoing_receipts(&self) -> Option<&Arc<Snapshot>> {
+        self.outgoing_receipts
+            .as_ref()
+            .filter(|snapshot| !snapshot.is_empty())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn outgoing_receipt_counts(&self) -> (usize, usize) {
+        self.outgoing_receipts
+            .as_ref()
+            .map_or((0, 0), |snapshot| snapshot.counts())
     }
 
     /// Holds each summary of sealed history an opened session builds until `gate` is notified
@@ -560,11 +616,7 @@ impl StoreRuntime {
     /// encrypted sessions' parts are empty until the deployment key loads, and no encrypted
     /// session is served before then.
     pub fn parts_for(&self, class: StorageClass, cipher: Cipher) -> &SharedParts {
-        let root = &self.roots[class.index()];
-        match cipher {
-            Cipher::XChaCha20Poly1305 => &root.parts,
-            Cipher::None => &root.plain_parts,
-        }
+        self.roots[class.index()].for_cipher(cipher)
     }
 
     /// Each class root's setup-part stores, encrypted and plain, with what they hold and how
@@ -686,6 +738,9 @@ impl StoreRuntime {
             let Some(class) = self.class_of(key)? else {
                 return Ok(None);
             };
+            #[cfg(all(test, feature = "test-clock"))]
+            self.closed_payer_test
+                .probe(closed_payer::Probe::MovementHead);
             let Some((stored, _)) = self
                 .backend(class)
                 .read_stored_head(&SessionAddr(broca_core::session_addr(key)))
@@ -894,6 +949,17 @@ impl StoreRuntime {
         class: StorageClass,
         reason: &'static str,
     ) -> Result<Option<Arc<crate::store_read::StoredView<LocalBackend>>>, SessionError> {
+        self.current_view_in_tracked(key, class, reason, &mut false)
+            .await
+    }
+
+    async fn current_view_in_tracked(
+        &self,
+        key: &BindIdentity,
+        class: StorageClass,
+        reason: &'static str,
+        raced: &mut bool,
+    ) -> Result<Option<Arc<crate::store_read::StoredView<LocalBackend>>>, SessionError> {
         let addr = SessionAddr(broca_core::session_addr(key));
         let backend = self.backend(class);
         for _ in 0..POSITION_TRIES {
@@ -905,8 +971,14 @@ impl StoreRuntime {
             };
             match self.view_at(key, class, position, reason).await {
                 // A writer moved the head between the probe and the load: probe again.
-                Err(SessionError::Moved) => continue,
-                Err(SessionError::Missing) => return Ok(None),
+                Err(SessionError::Moved) => {
+                    *raced = true;
+                    continue;
+                }
+                Err(SessionError::Missing) => {
+                    *raced = true;
+                    return Ok(None);
+                }
                 other => return other.map(Some),
             }
         }
@@ -1041,12 +1113,11 @@ impl StoreRuntime {
         .map(Box::new)?;
         if view.position() == position {
             // Hold the view on the heap before reading any ledger or setup data it needs.
-            self.authorization.learn(
+            self.authorization.learn_view(
                 key,
                 class,
                 &view,
                 self.parts_for(class, view.head().cipher()),
-                None,
             );
             // What a later read at this position is answered from. A running session has left the
             // position before one comes.
@@ -1070,21 +1141,24 @@ impl StoreRuntime {
         class: StorageClass,
         position: Option<Position>,
         reason: &'static str,
+        raced: &mut bool,
     ) -> Result<Option<Arc<crate::store_read::StoredView<LocalBackend>>>, SessionError> {
         if let Some(position) = position {
             match self.view_at(key, class, position, reason).await {
                 // A writer moved the head since the caller's probe: probe again.
-                Err(SessionError::Moved) => {}
-                Err(SessionError::Missing) => return Ok(None),
+                Err(SessionError::Moved) => *raced = true,
+                Err(SessionError::Missing) => {
+                    *raced = true;
+                    return Ok(None);
+                }
                 other => return other.map(Some),
             }
         }
-        self.current_view_in(key, class, reason).await
+        self.current_view_in_tracked(key, class, reason, raced)
+            .await
     }
 
-    /// Serves raw `request` on the session `key` without checking its reply variant, for tests
-    /// that compare raw replies or exercise the untyped channel.
-    #[cfg(test)]
+    /// Serves a read that accepts more than one reply variant, without checking its reply.
     pub(crate) async fn read_raw(
         &self,
         registry: &crate::LineageRegistry,
@@ -1093,7 +1167,7 @@ impl StoreRuntime {
     ) -> Result<Option<crate::store_reads::StoreReadReply>, crate::serve::ServeError> {
         // Recovery can open an actor. Keep that large future off every caller's stack,
         // including callers that compose several reads into one request future.
-        Box::pin(self.read_inner(registry, key, request, None, None, false))
+        Box::pin(self.read_inner(registry, key, request, None, None, (false, None)))
             .await
             .map(|served| served.map(|(reply, _)| reply))
     }
@@ -1125,10 +1199,16 @@ impl StoreRuntime {
         key: &BindIdentity,
         question: Q,
     ) -> CheckedRead<Q::Answer> {
-        let served =
-            Box::pin(self.read_inner(registry, key, question.into_request(), None, None, false))
-                .await?
-                .map(|(reply, _)| reply);
+        let served = Box::pin(self.read_inner(
+            registry,
+            key,
+            question.into_request(),
+            None,
+            None,
+            (false, None),
+        ))
+        .await?
+        .map(|(reply, _)| reply);
         Ok(served.map(Q::check_reply))
     }
 
@@ -1142,17 +1222,11 @@ impl StoreRuntime {
         key: &BindIdentity,
         question: Q,
         probe: Option<(StorageClass, Position)>,
-        saw_actor: bool,
+        probing: (bool, Option<&mut OwnershipProbe>),
     ) -> Result<Option<(Q::Answer, Option<Position>)>, crate::serve::ServeError> {
-        let served = Box::pin(self.read_inner(
-            registry,
-            key,
-            question.into_request(),
-            probe,
-            None,
-            saw_actor,
-        ))
-        .await?;
+        let served =
+            Box::pin(self.read_inner(registry, key, question.into_request(), probe, None, probing))
+                .await?;
         served
             .map(|(reply, at)| Q::check_reply(reply).map(|answer| (answer, at)))
             .transpose()
@@ -1183,7 +1257,7 @@ impl StoreRuntime {
                 query::DurableView(reason).into_request(),
                 None,
                 Some(&mut served),
-                false,
+                (false, None),
             );
             let position = match Box::pin(read).await? {
                 Some((reply, _)) => query::DurableView::check_reply(reply)?,
@@ -1214,7 +1288,7 @@ impl StoreRuntime {
         request: crate::store_reads::StoreReadRequest,
         probe: Option<(StorageClass, Position)>,
         served: Option<&mut Option<Arc<crate::store_read::StoredView<LocalBackend>>>>,
-        mut head_close_race: bool,
+        (mut head_close_race, mut ownership_probe): (bool, Option<&mut OwnershipProbe>),
     ) -> Result<
         Option<(crate::store_reads::StoreReadReply, Option<Position>)>,
         crate::serve::ServeError,
@@ -1247,16 +1321,32 @@ impl StoreRuntime {
             Some((class, _)) => Some(class),
             None => self.class_of(key)?,
         };
+        if let Some(proof) = &mut ownership_probe {
+            proof.note_class(class);
+        }
         let mut position = probe.map(|(_, position)| position);
         if !request.is_authorization() && registry.open_handle(key).is_none() {
             // No actor holds the session: from here the read loads it as stored, on its own.
             crate::store_reads::turn::place_taken().await;
         }
         let expiry_timing = Phase::Expiry.start();
-        let expiry = registry
-            .check_expired_on(self, key, run, Some(class), !upload_link)
-            .await?;
+        let expiry = if ownership_probe.is_some() {
+            registry.probe_bind_expiry(self, key, Some(class)).await?
+        } else {
+            registry
+                .check_expired_on(self, key, run, Some(class), !upload_link)
+                .await?
+        };
         drop(expiry_timing);
+        if let Some(proof) = &mut ownership_probe {
+            proof.note_expiry(&expiry);
+            // This read was preceded by an expiry probe. A newly due session is a change
+            // during authorization, not evidence that the earlier position was terminal.
+            proof.raced |= expiry.deadline.is_some();
+            if expiry.needs_repair || expiry.deadline.is_some() {
+                return Ok(None);
+            }
+        }
         let mut probed = expiry.view;
         let Some(class) = class else {
             return Ok(None);
@@ -1342,6 +1432,7 @@ impl StoreRuntime {
                         class,
                         position,
                         stored_view_reason(&request, head_close_race),
+                        &mut false,
                     )
                     .await
                 }
@@ -1421,9 +1512,19 @@ impl StoreRuntime {
                 &SessionAddr(broca_core::session_addr(key)),
                 self.deployment(),
             )
-            .await
-            .ok()
-            .flatten();
+            .await;
+            #[cfg(all(test, feature = "test-clock"))]
+            if let Ok(at) = current {
+                closed_position_test_hook::observed(at);
+                if at.is_some() {
+                    self.closed_payer_test
+                        .probe(closed_payer::Probe::AuthorizationLogEnd);
+                }
+            }
+            if let Some(proof) = &mut ownership_probe {
+                proof.note_position_result(class, &current);
+            }
+            let current = current.ok().flatten();
             position = expiry.unexpired_position.or(current);
             if let Some(at) = current.filter(|at| {
                 registry.slot_state(key).is_none()
@@ -1435,7 +1536,7 @@ impl StoreRuntime {
                     class,
                     at,
                     &request,
-                    expiry.deletion_generation,
+                    (expiry.deletion_generation, ownership_probe.as_deref_mut()),
                 ))
                 .await
                 {
@@ -1444,22 +1545,36 @@ impl StoreRuntime {
             }
         }
         let view_timing = Phase::View.start();
+        let mut repinned = false;
         let current = match probed {
             Some(view) => Some(view),
             None => {
                 let reason = stored_view_reason(&request, head_close_race);
+                #[cfg(all(test, feature = "test-clock"))]
+                if request.keeps_authorization() {
+                    self.closed_payer_test
+                        .probe(closed_payer::Probe::AuthorizationFallback);
+                }
                 let position = position.filter(|_| !reached_actor);
-                let read = match self.view_from(key, class, position, reason).await {
+                let read = match self
+                    .view_from(key, class, position, reason, &mut repinned)
+                    .await
+                {
                     // Who may ask is decided from the repaired records. The expiry check has the
                     // log repaired for a session that can expire, so one that still needs it
                     // after that can't be repaired.
                     Err(error @ SessionError::NeedsRecovery)
                         if request.is_authorization() && !expiry.needs_repair =>
                     {
+                        if let Some(proof) = &mut ownership_probe {
+                            proof.repair_dependent = true;
+                            return Ok(None);
+                        }
                         Box::pin(registry.repair_damaged(key))
                             .await
                             .map_err(|failed| failed.or(view_error(key, error)))?;
-                        self.view_from(key, class, None, reason).await
+                        self.view_from(key, class, None, reason, &mut repinned)
+                            .await
                     }
                     read => read,
                 };
@@ -1467,7 +1582,13 @@ impl StoreRuntime {
             }
         };
         drop(view_timing);
+        if let Some(proof) = &mut ownership_probe {
+            proof.raced |= repinned;
+        }
         let Some(view) = current else {
+            if let Some(proof) = &mut ownership_probe {
+                proof.note_position(None);
+            }
             if request.keeps_authorization() && position.is_some() {
                 // A pinned session can disappear during the projection. Do not treat it
                 // as an address that never had an owner.
@@ -1513,6 +1634,9 @@ impl StoreRuntime {
                 expiry.deletion_generation,
             )
             .await;
+        if let Some(proof) = ownership_probe {
+            proof.note_view(self, key, class, &view, registry).await;
+        }
         if let Some(served) = served {
             *served = Some(view);
         }
@@ -1876,6 +2000,8 @@ impl StoreRuntime {
             ))
             .await;
         }
+        // A stamped opening name can look up displaced sends without being written in a new
+        // chat. Keep ordinary heads and opening records on the existing write format.
         Session::create_with_history_version(
             backend,
             addr,
@@ -1947,7 +2073,26 @@ impl StoreRuntime {
                 .map(broca_session_store::expired::Marker::next_history_version)
                 .max()
                 .unwrap_or(0);
-            Box::pin(self.create_session(backend, addr, triple, history_version)).await
+            // The short pointer has no send receipts but still gives new chats a history ID.
+            match self.outgoing_receipts.as_ref().filter(|snapshot| snapshot.renews_history(&triple)) {
+                Some(snapshot) => {
+                    // A released or forgotten local chat does not erase the displaced store's
+                    // accepted sends. It must still give a new chat a distinct history after the
+                    // per-address marker is gone and only the store-wide forget counter remains.
+                    let generation = expiry::deletion_generation(&floors).max(forgotten.unwrap_or(0));
+                    let history = snapshot.history_for_creation(&triple, generation);
+                    Box::pin(Session::create_after_replacement(
+                        backend,
+                        addr,
+                        triple,
+                        self.deployment(),
+                        history_version,
+                        history,
+                    ))
+                    .await
+                }
+                None => Box::pin(self.create_session(backend, addr, triple, history_version)).await,
+            }
         } else {
             let load_addr = addr.clone();
             let load = Box::pin(Session::load(backend, addr, &triple, self.deployment()));
@@ -1972,6 +2117,7 @@ impl StoreRuntime {
         drop(timing);
         // The session reads and stores its setup parts in its own root and mode.
         let cipher = session.head().cipher();
+        let session_id = session.head().session_id;
         self.check_recovery_setup(class, cipher, &session.operations)?;
         let mut actor = StoreActor::new(
             key.clone(),
@@ -1979,6 +2125,7 @@ impl StoreRuntime {
             Arc::clone(&self.executor),
             Box::new(self.parts_for(class, cipher).clone()),
         )
+        .with_outgoing_receipts(self.outgoing_receipts().cloned())
         .with_deletion_generation(expiry::deletion_generation(&floors), forgotten)
         .with_recovery_index(class.store_root(&self.state_root))
         .with_restart_cache(&self.state_root, self.restart_shapes.clone())
@@ -2059,6 +2206,13 @@ impl StoreRuntime {
             idle_ttl: self.idle_ttl,
             run_in_flight: Arc::clone(&run_in_flight),
         };
+        let handle = ActorHandle {
+            gen,
+            tx,
+            session_id: Some(session_id),
+            run_in_flight,
+            first_episode,
+        };
         let exit_key = key.clone();
         let served = tokio::spawn(accounted(actor.serve_in_registry(commands, life)));
         tokio::spawn(async move {
@@ -2068,13 +2222,7 @@ impl StoreRuntime {
                 registry.finalize_exit(&exit_key, gen);
             }
         });
-        Ok(ActorHandle {
-            gen,
-            tx,
-            // The session store keeps no shared log, so there is no log offset to share.
-            run_in_flight,
-            first_episode,
-        })
+        Ok(handle)
     }
 
     /// Repairs the damaged log of the session `key`, kept in the root of `class`. The caller
@@ -2130,6 +2278,8 @@ impl StoreRuntime {
 #[derive(Clone)]
 pub struct StoreRuntimeSetup {
     pub state_root: PathBuf,
+    /// Verified send evidence from the most recent store replacement, if any.
+    pub outgoing_receipts: Option<Arc<Snapshot>>,
     pub executor: Arc<dyn RunExecutor>,
     pub idle_ttl: Duration,
     /// `import.roots` from `broca.jsonc` (see [`StoreRuntime::with_import_roots`]).
@@ -2191,6 +2341,7 @@ impl StoreRuntimeSetup {
         if let Some(sink) = &self.send_states {
             runtime = runtime.with_send_states(Arc::clone(sink));
         }
+        runtime.outgoing_receipts = self.outgoing_receipts.clone();
         runtime
     }
 }
@@ -2669,7 +2820,8 @@ pub(crate) mod awaited_parts;
 pub(crate) mod moved_here;
 pub mod recovery;
 pub(crate) mod recovery_index;
+pub use recovery_index::complete_marker;
 
 #[cfg(test)]
 #[path = "store_open_tests.rs"]
-mod tests;
+pub(crate) mod tests;

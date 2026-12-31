@@ -290,6 +290,7 @@ async fn a_promoted_photo_joins_the_running_run_with_its_bytes() {
         .route_submission(
             &store.key,
             crate::session_cmd::ActorSend {
+                opening_agent_id: None,
                 list_wait: Default::default(),
                 session_class: None,
                 retention: None,

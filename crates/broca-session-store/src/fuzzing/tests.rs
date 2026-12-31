@@ -212,6 +212,7 @@ fn reading_a_small_block_allocates_in_proportion_to_it(cipher: Cipher) {
         1,
         Record::StepStart(crate::record::StepStart {
             run_id: "r".into(),
+            answer_check: None,
             step_id: 1,
             mid: None,
             started_at_ms: None,
@@ -538,7 +539,7 @@ proptest! {
         round_trips(&gen::<Checkpoint>(g));
         round_trips(&gen::<Conversation>(g));
         round_trips(&gen::<Operations>(g));
-        let head: Head = gen(g);
+        let mut head: Head = gen(g);
         round_trips(&head);
         round_trips(&gen::<Page>(g));
         round_trips(&gen::<IndexRoot>(g));
@@ -551,6 +552,12 @@ proptest! {
         round_trips(&gen::<ProtocolMessage>(g));
         round_trips(&gen::<ContentBlock>(g));
         // A head also round-trips through its stored, authenticated form.
+        head.history_identity = head
+            .history_identity
+            .filter(|id| *id != Id128([0; 16]) && *id != head.incarnation);
+        if head.history_identity.is_some() {
+            head.features.push(broca_records::floor::REPLACED_HISTORY_FEATURE.into());
+        }
         let deployment = DeploymentKey::new(DEPLOYMENT_ID, &DEPLOYMENT);
         let key = DataKey::from_bytes(1, DATA_KEY);
         let encrypted = Head {
@@ -605,10 +612,10 @@ proptest! {
         }
     }
 
-    /// An unknown field refuses when marked must-understand and is skipped otherwise, in every
-    /// record kind and every stored message.
+    /// An unknown field refuses when marked must-understand. Extensible records and messages
+    /// skip unknown optional fields; closed shapes refuse them rather than losing evidence.
     #[test]
-    fn unknown_fields_refuse_only_when_marked_must_understand(bytes in seed()) {
+    fn unknown_fields_follow_the_messages_compatibility_rule(bytes in seed()) {
         for (n, kind) in KINDS.iter().enumerate() {
             let record = record_of(n, &mut G::new(&bytes));
             let body = record.encode_body();
@@ -619,7 +626,17 @@ proptest! {
                     Err(DecodeErrorKind::MustUnderstand { field: MAX_FIELD_NUMBER })
                 );
                 let optional = with_unknown_field(&body, false, wire);
-                prop_assert_eq!(Record::decode(*kind, &optional).unwrap(), record.clone());
+                if matches!(
+                    &record,
+                    Record::QueuedAdmission(_) | Record::QueuedSpendRetry(_) | Record::BillingBinding(_) | Record::StepSpendQuestion(_)
+                ) {
+                    prop_assert_eq!(
+                        Record::decode(*kind, &optional).map(drop).map_err(|error| error.kind),
+                        Err(DecodeErrorKind::BadValue("unknown member"))
+                    );
+                } else {
+                    prop_assert_eq!(Record::decode(*kind, &optional).unwrap(), record.clone());
+                }
             }
         }
         let g = &mut G::new(&bytes);
@@ -964,6 +981,7 @@ fn write_plain_fuzz_seeds() {
         format: head::HEAD_FORMAT,
         keys: Vec::new(),
         cipher: Some(Cipher::None),
+        history_identity: None,
         ..gen::<Head>(&mut G::new(&pattern(3)))
     };
     let stored = head::seal(&head, &DataKey::plain());

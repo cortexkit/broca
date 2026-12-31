@@ -17,7 +17,7 @@ use broca_records::move_fence::left::{Left, LeftSession};
 /// leaves a keyed digest of each (see [`crate::prune`]), so two copies of one reply compare equal
 /// whether both, one or neither of them went through a cut. Two replies whose text or signature
 /// differs stay different.
-fn content(record: &Record, prune_key: &[u8; 32]) -> [u8; 32] {
+pub(super) fn content(record: &Record, prune_key: &[u8; 32]) -> [u8; 32] {
     let body = if matches!(record, Record::Assistant(_) | Record::Input(_)) {
         let mut cut = record.clone();
         prune_record(&mut cut, prune_key);
@@ -43,8 +43,10 @@ impl LeftMark {
         })
     }
 
-    /// The mark to write beside the session of `triple`.
-    pub fn mark(&self, triple: &SessionTriple) -> Left {
+    /// The mark to write beside the arriving head. The stream need not repeat the head's history
+    /// identity in the leave metadata.
+    pub fn mark(&self, head: &head::Head) -> Left {
+        let triple = &head.triple;
         Left::new(
             LeftSession {
                 project_root: triple.project_root.clone(),
@@ -57,6 +59,7 @@ impl LeftMark {
             hex(&self.incarnation.0),
             self.own_part,
         )
+        .with_history(head.history_identity.map(|id| hex(&id.0)).as_deref())
     }
 }
 

@@ -8,8 +8,29 @@ use crate::head::SessionTriple;
 use crate::keys::{Cipher, DeploymentKey};
 use crate::record::{Event, Input, Placement, Record};
 
+mod account_wait;
+mod answer_check;
+pub(super) mod billing_binding;
+mod billing_binding_durability;
+mod billing_binding_writes;
 pub(super) mod creation_cuts;
+pub(super) mod history_identity;
+mod model_choice;
+mod opening_agent_id;
+mod payer_validity;
+mod prepaid_refusal;
+pub(super) mod publication;
+mod queued_admission;
+mod refuse_spend_limit;
 mod restore_boundary;
+pub(super) mod selected_turn_append;
+mod selected_turn_codec;
+mod selected_turn_recovery;
+pub(super) mod session_hold;
+mod spend_check_foundation;
+pub(super) mod spend_resume;
+mod spend_retry;
+mod step_spend_question;
 
 cipher_tests!(
     a_created_session_loads_back_with_the_same_state,
@@ -17,6 +38,8 @@ cipher_tests!(
     a_replaced_writer_is_fenced,
     a_moved_head_alone_fences_the_writer,
     a_torn_tail_is_cut_on_load,
+    visit_complete_ledger_reads_the_complete_batches_before_a_torn_end,
+    visit_complete_ledger_refuses_a_torn_end_that_grew_after_the_view_opened,
     damage_refuses_and_changes_nothing,
     another_triple_or_deployment_key_refuses,
     a_view_reads_a_held_session_and_writes_nothing,
@@ -70,6 +93,42 @@ fn event(name: &str) -> Record {
         run_id: None,
         body: None,
     })
+}
+
+#[test]
+fn sync_open_log_checks_the_pinned_version_and_length_without_writing() {
+    block_on(async {
+        let root = session_hold::Root::new();
+        let key = deployment(Cipher::None);
+        let reader = LocalBackend::new(&root.0);
+        let mut writer = Session::create(LocalBackend::new(&root.0), addr(), triple(), &key, false)
+            .await
+            .expect("open the fixture writer");
+        writer.append(&[event("fixture")], false).await.unwrap();
+        let at = Session::stored_position(&reader, &addr(), &key)
+            .await
+            .unwrap()
+            .expect("pin the fixture log");
+        let before = reader.read_log(&addr(), &at.log, 0..at.len).await.unwrap();
+        assert!(matches!(
+            reader.sync_open_log(&addr(), &at.log, at.version, at.len + 1),
+            Err(crate::backend::BackendError::Fenced)
+        ));
+        reader
+            .sync_open_log(&addr(), &at.log, at.version, at.len)
+            .unwrap();
+        let after = reader.read_log(&addr(), &at.log, 0..at.len).await.unwrap();
+        assert!(
+            before == after,
+            "the barrier did not change the stored bytes"
+        );
+        assert_eq!(reader.log_end(&addr(), &at.log).await.unwrap(), at.len);
+        writer.seal(None, 1000).await.unwrap();
+        assert!(matches!(
+            reader.sync_open_log(&addr(), &at.log, at.version, at.len),
+            Err(crate::backend::BackendError::Fenced)
+        ));
+    });
 }
 
 /// The state a session holds, as bytes, so two sessions can be compared.
@@ -401,6 +460,77 @@ fn a_torn_tail_is_cut_on_load(cipher: Cipher) {
         texts(&session.conversation.held_messages().unwrap()),
         ["one", "two"]
     );
+}
+
+fn ledger_with_unsynced_batch(cipher: Cipher) -> (MemoryBackend, crate::codec::Id128, u64) {
+    let backend = MemoryBackend::default();
+    let (log, complete_end) = block_on(async {
+        let mut writer = Session::create(&backend, addr(), triple(), &deployment(cipher), false)
+            .await
+            .unwrap();
+        writer.append(&[event("synced")], true).await.unwrap();
+        writer.append(&[event("complete")], false).await.unwrap();
+        let complete = writer.open_log();
+        writer
+            .append(&[event("torn"), event("also torn")], false)
+            .await
+            .unwrap();
+        assert!(writer.open_log().1 > complete.1 + 41);
+        complete
+    });
+    (backend, log, complete_end)
+}
+
+fn visit_complete_ledger_reads_the_complete_batches_before_a_torn_end(cipher: Cipher) {
+    let (backend, log, complete_end) = ledger_with_unsynced_batch(cipher);
+    block_on(async {
+        let bytes = backend
+            .read_log(&addr(), &log, 0..complete_end + 40)
+            .await
+            .unwrap();
+        backend.set_log(&addr(), &log, bytes);
+        let view = Session::view(&backend, addr(), &triple(), &deployment(cipher))
+            .await
+            .unwrap();
+        let mut seen = Vec::new();
+        view.visit_complete_ledger(|record| {
+            if let Record::Event(event) = record {
+                seen.push(event.name.clone());
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(seen, ["synced", "complete"]);
+        assert!(matches!(
+            view.visit_intact_ledger(|_| {}).await,
+            Err(SessionError::Fold(_))
+        ));
+    });
+}
+
+fn visit_complete_ledger_refuses_a_torn_end_that_grew_after_the_view_opened(cipher: Cipher) {
+    let (backend, log, complete_end) = ledger_with_unsynced_batch(cipher);
+    block_on(async {
+        let grown = backend
+            .read_log(&addr(), &log, 0..complete_end + 41)
+            .await
+            .unwrap();
+        backend.set_log(&addr(), &log, grown[..grown.len() - 1].to_vec());
+        let view = Session::view(&backend, addr(), &triple(), &deployment(cipher))
+            .await
+            .unwrap();
+        assert_eq!(view.position().len, complete_end);
+        backend.set_log(&addr(), &log, grown);
+        assert!(matches!(
+            view.visit_complete_ledger(|_| {}).await,
+            Err(SessionError::Fold(_))
+        ));
+        let reopened = Session::view(&backend, addr(), &triple(), &deployment(cipher))
+            .await
+            .unwrap();
+        assert_eq!(reopened.position().len, complete_end);
+        reopened.visit_complete_ledger(|_| {}).await.unwrap();
+    });
 }
 
 /// A flipped byte in the last batch is damage. No later frame claims that batch durable, so it is

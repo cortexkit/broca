@@ -188,7 +188,7 @@ impl FlowFrames {
             .unwrap()
             .unwrap()
             .unwrap();
-            finish_bind(completed, &self.writer, &mut self.routes)
+            finish_bind(completed, &self.writer, &mut self.routes, &self.registry)
                 .await
                 .unwrap();
         }

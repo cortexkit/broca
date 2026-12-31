@@ -196,12 +196,17 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 LineageCmd::Cancel { run_id, .. } | LineageCmd::CancelFrom { run_id, .. } => {
                     unfinished.as_ref() == Some(&run_id.0)
                 }
+                LineageCmd::StopAll(ask) => unfinished.as_ref().is_some_and(|unfinished| {
+                    let named = ask.run_id.as_ref();
+                    named.is_none_or(|run_id| run_id.0 == *unfinished)
+                }),
                 command => send_preview::only_reads(command),
             };
+            let holds_writer = self.holds_paused_writer();
             let link = self
                 .run
                 .as_mut()
-                .filter(|active| !active.writer_gone)
+                .filter(|active| !active.writer_gone && !holds_writer)
                 .map(|active| &mut active.link);
             let request = async {
                 match link {
@@ -219,19 +224,29 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 biased;
                 done = &mut work => return done,
                 request = request => Event::Request(request),
+                // A paused writer can go on as soon as the last stop ends, even if the hook
+                // hasn't answered yet.
+                () = stop_all::over(&mut self.stop_alls), if holds_writer => Event::StopAllOver,
                 command = command => Event::Command(Some(command)),
             };
             match event {
-                Event::Request(Some(request)) => send_phase!(
-                    phases,
-                    HookWriter,
-                    Box::pin(self.serve_request_with_preview(
-                        request,
-                        mailbox.as_deref_mut(),
-                        &mut phases.preview,
-                    ))
-                    .await
-                ),
+                Event::Request(Some(request)) => {
+                    send_phase!(
+                        phases,
+                        HookWriter,
+                        Box::pin(self.serve_request_with_preview(
+                            request,
+                            mailbox.as_deref_mut(),
+                            &mut phases.preview,
+                        ))
+                        .await
+                    );
+                    // It can have stored the end of a run that is being stopped.
+                    if self.stop_alls.waits_for_an_end() {
+                        Box::pin(self.answer_stop_alls()).await;
+                    }
+                }
+                Event::StopAllOver => Box::pin(self.stop_all_over()).await,
                 Event::Command(Some(command)) => Box::pin(self.serve_beside(command)).await,
                 _ => {
                     if let Some(active) = self.run.as_mut() {
@@ -260,6 +275,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         .await,
                 );
             }
+            Some(LineageCmd::StopAll(ask)) => self.stop_all(*ask).await,
             Some(_) => unreachable!("only reads and stops are taken past other commands"),
             None => {}
         }

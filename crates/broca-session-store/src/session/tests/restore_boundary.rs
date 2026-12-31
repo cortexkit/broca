@@ -70,12 +70,14 @@ fn boundary(at_ms: u64) -> Record {
     Record::RestoreBoundary(RestoreBoundary { at_ms })
 }
 
-fn run_start(run_id: &str) -> Record {
+pub(super) fn run_start(run_id: &str) -> Record {
     Record::RunStart(Box::new(RunStart {
         named_speaker: None,
         kept_notice: None,
         imported_ids: None,
         render_identity: None,
+        model_follow: None,
+        refuse_spend_limit: None,
         message_marks: None,
         run_id: run_id.into(),
         model: ModelHandle::new("anthropic", "claude-opus-5"),
@@ -106,7 +108,7 @@ fn run_start(run_id: &str) -> Record {
     }))
 }
 
-fn step_end(run_id: &str) -> Record {
+pub(super) fn step_end(run_id: &str) -> Record {
     Record::StepEnd(StepEnd {
         run_id: run_id.into(),
         step_id: 1,
@@ -141,7 +143,7 @@ fn step_end(run_id: &str) -> Record {
     })
 }
 
-fn attempt(run_id: &str, digest: u8, sent_at_ms: u64) -> Record {
+pub(super) fn attempt(run_id: &str, digest: u8, sent_at_ms: u64) -> Record {
     Record::Attempt(Box::new(Attempt {
         run_id: run_id.into(),
         step_id: 1,
@@ -170,10 +172,11 @@ fn attempt(run_id: &str, digest: u8, sent_at_ms: u64) -> Record {
         stopped_usage: None,
         estimated: Vec::new(),
         stopped_after_start: None,
+        prepaid_refusal: None,
     }))
 }
 
-fn run_end(run_id: &str) -> Record {
+pub(super) fn run_end(run_id: &str) -> Record {
     Record::RunEnd(RunEnd {
         run_id: run_id.into(),
         reason: RunFinishReason::Completed,
@@ -191,8 +194,11 @@ fn billed(run_id: &str) -> Record {
     })
 }
 
-fn queued(id: &str) -> Record {
+pub(super) fn queued(id: &str) -> Record {
     Record::QueuedSend(QueuedSend {
+        wait_for_account: None,
+        replaces_send_id: None,
+        refuse_spend_limit: None,
         media: Vec::new(),
         named_speaker: None,
         kept_notice: None,
@@ -267,7 +273,7 @@ fn head_names(session: &Session<impl SessionBackend>, name: &str) -> bool {
     session.head().features.iter().any(|f| f == name)
 }
 
-async fn log_bytes<B: SessionBackend>(session: &Session<B>) -> Vec<u8> {
+pub(super) async fn log_bytes<B: SessionBackend>(session: &Session<B>) -> Vec<u8> {
     let (log, _) = session.open_log();
     let end = session.backend.log_end(&session.addr, &log).await.unwrap();
     session

@@ -91,6 +91,8 @@ fn start(run: &str, seeded: bool) -> Record {
         refusal_schedule: None,
         imported_ids: None,
         render_identity: None,
+        model_follow: None,
+        refuse_spend_limit: None,
         message_marks: None,
     }))
 }
@@ -942,6 +944,9 @@ fn refusals() -> Vec<Refusal> {
         },
         Refusal {
             after: vec![Record::QueuedSend(crate::record::QueuedSend {
+                wait_for_account: None,
+                replaces_send_id: None,
+                refuse_spend_limit: None,
                 submission_id: "queued".into(),
                 send_id: Some("queued".into()),
                 input: vec![Message::new(Role::User, vec![text("queued")])],

@@ -270,6 +270,7 @@ pub(super) fn ride(run: &str, call: &str) -> Record {
         notice: Some(Notice {
             sender: "reminders".into(),
             template: None,
+            answer_check: None,
         }),
         written_at_ms: Some(1_000),
         send_id: Some(format!("note-{call}")),

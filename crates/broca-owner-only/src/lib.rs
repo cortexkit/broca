@@ -182,6 +182,12 @@ pub fn file_identity(file: &File) -> io::Result<(u32, u64)> {
     windows::file_identity(file)
 }
 
+/// Return the number of hard links to the object named by the open Windows handle.
+#[cfg(windows)]
+pub fn file_link_count(file: &File) -> io::Result<u32> {
+    windows::file_link_count(file)
+}
+
 pub fn validate_if_exists(path: impl AsRef<Path>) -> io::Result<()> {
     match validate(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),

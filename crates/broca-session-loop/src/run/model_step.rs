@@ -1,4 +1,35 @@
+use super::answer_check::optional;
 use super::*;
+
+pub(super) struct Step {
+    pub(super) message: AssistantMessage,
+    pub(super) usage: Usage,
+    pub(super) usage_owned_by_cut: bool,
+    pub(super) finish_reason: FinishReason,
+    /// The retries made inside the step's provider calls. What the loop itself sends again under
+    /// another account, model or form isn't one of them, unless `client_fallback` sent it.
+    pub(super) retries_used: u32,
+    pub(super) served: Served,
+    pub(super) cuts: Vec<broca_protocol::provider::ToolArgsTrailingGarbage>,
+    /// Why the provider refused the step and how it may be retried, on a refused step.
+    pub(super) refusal: Option<broca_protocol::provider::RefusalStop>,
+}
+
+pub(super) enum StepFailure {
+    Cancelled,
+    /// The runner is stopping, and the step can be paused for restart.
+    Restarted,
+    /// A fallback retry the provider never sent (only a refused step's retry can be one).
+    NotSent,
+    /// The step failed, after this many retries. `limited` is its last attempt the provider
+    /// refused because the account's limit was reached, with its record's seq: the evidence a
+    /// timed pause on the same account may rest on.
+    Error(
+        Box<ProviderError>,
+        u32,
+        Option<Box<FailedAccountLimitAttempt>>,
+    ),
+}
 
 /// Runs one model call and assembles its answer. Display events go straight to the listener.
 /// Asks the provider for one step. Each HTTP attempt's evidence is appended as the attempt ends,
@@ -23,6 +54,7 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
     retry: Option<broca_core::provider::CreditedRetry>,
     routing: crate::refusal::StepRouting<'_>,
     admission: &Admission,
+    optional: &mut bool,
 ) -> Result<Result<Step, StepFailure>, LoopError> {
     let mut limited: Option<Box<FailedAccountLimitAttempt>> = None;
     let mut request_body = None;
@@ -66,11 +98,31 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
                 }
             }
             _ = seams.cancel.cancelled() => return Ok(Err(StepFailure::Cancelled)),
+            _ = optional::stopping(seams), if *optional => return Ok(Err(StepFailure::Restarted)),
         }
     }
     // A plan change can arrive while the call is in flight. Its next step needs the shape
     // of this request even when there is no pending change at send time.
     seams.provider.set_request_shapes(writer.request_shapes());
+    let before_attempt =
+        fallback_send::before_attempt(seams, admission, selection, routing.routed_model);
+    let output = optional.then(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    let before_attempt = if let Some(output) = &output {
+        Some(Arc::new(optional::NoWait {
+            inner: before_attempt,
+            output: output.clone(),
+        }) as Arc<dyn broca_core::provider::BeforeAttempt>)
+    } else {
+        before_attempt
+    };
+    let saw_output = |optional: &mut bool, has_output| {
+        if *optional && has_output {
+            *optional = false;
+            if let Some(output) = &output {
+                output.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+    };
     let runtime = StepRuntime {
         cancel: seams.cancel.clone(),
         deadline: None,
@@ -79,12 +131,7 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
             .map(|seal| seal.with_request_facts(Arc::clone(&context.request.sent))),
         progress: seams.step_progress.clone(),
         first_attempt,
-        before_attempt: fallback_send::before_attempt(
-            seams,
-            admission,
-            selection,
-            routing.routed_model,
-        ),
+        before_attempt,
         attempt_hook: None,
     };
     // A cancel drops the call while it hasn't returned its stream, so a call slow to answer
@@ -98,6 +145,7 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
         None => tokio::select! {
             biased;
             _ = seams.cancel.cancelled() => return Ok(Err(StepFailure::Cancelled)),
+            _ = optional::stopping(seams), if *optional => return Ok(Err(StepFailure::Restarted)),
             events = seams
                 .provider
                 .step_with_runtime(StepId(step_id), opts, runtime) => events,
@@ -181,6 +229,7 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
         }
         match event {
             Some(NormalizedEvent::Display(display)) => {
+                saw_output(optional, optional::displayed_output(&display));
                 if seams.out.is_some() {
                     for display in reply.take(display) {
                         for (lane, display) in order.take(display) {
@@ -193,6 +242,7 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
                 }
             }
             Some(NormalizedEvent::Control(ProviderControl::AssistantMessage { message: m })) => {
+                saw_output(optional, optional::assembled_output(&m));
                 // Every block the message holds is announced on the ordered lane before the step
                 // goes on to store it, including blocks that never streamed. The words held back
                 // until the message was complete go out first.
@@ -217,6 +267,7 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
                 message = Some(m);
             }
             Some(NormalizedEvent::Control(ProviderControl::ToolArgsTrailingGarbage { cut })) => {
+                saw_output(optional, true);
                 cuts.push(cut);
             }
             Some(NormalizedEvent::Control(ProviderControl::RefusalDetails { refusal: found })) => {
@@ -294,6 +345,10 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
                 break Err(StepFailure::Error(Box::new(error), retries_used, limited));
             }
             Some(NormalizedEvent::Control(ProviderControl::AttemptFinished { attempt })) => {
+                saw_output(
+                    optional,
+                    attempt.content_progress.first_content_at_ms.is_some(),
+                );
                 usage_owned_by_cut = attempt.outcome
                     == broca_protocol::AttemptOutcome::ToolArgsTrailingGarbage
                     && attempt.stopped_usage.is_some();
@@ -418,5 +473,6 @@ pub(super) fn incomplete_stream() -> ProviderError {
         affordable_max_tokens: None,
         account_continue: None,
         media_failure: None,
+        pool_reset: None,
     }
 }

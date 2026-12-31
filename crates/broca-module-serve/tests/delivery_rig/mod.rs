@@ -820,6 +820,7 @@ impl RunExecutor for CoreExec {
                 affordable_max_tokens: None,
                 account_continue: None,
                 media_failure: None,
+                pool_reset: None,
             });
         }
         // A fresh run decides structured output from its send, as the module's provider
@@ -2509,7 +2510,7 @@ pub fn normalize_snapshot_bytes(body: &[u8], run_id: &str, incarnation: &str) ->
 
 /// `text` with the ids the session store mints per session replaced by placeholders: message ids
 /// (`g<writer generation's first 16 hex digits>.<seq>`, spelled `g@GENERATION@.<seq>`) and the
-/// session id call keys begin with (`<32 hex digits>:<seq>`, spelled `@SESSION_ID@:<seq>`).
+/// session and writer ids in a call key. Preserve its sequence in both key formats.
 /// Only a quoted string that is exactly such an id is replaced, so content stays intact.
 pub fn normalize_store_ids(text: &str) -> String {
     fn hex_run(bytes: &[u8]) -> usize {
@@ -2540,6 +2541,17 @@ pub fn normalize_store_ids(text: &str) -> String {
                 out.push_str(&text[copied..=at]);
                 out.push_str("g@GENERATION@");
                 at += 1 + 17;
+                copied = at;
+                continue;
+            }
+            if hex_run(rest) == 32
+                && rest.get(32..34) == Some(b":g")
+                && hex_run(&rest[34..]) == 16
+                && whole(rest, 50, b'.')
+            {
+                out.push_str(&text[copied..=at]);
+                out.push_str("@SESSION_ID@:g@GENERATION@");
+                at += 1 + 50;
                 copied = at;
                 continue;
             }

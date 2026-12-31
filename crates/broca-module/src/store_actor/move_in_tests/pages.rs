@@ -554,6 +554,7 @@ fn own_runs(
         notice: Some(Notice {
             sender: sender.into(),
             template: None,
+            answer_check: None,
         }),
         written_at_ms: None,
         send_id: Some("send-2".into()),
@@ -593,6 +594,7 @@ fn own_runs(
     let origin = Notice {
         sender: "example-module".into(),
         template: None,
+        answer_check: None,
     };
     its.notice = Some(origin.into());
 

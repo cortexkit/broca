@@ -48,6 +48,7 @@ impl AttemptSpend<'_> {
     pub fn records(&self) -> Vec<BillingRecord> {
         let started = BillingEvent::RunStarted {
             run_id: RunId(self.run_id.to_owned()),
+            queued_placement_id: None,
             session: self.session.clone(),
             config: Box::new(self.config.clone()),
             ts_ms: Some(self.started_at_ms),
@@ -230,5 +231,26 @@ mod tests {
         let failed = attempt(&fork, "fork-failed", true).segments("source");
         assert_eq!(failed.len(), 1);
         assert_eq!(failed[0].usage.input_tokens, Some(1200));
+    }
+
+    #[test]
+    fn a_fork_does_not_inherit_the_head_admission_id() {
+        let session = BindIdentity::new("/synthetic/project", "runner", "head:fork:synthetic");
+        let mut config = head_config();
+        config.auth_selection.as_mut().unwrap().account_decision = Some(serde_json::from_value(
+            serde_json::json!({"path":"routed", "decision_id":"head-decision", "admission_id":"head-run:0123456789abcdef"}),
+        ).unwrap());
+        let fork = AttemptSpend {
+            session: &session,
+            run_id: "fork-run",
+            config: &config,
+            route: None,
+            spend: &spend(),
+            started_at_ms: 10,
+            finished_at_ms: 20,
+            failed: false,
+        };
+        let json = serde_json::to_value(&fork.segments("source")[0]).unwrap();
+        assert!(json.get("admission_id").is_none());
     }
 }

@@ -137,7 +137,8 @@ macro_rules! state {
                         _ => $crate::codec::skip_unknown(field, at)?,
                     }
                 }
-                let decoded = Self {
+                #[allow(unused_mut)]
+                let mut decoded = Self {
                     $(
                         $field: $crate::__codec_finish!(
                             $card,
@@ -149,7 +150,7 @@ macro_rules! state {
                         $runtime: ::std::default::Default::default(),
                     )*)?
                 };
-                $($validate(&decoded)?;)?
+                $($validate(&mut decoded)?;)?
                 Ok(decoded)
             }
         }

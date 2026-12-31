@@ -36,11 +36,24 @@ pub fn prompt_with_rides(
     plan_version: super::conditions::ViewPlanVersion,
     image: impl FnMut(&InsertedImage) -> Result<MediaRef, String>,
 ) -> Result<Vec<Message>, String> {
+    prompt_with_rides_cached(stored, entries, rides, edits, plan_version, image, None)
+}
+
+/// Like [`prompt_with_rides`], with a cache that also records the tags shown by the render.
+pub fn prompt_with_rides_cached(
+    stored: &[Message],
+    entries: &[Entry],
+    rides: &super::entries::RideEnvelopes,
+    edits: &[Edit],
+    plan_version: super::conditions::ViewPlanVersion,
+    image: impl FnMut(&InsertedImage) -> Result<MediaRef, String>,
+    kept: Option<&RenderCache>,
+) -> Result<Vec<Message>, String> {
     let edits = render::edits_for_transcript(entries, edits);
     let plan = render::plan_at(plan_version.transcript(), entries, &edits)
         .expect("a run's view plan version is supported")
         .map_err(|error| format!("compaction render plan refused: {error:?}"))?;
-    render_planned(stored, entries, rides, &edits, plan, image, None)
+    render_planned(stored, entries, rides, &edits, plan, image, kept)
 }
 
 /// Renders `plan`, which [`plan_for_render`] made with `edits`, over `stored`, as
@@ -454,6 +467,7 @@ fn render_entry(
     message.content.clear();
     let mut kept_indices = Vec::new();
     let mut kept = HashMap::new();
+    let mut keeps_original_text = false;
     for part in parts.iter().cloned() {
         let index = part
             .id
@@ -482,6 +496,7 @@ fn render_entry(
                 PartBody::Text { text: clean_text },
             ) => {
                 let replaced = part.replace.iter().find(|field| field.field == "text");
+                keeps_original_text |= replaced.is_none();
                 if let Some(replaced) = replaced {
                     block = ContentBlock::Text {
                         text: replaced.value.as_str().expect("checked text").into(),
@@ -558,6 +573,16 @@ fn render_entry(
             kept_indices.push(index);
             message.content.push(source.clone());
         }
+    }
+    // The projected system role of a stored user row belongs only to its own retained text.
+    // Neither a replacement (even with equal bytes) nor an emptied row inherits that role.
+    if original.role == HostRole::System
+        && original.turn_system
+        && entry.role == Role::User
+        && !keeps_original_text
+    {
+        message.role = HostRole::User;
+        message.turn_system = false;
     }
     message.cache_prefix_blocks = remap_cache_prefix(original, &kept_indices);
     Ok((message, results, held))

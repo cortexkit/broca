@@ -67,6 +67,7 @@ pub(super) async fn step(hold_batch: bool) -> Direct {
     run.commands
         .send(LineageCmd::Send {
             send: crate::session_cmd::ActorSend {
+                opening_agent_id: None,
                 list_wait: Default::default(),
                 session_class: None,
                 retention: None,
@@ -212,11 +213,18 @@ impl Minted {
     /// the id of every message and the key of a call that was never sent; and the id that starts
     /// the key of every call that was sent. `sent` is one such key.
     fn of(session: &Session<&'static MemoryBackend>, sent: &str) -> Self {
-        let (keys, _) = sent
+        let (keys, position) = sent
             .split_once(':')
             .expect("a sent call's key has two parts");
+        // Check the ordinary call key before masking its session ID. Keep each intent's
+        // position in the transcript comparison.
+        assert_eq!(
+            keys,
+            broca_session_store::codec::hex(&session.head().session_id.0)
+        );
+        assert!(position.parse::<u64>().is_ok(), "ordinary call key: {sent}");
         Self(vec![
-            (keys.to_owned(), "<sent calls>".into()),
+            (format!("{keys}:"), "<sent calls>:".into()),
             (
                 broca_session_store::codec::hex(&session.head().incarnation.0),
                 "<incarnation>".into(),

@@ -2,7 +2,9 @@
 //! its whole range from the oldest message makes.
 
 use broca_protocol::content::{Message, Role};
+use broca_session_store::backend::LocalBackend;
 use broca_session_store::record::{CallFacts, TurnFacts};
+use broca_session_store::session::{PageDirection, SealedPart};
 
 use super::super::tag_map_tests::writer;
 use super::sample::source::Import;
@@ -86,6 +88,80 @@ fn pages_back_over_a_chats_parts_are_those_of_the_whole_range() {
             same_page(side, key, &request).await;
         }
     });
+}
+
+#[test]
+fn earlier_part_pages_serve_the_active_chats_identity() {
+    on_a_large_stack(
+        "earlier_part_pages_serve_the_active_chats_identity",
+        || async {
+            let chat = chat(vec![]).await;
+            let (side, key) = (&chat.side, &chat.side.key);
+            let border = chat.first() - 1;
+            let old_reference = chat.parts.last().unwrap().part.clone();
+            assert_eq!(old_reference.through.ordinal, border);
+            let previous = side.registry.head(key).await.unwrap();
+            let identity =
+                crate::store_actor::history_identity_tests::mark(&side.registry, key).await;
+            let current = side.registry.head(key).await.unwrap();
+            assert_eq!(current.incarnation, identity);
+            assert_eq!(current.history_version, previous.history_version);
+            assert_ne!(previous.incarnation, identity);
+            for part in &chat.parts {
+                assert_ne!(part.part.incarnation, previous.incarnation);
+                assert_ne!(part.part.incarnation, identity);
+            }
+
+            let mut next = border - 1;
+            for first in [border - 1, border + 1] {
+                let mut request = SessionReadRequest::new(key.clone(), Some(next), Some(2));
+                request.include_sealed = true;
+                let page = side.registry.read(request).await.unwrap();
+                let ordinals: Vec<_> = page
+                    .messages
+                    .iter()
+                    .map(|message| message.ordinal)
+                    .collect();
+                assert_eq!(ordinals, [first, first + 1]);
+                assert_eq!(page.incarnation, current.incarnation);
+                assert_eq!(page.history_version, current.history_version);
+                next = page.next_from_ordinal.unwrap();
+            }
+
+            for form in ["raw", "display"] {
+                let mut request = json!({"from_ordinal": border - 1});
+                for first in [border - 1, border + 1] {
+                    request["form"] = json!(form);
+                    request["limit"] = json!(2);
+                    request["include_sealed"] = json!(true);
+                    let page = history(side, key, request).await;
+                    let ordinals: Vec<_> = by_number(&page, "messages")
+                        .into_iter()
+                        .map(|(ordinal, _)| ordinal)
+                        .collect();
+                    assert_eq!(ordinals, [first, first + 1]);
+                    assert_eq!(page["incarnation"], current.incarnation);
+                    assert_eq!(page["history_version"], current.history_version);
+                    request = json!({"cursor": page["newer"]});
+                }
+            }
+
+            let part = SealedPart::open(
+                LocalBackend::new(chat.archives()),
+                &chat::deployment(),
+                &old_reference,
+            )
+            .await
+            .unwrap();
+            let entries = part
+                .entries(border, PageDirection::Forward, 1)
+                .await
+                .unwrap();
+            assert_eq!(part.reference(), &old_reference);
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].ordinal, border);
+        },
+    );
 }
 
 /// A message that came along can name a call that was made long before it, with other replies in

@@ -35,6 +35,7 @@ async fn a_message_still_with_its_hooks_is_refused_as_stopping() {
     let send = module.registry.route_submission(
         &module.key,
         crate::session_cmd::ActorSend {
+            opening_agent_id: None,
             list_wait: Default::default(),
             session_class: None,
             retention: None,

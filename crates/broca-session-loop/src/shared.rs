@@ -21,16 +21,21 @@
 //! changes at a cut. Reads that go past the folds are requests to the actor.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 
 use broca_core::tool_media::MediaCapture;
 use broca_session_store::fold::conversation::Conversation;
-use broca_session_store::fold::operations::Operations;
+use broca_session_store::fold::operations::{Operations, Pending};
 use broca_session_store::record::{Record, RunStart};
 use broca_session_store::session::{Carry, OpenCallRecords, SessionError, StoredEntry};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::writer::{AttemptRequests, Writer};
+use crate::answer_evidence::{Query, Row};
+use crate::payer_confirmation::{PayerConfirmation, WriterSnapshot};
+use crate::writer::{AttemptRequests, QueueBoundary, QueueBoundaryState, SendRecords, Writer};
+
+mod payer_lane;
+pub use payer_lane::{PayerClaim, PayerHandle, PayerRefusal};
 
 /// Records the actor appended on its own, with their seqs, oldest first: what a run's copy of
 /// the folds hasn't folded yet.
@@ -42,6 +47,8 @@ pub struct Snapshot {
     pub operations: Operations,
     pub next_seq: u64,
     pub message_id_prefix: String,
+    names_selected_turn: bool,
+    names_refusal_mode: bool,
 }
 
 type Reply<T> = oneshot::Sender<Result<T, SessionError>>;
@@ -49,6 +56,8 @@ type Reply<T> = oneshot::Sender<Result<T, SessionError>>;
 /// The records the run's copy lacks and the private sender for its batch.
 pub struct HoldReply {
     missed: Missed,
+    names_selected_turn: bool,
+    names_refusal_mode: bool,
     batch: oneshot::Sender<HeldBatch>,
 }
 
@@ -56,6 +65,46 @@ struct HeldBatch {
     records: Vec<Record>,
     barrier: bool,
     reply: Reply<(u64, Vec<Record>)>,
+}
+
+/// Authorization for one queued start batch, subject to the actor's queue and time checks.
+pub enum QueuedStartDecision {
+    Refused,
+    Granted {
+        valid_until_ms: u64,
+    },
+    /// The batch only places the send and records a pre-model pause or end.
+    Blocked,
+}
+
+/// Routing evidence travels with the one start write it can authorize. The
+/// actor checks it against its own queue after storing the run's setup parts.
+pub trait QueuedStartCheck: Send + Sync {
+    /// Return the exclusive deadline only for the approved start. The actor
+    /// samples its clock once, after all checks that can read parts.
+    fn valid_until_ms(
+        &self,
+        bind: &broca_protocol::BindIdentity,
+        pending: &Pending,
+        start: &RunStart,
+        parts: &dyn crate::Parts,
+    ) -> Option<u64>;
+
+    /// Check the entire write, including the close of a blocked start. The
+    /// default checks only the start record and can authorize only a grant.
+    fn check_batch(
+        &self,
+        bind: &broca_protocol::BindIdentity,
+        pending: &Pending,
+        start: &RunStart,
+        _records: &[Record],
+        parts: &dyn crate::Parts,
+    ) -> QueuedStartDecision {
+        match self.valid_until_ms(bind, pending, start, parts) {
+            Some(valid_until_ms) => QueuedStartDecision::Granted { valid_until_ms },
+            None => QueuedStartDecision::Refused,
+        }
+    }
 }
 
 /// One call a run's writer makes to the actor that owns the session.
@@ -72,20 +121,35 @@ pub enum Request {
     Append {
         records: Vec<Record>,
         barrier: bool,
+        queued_start: Option<Arc<dyn QueuedStartCheck>>,
         reply: Reply<(Missed, u64)>,
     },
     /// Starts a hold: the actor sends a private continuation and waits for the batch or for the
     /// run to drop the continuation. Other requests stay queued until the hold ends.
     Hold {
+        queued_start: Option<Arc<dyn QueuedStartCheck>>,
         reply: Reply<HoldReply>,
     },
+    /// Reads the actual session, optionally keeping it unchanged until `held` closes.
+    WriterSnapshot {
+        reply: Reply<WriterSnapshot>,
+        held: Option<oneshot::Receiver<()>>,
+    },
+    ArmPayer {
+        reply: Reply<Box<payer_lane::WriterLane>>,
+    },
+    PayerDecision(payer_lane::Decision),
     /// Asks for the records the run's copy lacks, appending nothing.
     CaughtUp {
-        reply: Reply<Missed>,
+        reply: Reply<(Missed, bool, bool)>,
     },
     SendRecords {
         submission_id: String,
-        reply: Reply<(Missed, Vec<Record>)>,
+        reply: Reply<(Missed, SendRecords)>,
+    },
+    AnswerEvidence {
+        query: Query,
+        reply: Reply<Row>,
     },
     OpenLogRecords {
         include_sealed_calls: bool,
@@ -216,20 +280,27 @@ pub enum Request {
 
 /// The run's writer: a client of the actor that owns the session.
 pub struct ActorWriter {
+    queued_start: Option<Arc<dyn QueuedStartCheck>>,
+    payer: Option<Box<payer_lane::WriterLane>>,
     cache_evidence: Option<broca_core::provider::CacheEvidenceSource>,
     attempt_evidence: Option<Arc<std::sync::atomic::AtomicBool>>,
     message_ids: Option<crate::entries::MessageIds>,
     attempt_requests: Option<AttemptRequests>,
     request_shapes: Option<broca_core::request_shape::RequestShapes>,
+    marks_spend_resumes: bool,
     admit_mid_run_apply: bool,
     /// Whether the session was free of a freeze when its owner made this writer
     /// ([`Writer::started_unfrozen`]).
     started_unfrozen: bool,
+    names_selected_turn: bool,
+    names_refusal_mode: bool,
+    queue_boundary: Mutex<Weak<Mutex<QueueBoundaryState>>>,
     requests: mpsc::Sender<Request>,
     conversation: Conversation,
     operations: Operations,
     retired_tag_floor: u64,
     session_id: String,
+    account_history: broca_session_store::codec::Id128,
     next_seq: u64,
     message_id_prefix: String,
     media: Option<Arc<dyn MediaCapture>>,
@@ -248,6 +319,7 @@ pub type RunWindow = Arc<std::sync::Mutex<Option<crate::compaction::WeakWindow>>
 
 /// The actor's end of a run's writer.
 pub struct RunLink {
+    payer: Option<Box<payer_lane::LinkLane>>,
     requests: mpsc::Receiver<Request>,
     /// What the actor appended on its own since the run's copy last caught up.
     missed: Missed,
@@ -257,6 +329,24 @@ pub struct RunLink {
 }
 
 impl ActorWriter {
+    /// Only a new executor attempt can supply another check. An append of the
+    /// question itself doesn't consume the check intended for the run start.
+    pub fn guard_queued_start(
+        &mut self,
+        check: Arc<dyn QueuedStartCheck>,
+    ) -> Result<(), SessionError> {
+        if self.queued_start.is_some() {
+            return Err(SessionError::StartedTooLate);
+        }
+        self.queued_start = Some(check);
+        Ok(())
+    }
+
+    pub fn with_spend_resume_marks(mut self, enabled: bool) -> Self {
+        self.marks_spend_resumes = enabled;
+        self
+    }
+
     pub fn with_attempt_evidence(
         mut self,
         evidence: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -305,18 +395,25 @@ impl ActorWriter {
         let (sender, receiver) = mpsc::channel(1);
         (
             Self {
+                queued_start: None,
+                payer: None,
                 cache_evidence: None,
                 attempt_evidence: None,
                 message_ids: None,
                 attempt_requests: None,
                 request_shapes: None,
+                marks_spend_resumes: false,
                 admit_mid_run_apply: false,
                 started_unfrozen: session.operations().harness_freeze.is_none(),
+                names_selected_turn: session.names_selected_turn(),
+                names_refusal_mode: session.names_refusal_mode(),
+                queue_boundary: Mutex::default(),
                 requests: sender,
                 conversation: session.conversation().clone(),
                 operations: session.operations().clone(),
                 retired_tag_floor: session.retired_tag_floor(),
                 session_id: session.session_id(),
+                account_history: session.account_history(),
                 next_seq: session.next_seq(),
                 message_id_prefix: session.message_id_prefix(),
                 media,
@@ -326,6 +423,7 @@ impl ActorWriter {
                 window: None,
             },
             RunLink {
+                payer: None,
                 requests: receiver,
                 missed: Vec::new(),
                 display: None,
@@ -346,6 +444,14 @@ impl ActorWriter {
             .await
             .map_err(|_| SessionError::OwnerGone)?;
         answer.await.map_err(|_| SessionError::OwnerGone)?
+    }
+
+    pub(crate) async fn ask_writer_snapshot(
+        &self,
+        held: Option<oneshot::Receiver<()>>,
+    ) -> Result<WriterSnapshot, SessionError> {
+        self.ask(|reply| Request::WriterSnapshot { reply, held })
+            .await
     }
 
     /// The seq of the session's last record known durable. It moves on each barrier the run
@@ -375,6 +481,20 @@ impl ActorWriter {
             record,
         )
         .map_err(SessionError::Fold)?;
+        let changed_occurrence = match record {
+            Record::RunStart(start) => start.submission_id.as_deref(),
+            Record::Delivery(delivery) => Some(delivery.submission_id.as_str()),
+            Record::Retraction(retraction) => Some(retraction.submission_id.as_str()),
+            Record::SendEnded(ended) => Some(ended.submission_id.as_str()),
+            // A removal would consume every row with this id, including the uncollected append.
+            Record::QueuedSend(send) => Some(send.submission_id.as_str()),
+            _ => None,
+        };
+        if let Some(id) = changed_occurrence {
+            if let Some(boundary) = self.watched_queue_boundary() {
+                boundary.state().live.remove(id);
+            }
+        }
         self.next_seq = seq + 1;
         Ok(())
     }
@@ -388,10 +508,38 @@ impl ActorWriter {
     }
 
     fn replace(&mut self, snapshot: Snapshot) {
+        self.observe_reader_floor(snapshot.names_selected_turn, snapshot.names_refusal_mode);
+        if let Some(boundary) = self.watched_queue_boundary() {
+            // A replacement may include removals the run did not fold individually.
+            boundary.state().live.clear();
+        }
         self.conversation = snapshot.conversation;
         self.operations = snapshot.operations;
         self.next_seq = snapshot.next_seq;
         self.message_id_prefix = snapshot.message_id_prefix;
+    }
+
+    fn observe_reader_floor(&mut self, names_selected_turn: bool, names_refusal_mode: bool) {
+        if names_selected_turn && !self.names_selected_turn {
+            self.names_selected_turn = true;
+            if let Some(boundary) = self.watched_queue_boundary() {
+                boundary.state().selected = true;
+            }
+        }
+        if names_refusal_mode && !self.names_refusal_mode {
+            self.names_refusal_mode = true;
+            if let Some(boundary) = self.watched_queue_boundary() {
+                boundary.state().refusal_mode = true;
+            }
+        }
+    }
+
+    fn watched_queue_boundary(&mut self) -> Option<QueueBoundary> {
+        self.queue_boundary
+            .get_mut()
+            .expect("queue boundary watch")
+            .upgrade()
+            .map(QueueBoundary)
     }
 
     async fn seal(
@@ -418,6 +566,15 @@ impl ActorWriter {
 }
 
 impl Writer for ActorWriter {
+    fn marks_spend_resumes(&self) -> bool {
+        self.marks_spend_resumes
+    }
+
+    async fn answer_evidence(&self, query: Query) -> Result<Row, SessionError> {
+        self.ask(|reply| Request::AnswerEvidence { query, reply })
+            .await
+    }
+
     fn record_tool_outcome_watermarks(&self, _: &mut [Record]) -> Result<(), SessionError> {
         // The run's copy does not own the writer or its current log activity. RunLink stamps
         // held batches on the writer that will append them, after the run sends the batch.
@@ -520,10 +677,18 @@ impl Writer for ActorWriter {
 
     async fn append(&mut self, records: &[Record], barrier: bool) -> Result<u64, SessionError> {
         let barrier = barrier || crate::writer::must_be_durable(records);
+        let queued_start = if self.queued_start.is_some()
+            && records.iter().any(|r| matches!(r, Record::RunStart(_)))
+        {
+            self.queued_start.take()
+        } else {
+            None
+        };
         let (missed, first) = self
             .ask(|reply| Request::Append {
                 records: records.to_vec(),
                 barrier,
+                queued_start,
                 reply,
             })
             .await?;
@@ -536,19 +701,48 @@ impl Writer for ActorWriter {
     }
 
     async fn caught_up(&mut self) -> Result<(), SessionError> {
-        let missed = self.ask(|reply| Request::CaughtUp { reply }).await?;
+        let (missed, names_selected_turn, names_refusal_mode) =
+            self.ask(|reply| Request::CaughtUp { reply }).await?;
+        self.observe_reader_floor(names_selected_turn, names_refusal_mode);
         self.catch_up(missed)
     }
 
-    async fn send_records(&mut self, submission_id: &str) -> Result<Vec<Record>, SessionError> {
-        let (missed, records) = self
+    async fn writer_snapshot(&self) -> Result<WriterSnapshot, SessionError> {
+        self.ask_writer_snapshot(None).await
+    }
+
+    fn payer_confirmation(&self) -> Option<&dyn PayerConfirmation> {
+        Some(self)
+    }
+
+    fn names_selected_turn(&self) -> bool {
+        self.names_selected_turn
+    }
+
+    fn names_refusal_mode(&self) -> bool {
+        self.names_refusal_mode
+    }
+
+    fn watch_queue_boundary(&self, submission_ids: &[&str]) -> QueueBoundary {
+        let boundary = QueueBoundary::new(
+            self.names_selected_turn,
+            self.names_refusal_mode,
+            submission_ids,
+        );
+        *self.queue_boundary.lock().expect("queue boundary watch") = Arc::downgrade(&boundary.0);
+        boundary
+    }
+
+    async fn send_records(&mut self, submission_id: &str) -> Result<SendRecords, SessionError> {
+        let (missed, answer) = self
             .ask(|reply| Request::SendRecords {
                 submission_id: submission_id.to_owned(),
                 reply,
             })
             .await?;
+        self.observe_reader_floor(answer.names_selected_turn, answer.names_refusal_mode);
         self.catch_up(missed)?;
-        Ok(records)
+        Ok(answer)
     }
 
     async fn append_with(
@@ -557,9 +751,26 @@ impl Writer for ActorWriter {
                   + Send),
         barrier: bool,
     ) -> Result<Vec<Record>, SessionError> {
-        let HoldReply { missed, batch } = self.ask(|reply| Request::Hold { reply }).await?;
+        // The run holds the writer while numbering its first messages. Pass
+        // the start check to the actor before that hold: only the finished
+        // batch tells us whether this write starts the run.
+        let HoldReply {
+            missed,
+            names_selected_turn,
+            names_refusal_mode,
+            batch,
+        } = self
+            .ask(|reply| Request::Hold {
+                queued_start: self.queued_start.clone(),
+                reply,
+            })
+            .await?;
+        self.observe_reader_floor(names_selected_turn, names_refusal_mode);
         self.catch_up(missed)?;
         let records = build(&self.conversation, &self.operations, self.next_seq);
+        if self.queued_start.is_some() && records.iter().any(|r| matches!(r, Record::RunStart(_))) {
+            self.queued_start = None;
+        }
         let barrier = barrier || crate::writer::must_be_durable(&records);
         let (reply, receive) = oneshot::channel();
         batch
@@ -587,6 +798,10 @@ impl Writer for ActorWriter {
 
     fn session_id(&self) -> String {
         self.session_id.clone()
+    }
+
+    fn account_history(&self) -> broca_session_store::codec::Id128 {
+        self.account_history
     }
 
     fn next_seq(&self) -> u64 {
@@ -902,11 +1117,15 @@ impl RunLink {
 
     /// The run's next request, or `None` once its writer is gone.
     pub async fn next(&mut self) -> Option<Request> {
-        self.requests.recv().await
+        if self.payer.is_none() {
+            self.requests.recv().await
+        } else {
+            self.next_with_payer().await
+        }
     }
 
     /// Answers one request against `session`, the actor's own writer. A hold is answered whole
-    /// here: this waits for the batch that ends it, so nothing else is appended meanwhile.
+    /// here: this waits until it ends, so nothing else is appended meanwhile.
     pub async fn serve<W: Writer>(&mut self, session: &mut W, request: Request) {
         match request {
             Request::RequireCycleGuidance { reply } => {
@@ -921,16 +1140,32 @@ impl RunLink {
             Request::Append {
                 records,
                 barrier,
+                queued_start,
                 reply,
             } => {
+                // The actor takes the evidence out of the request and checks it at the
+                // final write. If the evidence is still here, that check would be skipped.
+                if queued_start.is_some() {
+                    let _ = reply.send(Err(SessionError::StartedTooLate));
+                    return;
+                }
                 self.flush_display(&records).await;
                 let result = session.append(&records, barrier).await;
                 let _ = reply.send(result.map(|first| (std::mem::take(&mut self.missed), first)));
             }
-            Request::Hold { reply } => {
+            Request::Hold {
+                queued_start,
+                reply,
+            } => {
+                if queued_start.is_some() {
+                    let _ = reply.send(Err(SessionError::StartedTooLate));
+                    return;
+                }
                 let (batch, receive) = oneshot::channel();
                 let _ = reply.send(Ok(HoldReply {
                     missed: std::mem::take(&mut self.missed),
+                    names_selected_turn: session.names_selected_turn(),
+                    names_refusal_mode: session.names_refusal_mode(),
                     batch,
                 }));
                 if let Ok(HeldBatch {
@@ -943,7 +1178,9 @@ impl RunLink {
                         Ok((session.next_seq(), records))
                     } else if let Err(error) = session.record_tool_outcome_watermarks(&mut records)
                     {
-                        Err(error)
+                        Err(session
+                            .rejected_before_append(&records, barrier, error)
+                            .await)
                     } else {
                         self.flush_display(&records).await;
                         // The normal append stores any held input media named by the batch.
@@ -955,16 +1192,45 @@ impl RunLink {
                     let _ = reply.send(result);
                 }
             }
+            Request::WriterSnapshot { reply, held } => {
+                crate::payer_confirmation::serve_snapshot(session, reply, held).await;
+            }
+            Request::ArmPayer { reply } => self.serve_payer_arm(session, reply).await,
+            Request::PayerDecision(decision) => {
+                if self.serve_payer_decision(session, decision, false).await {
+                    self.drain_payer_lane(session).await;
+                }
+            }
             Request::CaughtUp { reply } => {
-                let _ = reply.send(Ok(std::mem::take(&mut self.missed)));
+                let _ = reply.send(Ok((
+                    std::mem::take(&mut self.missed),
+                    session.names_selected_turn(),
+                    session.names_refusal_mode(),
+                )));
             }
             Request::SendRecords {
                 submission_id,
                 reply,
             } => {
                 let result = session.send_records(&submission_id).await;
-                let _ =
-                    reply.send(result.map(|records| (std::mem::take(&mut self.missed), records)));
+                let _ = reply.send(result.map(|answer| {
+                    // Legacy lookups left the run's copy alone on error. Selected-turn failures
+                    // can keep the run going, so it must still see the actor's appends.
+                    let missed = if answer.names_selected_turn
+                        || answer.names_refusal_mode
+                        || answer.records.is_ok()
+                    {
+                        std::mem::take(&mut self.missed)
+                    } else {
+                        Vec::new()
+                    };
+                    (missed, answer)
+                }));
+            }
+            Request::AnswerEvidence { query, reply } => {
+                if !reply.is_closed() {
+                    let _ = reply.send(session.answer_evidence(query).await);
+                }
             }
             Request::OpenLogRecords {
                 include_sealed_calls,
@@ -1111,6 +1377,8 @@ impl RunLink {
                     operations: session.operations().clone(),
                     next_seq: session.next_seq(),
                     message_id_prefix: session.message_id_prefix(),
+                    names_selected_turn: session.names_selected_turn(),
+                    names_refusal_mode: session.names_refusal_mode(),
                 };
                 let _ = reply.send(Ok((snapshot, sealed)));
             }

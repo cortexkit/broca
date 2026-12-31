@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use subc_control::{CatalogEntry, CatalogState};
 
-fn is_transitioning(entry: &CatalogEntry) -> bool {
+pub(super) fn is_transitioning(entry: &CatalogEntry) -> bool {
     matches!(
         entry.state,
         Some(CatalogState::Starting | CatalogState::Restarting)

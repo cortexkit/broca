@@ -212,6 +212,7 @@ async fn reopened_apply(
             refetch: Vec::new(),
             system_note: None,
             accepted_at_ms: None,
+            model_timing: None,
         }),
         Record::RefreshApplied(RefreshApplied {
             generation: 1,

@@ -1,12 +1,17 @@
 use super::*;
 use crate::account_move::{AtWall, Move, QuotaWall};
 use crate::spend_limit::{
-    asked_unpriced, estimate_step, request, Quote, Recheck, RunBudget, StepCost, StepEstimate,
+    asked_unpriced, estimate_step, request, stored_spend_limit_detail, DispatchBlocked, Quote,
+    Recheck, RunBudget, StepCost, StepEstimate,
 };
+use broca_protocol::BindPrincipal;
 use broca_provider::spec::CostSchedule;
 use broca_session_store::record::{SpendLimitPause, SpendLimitQuestion};
 
 const HOUR_MS: u64 = 3_600_000;
+
+mod optional;
+pub(super) use optional::check_optional;
 
 pub(super) fn recorded_provider(member: Option<Value>) -> Result<Option<String>, LoopError> {
     let provider = decode::<String>(member.filter(|value| !value.is_null()))?;
@@ -51,9 +56,7 @@ fn spend_pause<P, T>(
     mut evidence: Box<SpendLimitPause>,
     error: Option<Value>,
 ) -> Pause {
-    // The rollback reader accepts newer details, but no writer is enabled by this change.
-    evidence.detail.limit.held_nanos = None;
-    evidence.detail.causes = None;
+    evidence.detail = stored_spend_limit_detail(evidence.detail);
     let routing_admission = seams
         .account_continue
         .and_then(|accounts| accounts.refused_admission())
@@ -68,6 +71,69 @@ fn spend_pause<P, T>(
         spend_limit: Some(evidence),
         routing_admission,
     }
+}
+
+/// A replacement routing pause needs the saved question's exact ID on its start. That ID records
+/// what the writer read from its local fold; it does not authorize the session actor to append.
+pub(super) fn queued_placement_id(
+    last: Option<&Record>,
+    admission: &Admission,
+    operations: &Operations,
+) -> Option<String> {
+    let Some(Record::Pause(pause)) = last else {
+        return None;
+    };
+    let spend = pause.spend_limit.as_deref()?;
+    if admission.auth_selection.is_some()
+        || pause.run_id != admission.run_id
+        || pause.reason != PauseReason::SpendLimit
+        || spend.question != SpendLimitQuestion::RoutingAdmission
+        || spend.request_id == admission.run_id
+        || pause.routing_admission.is_none()
+    {
+        return None;
+    }
+    let send = &admission.send;
+    let pending = crate::entries::pending_account_send(
+        operations,
+        &admission.run_id,
+        send.submission_id.as_deref(),
+        send.send_id.as_deref(),
+    )?;
+    let sender = match send.sent_by.as_ref().or(send.principal.as_ref())? {
+        BindPrincipal::Direct => None,
+        BindPrincipal::Reserved { module_id } if !module_id.trim().is_empty() => {
+            Some(module_id.as_str())
+        }
+        _ => return None,
+    };
+    if pending.sender.as_deref() != sender {
+        return None;
+    }
+    let wire_mode = admission.render_config["wire_mode"].is_string();
+    let question = pending
+        .account_question
+        .as_ref()?
+        .validated(&pending.submission_id, wire_mode)
+        .ok()?;
+    let id = question.admission.params.admission_id;
+    (id != admission.run_id && id == spend.request_id).then_some(id)
+}
+
+/// Keep the request as asked, including an admission renewed before this run started.
+pub(super) fn abandoned_admission<'a>(
+    question: &'a SpendLimitPause,
+    run_id: &str,
+) -> Result<&'a str, LoopError> {
+    if question.question != SpendLimitQuestion::RoutingAdmission
+        || run_id.is_empty()
+        || !broca_records::admission_id::is_of_run(&question.request_id, run_id)
+    {
+        return Err(LoopError::Parts(
+            "the spending question does not identify this admission".into(),
+        ));
+    }
+    Ok(&question.request_id)
 }
 
 /// How a fresh run that may not reach the model starts: ended with the error that refused it
@@ -335,12 +401,43 @@ fn catalog_provider(admission: &Admission) -> &str {
 }
 
 fn unavailable(provider: &str, model: &str, tier: &str) -> Box<ProviderError> {
+    before_send_error(
+        format!("The catalog has no usable {tier} service tier price for {provider}/{model}."),
+        Some(broca_provider::service_tier::SERVICE_TIER_UNAVAILABLE),
+    )
+}
+
+fn dispatch_blocked(
+    error: DispatchBlocked,
+    run_id: &str,
+    asked_at: u64,
+) -> Result<Option<Box<Pause>>, CheckError> {
+    let message = match error {
+        DispatchBlocked::AwaitingVerdict => {
+            return Ok(Some(Box::new(Pause {
+                run_id: run_id.to_owned(),
+                reason: PauseReason::SpendCheck,
+                ts_ms: Some(asked_at),
+                error: None,
+                account_limit: None,
+                spend_limit: None,
+                routing_admission: None,
+            })));
+        }
+        DispatchBlocked::InvalidPlacement => "The run's saved spending placement is invalid.",
+        DispatchBlocked::HoldUnconfirmed => "The run's saved spending hold could not be confirmed.",
+        DispatchBlocked::ExtensionUnconfirmed => {
+            "The budget owner did not confirm spending for this step."
+        }
+    };
+    Err(CheckError::Request(before_send_error(message.into(), None)))
+}
+
+fn before_send_error(message: String, code: Option<&str>) -> Box<ProviderError> {
     Box::new(ProviderError {
         class: broca_protocol::ErrorClass::Permanent,
-        message: format!(
-            "The catalog has no usable {tier} service tier price for {provider}/{model}."
-        ),
-        provider_code: Some(broca_provider::service_tier::SERVICE_TIER_UNAVAILABLE.into()),
+        message,
+        provider_code: code.map(str::to_owned),
         status: None,
         retry_after_secs: None,
         cause: None,
@@ -355,9 +452,25 @@ fn unavailable(provider: &str, model: &str, tier: &str) -> Box<ProviderError> {
         provider_details: None,
         account_continue: None,
         media_failure: None,
+        pool_reset: None,
     })
 }
 
+/// A durable start can supply the hold's id even when the latest pause is about a step.
+/// Reject an invalid claim before the usual no-budget or unmetered bypasses.
+pub(super) fn usable_placement<W: Writer>(writer: &W, budget: Option<&RunBudget>) -> bool {
+    let start = run_state(writer).start.as_ref();
+    if let Some(budget) = budget {
+        if let Some(start) = start {
+            budget.started_with(start);
+        }
+        budget.has_usable_placement()
+    } else {
+        start.is_none_or(|start| start.queued_placement_id().is_ok())
+    }
+}
+
+#[derive(Debug)]
 pub(super) enum CheckError {
     Read(LoopError),
     Request(Box<ProviderError>),
@@ -371,19 +484,21 @@ pub(super) async fn check<W: Writer, P: Provider, T>(
     route: &crate::refusal::Route,
     opts: &CallOptions,
 ) -> Result<Option<Box<Pause>>, CheckError> {
-    let (Some(budget), Some(selection)) = (
-        seams
-            .account_continue
-            .and_then(|accounts| accounts.spend_budget()),
-        run_selection(seams, admission),
-    ) else {
+    let budget = seams
+        .account_continue
+        .and_then(|accounts| accounts.spend_budget());
+    if !usable_placement(writer, budget) {
+        return dispatch_blocked(
+            DispatchBlocked::InvalidPlacement,
+            &admission.run_id,
+            (seams.now_ms)(),
+        );
+    }
+    let (Some(budget), Some(selection)) = (budget, run_selection(seams, admission)) else {
         return Ok(None);
     };
     if !budget.needs_check(selection) {
         return Ok(None);
-    }
-    if let Some(start) = &run_state(writer).start {
-        budget.started_with(start);
     }
     let routed = route.fallback_target();
     let priced = Priced::step(admission, routed.as_ref());
@@ -448,6 +563,8 @@ pub(super) async fn check<W: Writer, P: Provider, T>(
                     &admission.run_id,
                     step,
                     quote,
+                    &seams.cancel,
+                    false,
                 )
                 .await;
             return Ok(match result {
@@ -466,7 +583,8 @@ pub(super) async fn check<W: Writer, P: Provider, T>(
     };
     let nanos = cost.nanos;
     let unpriced = nanos == 0 && !cost.complete;
-    Ok(budget
+    let asked_at = (seams.now_ms)();
+    match budget
         .check(
             admission.send.scope.as_ref(),
             &admission.run_id,
@@ -476,7 +594,10 @@ pub(super) async fn check<W: Writer, P: Provider, T>(
             Some(usage),
         )
         .await
-        .map(|limit| Box::new(spend_pause(seams, admission, limit, None))))
+    {
+        Ok(answer) => Ok(answer.map(|limit| Box::new(spend_pause(seams, admission, limit, None)))),
+        Err(error) => dispatch_blocked(error, &admission.run_id, asked_at),
+    }
 }
 
 /// A new question can need its own card, but it belongs to the same wait.
@@ -590,38 +711,92 @@ pub(super) async fn wake<W: Writer, P: Provider, T>(
     else {
         return Ok(Wake::Waiting);
     };
-    let (pause_seq, pause) =
-        writer
-            .newest_pause(&admission.run_id)
-            .await?
-            .ok_or(LoopError::Unsupported(
+    let run = run_state(writer);
+    let Some(start) = run.start.as_ref() else {
+        return Ok(Wake::Waiting);
+    };
+    let Ok(marker) = start.queued_placement_id() else {
+        if let Some(budget) = accounts.spend_budget() {
+            budget.started_with(start);
+        }
+        return Ok(Wake::Waiting);
+    };
+    let (pause_seq, pause) = match writer.newest_pause(&admission.run_id).await {
+        Ok(Some(found)) => found,
+        Ok(None) | Err(_) if marker.is_some() => return Ok(Wake::Waiting),
+        Ok(None) => {
+            return Err(LoopError::Unsupported(
                 "spend-limit pause with no recorded boundary",
-            ))?;
+            ));
+        }
+        Err(error) => return Err(error.into()),
+    };
     // A saved admission must not fall through to a different spending question or an older pause.
-    let wire_mode_present = admission
-        .render_config
-        .get("wire_mode")
-        .and_then(Value::as_str)
-        .is_some();
-    if pause
-        .validated_routing_admission(wire_mode_present)
-        .is_err()
-        || pause.reason != PauseReason::SpendLimit
+    let Ok(saved) = pause.validated_routing_admission_for_start(start, &admission.render_config)
+    else {
+        return Ok(Wake::Waiting);
+    };
+    // A render-only refreeze can change provider settings, but cannot approve a new decision.
+    if Some(pause.reason) != run.paused
+        || (marker.is_some()
+            && run.refrozen_auth.is_none()
+            && saved.is_some_and(|saved| saved.params.decision_id != start.route_decision_id))
     {
         return Ok(Wake::Waiting);
     }
-    let Some(evidence) = &pause.spend_limit else {
-        return Ok(Wake::Waiting);
+    let evidence = pause.spend_limit.as_deref();
+    let spend_check = pause.reason == PauseReason::SpendCheck;
+    let wait = pause
+        .ts_ms
+        .filter(|_| spend_check)
+        .map(|since| crate::spend_limit::CheckWait::from_run(run, since));
+    let expired = || wait.is_some_and(|wait| wait.expired((seams.now_ms)()));
+    let timed_out = || Wake::Ended(Box::new(crate::spend_limit::CheckWait::unavailable()));
+    let question = match (pause.reason, evidence) {
+        (PauseReason::SpendLimit, Some(limit)) => &limit.question,
+        // A missing verdict is not a refusal. Repeat the direct spending check
+        // for the original sign-in, without asking Routing to select another account.
+        (PauseReason::SpendCheck, None)
+            if pause.ts_ms.is_some()
+                && pause.account_limit.is_none()
+                && pause.routing_admission.is_none()
+                && pause.error.is_none()
+                && marker.is_none()
+                && run_selection(seams, admission) == admission.auth_selection.as_ref() =>
+        {
+            &SpendLimitQuestion::BudgetOwner
+        }
+        _ => return Ok(Wake::Waiting),
     };
+    if expired() {
+        return Ok(timed_out());
+    }
     let Some(budget) = accounts.spend_budget() else {
         return Ok(Wake::Waiting);
     };
-    let run = run_state(writer);
-    if let Some(start) = &run.start {
-        budget.started_with(start);
+    budget.started_with(start);
+    if !budget.has_usable_placement() {
+        return Ok(Wake::Waiting);
+    }
+    // A lookup only recovers a hold; any extension after it is a new question. An extension
+    // or placement already on disk cannot be replaced by a reconstructed lookup, since even
+    // a successful lookup would not settle that unanswered question.
+    if spend_check
+        && run.step_spend_question().is_some_and(|question| {
+            question.phase() != broca_session_store::record::StepSpendPhase::Lookup
+        })
+    {
+        let removed = budget.owner_absent(true).await;
+        return Ok(if expired() {
+            timed_out()
+        } else if removed {
+            Wake::Ready(None)
+        } else {
+            Wake::Waiting
+        });
     }
     let step = run.completed_steps + 1;
-    let result = match evidence.question {
+    let result = match *question {
         SpendLimitQuestion::RoutingAdmission => {
             if let Some(limit) = accounts.spend_at_admission() {
                 budget.set_latest(limit.detail.clone());
@@ -633,6 +808,9 @@ pub(super) async fn wake<W: Writer, P: Provider, T>(
             }
         }
         SpendLimitQuestion::BudgetOwner => {
+            if seams.cancel.is_cancelled() {
+                return Ok(Wake::Waiting);
+            }
             let Some(selection) = run_selection(seams, admission) else {
                 return Ok(Wake::Waiting);
             };
@@ -647,8 +825,8 @@ pub(super) async fn wake<W: Writer, P: Provider, T>(
                 Priced::step(admission, round.as_ref().map(|(model, _)| model)),
             ];
             let unseen = matches!(round, Some((_, true)));
-            let lookup =
-                broca_records::admission_id::is_of_run(&evidence.request_id, &admission.run_id);
+            let request_id = evidence.map_or(admission.run_id.as_str(), |e| e.request_id.as_str());
+            let lookup = broca_records::admission_id::is_of_run(request_id, &admission.run_id);
             let prior_step = if lookup {
                 recorded_question(writer, &admission.run_id, step)
                     .await?
@@ -664,7 +842,7 @@ pub(super) async fn wake<W: Writer, P: Provider, T>(
                     (lookup && asked_unpriced(&admission.run_id, step, id).is_some())
                         .then_some(id.as_str())
                 })
-                .unwrap_or(&evidence.request_id);
+                .unwrap_or(request_id);
             let asked = asked_unpriced(&admission.run_id, step, step_request);
             // Only a live first lookup knows the step was unpriced to begin
             // with. After a restart a lookup alone can't establish that.
@@ -715,7 +893,10 @@ pub(super) async fn wake<W: Writer, P: Provider, T>(
                 // A missing price is not an approval. Only confirmed removal of
                 // the Tracker lifts the need for a verdict here. The provider
                 // still checks the frozen service level before any dispatch.
-                return Ok(if budget.owner_removed().await {
+                let removed = budget.owner_absent(spend_check).await;
+                return Ok(if expired() {
+                    timed_out()
+                } else if removed {
                     Wake::Ready(None)
                 } else {
                     Wake::Waiting
@@ -748,20 +929,31 @@ pub(super) async fn wake<W: Writer, P: Provider, T>(
                 reprice_usage: Some(usage),
                 unpriced,
             };
-            match budget
+            if expired() {
+                return Ok(timed_out());
+            }
+            let rechecked = budget
                 .recheck(
                     admission.send.scope.as_ref(),
                     &admission.run_id,
                     step,
                     quote,
+                    &seams.cancel,
+                    spend_check,
                 )
-                .await
-            {
+                .await;
+            // Permission that arrived after this request expired cannot start the step.
+            if expired() {
+                return Ok(timed_out());
+            }
+            match rechecked {
                 Recheck::Ready => Wake::Ready(None),
                 Recheck::Refused(next)
-                    if next.request_id != evidence.request_id
-                        || (next.detail.card_id.is_some()
-                            && next.detail.card_id != evidence.detail.card_id) =>
+                    if evidence.is_none_or(|prior| {
+                        next.request_id != prior.request_id
+                            || (next.detail.card_id.is_some()
+                                && next.detail.card_id != prior.detail.card_id)
+                    }) =>
                 {
                     Wake::Replaced(replacement(seams, admission, next, pause.ts_ms))
                 }

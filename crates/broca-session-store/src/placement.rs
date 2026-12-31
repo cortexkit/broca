@@ -1,11 +1,12 @@
 //! Building durable entry facts for messages placed by the runner or by log recovery.
 
+use broca_protocol::content::{ContentBlock, Role};
 use broca_protocol::tags::compaction::{numbered_parts, numbered_parts_of, NumberingKind};
 use broca_protocol::tags::{number_kinds, part_kind};
 
 use crate::fold::conversation::{BlockKind, Conversation, HighMarks, WindowMessage};
 use crate::fold::operations::Operations;
-use crate::record::{EntryFacts, Notice, Placement, Record};
+use crate::record::{EntryFacts, Input, Notice, Placement, Record};
 use crate::session::highest_after;
 
 /// The identity and baseline facts shared by placement writers. Optional display and run facts
@@ -58,17 +59,45 @@ pub fn native(record: &Record) -> bool {
     match record {
         Record::Input(input) => matches!(
             input.placement,
-            Placement::BudgetNudge | Placement::DamageNotice
+            Placement::BudgetNudge | Placement::DamageNotice | Placement::AnswerCheck
         ),
         Record::Assistant(_) | Record::ToolReply(_) => true,
         _ => false,
     }
 }
 
+/// Checks the shape of the reminder itself, also on transcript-only copies that have no step
+/// start beside it. Only a fresh append can check the id against the run that is starting a step.
+pub(crate) fn validate_answer_check_input(input: &Input) -> Result<(), &'static str> {
+    if input.run_id.is_empty() {
+        return Err("the answer-check input has no run id");
+    }
+    if input.message.role != Role::User {
+        return Err("the answer-check input must have the user role");
+    }
+    let [ContentBlock::Text { text }] = input.message.content.as_slice() else {
+        return Err("the answer-check input must contain one plain text block");
+    };
+    if text.len() > 2048 || text.trim().is_empty() {
+        return Err("the answer-check text must be nonblank and at most 2048 bytes");
+    }
+    if input.notice.is_some()
+        || input.submission_id.is_some()
+        || input.tags_v1.is_some()
+        || input.receipt_seq.is_some()
+        || !input.pruned.is_empty()
+        || !input.media.is_empty()
+    {
+        return Err("the answer-check input cannot carry notice, submission, tag, receipt, pruning or media fields");
+    }
+    Ok(())
+}
+
 pub fn runner_notice() -> Notice {
     Notice {
         sender: "broca".into(),
         template: None,
+        answer_check: None,
     }
 }
 

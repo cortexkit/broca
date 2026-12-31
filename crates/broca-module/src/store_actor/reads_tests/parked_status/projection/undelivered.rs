@@ -156,9 +156,18 @@ async fn lineage(m: &Module) -> Value {
 /// must understand this ending before a runner starts writing it.
 #[tokio::test]
 async fn a_routing_refusal_keeps_its_run_error_and_receipt_after_sealing() {
+    for snapshot in [
+        None,
+        Some(json!({"accounts":2,"resets_at_ms":1_400_000,"limit_window":"five_hour"})),
+    ] {
+        check_routing_refusal(snapshot).await;
+    }
+}
+
+async fn check_routing_refusal(display: Option<Value>) {
     let m = closed_run().await;
     let id = "sample-m1";
-    let case = json!({
+    let mut case = json!({
         "send_status": {
             "state": "not_delivered", "reason": "routing_refused",
             "run_id": id, "submission_id": "sub-sample-m1",
@@ -172,6 +181,9 @@ async fn a_routing_refusal_keeps_its_run_error_and_receipt_after_sealing() {
             },
         },
     });
+    if let Some(hint) = &display {
+        case["status"]["error"]["pool_reset"] = hint.clone();
+    }
     append(&m, &records(&case, true), false).await;
     for sealed in [false, true] {
         if sealed {
@@ -185,6 +197,14 @@ async fn a_routing_refusal_keeps_its_run_error_and_receipt_after_sealing() {
         assert_eq!(status["error"], case["status"]["error"]);
         assert_eq!(status["awaits"], case["status"]["awaits"]);
         assert_eq!(result(&m, id).await["error"], status["error"]);
+        let current = head(&m).await;
+        assert_eq!(current["last_run_state"]["run_id"], id);
+        assert_eq!(
+            current["last_run_error"].get("pool_reset"),
+            display.as_ref()
+        );
+        assert!(current["last_run_error"].get("resets_at_ms").is_none());
+        assert!(result(&m, "r1").await.get("error").is_none());
     }
 }
 
@@ -350,6 +370,38 @@ async fn an_undelivered_send_leaves_the_failed_run_before_it_alone() {
     assert_eq!(before["awaits"]["since_ms"], 5_000);
     append(&m, &records(&cases()[0], true), false).await;
     assert_eq!(compared(&m, &run("failed"), "error").await, before);
+}
+
+#[tokio::test]
+async fn pool_reset_in_a_queued_error_never_moves_to_an_earlier_run() {
+    let m = closed_run().await;
+    let before = head(&m).await;
+    assert_eq!(before["last_run_state"]["run_id"], "r1");
+    let id = "queued-no-end";
+    let hint = json!({"accounts":2,"resets_at_ms":1_400_000,"limit_window":"monthly"});
+    let case = json!({
+        "send_status":{"run_id":id},
+        "status":{"error":{"class":"transient","provider_code":"account_limit_exhausted",
+            "message":"no account is free", "pool_reset":hint, "retry_after_secs":120.0}}
+    });
+    append(&m, &records(&case, false), false).await;
+    for sealed in [false, true] {
+        if sealed {
+            append(&m, &[], true).await;
+        }
+        let receipt = compared(&m, &send(id, id, None), "finished").await;
+        assert_eq!(
+            receipt,
+            json!({"state":"finished","run_id":id,"reason":"error"})
+        );
+        let status = compared(&m, &run(id), "error").await;
+        assert_eq!(status["error"], case["status"]["error"]);
+        assert_eq!(result(&m, id).await["error"], status["error"]);
+        let current = head(&m).await;
+        for field in ["last_run_state", "last_run_error"] {
+            assert_eq!(current.get(field), before.get(field));
+        }
+    }
 }
 
 /// A send refused at admission, whose record names no undelivered end, keeps its answers: the

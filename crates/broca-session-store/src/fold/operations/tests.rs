@@ -11,7 +11,10 @@ use crate::record::{
 };
 use broca_protocol::Usage;
 
+mod answer_check;
+mod billing_binding;
 mod display_outcomes;
+mod session_hold;
 
 fn start() -> Record {
     Record::RunStart(Box::new(RunStart {
@@ -19,6 +22,8 @@ fn start() -> Record {
         kept_notice: None,
         imported_ids: None,
         render_identity: None,
+        model_follow: None,
+        refuse_spend_limit: None,
         message_marks: None,
         run_id: "r".into(),
         model: serde_json::from_value::<ModelHandle>(
@@ -55,6 +60,7 @@ fn start() -> Record {
 fn step_start() -> Record {
     Record::StepStart(StepStart {
         run_id: "r".into(),
+        answer_check: None,
         step_id: 1,
         mid: None,
         started_at_ms: None,
@@ -589,6 +595,9 @@ fn only_the_newest_pause_keeps_messages_waiting_through_a_start() {
 
 fn queued(id: &str, delivery: Option<&str>) -> Record {
     Record::QueuedSend(crate::record::QueuedSend {
+        wait_for_account: None,
+        replaces_send_id: None,
+        refuse_spend_limit: None,
         named_speaker: None,
         kept_notice: None,
         media: Vec::new(),
@@ -1003,6 +1012,7 @@ fn refresh(generation: u64, identity: &str, selection: Option<serde_json::Value>
         refetch: Vec::new(),
         system_note: None,
         accepted_at_ms: None,
+        model_timing: None,
     })
 }
 
@@ -1223,6 +1233,7 @@ fn source_warm() -> Record {
 fn only_a_client_step_counts_its_source_warms() {
     let stamped = Record::StepStart(StepStart {
         run_id: "r".into(),
+        answer_check: None,
         step_id: 1,
         mid: None,
         started_at_ms: Some(5),

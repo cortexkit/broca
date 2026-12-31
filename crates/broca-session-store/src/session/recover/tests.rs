@@ -13,8 +13,11 @@ use crate::record::{
     Assistant, BatchEnd, BatchStart, CallOutcome, Input, Placement, Record, RunEnd, RunStart,
     StepStart, ToolIntent, ToolOutcome, ToolReply,
 };
+use crate::session::tests::history_identity::{assert_preserved, install, read};
 use crate::session::{Session, SessionError};
 
+#[path = "billing_binding_tests.rs"]
+mod billing_binding_tests;
 #[path = "display_tests.rs"]
 mod display_tests;
 #[path = "facts_tests.rs"]
@@ -32,6 +35,7 @@ cipher_tests!(
     a_run_open_at_the_seal_is_still_ended,
     seqs_after_a_recovery_are_above_everything_the_damage_removed,
     transcript_records_after_a_possible_loss_are_dropped,
+    history_identity_survives_recovery_with_and_without_transcript_loss,
     damage_to_acknowledged_bytes_refuses_and_changes_nothing,
     a_crash_at_any_point_of_a_recovery_recovers_again,
     a_damaged_checkpoint_is_rebuilt_and_loses_nothing,
@@ -66,6 +70,8 @@ fn start(run: &str) -> Record {
         kept_notice: None,
         imported_ids: None,
         render_identity: None,
+        model_follow: None,
+        refuse_spend_limit: None,
         message_marks: None,
         run_id: run.into(),
         model: model(),
@@ -159,6 +165,7 @@ fn call(id: &str) -> ContentBlock {
 fn step(run: &str, step_id: u64) -> Record {
     Record::StepStart(StepStart {
         run_id: run.into(),
+        answer_check: None,
         step_id,
         mid: None,
         started_at_ms: None,
@@ -787,6 +794,61 @@ trait Blocking: std::future::Future + Sized {
 }
 
 impl<F: std::future::Future> Blocking for F {}
+
+fn history_identity_survives_recovery_with_and_without_transcript_loss(cipher: Cipher) {
+    let key = deployment(cipher);
+    let backend = MemoryBackend::default();
+    let (messages, finish) = finished_runs(&backend, true, cipher);
+    let expected = install(&backend, &addr(), &key, true).await_blocking();
+    // The seal saved a copy of the new log's checkpoint, so this damage need not lose messages.
+    damage(&backend, 60, cipher);
+    let Recovery::Recovered(recovered) = recover(&backend, 1_000, cipher).unwrap() else {
+        panic!("the damaged checkpoint was not recovered");
+    };
+    assert!(!recovered.loss_aware);
+    assert_eq!(recovered.transcript_dropped, 0);
+    assert_eq!(recovered.history_version, None);
+    let (after, _) = read(&backend, &addr(), &key).await_blocking();
+    assert_eq!(after.history_version, expected.history_version);
+    assert_preserved(
+        &expected,
+        &after,
+        "checkpoint recovery without transcript loss",
+    );
+    let loaded = load(&backend, cipher).unwrap();
+    assert_eq!(
+        texts(&loaded.conversation.held_messages().unwrap()),
+        messages
+    );
+    assert_eq!(loaded.operations.run.as_ref().unwrap().finished, finish);
+
+    let backend = MemoryBackend::default();
+    let (mut session, from, _) = history(&backend, cipher).await_blocking();
+    session
+        .append(&[input("b", "after the loss")], false)
+        .await_blocking()
+        .unwrap();
+    drop(session);
+    let expected = install(&backend, &addr(), &key, true).await_blocking();
+    // The intact input follows a damaged transcript record; recovery must drop it too.
+    damage(&backend, from + 60, cipher);
+    let Recovery::Recovered(recovered) = recover(&backend, 1_000, cipher).unwrap() else {
+        panic!("the damaged transcript was not recovered");
+    };
+    assert!(recovered.loss_aware);
+    assert_eq!(recovered.transcript_dropped, 1);
+    assert_eq!(
+        recovered.history_version,
+        Some(expected.history_version + 1)
+    );
+    let (after, _) = read(&backend, &addr(), &key).await_blocking();
+    assert_eq!(after.history_version, expected.history_version + 1);
+    assert_preserved(&expected, &after, "open-log recovery with transcript loss");
+    let loaded = load(&backend, cipher).unwrap();
+    let messages = texts(&loaded.conversation.held_messages().unwrap());
+    assert_eq!(&messages[..3], ["ask a", "answer a", "ask b"]);
+    assert!(!messages.iter().any(|text| text == "after the loss"));
+}
 
 /// Two finished runs, all synced. `seal` adds a ledger seal after the first, so the open log is
 /// one a change created rather than the session's first.

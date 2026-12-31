@@ -1,9 +1,10 @@
 use broca_protocol::content::{ContentBlock, Message, Role, ToolCall};
 use broca_protocol::turn_end_stamp::PlanReply;
 use broca_protocol::ToolCallId;
-use broca_session_store::fold::operations::{PendingInput, Run};
+use broca_session_store::fold::operations::PendingInput;
 use broca_session_store::record::{Assistant, Delivery, Input, StepStart};
 
+use super::super::message_ids_tests::synthetic_run;
 use super::super::{with_facts, OpenCalls, Placing, Tags};
 use super::*;
 
@@ -52,6 +53,7 @@ fn delivery(id: &str, call: Option<&str>) -> Record {
 fn start() -> Record {
     Record::StepStart(StepStart {
         run_id: RUN.into(),
+        answer_check: None,
         step_id: 2,
         mid: None,
         started_at_ms: None,
@@ -81,47 +83,11 @@ fn running(steers: &[u64]) -> Operations {
             kept_notice: None,
         })
         .collect();
+    let mut run = synthetic_run(RUN);
+    run.completed_steps = 1;
+    run.pending_steers = pending_steers;
     Operations {
-        run: Some(Run {
-            run_id: RUN.into(),
-            finished: None,
-            paused: None,
-            seeded: false,
-            completed_steps: 1,
-            tool_call_count: 0,
-            usage: Default::default(),
-            retries_used: 0,
-            last_finish_reason: None,
-            natural_end: None,
-            open_batch: None,
-            unknown: Vec::new(),
-            hard_stopped: None,
-            pending_steers,
-            cancel: None,
-            budget: Default::default(),
-            last_step_usage: None,
-            provider_call_started: false,
-            account_limit_pause: None,
-            context_ceiling: None,
-            output_cap: None,
-            structured_downgraded: false,
-            refrozen_render: None,
-            refrozen_auth: None,
-            refused_step: None,
-            step_request: None,
-            step_attempt: None,
-            end_error: None,
-            end_usage: None,
-            step_mid: None,
-            client_step: None,
-            removals: Vec::new(),
-            warms: Vec::new(),
-            keep_warm: None,
-            on_restart: None,
-            start: None,
-            stop_met: false,
-            scope_given_up: false,
-        }),
+        run: Some(run),
         ..Default::default()
     }
 }
@@ -380,6 +346,9 @@ async fn a_ride_in_a_later_batch_names_the_results_message_it_rode_on() {
             sent_by: None,
         }),
         Record::QueuedSend(QueuedSend {
+            wait_for_account: None,
+            replaces_send_id: None,
+            refuse_spend_limit: None,
             submission_id: "sub-ride".into(),
             send_id: Some("ride-send".into()),
             input: vec![Message::new(

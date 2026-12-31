@@ -1382,6 +1382,45 @@ impl LocalBackend {
         self.access_log(s, log, false, act)
     }
 
+    /// Make a read's pinned open-log bytes durable, without taking a writer lease or appending.
+    pub fn sync_open_log(
+        &self,
+        s: &SessionAddr,
+        log: &Id128,
+        at: Version,
+        len: u64,
+    ) -> Result<(), BackendError> {
+        self.blocking(|| {
+            // A live actor uses another backend handle, so this reader's cached fence is stale
+            // if the actor changed the head after the ledger was read.
+            if !self
+                .read_head_file(s)?
+                .is_some_and(|(_, version)| version == at)
+            {
+                return Err(BackendError::Fenced);
+            }
+            // FlushFileBuffers needs a writable handle on Windows even though we write no bytes.
+            self.access_log(s, log, cfg!(windows), |file| {
+                if file.metadata()?.len() < len {
+                    return Err(BackendError::Fenced);
+                }
+                self.sync_log_file(file, s, "log_read_sync")?;
+                Ok(())
+            })
+        })
+    }
+
+    fn sync_log_file(&self, file: &File, s: &SessionAddr, kind: &'static str) -> io::Result<()> {
+        #[cfg(feature = "fs-override")]
+        {
+            let cut = LOG_SYNC_CUTS.lock().unwrap().remove(&self.root);
+            if let Some(cut) = cut {
+                cut()?;
+            }
+        }
+        sync_for_session(file, s, kind)
+    }
+
     fn access_log<T>(
         &self,
         s: &SessionAddr,
@@ -1880,16 +1919,7 @@ impl SessionBackend for LocalBackend {
                     } else {
                         "log_append_sync"
                     };
-                    probe.time(step, || {
-                        #[cfg(feature = "fs-override")]
-                        {
-                            let cut = LOG_SYNC_CUTS.lock().unwrap().remove(&self.root);
-                            if let Some(cut) = cut {
-                                cut()?;
-                            }
-                        }
-                        sync_for_session(file, s, step)
-                    })?;
+                    probe.time(step, || self.sync_log_file(file, s, step))?;
                 }
                 Ok(expected_end + bytes.len() as u64)
             })

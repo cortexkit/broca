@@ -74,6 +74,7 @@ data: {"type":"response.incomplete","delta":"cut"#
     let received_bytes = body.len();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
+    let (content_seen, content_arrived) = tokio::sync::oneshot::channel::<()>();
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         let mut request = Vec::new();
@@ -87,6 +88,8 @@ data: {"type":"response.incomplete","delta":"cut"#
         socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len() + 100).as_bytes()).await.unwrap();
         socket.write_all(body.as_bytes()).await.unwrap();
         socket.flush().await.unwrap();
+        // On a busy computer the client may read the content only now. The cut comes after it.
+        content_arrived.await.unwrap();
         tokio::time::sleep(Duration::from_millis(40)).await;
         // The advertised body remains unfinished, forcing a transport error rather than clean EOF.
         socket.shutdown().await.unwrap();
@@ -105,7 +108,17 @@ data: {"type":"response.incomplete","delta":"cut"#
         inner: family.normalizer(&frozen, StepId(1)),
         names: Arc::new(crate::tool_name_alias::ToolNameMap::build(&[], &[])),
     });
-    let (tx, _rx) = mpsc::channel(32);
+    let (tx, mut rx) = mpsc::channel(32);
+    let reader = tokio::spawn(async move {
+        while let Some(event) = rx.recv().await {
+            if format!("{event:?}").contains("third") {
+                break;
+            }
+        }
+        content_seen.send(()).unwrap();
+        // Keep taking events, so that the attempt never finds its receiver gone.
+        while rx.recv().await.is_some() {}
+    });
     let logs = ProviderWarnings::default();
     let mut trace = AttemptTrace::default();
     let clock = broca_core::clock::Clock::default();
@@ -124,6 +137,8 @@ data: {"type":"response.incomplete","delta":"cut"#
     .expect_err("mid-event disconnect must be chunk_error");
     assert_eq!(error.outcome, AttemptOutcome::ChunkError);
     server.await.unwrap();
+    drop(tx);
+    reader.await.unwrap();
     let logs = logs.0.lock().unwrap();
     assert_eq!(
         logs.len(),

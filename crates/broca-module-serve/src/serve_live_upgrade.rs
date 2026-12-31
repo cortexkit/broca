@@ -143,7 +143,7 @@ fn check_resume(
 pub async fn serve_supervised<H: ServeHandler + 'static>(
     connection_file: &Path,
     connection: Arc<ModuleConnection>,
-    mut registered: GatedRegistration,
+    registered: GatedRegistration,
     module_id: &str,
     handler: Arc<H>,
     health_registry: Arc<LineageRegistry>,
@@ -152,7 +152,7 @@ pub async fn serve_supervised<H: ServeHandler + 'static>(
     catalog_cache: Option<Arc<broca_catalog::CatalogCache>>,
     consumer_routes: crate::consumer_routes::ConsumerRoutes,
     vault_auditor: Option<Arc<dyn crate::vault_audit::VaultAuditor>>,
-    mut daemon_capabilities: Option<Vec<String>>,
+    daemon_capabilities: Option<Vec<String>>,
     scope_describer: Option<Arc<broca_subc::ModuleScopeDescriber>>,
     agent_data: Option<Arc<crate::agent_data::AgentDataService>>,
     database_faults: Vec<String>,
@@ -161,6 +161,7 @@ pub async fn serve_supervised<H: ServeHandler + 'static>(
     gateway_listing: Option<Arc<dyn crate::serves::GatewayListing>>,
 ) -> Result<ServeEnd, ServeIoError> {
     let services = Services {
+        startup_block: None,
         module_id: module_id.to_owned(),
         handler,
         health_registry,
@@ -178,6 +179,24 @@ pub async fn serve_supervised<H: ServeHandler + 'static>(
         system_one,
         llm_tools,
     };
+    supervise(
+        connection_file,
+        connection,
+        registered,
+        services,
+        daemon_capabilities,
+    )
+    .await
+}
+
+pub(super) async fn supervise<H: ServeHandler + 'static>(
+    connection_file: &Path,
+    connection: Arc<ModuleConnection>,
+    mut registered: GatedRegistration,
+    services: Services<H>,
+    mut daemon_capabilities: Option<Vec<String>>,
+) -> Result<ServeEnd, ServeIoError> {
+    let module_id = services.module_id.as_str();
     let drain = accepting_drain::Drain::default();
     let stop = services.health_registry.stopping_signal();
     let mut resumed_from = None;
@@ -410,6 +429,7 @@ mod tests {
             super::super::test_openers::RefusingOpener,
         )));
         Services {
+            startup_block: None,
             module_id: "broca".into(),
             handler: registry.clone(),
             health_registry: registry,

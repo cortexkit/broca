@@ -299,6 +299,7 @@ fn a_tool_turn_enters_once_every_call_is_answered_with_results_in_call_order() {
 fn ledger_records_and_misplaced_records_refuse() {
     let ledger = Record::StepStart(StepStart {
         run_id: "r".into(),
+        answer_check: None,
         step_id: 1,
         mid: None,
         started_at_ms: None,
@@ -661,6 +662,7 @@ fn delivered_text_attaches_to_the_call_that_made_it() {
     let notice = Notice {
         sender: "reminders".into(),
         template: Some("nudge".into()),
+        answer_check: None,
     };
     let append = |id: &str| {
         Record::ResultAppend(ResultAppend {

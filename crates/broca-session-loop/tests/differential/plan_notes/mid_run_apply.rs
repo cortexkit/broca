@@ -114,6 +114,7 @@ async fn mid_run_apply(wire: &FrozenRenderConfig, recorded_removal: bool) -> Sou
         refetch: Vec::new(),
         system_note: Some("Review the replacement instead.".into()),
         accepted_at_ms: Some(1),
+        model_timing: None,
     });
     session
         .append(std::slice::from_ref(&acceptance), true)

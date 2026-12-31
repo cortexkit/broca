@@ -199,6 +199,7 @@ fn without_writer_opened(records: &[(u64, Record)]) -> Vec<(u64, Record)> {
 
 fn base_request(session: &BindIdentity, request_body: SubmissionRequest) -> SendRequest {
     SendRequest {
+        opening_agent_id: None,
         list_wait: Default::default(),
         session_class: None,
         retention: None,

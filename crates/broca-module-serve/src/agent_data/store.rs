@@ -570,13 +570,22 @@ impl Driver {
                     // digest, and the session holds no record past the stream's last export.
                     //
                     // Without a cached stream the two are compared file by file.
-                    let mut at_cut = if streamless {
+                    // The restored copy can contain different records at the same length.
+                    // Compare the records to rule out work added here since the restore.
+                    let restored = !left_here
+                        && freeze.is_none()
+                        && head
+                            .features
+                            .iter()
+                            .any(|name| name == broca_records::floor::RESTORE_BOUNDARY_FEATURE);
+                    let mut at_cut = if streamless || restored {
                         same_files(
                             &incoming.bytes,
                             &backend,
                             &addr,
                             (class.name(), version),
                             runtime.deployment(),
+                            restored,
                         )
                         .await
                     } else {
@@ -729,24 +738,30 @@ pub(super) fn unreadable_divergence(
     }
 }
 
-/// Whether the cut in `stream` holds exactly the files the local version pins, in the same
-/// storage class: the comparison import makes before it refuses a local copy as advanced.
+/// Compare in the same storage class as import. A restored chat has an extra record marking
+/// the end of the backed-up history, even if nobody has used it since.
 async fn same_files(
     stream: &[u8],
     store: &LocalBackend,
     addr: &SessionAddr,
     (class, version): (&str, broca_session_store::backend::Version),
     deployment: &broca_session_store::keys::DeploymentKey,
+    restored: bool,
 ) -> Result<bool, String> {
     let frame = moves::last_export(stream).map_err(|error| format!("{error:?}"))?;
     let incoming = Export::decode(frame, addr, deployment).map_err(|error| format!("{error:?}"))?;
     if incoming.header.class != class {
         return Ok(false);
     }
-    incoming
-        .matches_pinned(store, addr, version, deployment)
-        .await
-        .map_err(|error| format!("{error:?}"))
+    let compared = if restored {
+        broca_module::move_files::store::accepts_return(&incoming, store, addr, version, deployment)
+            .await
+    } else {
+        incoming
+            .matches_pinned(store, addr, version, deployment)
+            .await
+    };
+    compared.map_err(|error| format!("{error:?}"))
 }
 
 /// Whether the session that the move stream `stream` brings holds every record of `held`, the copy

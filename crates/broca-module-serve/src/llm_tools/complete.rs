@@ -794,7 +794,7 @@ impl Complete {
                         false
                     }
                     Err(error) if undelivered(&error).is_some() => false,
-                    Err(error) if error.delivery_unknown() => return Err(delivery_unknown()),
+                    Err(error) if error.delivery_unknown() => return Err(delivery_unknown(&error)),
                     Err(_) => return Err(still_running()),
                 }
             };
@@ -1056,6 +1056,9 @@ impl Complete {
                         if matches!(status, Err(ServeError::SendRetracted { .. })) {
                             return (Err(withdrawn()), None);
                         }
+                        if let Err(error @ ServeError::ReplacedChatOutcomeUnknown) = &status {
+                            return (Err(delivery_unknown(error)), None);
+                        }
                         if let Some(refusal) = status.err().as_ref().and_then(undelivered) {
                             return (Err(refusal), nothing);
                         }
@@ -1069,8 +1072,8 @@ impl Complete {
                 | SendResponse::Paused { run_id, .. }
                 | SendResponse::Finished { run_id, .. },
             ) => RunId(run_id),
-            // Not recorded, since it may have spent: a repeat reads the session's same record.
-            Err(error) if error.delivery_unknown() => return (Err(delivery_unknown()), None),
+            // The completion may have incurred provider charges, so don't record it with zero cost.
+            Err(error) if error.delivery_unknown() => return (Err(delivery_unknown(&error)), None),
             Err(error) => {
                 // The queued send's end may have been synced before broca recorded the tool's
                 // answer.
@@ -1089,9 +1092,6 @@ impl Complete {
                 if let Some(refusal) = earlier.as_ref().err().and_then(undelivered) {
                     return (Err(refusal), nothing);
                 }
-                if earlier.as_ref().is_err_and(ServeError::delivery_unknown) {
-                    return (Err(delivery_unknown()), None);
-                }
                 use broca_wire::SendResult::{Active, Finished, Paused};
                 match earlier {
                     Ok(Active { run_id } | Paused { run_id, .. } | Finished { run_id, .. }) => {
@@ -1099,6 +1099,9 @@ impl Complete {
                     }
                     // Withdrawn between this call's two questions: the key has no run.
                     Err(ServeError::SendRetracted { .. }) => return (Err(withdrawn()), None),
+                    Err(error) if error.delivery_unknown() => {
+                        return (Err(delivery_unknown(&error)), None);
+                    }
                     Err(ServeError::UnknownSend) if refuses_for_good(&error) => {
                         return (Err(unspent(send_refusal(&error))), nothing);
                     }
@@ -1864,7 +1867,8 @@ fn undelivered(error: &ServeError) -> Option<Vec<u8>> {
         | SendEndReason::RoutingRefused
         | SendEndReason::StartRefused
         | SendEndReason::SpendLimitReached
-        | SendEndReason::CredentialVaultUnavailable => refusal(),
+        | SendEndReason::CredentialVaultUnavailable
+        | SendEndReason::SelectionChanged => refusal(),
         // It may have run. The error names it by an outcome of its own (`delivery_unknown`).
         SendEndReason::DeliveryUnknown => None,
     }
@@ -1878,11 +1882,16 @@ fn still_running() -> Vec<u8> {
     )))
 }
 
-/// The call's session was damaged before its queued send started, so it may have run and spent.
+/// A damaged or replaced chat cannot establish whether the completion ran or what it cost.
 /// Permanent, so that nobody makes the call again on this answer.
-fn delivery_unknown() -> Vec<u8> {
-    let mut refusal =
-        internal("the completion's stored session was damaged, so broca can't tell whether it ran");
+fn delivery_unknown(error: &ServeError) -> Vec<u8> {
+    let mut refusal = match error {
+        ServeError::ReplacedChatOutcomeUnknown => internal(&error.to_string()),
+        _ => internal(
+            "the completion's stored session was damaged or came from a backup, so broca can't tell \
+             whether it ran",
+        ),
+    };
     refusal.detail.class = batch::ErrorClass::Permanent;
     serialize(Spend::Unknown.mark(refusal))
 }

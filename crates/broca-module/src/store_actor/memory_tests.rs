@@ -670,6 +670,7 @@ async fn the_report_counts_a_waiting_turns_settings_and_the_request_it_keeps() {
             .route_submission(
                 &key,
                 crate::session_cmd::ActorSend {
+                    opening_agent_id: None,
                     list_wait: Default::default(),
                     session_class: None,
                     retention: None,

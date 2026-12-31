@@ -253,6 +253,7 @@ async fn ask_for(
         }
     };
     let send = broca.registry.send(SendRequest {
+        opening_agent_id: None,
         list_wait: Default::default(),
         session_class: None,
         retention: None,
@@ -840,6 +841,7 @@ async fn a_session_opened_only_for_a_refused_send_goes_away_with_it() {
         .route_submission(
             &session(),
             broca_module::session_cmd::ActorSend {
+                opening_agent_id: None,
                 list_wait: Default::default(),
                 session_class: None,
                 retention: None,

@@ -87,7 +87,7 @@ pub struct SessionReadTools {
 /// partition use, so one identity covers the whole session.
 pub type LineageKey = BindIdentity;
 
-/// Why opening a lineage failed (surfaced to every coalescing waiter, never swallowed).
+/// Why opening a lineage failed (as distinct from declining one caller's proposed creation).
 #[derive(Debug, Clone)]
 pub enum OpenError {
     HistoryRewriting,
@@ -181,6 +181,8 @@ impl std::error::Error for OpenError {}
 pub struct ActorHandle {
     pub gen: u64,
     pub(crate) tx: mpsc::Sender<crate::actor::LineageCmd>,
+    /// The persisted identity of the opened session. Mailbox fixtures without a session have none.
+    pub(crate) session_id: Option<broca_session_store::codec::Id128>,
     /// 1 while this session is driving a run, 0 while it is idle. Written by the actor at its
     /// own state transitions and read without touching the actor, so a health probe never
     /// queues behind the command loop.
@@ -217,11 +219,18 @@ impl ActorHandle {
     }
 }
 
+#[derive(Clone)]
+enum OpenNotice {
+    Finished(Result<ActorHandle, OpenError>),
+    /// There is no shared open result. Each waiter must use its own authority to open.
+    Retry,
+}
+
 struct OpenGuard {
     inner: Arc<Inner>,
     key: LineageKey,
     gen: u64,
-    ready: broadcast::Sender<Result<ActorHandle, OpenError>>,
+    ready: broadcast::Sender<OpenNotice>,
     committed: bool,
 }
 
@@ -230,7 +239,7 @@ impl OpenGuard {
         inner: Arc<Inner>,
         key: LineageKey,
         gen: u64,
-        ready: broadcast::Sender<Result<ActorHandle, OpenError>>,
+        ready: broadcast::Sender<OpenNotice>,
     ) -> Self {
         Self {
             inner,
@@ -262,9 +271,9 @@ impl Drop for OpenGuard {
         }
         drop(slots);
         // Wake waiters parked on `ready` with the same fail-closed open error.
-        let _ = self.ready.send(Err(OpenError::Open(
+        let _ = self.ready.send(OpenNotice::Finished(Err(OpenError::Open(
             "open cancelled or opener task dropped".into(),
-        )));
+        ))));
     }
 }
 
@@ -285,13 +294,12 @@ pub(crate) struct CreatingSession {
 
 /// One registry slot for a session.
 enum Entry {
-    /// An open is in flight; waiters await `ready` (a `Result`, so an open FAILURE wakes
-    /// them with the error instead of hanging).
+    /// An open is in flight; `ready` wakes coalesced waiters even if the open fails.
     Opening {
         gen: u64,
         /// Whether the request opening the session may create it.
         creates: bool,
-        ready: broadcast::Sender<Result<ActorHandle, OpenError>>,
+        ready: broadcast::Sender<OpenNotice>,
     },
     /// An actor is live. `gen` is its identity (a finalizer/close only acts on its OWN
     /// generation, so it can't clobber a newer actor).
@@ -304,6 +312,10 @@ enum Entry {
     },
     // (a Closed/Failed session is the ABSENT entry — removing the slot.)
 }
+
+/// A winning request's check against the runtime that would create its chat.
+#[doc(hidden)]
+pub type CreationCheck<'a> = dyn Fn(&crate::store_open::StoreRuntime) -> bool + Sync + 'a;
 
 /// Constructs + spawns the actor for a session (acquire lease → replay → spawn the actor
 /// task → return its handle). The registry stays agnostic to the lease/log/executor by
@@ -475,6 +487,33 @@ pub trait LineageOpener: Send + Sync {
         self.open_with_retention(key, gen, registry, retention)
             .await
     }
+    /// Like `open_with_class`, but run `check` under the creation lease, only if a chat would
+    /// be created. A true result suppresses creation and returns `Ok(None)` to the opener's caller.
+    /// Openers that can create a store chat with outgoing receipts must implement this check.
+    #[doc(hidden)]
+    async fn open_with_creation_check(
+        &self,
+        key: &LineageKey,
+        gen: u64,
+        registry: RegistryHandle,
+        retention: Option<u64>,
+        session_class: Option<String>,
+        _check: &CreationCheck<'_>,
+    ) -> Result<Option<ActorHandle>, OpenError> {
+        if self
+            .store_slot()
+            .runtime()
+            .is_some_and(|store| store.has_outgoing_receipts())
+        {
+            return Err(OpenError::Open(
+                "session opener does not check guarded creation".into(),
+            ));
+        }
+        self.open_with_class(key, gen, registry, retention, session_class)
+            .await
+            .map(Some)
+    }
+
     /// File-backed implementations classify status under the same session lease used
     /// for opening, and must refuse expired retained history without creating a writer.
     async fn open_for_status(
@@ -516,6 +555,14 @@ pub mod leaving;
 pub(crate) mod media_head;
 mod moved_away;
 mod moving_in;
+mod owner_payer_target;
+use owner_payer_target::{Attempts, Slots};
+#[doc(hidden)]
+pub use owner_payer_target::{
+    ClosedBindAuthorization, ClosedBindPublication, ClosedBindRelease, ClosedOwnerPayerSlot,
+    ClosedOwnerPayerTarget, ClosedOwnerRead, ClosedOwnerSession, ClosedOwnerUnavailable,
+    OwnerPayerTarget, OwnerPayerTargetSlot, RetentionDeadline, StoredScopeOwner,
+};
 mod parked;
 mod reopen;
 pub(crate) mod repair;
@@ -733,6 +780,8 @@ impl LineageRegistry {
 
     /// Supply the durable identity inventory before accepting routed session binds.
     pub fn set_session_address_inventory(&self, inventory: Arc<broca_store::SqliteStore>) {
+        // The answers to requests that stop everything a session runs lie in the same database.
+        self.inner.stop_alls.set_replies(Arc::clone(&inventory));
         self.set_session_address_resolver(inventory);
     }
 
@@ -970,6 +1019,16 @@ impl LineageRegistry {
                 _ => None,
             })
             .collect()
+    }
+
+    /// Install what asks the tool modules to stop a session's work, for `session.stop_all`. Without
+    /// it no module can be reached.
+    pub fn set_session_stopper(&self, stopper: Arc<dyn crate::stop_all::SessionStopper>) {
+        self.inner.stop_alls.set_modules(stopper);
+    }
+
+    pub(crate) fn stop_alls(&self) -> &crate::stop_all::StopAlls {
+        &self.inner.stop_alls
     }
 
     pub fn set_tool_route_health(&self, health: Arc<ToolRouteHealth>) {
@@ -1250,6 +1309,14 @@ impl LineageRegistry {
         self.inner.opener.backup_classes()
     }
 
+    pub fn set_spending_card_startup(&self, startup: crate::spend_card::Startup) {
+        let _ = self.inner.spending_card_startup.set(startup);
+    }
+
+    pub fn spending_card_startup(&self) -> Option<&crate::spend_card::Startup> {
+        self.inner.spending_card_startup.get()
+    }
+
     /// The runtime a new session is created through, or the retryable `key_unavailable` while
     /// the deployment key of encrypted sessions still loads.
     pub(crate) fn store_creating(&self) -> Result<Arc<crate::store_open::StoreRuntime>, OpenError> {
@@ -1276,6 +1343,8 @@ impl LineageRegistry {
                 session_address_inventory: std::sync::OnceLock::new(),
                 session_inventory_readiness: std::sync::OnceLock::new(),
                 tool_route_health: std::sync::OnceLock::new(),
+                spending_card_startup: std::sync::OnceLock::new(),
+                stop_alls: Default::default(),
                 actor_idle_holds: Mutex::new(HashMap::new()),
                 waiting_subscribers: Mutex::new(HashMap::new()),
                 parked_subscribers: parked::Parked::default(),
@@ -1299,7 +1368,8 @@ impl LineageRegistry {
                 #[cfg(test)]
                 close_started: tokio::sync::watch::channel(0).0,
                 plan_admitter: std::sync::OnceLock::new(),
-                slots: Mutex::new(HashMap::new()),
+                slots: Mutex::new(Slots::default()),
+                closed_payer_attempts: Mutex::new(Attempts::default()),
                 cut_gates: Mutex::new(HashMap::new()),
                 change_gates: Mutex::new(HashMap::new()),
                 send_lines: Mutex::new(HashMap::new()),
@@ -1316,6 +1386,7 @@ impl LineageRegistry {
                 shutdown_report: Mutex::new(None),
                 restart_resume_generation: watch::channel(0).0,
                 sign_in_waits: Default::default(),
+                routing_hints: Default::default(),
                 cache: crate::cache::CacheTable::default(),
                 packages: Default::default(),
             }),
@@ -1647,7 +1718,7 @@ impl LineageRegistry {
         allow_move_for_ownership(self.check_expired_on(store, key, None, None, true).await)?;
         self.refuse_restoring(key)?;
         allow_move_for_ownership(store.check_move(key, true))?;
-        read_store_ownership_checks(self, store, key).await
+        read_store_ownership_checks(self, store, key, None).await
     }
 
     async fn durable_ownership_checks(
@@ -1767,6 +1838,26 @@ impl LineageRegistry {
     }
 }
 
+/// Who asks for a session's actor, where that changes how the session may be opened.
+#[derive(Clone, Copy)]
+enum OpenedFor<'a> {
+    Anyone,
+    /// A send. A session that it creates is reserved for its scope.
+    Send(&'a broca_protocol::SendScope),
+    /// A bind that compares payers. Only the closed session it saw may be opened, not one that
+    /// has come or gone since.
+    Payer(&'a ClosedOwnerPayerTarget),
+}
+
+/// What an expiry check does with a session whose stored records need a repair first.
+#[derive(Clone, Copy)]
+enum RepairNeed {
+    Repair,
+    Refuse,
+    /// Hand back what was read, an expired deadline included, and change nothing.
+    Report,
+}
+
 fn allow_move_for_ownership<T>(result: Result<T, OpenError>) -> Result<(), OpenError> {
     match result {
         // Check ownership before disclosing that a session was moved, archived or left.
@@ -1786,7 +1877,7 @@ async fn store_ownership_checks(
     store: &crate::store_open::StoreRuntime,
     key: &LineageKey,
 ) -> Result<crate::store_authorization::OwnershipChecks, OpenError> {
-    read_store_ownership_checks(registry, store, key)
+    read_store_ownership_checks(registry, store, key, None)
         .await
         .map_err(crate::store_reads::open_error)
 }
@@ -1795,18 +1886,21 @@ async fn read_store_ownership_checks(
     registry: &LineageRegistry,
     store: &crate::store_open::StoreRuntime,
     key: &LineageKey,
+    probe: Option<&mut crate::store_open::OwnershipProbe>,
 ) -> Result<crate::store_authorization::OwnershipChecks, crate::serve::ServeError> {
     use crate::serve::ServeError;
     let checks = match store
-        .read(
+        .read_probed(
             registry,
             key,
             crate::store_reads::query::AuthorizationChecks,
+            None,
+            (false, probe),
         )
         .await?
     {
         None => Default::default(),
-        Some(checks) => *checks.map_err(|reason| ServeError::Open(reason, None))?,
+        Some((checks, _)) => *checks.map_err(|reason| ServeError::Open(reason, None))?,
     };
     registry.note_owner(key, &checks.owner);
     Ok(checks)
@@ -1903,19 +1997,52 @@ impl LineageRegistry {
         status: bool,
         creation: Option<StoreCreation>,
     ) -> Result<ActorHandle, OpenError> {
-        self.actor_for_mode_with_scope(key, retention, session_class, status, creation, None)
-            .await
+        self.actor_for_inner(
+            key,
+            retention,
+            session_class,
+            status,
+            creation,
+            OpenedFor::Anyone,
+        )
+        .await
     }
 
-    async fn actor_for_mode_with_scope(
+    async fn actor_for_inner(
         &self,
         key: &LineageKey,
         retention: Option<u64>,
         session_class: Option<String>,
         status: bool,
         creation: Option<StoreCreation>,
-        scope: Option<&broca_protocol::SendScope>,
+        opened_for: OpenedFor<'_>,
     ) -> Result<ActorHandle, OpenError> {
+        Ok(self
+            .actor_for_checked(
+                key,
+                retention,
+                session_class,
+                status,
+                creation,
+                (opened_for, None),
+            )
+            .await?
+            .expect("an open without a creation check cannot suppress creation"))
+    }
+
+    async fn actor_for_checked(
+        &self,
+        key: &LineageKey,
+        retention: Option<u64>,
+        session_class: Option<String>,
+        status: bool,
+        creation: Option<StoreCreation>,
+        (opened_for, check): (OpenedFor<'_>, Option<&CreationCheck<'_>>),
+    ) -> Result<Option<ActorHandle>, OpenError> {
+        let witness = match opened_for {
+            OpenedFor::Payer(target) => Some(target),
+            OpenedFor::Anyone | OpenedFor::Send(_) => None,
+        };
         // A refused creating send may still be removing its head. Wait before probing the
         // store, not after a Windows delete-pending error has been returned as an open error.
         self.wait_for_session_close(key).await;
@@ -1928,20 +2055,29 @@ impl LineageRegistry {
             // Fast path under the lock: classify the slot + claim a transition. The slow
             // open/await happens AFTER the lock is dropped.
             enum Action {
-                Open(broadcast::Sender<Result<ActorHandle, OpenError>>, u64),
+                Open(broadcast::Sender<OpenNotice>, u64),
                 /// Another request's open, and whether that request may create the session.
-                Wait(broadcast::Receiver<Result<ActorHandle, OpenError>>, bool),
+                Wait(broadcast::Receiver<OpenNotice>, bool),
                 WaitClose(broadcast::Receiver<()>),
                 Have(ActorHandle),
             }
             let cut_gate = self.cut_gate(key).lock_owned().await;
             let action = if let Some(done) = self.closing_session(key) {
+                if witness.is_some() {
+                    return Err(OpenError::UnknownSession);
+                }
                 // The actor may have started closing while we acquired the gate. Subscribe
                 // now, but drop the gate before awaiting the close, as for any other close.
                 Action::WaitClose(done)
             } else {
                 self.check_move(key, true)?;
                 let mut slots = self.inner.slots.lock().unwrap();
+                if self.inner.stopping.is_cancelled() {
+                    return Err(OpenError::ModuleStopping);
+                }
+                if witness.is_some_and(|target| !target.is_current_in(&slots)) {
+                    return Err(OpenError::UnknownSession);
+                }
                 match slots.get(key) {
                     None => {
                         let (tx, rx) = broadcast::channel(1);
@@ -1956,8 +2092,8 @@ impl LineageRegistry {
                             },
                         );
                         if let Some(how) = creation {
-                            let reservation = match scope {
-                                Some(broca_protocol::SendScope::Stamped(stamp)) => {
+                            let reservation = match opened_for {
+                                OpenedFor::Send(broca_protocol::SendScope::Stamped(stamp)) => {
                                     Some(broca_store::session_address::ScopeReservation {
                                         owner: stamp.scope.owner.clone(),
                                         scope_ref: stamp.scope.scope_ref.clone(),
@@ -1987,14 +2123,17 @@ impl LineageRegistry {
             };
             drop(cut_gate);
             match action {
-                Action::Have(handle) => return Ok(handle),
+                Action::Have(handle) => return Ok(Some(handle)),
                 Action::Wait(mut rx, creates) => {
                     return match rx.recv().await {
                         // The open answered for a request that may not create the session: that
                         // it doesn't exist, or, to a status read, that it expired. This one may
                         // create it, so it opens the session itself.
-                        Ok(Err(_)) if creation.is_some() && !creates => continue,
-                        Ok(result) => result,
+                        Ok(OpenNotice::Finished(Err(_))) if creation.is_some() && !creates => {
+                            continue;
+                        }
+                        Ok(OpenNotice::Retry) => continue,
+                        Ok(OpenNotice::Finished(result)) => result.map(Some),
                         Err(error) => Err(OpenError::Open(format!(
                             "opener result channel closed before resolving: {error}"
                         ))),
@@ -2019,12 +2158,30 @@ impl LineageRegistry {
                     // mid-await, `OpenGuard` clears the Opening slot.
                     let open_guard =
                         OpenGuard::new(self.inner.clone(), key.clone(), gen, ready.clone());
+                    #[cfg(all(test, feature = "test-clock"))]
+                    if let Some(runtime) = self.store_runtime() {
+                        use crate::store_open::closed_payer::{blocking, Probe};
+                        blocking(|| runtime.closed_payer_test.reach_cut(Probe::OpeningClaimed));
+                    }
                     let result = async {
                         ACTOR_OPENS.fetch_add(1, Ordering::Relaxed);
                         if status {
                             self.inner
                                 .opener
                                 .open_for_status(key, gen, self.handle())
+                                .await
+                                .map(Some)
+                        } else if let Some(check) = check {
+                            self.inner
+                                .opener
+                                .open_with_creation_check(
+                                    key,
+                                    gen,
+                                    self.handle(),
+                                    retention,
+                                    session_class.clone(),
+                                    check,
+                                )
                                 .await
                         } else {
                             self.inner
@@ -2037,6 +2194,7 @@ impl LineageRegistry {
                                     session_class.clone(),
                                 )
                                 .await
+                                .map(Some)
                         }
                     }
                     .await;
@@ -2053,7 +2211,7 @@ impl LineageRegistry {
                             // closed or cleared this slot itself, or left its channel closed.
                             // Publishing it would hand every later caller a handle nothing
                             // answers, so the slot is left for the next caller to open afresh.
-                            Ok(handle) if still_opening && !handle.tx.is_closed() => {
+                            Ok(Some(handle)) if still_opening && !handle.tx.is_closed() => {
                                 slots.insert(
                                     key.clone(),
                                     Entry::Open {
@@ -2069,14 +2227,11 @@ impl LineageRegistry {
                                 }
                             }
                             Err(_) => {
-                                // Clear the failed Opening slot so a later, independent op
-                                // may try again. This caller and all coalesced waiters receive
-                                // the typed failure immediately.
                                 slots.remove(key);
                             }
                         }
                     }
-                    if let (Ok(handle), true) = (&result, published) {
+                    if let (Ok(Some(handle)), true) = (&result, published) {
                         let _ = SERVED_REQUEST_ACTOR_OPENED.try_with(|opened| {
                             opened.store(true, Ordering::Relaxed);
                         });
@@ -2087,7 +2242,12 @@ impl LineageRegistry {
                         }
                         self.attach_waiting(key, handle);
                     }
-                    let _ = ready.send(result.clone());
+                    let notice = match &result {
+                        Ok(None) => OpenNotice::Retry,
+                        Ok(Some(handle)) => OpenNotice::Finished(Ok(handle.clone())),
+                        Err(error) => OpenNotice::Finished(Err(error.clone())),
+                    };
+                    let _ = ready.send(notice);
                     open_guard.commit();
                     return result;
                 }
@@ -2103,6 +2263,18 @@ impl LineageRegistry {
         key: &LineageKey,
         send: crate::session_cmd::ActorSend,
     ) -> Result<crate::actor::SendOutcome, OpenError> {
+        Ok(Box::pin(self.route_waiting_submission(key, &send, None))
+            .await?
+            .expect("no creation check was supplied"))
+    }
+
+    /// A guarded send keeps its place in line but must not create a chat for a displaced receipt.
+    pub(crate) async fn route_waiting_submission(
+        &self,
+        key: &LineageKey,
+        send: &crate::session_cmd::ActorSend,
+        mut guard: Option<crate::serve::AbsentSendGuard>,
+    ) -> Result<Option<crate::actor::SendOutcome>, OpenError> {
         use crate::actor::{LineageCmd, SendOutcome};
         if let Some(class) = &send.session_class {
             broca_protocol::request::validate_session_class(class)
@@ -2124,10 +2296,10 @@ impl LineageRegistry {
                 send.order.as_deref(),
                 &[],
             ) {
-                return Ok(outcome);
+                return Ok(Some(outcome));
             }
         }
-        if let Some(manifest) = send.plan.as_ref().and_then(|plan| plan.manifest.as_ref()) {
+        if let Some(manifest) = proposed {
             let policy: serde_json::Value = serde_json::from_str(manifest.plan.as_json_text())
                 .expect("an opaque plan is valid JSON");
             if let Some(policy) = policy.as_object().filter(|policy| {
@@ -2143,11 +2315,11 @@ impl LineageRegistry {
                         crate::serve::ServeError::InvalidParams { message, .. } => message,
                         error => return Err(OpenError::Open(error.to_string())),
                     };
-                    return Ok(SendOutcome::DeliveryRefused {
+                    return Ok(Some(SendOutcome::DeliveryRefused {
                         code: "invalid_params",
                         field: "plan.readers",
                         message,
-                    });
+                    }));
                 }
             }
         }
@@ -2166,7 +2338,7 @@ impl LineageRegistry {
             // footprint at every await site, overflowing unoptimized lifecycle tests.
             let ownership = match Box::pin(self.bind_checks(key)).await {
                 Ok(checks) => checks.owner,
-                Err(error) => return Ok(SendOutcome::Error(error)),
+                Err(error) => return Ok(Some(SendOutcome::Error(error))),
             };
             let marks = match broca_core::scope_admission::admit_message_marks(
                 &send.request.message_marks,
@@ -2177,9 +2349,9 @@ impl LineageRegistry {
             ) {
                 Ok(marks) => marks,
                 Err(field) => {
-                    return Ok(SendOutcome::StructuredOutputInvalid {
+                    return Ok(Some(SendOutcome::StructuredOutputInvalid {
                         field: field.into(),
-                    });
+                    }));
                 }
             };
             // A notice is news for a session that is there to read it, never a session's first
@@ -2194,19 +2366,39 @@ impl LineageRegistry {
             send.list_wait.follow(self.send_line(key));
         }
         loop {
+            // This pass can use the preliminary decision once. Any later pass may find the head
+            // gone again, so it gets its own check. The real opener only asks at creation.
+            let preliminary = guard.as_mut().and_then(|guard| guard.preliminary.take());
+            let check = |store: &crate::store_open::StoreRuntime| {
+                preliminary.unwrap_or_else(|| {
+                    crate::serve::displaced_first_send(
+                        store,
+                        key,
+                        &send.key,
+                        send.request.principal.as_ref(),
+                        send.plan.as_deref(),
+                        send.opening_agent_id.as_ref(),
+                    )
+                })
+            };
             let handle = self
-                .actor_for_mode_with_scope(
+                .actor_for_checked(
                     key,
                     send.retention,
                     send.session_class.clone(),
                     false,
                     Some(creation),
-                    Some(&send.request.scope),
+                    (
+                        OpenedFor::Send(&send.request.scope),
+                        guard.as_ref().map(|_| &check as &CreationCheck<'_>),
+                    ),
                 )
-                .await;
+                .await?;
             // Only the sender is needed here; don't carry the handle's other snapshots in the
             // send future while it waits on the actor.
-            let tx = handle?.tx;
+            let Some(tx) = handle.map(|handle| handle.tx) else {
+                return Ok(None);
+            };
             let (reply, rx) = tokio::sync::oneshot::channel();
             let cmd = LineageCmd::Send {
                 send: send.clone(),
@@ -2223,12 +2415,12 @@ impl LineageRegistry {
                         .as_deref()
                         .expect("only this check makes it wait");
                     if let Err(at) = send.list_wait.wait(self, check).await {
-                        return Ok(SendOutcome::ModuleStopping(at));
+                        return Ok(Some(SendOutcome::ModuleStopping(at)));
                     }
                 }
                 Ok(other) => {
                     crate::store_timing::reply_wait(key, "session.send", sent);
-                    return Ok(other);
+                    return Ok(Some(other));
                 }
                 Err(_) => continue,
             }
@@ -2853,7 +3045,18 @@ impl LineageRegistry {
     /// in-flight work. Its channel-0 GOODBYE (or connection loss) starts the final seal budget.
     /// The daemon's drain command is irreversible; only a replacement process admits work again.
     pub fn begin_stop(&self) {
+        {
+            let slots = self.inner.slots.lock().unwrap();
+            self.begin_stop_locked(&slots);
+        }
+        self.stop_idle_warms();
+    }
+
+    fn begin_stop_locked(&self, _slots: &Slots) {
         self.inner.stopping.cancel();
+    }
+
+    fn stop_idle_warms(&self) {
         let idle_heads: Vec<_> = self
             .inner
             .idle_warms
@@ -2938,9 +3141,10 @@ impl LineageRegistry {
                 })
                 .collect();
             let first_failure = self.inner.seal_state.lock().unwrap().failures.len();
-            self.begin_stop();
+            self.begin_stop_locked(&slots);
             (generations, first_failure)
         };
+        self.stop_idle_warms();
         let started = tokio::time::Instant::now();
         let deadline = started + total;
         while started.elapsed() < grace.min(total) {
@@ -2958,7 +3162,13 @@ impl LineageRegistry {
         self.inner.opener.retire_all_transports();
         loop {
             let counts = self.slot_counts();
-            if counts.open + counts.opening + counts.closing == 0 {
+            let payer_pending = self
+                .inner
+                .closed_payer_attempts
+                .lock()
+                .unwrap()
+                .pending_at(deadline);
+            if counts.open + counts.opening + counts.closing == 0 && !payer_pending {
                 self.save_restart_cache(deadline).await;
                 return self.record_shutdown_report(
                     &stopping_generations,
@@ -3128,6 +3338,14 @@ impl LineageRegistry {
             Entry::Open { .. } => "open",
             Entry::Closing { .. } => "closing",
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn opening_waiters(&self, key: &LineageKey) -> usize {
+        match self.inner.slots.lock().unwrap().get(key) {
+            Some(Entry::Opening { ready, .. }) => ready.receiver_count(),
+            _ => 0,
+        }
     }
 
     /// What the open actor serving `key` last said keeps it from closing idle, under the
@@ -3307,6 +3525,12 @@ impl LineageRegistry {
         (opened, failed)
     }
 
+    /// Ask only queued account waits to recheck. An account becoming available is not proof
+    /// that someone signed in, and does not reopen a chat paused for authentication.
+    pub fn routing_changed(&self) {
+        self.inner.routing_hints.send_replace(());
+    }
+
     /// The person's usable sign-ins changed, so every run that waits for one looks again. A
     /// session that is closed is opened for it, and opening looks.
     pub async fn sign_ins_changed(&self) {
@@ -3427,6 +3651,10 @@ impl RegistryHandle {
     /// See [`crate::sign_in_waits`].
     pub(crate) fn sign_in_waits(&self) -> &crate::sign_in_waits::SignInWaits {
         &self.inner.sign_in_waits
+    }
+
+    pub(crate) fn routing_hints(&self) -> watch::Receiver<()> {
+        self.inner.routing_hints.subscribe()
     }
 
     pub(crate) fn restart_resume_changes(&self) -> watch::Receiver<u64> {
@@ -3672,6 +3900,11 @@ impl LineageRegistry {
                 }
             }
         }));
+        let inner = Arc::downgrade(&self.inner);
+        service.set_forget_requests(Arc::new(move |key| match inner.upgrade() {
+            Some(inner) => inner.stop_alls.forget(key),
+            None => Box::pin(async {}),
+        }));
         let _ = self.inner.retention.set(service);
     }
 
@@ -3834,6 +4067,15 @@ impl LineageRegistry {
         }
         let full;
         (full, *since_full) = crate::retention::next_pass(*since_full, clock_changed);
+        if full {
+            self.inner.stop_alls.prune(now_ms).await;
+        }
+        drop(service.sweep_exchanges_after_start(
+            now_ms,
+            full,
+            *startup,
+            self.inner.stopping.clone(),
+        ));
         if self.sweep(now_ms, full, *startup).await.is_err() {
             tracing::warn!(target: "retention", "retention sweep deferred; retrying next pass");
         }
@@ -3874,6 +4116,34 @@ impl LineageRegistry {
         class: Option<Option<broca_records::session_storage::StorageClass>>,
         repair: bool,
     ) -> Result<crate::store_open::ExpiryRead, OpenError> {
+        let need = if repair {
+            RepairNeed::Repair
+        } else {
+            RepairNeed::Refuse
+        };
+        self.expiry_read(runtime, key, run, class, need).await
+    }
+
+    /// What a bind learns about the expiry of a closed session. It only reports: recovery is
+    /// left to the ordinary opener, also when the expiry can't be judged without it.
+    pub(crate) async fn probe_bind_expiry(
+        &self,
+        runtime: &crate::store_open::StoreRuntime,
+        key: &LineageKey,
+        class: Option<Option<broca_records::session_storage::StorageClass>>,
+    ) -> Result<crate::store_open::ExpiryRead, OpenError> {
+        self.expiry_read(runtime, key, None, class, RepairNeed::Report)
+            .await
+    }
+
+    async fn expiry_read(
+        &self,
+        runtime: &crate::store_open::StoreRuntime,
+        key: &LineageKey,
+        run: Option<&str>,
+        class: Option<Option<broca_records::session_storage::StorageClass>>,
+        need: RepairNeed,
+    ) -> Result<crate::store_open::ExpiryRead, OpenError> {
         let now_ms = self
             .inner
             .retention
@@ -3891,12 +4161,18 @@ impl LineageRegistry {
             )
         };
         let mut read = check().await?;
+        if matches!(need, RepairNeed::Report) {
+            return Ok(read);
+        }
         if read.needs_repair {
-            if !repair {
+            if matches!(need, RepairNeed::Refuse) {
                 return Err(OpenError::NeedsRecovery);
             }
             match self.repair_damaged(key).await {
-                Ok(()) => read = check().await?,
+                Ok(()) => {
+                    read = check().await?;
+                    read.repaired = true;
+                }
                 Err(repair::NotRepaired::Running) => return Err(repair::still_repairing()),
                 // The operation's own read of the session refuses it.
                 Err(repair::NotRepaired::Failed(_)) => {}
@@ -3958,6 +4234,8 @@ struct Inner {
     session_address_inventory: std::sync::OnceLock<Arc<dyn broca_store::SessionAddressResolver>>,
     session_inventory_readiness: std::sync::OnceLock<Arc<dyn SessionInventoryReadiness>>,
     tool_route_health: std::sync::OnceLock<Arc<ToolRouteHealth>>,
+    spending_card_startup: std::sync::OnceLock<crate::spend_card::Startup>,
+    stop_alls: crate::stop_all::StopAlls,
     actor_idle_holds: Mutex<HashMap<LineageKey, (u64, Vec<&'static str>)>>,
     /// Subscribers to sessions nothing has written yet, by session. They are attached from the
     /// session's start once its first send creates it.
@@ -3997,7 +4275,8 @@ struct Inner {
     /// The admitter for sends carrying a fetch plan: it fetches from every provider the plan
     /// names and builds the manifest to freeze. Unset, a send carrying a plan is refused.
     plan_admitter: std::sync::OnceLock<Arc<dyn broca_fetch_plan::PlanAdmitter>>,
-    slots: Mutex<HashMap<LineageKey, Entry>>,
+    slots: Mutex<Slots>,
+    closed_payer_attempts: Mutex<Attempts>,
     next_gen: AtomicU64,
     /// Sessions being opened by a creating send or import the store actor serves, with the
     /// generation of that open and how the session it creates is placed. The opener takes it for
@@ -4015,6 +4294,7 @@ struct Inner {
     shutdown_report: Mutex<Option<ShutdownReport>>,
     restart_resume_generation: watch::Sender<u64>,
     sign_in_waits: crate::sign_in_waits::SignInWaits,
+    routing_hints: watch::Sender<()>,
     /// Every session's prompt-cache facts. Kept here rather than in the actor so they outlive
     /// the actor's idle close: a caller warms a session minutes after its last round.
     cache: crate::cache::CacheTable,
@@ -4028,7 +4308,7 @@ mod tests {
 
     use super::*;
 
-    struct NeverOpener;
+    pub(super) struct NeverOpener;
     #[async_trait]
     impl LineageOpener for NeverOpener {
         /// A session store whose runtime never opens: this opener keeps no sessions.
@@ -4198,6 +4478,7 @@ mod tests {
             Ok(ActorHandle {
                 gen,
                 tx: live_channel(),
+                session_id: None,
                 run_in_flight: Arc::new(AtomicU64::new(0)),
                 first_episode: Arc::new(std::sync::OnceLock::new()),
             })
@@ -4249,6 +4530,7 @@ mod tests {
                 return Ok(ActorHandle {
                     gen,
                     tx: live_channel(),
+                    session_id: None,
                     run_in_flight: Arc::new(AtomicU64::new(0)),
                     first_episode: Arc::new(std::sync::OnceLock::new()),
                 });
@@ -4267,6 +4549,7 @@ mod tests {
             Ok(ActorHandle {
                 gen,
                 tx,
+                session_id: None,
                 run_in_flight: Arc::new(AtomicU64::new(0)),
                 first_episode: Arc::new(std::sync::OnceLock::new()),
             })
@@ -4317,6 +4600,7 @@ mod tests {
                 handle: ActorHandle {
                     gen: 1,
                     tx: dead,
+                    session_id: None,
                     run_in_flight: Arc::new(AtomicU64::new(0)),
                     first_episode: Arc::new(std::sync::OnceLock::new()),
                 },
@@ -4358,6 +4642,7 @@ mod tests {
                 handle: ActorHandle {
                     gen: open_gen,
                     tx: dummy_tx,
+                    session_id: None,
                     run_in_flight: Arc::new(AtomicU64::new(0)),
                     first_episode: Arc::new(std::sync::OnceLock::new()),
                 },
@@ -4395,6 +4680,7 @@ mod tests {
                 handle: ActorHandle {
                     gen,
                     tx: dummy_tx,
+                    session_id: None,
                     run_in_flight: Arc::new(AtomicU64::new(0)),
                     first_episode: Arc::new(std::sync::OnceLock::new()),
                 },
@@ -4427,6 +4713,7 @@ mod tests {
                     handle: ActorHandle {
                         gen,
                         tx: dummy_tx,
+                        session_id: None,
                         run_in_flight: Arc::new(AtomicU64::new(0)),
                         first_episode: Arc::new(std::sync::OnceLock::new()),
                     },
@@ -4538,6 +4825,7 @@ mod tests {
             Ok(ActorHandle {
                 gen,
                 tx: live_channel(),
+                session_id: None,
                 run_in_flight: Arc::new(AtomicU64::new(0)),
                 first_episode: Arc::new(std::sync::OnceLock::new()),
             })
@@ -4636,6 +4924,7 @@ mod tests {
         let handle = ActorHandle {
             gen: 1,
             tx: mpsc::channel(1).0,
+            session_id: None,
             run_in_flight: Arc::new(AtomicU64::new(0)),
             first_episode: Arc::new(std::sync::OnceLock::new()),
         };
@@ -4662,6 +4951,7 @@ mod tests {
         let handle = ActorHandle {
             gen: 1,
             tx: mpsc::channel(1).0,
+            session_id: None,
             run_in_flight: Arc::clone(&gauge),
             first_episode: Arc::new(std::sync::OnceLock::new()),
         };

@@ -12,8 +12,9 @@ const ROUTED_CASES: [&str; 6] = [
 ];
 
 /// Labels the kit opens fork-case heads under, besides the case names themselves.
-const FIXTURE_LABELS: [&str; 5] = [
+const FIXTURE_LABELS: [&str; 6] = [
     "fork_answer_",
+    "answer_check_not_for_other_endings_fork",
     "fork-idle",
     "fork-isolation",
     "fork-callers",
@@ -84,7 +85,12 @@ impl Drop for AskCapture {
 }
 
 impl Shared {
-    pub(super) fn record_model_ingress(&self, session: &str, request: &Value, bytes: &[u8]) {
+    pub(super) fn record_model_ingress(
+        &self,
+        session: &str,
+        request: &Value,
+        bytes: &[u8],
+    ) -> usize {
         let messages = request
             .get("messages")
             .or_else(|| request.get("input"))
@@ -131,12 +137,10 @@ impl Shared {
             .entry(session.into())
             .or_default()
             .push((fork, bytes.to_vec()));
-        self.raw_bodies
-            .lock()
-            .unwrap()
-            .entry(session.into())
-            .or_default()
-            .push(bytes.to_vec());
+        let mut requests = self.raw_bodies.lock().unwrap();
+        let session_requests = requests.entry(session.into()).or_default();
+        session_requests.push(bytes.to_vec());
+        session_requests.len()
     }
 }
 

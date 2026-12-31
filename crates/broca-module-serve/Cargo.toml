@@ -83,6 +83,9 @@ subc-os = { workspace = true }
 cortexkit-log = { workspace = true }
 cortexkit-cli-output.workspace = true
 cortexkit-doctor.workspace = true
+cortexkit-causes.workspace = true
+cortexkit-restore.workspace = true
+subc-client-rs.workspace = true
 cortexkit-lease.workspace = true
 sha2 = { workspace = true, features = ["compress"] }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
@@ -118,6 +121,7 @@ libc = "0.2"
 rustix = { version = "1", default-features = false, features = ["fs", "process", "std"] }
 
 [dev-dependencies]
+broca-session-store = { path = "../broca-session-store", features = ["synthetic"] }
 ck-session-import = { path = "../ck-session-import" }
 broca-subc = { path = "../broca-subc", features = ["test-clock", "test-refusals"] }
 cortexkit-llm-tools = { workspace = true, features = ["test-vectors"] }
@@ -157,7 +161,6 @@ cortexkit-role-extractor-conformance = { workspace = true }
 # the Workers AI client's tests.
 cortexkit-role-classifier = { workspace = true, features = ["test-vectors"] }
 cortexkit-role-extractor = { workspace = true, features = ["test-vectors"] }
-subc-client-rs = { workspace = true }
 tokio-tungstenite.workspace = true
 # Tests and the live probe of the Clairic decision model (examples/clairic-live-probe.rs) use it
 # for gzip and zlib bodies and CRC checksums. Same backend tungstenite already builds, so the
@@ -178,3 +181,4 @@ test-hooks = ["broca-module/test-hooks"]
 # Real-daemon rigs only (the native release suites turn it on): credentials may also reach the
 # local machine, where the rigs' stand-in providers listen. See broca-provider's feature.
 test-loopback-credentials = ["broca-provider/test-loopback-credentials"]
+test-answer-check = ["broca-protocol/test-answer-check", "broca-module/test-answer-check"]

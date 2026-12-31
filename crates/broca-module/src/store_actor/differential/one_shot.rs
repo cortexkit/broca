@@ -14,6 +14,7 @@ async fn send(module: &Module, run_id: &str, text: &str, one_shot: bool) -> Send
         .route_submission(
             &module.key,
             crate::session_cmd::ActorSend {
+                opening_agent_id: None,
                 list_wait: Default::default(),
                 session_class: None,
                 retention: None,

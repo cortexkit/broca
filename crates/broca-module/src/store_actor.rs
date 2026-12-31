@@ -21,8 +21,8 @@
 //! - on opening the session, its unfinished run: a running one is ended `Interrupted`,
 //!   since only a process that ended without stopping it leaves one, and with no unfinished
 //!   run the queue drains;
-//! - going away when idle: in a module, through the registry's close, so a command racing
-//!   the close is answered `Reopen` and re-routed;
+//! - going away when idle: ordinary commands that race the registry's close are re-routed;
+//!   accepted owner payer observations finish on this writer before it closes;
 //! - a module stop: the running run is ended `Interrupted` with the shutdown seal, never
 //!   cancelled, since a cancel records a decision no caller made;
 //! - a head's file-source import into the empty session, and installing its compaction
@@ -66,6 +66,7 @@ use broca_session_store::record::{
     Billed, CancelPoint, CancelRequest, PartRef, QueueEnd, QueuedSend, Record, Retraction,
 };
 use broca_session_store::session::{Session, SessionError};
+use selected_turn::FirstToDrain;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -201,6 +202,10 @@ pub struct StoreActor<B: SessionBackend> {
     held_release_pending: Option<broca_core::tool_plane::SteerYield>,
     key: BindIdentity,
     session: Session<B>,
+    outgoing_receipts: Option<(
+        Arc<crate::store_status::outgoing::Snapshot>,
+        crate::store_status::outgoing::Selected,
+    )>,
     deletion_generation: u64,
     // Keep the address's own generation separate: an empty send key can't be found by key
     // lookup and must remain derivable even after another address raises the root's counter.
@@ -243,20 +248,36 @@ pub struct StoreActor<B: SessionBackend> {
     account_limit_retry: Option<account_limit_pause::WakeRetry>,
     spend_limit_timer: Option<spend_limit_pause::Timer>,
     queued_send_wait: Option<queued_send_wait::QueuedSendWait>,
+    held_queued_send: Option<queue_identity::HeldQueuedSend>,
+    retry_original_for_command: bool,
     /// Changes when a storage key arrives. `None` for an actor whose keys can't arrive later.
     keys_loaded: Option<tokio::sync::watch::Receiver<()>>,
     due_turn: Option<due_turn::DueTurn>,
+    /// The requests that stop everything the session runs, while they go on.
+    stop_alls: stop_all::StopAlls,
     #[cfg(test)]
     due_request_probe: Option<oneshot::Sender<bool>>,
     /// Set when ending a send that waited too long for the credential vault failed: when that is
     /// tried again at the earliest.
     vault_ends_not_before: u64,
+    queued_expiry_retry: Option<queued_send_wait::ExpiryRetry>,
+    queued_end_originals:
+        std::collections::HashMap<String, Option<queued_send_wait::MissingHelper>>,
+    /// Whether a stored vault wait can arm a timer. Ending a send still checks its queued record.
+    vault_wait_timers: std::collections::HashMap<String, bool>,
+    #[cfg(all(test, feature = "test-clock"))]
+    queue_timer_wakes: Option<Arc<std::sync::atomic::AtomicUsize>>,
     #[cfg(all(test, feature = "test-clock"))]
     spend_boundary_fault: std::sync::atomic::AtomicBool,
     #[cfg(all(test, feature = "test-clock"))]
     spend_release_config_fault: Arc<std::sync::atomic::AtomicBool>,
     spend_budget: Option<spend_limit_pause::TrackedBudget>,
     spend_release_scheduled: Option<RunId>,
+    marked_cancelled_run: Option<RunId>,
+    verified_pause_interrupt: bool,
+    ended_spend_pause: Option<crate::spend_card::Abandoned>,
+    terminal_spending: crate::spend_card::terminal::State,
+    terminal_retry: Option<terminal_retry::Pending>,
     /// The session's retention deadline and the older retention seconds its sends are held to.
     /// A closing actor keeps the deadline with its head (see `keep_closing_head`).
     retention_timer: expiry::Timer,
@@ -264,6 +285,8 @@ pub struct StoreActor<B: SessionBackend> {
     sign_in_in_flight: Option<account_limit_pause::TimedPause>,
     sign_in_open_owed: bool,
     sign_in_open_deadline: Option<tokio::time::Instant>,
+    sign_ins: Option<tokio::sync::watch::Receiver<()>>,
+    routing_hints: Option<tokio::sync::watch::Receiver<()>>,
     /// Set once the module stops the session: no queued send starts after it.
     stopping: bool,
     /// The seal of the run a graceful stop just stopped, for the run that seals it.
@@ -349,7 +372,7 @@ pub struct StoreActor<B: SessionBackend> {
     admit_mid_run_apply: bool,
     /// Whether each queued ordered send names `idle_start`, as `ordered::order_starts_runs`
     /// read it from its records.
-    ordered_starts: std::sync::Mutex<std::collections::HashMap<String, bool>>,
+    ordered_starts: ordered::OrderedStarts,
     /// The seq the next record would have taken when this actor created the session, set only
     /// when it did. A session it created that still has it when the actor closes holds nothing
     /// anyone sent, and is deleted (see [`StoreActor::created_here`]).
@@ -430,6 +453,8 @@ struct ActiveRun {
     restart_from_seq: Option<u64>,
     /// The pause this task was started specifically to cancel, not a Stop it received later.
     cancelling_pause: Option<broca_protocol::PauseReason>,
+    /// The task was dispatched to let a paused run go on and has not done so yet.
+    resume_pending: bool,
     run_id: RunId,
     one_shot: bool,
     account_limit_resume: bool,
@@ -453,6 +478,7 @@ struct ActiveRun {
     /// and without an end when the send can only be taken back meanwhile. With either, the run
     /// may start only while the send is still queued.
     start_by: Option<u64>,
+    account_attempt: Option<account_refusal::AccountAttempt>,
     done: JoinHandle<StoreRunEnd>,
     /// The run's in-flight model step, which the run loop keeps current and `run.status`
     /// serves for the active run.
@@ -469,6 +495,7 @@ struct ActiveRun {
     steer_yields: tokio::sync::watch::Sender<broca_core::tool_plane::SteerYieldState>,
     /// The run's shutdown seal, which a graceful stop trips (`stop_for_shutdown`).
     seal: broca_core::ShutdownSeal,
+    terminal_retry: Option<crate::spend_card::terminal::Context>,
 }
 
 /// A run to start: the send's request and what the run's start records about the send.
@@ -535,6 +562,7 @@ struct Prepared {
 /// What a run drained from the queue starts from.
 struct Drained {
     submission: broca_protocol::SubmissionId,
+    account_attempt: Option<account_refusal::AccountAttempt>,
     /// The queued record selected a fresh-turn level, possibly Standard by omission.
     frozen_tier: bool,
     /// When the queued send's message was accepted, which the message keeps.
@@ -574,17 +602,22 @@ enum Event {
     AccountLimit(account_limit_pause::TimedPause),
     /// The person's usable sign-ins changed while the session's run waits for one.
     SignInsChanged,
+    RoutingChanged,
     SpendLimit,
     /// The run of a queued send that waits is asked for again.
     QueuedSend,
+    QueuedExpiry,
     /// A storage key arrived while a queued send waits for something that wasn't there.
     KeyLoaded,
     /// The model list was checked for the queued send that starts next.
     ListChecked,
+    /// A request that stopped everything the session was running is over.
+    StopAllOver,
     /// A queued send waited for the credential vault as long as it may.
     VaultDeadline,
     /// A restart pause refused for the moment is tried again.
     RestartRetry,
+    TerminalRetry,
 }
 
 /// The next record of a warm the active run's keep-warm sent, or never when it keeps none.
@@ -654,6 +687,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let exit = self
             .serve_until_exit(&mut commands, None, idle_ttl, None, None)
             .await;
+        let exit = self.drain_owner_observations(&mut commands, exit).await;
         if self.run.is_none() {
             self.finish_pending_warm().await;
         }
@@ -661,7 +695,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         self.finish_pending_warm().await;
         self.collect_on_exit(&exit).await;
         if !self.session.unsynced() && !self.session.poisoned() {
-            self.retire_recovery();
+            self.retire_recovery().await;
         }
         self.session
     }
@@ -677,6 +711,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         Self {
             key,
             session,
+            outgoing_receipts: None,
             deletion_generation: 0,
             forgotten_generation: None,
             cache_evidence: None,
@@ -700,22 +735,37 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             account_limit_retry: None,
             spend_limit_timer: None,
             queued_send_wait: None,
+            held_queued_send: None,
+            retry_original_for_command: false,
             keys_loaded: None,
             due_turn: None,
+            stop_alls: Default::default(),
             #[cfg(test)]
             due_request_probe: None,
             vault_ends_not_before: 0,
+            queued_expiry_retry: None,
+            queued_end_originals: Default::default(),
+            vault_wait_timers: Default::default(),
+            #[cfg(all(test, feature = "test-clock"))]
+            queue_timer_wakes: None,
             #[cfg(all(test, feature = "test-clock"))]
             spend_boundary_fault: Default::default(),
             #[cfg(all(test, feature = "test-clock"))]
             spend_release_config_fault: Default::default(),
             spend_budget: None,
             spend_release_scheduled: None,
+            marked_cancelled_run: None,
+            verified_pause_interrupt: false,
+            ended_spend_pause: None,
+            terminal_spending: Default::default(),
+            terminal_retry: None,
             retention_timer: Default::default(),
             sign_in_check: None,
             sign_in_in_flight: None,
             sign_in_open_owed: false,
             sign_in_open_deadline: None,
+            sign_ins: None,
+            routing_hints: None,
             stopping: false,
             stopped_seal: None,
             billing: None,
@@ -770,6 +820,23 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         }
     }
 
+    pub(crate) fn with_outgoing_receipts(
+        mut self,
+        snapshot: Option<Arc<crate::store_status::outgoing::Snapshot>>,
+    ) -> Self {
+        self.outgoing_receipts = snapshot
+            .filter(|snapshot| !snapshot.is_empty())
+            .map(|snapshot| {
+                let selected = snapshot.select_names(
+                    &self.session.head().triple,
+                    self.session.operations().owner.opening_agent_id.as_ref(),
+                    None,
+                );
+                (snapshot, selected)
+            });
+        self
+    }
+
     fn track_recovery(&mut self) -> std::io::Result<()> {
         if self.recovery_registered {
             return Ok(());
@@ -787,14 +854,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         Ok(())
     }
 
-    /// Retires the session's recovery registration once its durable state owes a boot nothing,
-    /// by the boot sweep's own rule (`recovery::needs_recovery`): a run paused for sign-in on an
-    /// account routing didn't choose stays paused but is retired, unless it is a kept chat's,
-    /// since opening does nothing for it. A session whose latest run asked for warming stays
-    /// registered, so a restart can find it and rebuild its warming timer; the boot sweep retires it.
-    fn retire_recovery(&mut self) {
+    /// Retires a session with nothing for boot to do, unless it has marked work that a later
+    /// reader must find or boot may need to restore its warming timer.
+    async fn retire_recovery(&mut self) {
         if self.run.is_some()
-            || crate::store_open::recovery::needs_recovery(
+            || crate::store_open::recovery::keeps_recovery_registration(
                 self.session.operations(),
                 self.billing.is_some(),
                 Some((
@@ -806,6 +870,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             return;
         }
         if let Some(root) = &self.recovery_index {
+            if self.reads_refusal_mode() {
+                for pending in &self.session.operations().queue {
+                    if !self.pending_original(pending).await.allows_action() {
+                        return;
+                    }
+                }
+            }
             match crate::store_open::recovery_index::remove(
                 root,
                 &broca_session_store::backend::SessionAddr(broca_core::session_addr(&self.key)),
@@ -953,6 +1024,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             | Exit::Cut(_) => life.registry.begin_close(&self.key, life.gen),
             Exit::Closed | Exit::Stop => None,
         };
+        let exit = self.drain_owner_observations(&mut commands, exit).await;
         // Sends still waiting for a sign-in probe's decision are answered so their callers
         // re-route through the registry, as commands that raced the close are.
         for command in std::mem::take(&mut self.awaiting_probe) {
@@ -988,7 +1060,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         // Paused cancellation and queue retraction can finish without a run task returning.
         // Retire their registration while the lease is still held, only from durable state.
         if !self.session.unsynced() && !write_failed {
-            self.retire_recovery();
+            self.retire_recovery().await;
         }
         if matches!(exit, Exit::Idle | Exit::Parked(_)) && !untouched && !write_failed {
             self.keep_closing_head(&life.registry).await;
@@ -1091,11 +1163,15 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             Some(tokio::time::Instant::now() + std::time::Duration::from_secs(120));
         // The session feeds its media from before its first write here.
         self.media_open().await;
+        self.sign_ins = self
+            .registry
+            .as_ref()
+            .map(|registry| registry.sign_in_waits().changes());
         self.recover().await;
         if !self.sign_in_open_owed {
             self.sign_in_open_deadline = None;
         }
-        self.retire_recovery();
+        self.retire_recovery().await;
         if !self
             .registry
             .as_ref()
@@ -1123,31 +1199,37 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let mut admitted_due_turn = false;
         #[cfg(test)]
         let mut due_request = None;
-        let mut sign_ins = self
-            .registry
-            .as_ref()
-            .map(|registry| registry.sign_in_waits().changes());
         // What the registry was last told about a run that waits for a sign-in.
         let mut noted_sign_in = None;
         loop {
+            if self.gated_queued_send_can_retry() {
+                self.settle_held_queued_send().await;
+            }
             if let Some(pending) = saved_wake.due(self) {
                 Box::pin(self.resume_saved_held()).await;
                 saved_wake.resumed(self, pending);
             }
             if answered && self.run.is_none() && self.session.poisoned() {
-                return self.write_failed_exit().await;
+                if let Some(exit) = self.after_failed_write().await {
+                    return exit;
+                }
             }
             self.probe_sign_in().await;
             // What the last event's writes handed over, before anything else reads the index.
             self.absorb_media();
-            let expiry_deadline = self
-                .retention_timer
-                .deadline(
-                    &self.session,
-                    self.run.is_some(),
-                    self.retention_clock.as_ref(),
-                )
-                .await;
+            // A session isn't deleted while its modules are being asked to stop its work: the answer
+            // couldn't be kept. That takes some seconds at most.
+            let expiry_deadline = if self.stop_alls.hold_runs() {
+                None
+            } else {
+                self.retention_timer
+                    .deadline(
+                        &self.session,
+                        self.run.is_some(),
+                        self.retention_clock.as_ref(),
+                    )
+                    .await
+            };
             let next_look = match self.expires(expiry_deadline, &clock) {
                 Ok(deadline) => {
                     // Closing waits for a cache refresh already sent: the provider bills it and
@@ -1162,6 +1244,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             };
             // A release that isn't due yet is pending: work or a harness move holds it.
             self.release_reply(false);
+            self.check_vault_wait_timers().await;
             if let Some(gauge) = gauge {
                 gauge.store(
                     u64::from(self.run.is_some()),
@@ -1177,6 +1260,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 }
             }
             let waits_for_sign_in = self.waits_for_sign_in();
+            let watches_account = self.account_wait_watches_changes();
             if let Some(registry) = &self.registry {
                 if noted_sign_in != Some(waits_for_sign_in) {
                     registry.sign_in_waits().note(&self.key, waits_for_sign_in);
@@ -1186,9 +1270,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             let spend_deadline = self.spend_deadline();
             let spend_due = spend_deadline.is_some_and(|deadline| deadline <= (self.now_ms)());
             let queued_send_deadline = self.queued_send_deadline();
+            let queued_expiry = self.queued_expiry_deadline();
             let waits_for_helper = self.queued_send_waits_for_helper();
             let vault_deadline = self.vault_wait_deadline();
             let restart_retry_at = self.restart_retry.at();
+            let terminal_retry_at = self.terminal_retry_at();
             let wait_for_saved_readiness = self.saved_held_ready();
             let admits_due_turn = self.admits_due_turn();
             #[cfg(test)]
@@ -1202,22 +1288,26 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             let serves_commands = self.serves_commands(commands);
             #[cfg(test)]
             let cancel_recorded = self.due_cancel_recorded();
+            let holds_runs = self.stop_alls.hold_runs();
+            let holds_writer = self.holds_paused_writer();
             let built = media_built(&mut self.media_build);
             let list_checked = due_turn::list_checked(&mut self.due_turn);
+            let stop_all_over = stop_all::over(&mut self.stop_alls);
             let summarized = apply_view::summary_built(&mut self.summary_build);
             let probe_wake = self
                 .sign_in_open_deadline
-                .filter(|_| self.sign_in_open_owed)
+                .filter(|_| self.sign_in_open_owed && !holds_runs)
                 .map(|deadline| {
                     deadline
                         .min(tokio::time::Instant::now() + std::time::Duration::from_millis(250))
                 });
             let timed_pause = self.account_limit_timer.clone().filter(|_| {
-                self.registry.as_ref().is_none_or(|registry| {
-                    registry.restart_resume_ready()
-                        && !registry.is_stopping()
-                        && !registry.is_accepting_drain()
-                })
+                !holds_runs
+                    && self.registry.as_ref().is_none_or(|registry| {
+                        registry.restart_resume_ready()
+                            && !registry.is_stopping()
+                            && !registry.is_accepting_drain()
+                    })
             });
             let account_deadline = timed_pause.as_ref().map(|pause| {
                 let retry = self.account_limit_retry.as_ref();
@@ -1242,7 +1332,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             };
             let event = match self.run.as_mut() {
                 _ if stop.is_some() => {
-                    drop((built, list_checked, summarized, warmed));
+                    drop((built, list_checked, stop_all_over, summarized, warmed));
                     Event::Command(stop)
                 }
                 // Until the run's start is durable, commands wait while its admission is in
@@ -1262,14 +1352,16 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                             return Some(request);
                         }
                         active.link.next().await
-                    }, if !active.writer_gone => Event::Request(request),
+                    }, if !active.writer_gone && !holds_writer => Event::Request(request),
                     end = &mut active.done => Event::Done(end),
-                    _ = clock_changes.changed(), if vault_deadline.is_some() => continue,
+                    _ = clock_changes.changed(), if vault_deadline.is_some() || queued_expiry.is_some() => continue,
+                    _ = expiry::wait(queued_expiry, &clock) => Event::QueuedExpiry,
                     _ = expiry::wait(vault_deadline, &clock) => Event::VaultDeadline,
                     result = warmed, if has_warm => Event::Warmed(result),
                     built = built => Event::MediaBuilt(built),
                     summarized = summarized => Event::SummaryBuilt(summarized),
                     () = list_checked => Event::ListChecked,
+                    () = stop_all_over => Event::StopAllOver,
                     command = commands.recv_beside(active.started), if serves_commands => {
                         Event::Command(command)
                     }
@@ -1277,10 +1369,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 None => tokio::select! {
                     biased;
                     _ = seal.cancelled() => return Exit::Stop,
+                    _ = terminal_retry::wait(terminal_retry_at) => Event::TerminalRetry,
                     _ = saved_wake.wait(self.registry.as_ref()), if wait_for_saved_readiness => continue,
                     _ = async { if !spend_due { expiry::wait(spend_deadline, &clock).await; } } => Event::SpendLimit,
                     _ = clock_changes.changed() => continue,
-                    () = crate::sign_in_waits::changed(&mut sign_ins), if waits_for_sign_in => Event::SignInsChanged,
+                    () = queued_send_wait::changed(&mut self.sign_ins), if waits_for_sign_in || watches_account => Event::SignInsChanged,
                     _ = async {
                         match probe_wake {
                             Some(wake) => tokio::time::sleep_until(wake).await,
@@ -1291,13 +1384,16 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     result = warmed, if has_warm => Event::Warmed(result),
                     built = built => Event::MediaBuilt(built),
                     summarized = summarized => Event::SummaryBuilt(summarized),
+                    () = stop_all_over => Event::StopAllOver,
                     command = commands.recv() => Event::Command(command),
                     _ = expiry::wait(account_deadline, &clock) => {
                         Event::AccountLimit(timed_pause.expect("an account-limit timer is armed"))
                     },
                     _ = expiry::wait(vault_deadline, &clock) => Event::VaultDeadline,
+                    _ = expiry::wait(queued_expiry, &clock) => Event::QueuedExpiry,
                     _ = expiry::wait(queued_send_deadline, &clock) => Event::QueuedSend,
-                    () = queued_send_wait::key_loaded(&mut self.keys_loaded), if waits_for_helper => {
+                    () = queued_send_wait::changed(&mut self.routing_hints), if watches_account => Event::RoutingChanged,
+                    () = queued_send_wait::changed(&mut self.keys_loaded), if waits_for_helper => {
                         Event::KeyLoaded
                     }
                     () = list_checked => Event::ListChecked,
@@ -1334,6 +1430,14 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 .hold_kind()
                 .map(|kind| (kind, tokio::time::Instant::now()));
             let mut phases = send_preview::SendPhases::default();
+            #[cfg(all(test, feature = "test-clock"))]
+            if let Some(wakes) = self
+                .queue_timer_wakes
+                .as_ref()
+                .filter(|_| matches!(event, Event::QueuedSend | Event::VaultDeadline))
+            {
+                wakes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             match event {
                 Event::IdleDeadline => {
                     if let Some(exit) = self.at_idle_deadline(idle_since.elapsed()).await {
@@ -1365,15 +1469,30 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         tracing::warn!(target: "broca.store_actor", %error, "account-limit wake could not be recovered");
                     }
                 }
-                Event::SignInsChanged => self.owe_sign_in_look(),
+                Event::SignInsChanged if waits_for_sign_in => self.owe_sign_in_look(),
+                Event::SignInsChanged | Event::RoutingChanged => {
+                    self.account_dependencies_changed().await
+                }
                 Event::SpendLimit => self.wake_spend_limit().await,
                 Event::QueuedSend => self.wake_queued_send().await,
+                Event::QueuedExpiry => self.wake_queued_expiry().await,
                 Event::KeyLoaded => self.key_loaded_for_queued_send().await,
                 Event::ListChecked => self.due_list_checked().await,
+                Event::StopAllOver => self.stop_all_over().await,
                 Event::VaultDeadline => self.vault_deadline_passed().await,
                 Event::RestartRetry => self.retry_restart_resume().await,
+                Event::TerminalRetry => self.retry_terminal().await,
                 Event::Command(None) => return Exit::Closed,
                 Event::Command(Some(command)) => {
+                    // A command may replace a waiting occurrence of the same submission ID.
+                    self.vault_wait_timers.clear();
+                    let retry_original = self.queued_original_retry_exhausted()
+                        && !matches!(
+                            &command,
+                            LineageCmd::StopAll(_)
+                                | LineageCmd::Cancel { .. }
+                                | LineageCmd::CancelFrom { .. }
+                        );
                     if worked {
                         idle_deadline = idle_after(tokio::time::Instant::now());
                     }
@@ -1426,10 +1545,15 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         idle_since = tokio::time::Instant::now();
                         continue;
                     }
-                    if self
+                    self.retry_original_for_command = retry_original;
+                    let closes = self
                         .handle_with_preview(command, Some(commands), &mut phases)
-                        .await
-                    {
+                        .await;
+                    if !closes && retry_original && self.queued_original_retry_exhausted() {
+                        self.drain().await;
+                    }
+                    self.retry_original_for_command = false;
+                    if closes {
                         self.report_event_hold(hold, commands, &phases);
                         return Exit::Idle;
                     }
@@ -1458,6 +1582,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 }
             }
             self.release_held_after_steer().await;
+            self.answer_stop_alls().await;
             self.settle_queued_send_wait().await;
             self.settle_due_turn().await;
             self.retry_views(commands).await;
@@ -1510,15 +1635,38 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 | Event::AccountLimit(_)
                 | Event::SpendLimit
                 | Event::QueuedSend
+                | Event::QueuedExpiry
+                | Event::RoutingChanged
                 | Event::KeyLoaded
                 | Event::ListChecked
+                | Event::StopAllOver
                 | Event::VaultDeadline
                 | Event::RestartRetry
+                | Event::TerminalRetry
                 | Event::SignInsChanged => {
                     unreachable!("no command is read here, and no idle deadline is waited on")
                 }
             }
         }
+    }
+
+    /// A task already rechecking a paused run's sign-in or spending limit can reach the writer
+    /// before the stops are over. Leave its request in the channel unless it has already resumed
+    /// the run or it now needs to finish a cancellation.
+    fn holds_paused_writer(&mut self) -> bool {
+        let Some(active) = self.run.as_mut() else {
+            return false;
+        };
+        let operations = self.session.operations();
+        if operations.run_going {
+            active.resume_pending = false;
+        }
+        self.stop_alls.hold_runs()
+            && active.resume_pending
+            && !active.cancel.is_cancelled()
+            && operations.run.as_ref().is_some_and(|run| {
+                run.run_id == active.run_id.0 && run.paused.is_some() && run.finished.is_none()
+            })
     }
 
     #[cfg(test)]
@@ -1569,6 +1717,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             return false;
         }
         match command {
+            LineageCmd::ObserveOwnerPayer { request, reply } => {
+                let _ = reply.send(self.observe_owner_payer(*request).await);
+                false
+            }
             LineageCmd::Import { request, reply } => {
                 let (outcome, retire) = self.inline_import(*request).await;
                 let _ = reply.send(outcome);
@@ -1584,6 +1736,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     title,
                     run_id: assigned,
                     request,
+                    opening_agent_id,
                     kind,
                     key,
                     skip_materialization,
@@ -1780,6 +1933,14 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 // then cancels the running run; its message runs next.
                 let interrupting =
                     order.is_none() && delivery == broca_protocol::Delivery::Interrupt;
+                if self.current_terminal_quarantined()
+                    && (interrupting || delivery == broca_protocol::Delivery::Steer)
+                {
+                    let _ = reply.send(SendOutcome::Error(
+                        crate::spend_card::terminal::REFUSAL.to_owned(),
+                    ));
+                    return false;
+                }
                 if let Some(order) = &order {
                     let admitted = match self.ordered_sender(&request, order, &key) {
                         Ok(owner) => match &order.template {
@@ -1815,18 +1976,14 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 // A plan-named module's keyed send takes the run id its `send_id` derives only
                 // while no other sender's send holds it; another sender's send under the same
                 // `send_id` is a different send.
-                let run_id = match send_phase!(
+                let sender = ordered_by.as_ref().or(request.principal.as_ref());
+                let (run_id, senders) = match send_phase!(
                     phases,
                     SenderLookup,
-                    self.sender_run_id(
-                        assigned.as_ref(),
-                        &run_id,
-                        &key,
-                        ordered_by.as_ref().or(request.principal.as_ref()),
-                    )
-                    .await
+                    self.sender_run_id(assigned.as_ref(), &run_id, &key, sender)
+                        .await
                 ) {
-                    Ok(run_id) => run_id,
+                    Ok(resolved) => resolved,
                     Err(error) => {
                         warn_refusal(
                             &self.key,
@@ -1886,6 +2043,15 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     }
                 };
                 log_admitted_epoch(&self.key, stamped_scope.as_ref(), scope.as_ref());
+                if key.is_keyed() {
+                    if let Some(outcome) =
+                        send_phase!(phases, QueueLookup, self.held_queued_repeat(&run_id).await)
+                    {
+                        phases.details.branch = Some("queued_reply");
+                        let _ = reply.send(outcome);
+                        return false;
+                    }
+                }
                 // The session's tools come next. The session's creating send froze them, so a
                 // later send naming tools is refused before any retry, queue or steer path
                 // could ignore them. A send retrying one the session recorded under the same
@@ -1933,10 +2099,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     .as_ref()
                     .filter(|_| session_model::leaves_model(&request))
                     .and_then(|plan| plan.model_check.clone());
-                if let Some(plan) = plan {
+                if let Some(plan) = plan.as_deref() {
                     if self.session.operations().owner.needs_admission() {
-                        match plan.manifest {
-                            Some(fetched) => manifest = Some(fetched),
+                        match plan.manifest.as_ref() {
+                            Some(fetched) => manifest = Some(Arc::clone(fetched)),
                             // The serve layer saw a run when it checked the plan, so it fetched
                             // nothing, yet the session has none: the caller retries the send so
                             // the plan is checked against one history, as today.
@@ -1951,7 +2117,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         }
                     } else if self.retries_admission(&key, &run_id) {
                         if let Err(refusal) =
-                            retries::creating_plan(&mut request, frozen.as_deref(), &plan)
+                            retries::creating_plan(&mut request, frozen.as_deref(), plan)
                         {
                             let _ = reply.send(refusal);
                             return false;
@@ -2014,6 +2180,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         }
                         Ok(Keyed::Fresh(digest)) => identity = Some(digest),
                         Ok(Keyed::Resume) => {
+                            if self.inert_run() {
+                                let _ = reply
+                                    .send(SendOutcome::Error(unserved("resuming this stored run")));
+                                return false;
+                            }
                             phases.details.branch = Some("resume_auth");
                             // `keyed` found this `auth` to be the one the run was started with, and
                             // the run recorded the sign-in that came of it. A resume goes on with
@@ -2035,6 +2206,16 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                                 // The resumed run's start is already durable, with its marks.
                                 message_marks: None,
                             };
+                            if self.stop_alls.hold_runs() && !self.is_accepting_drain() {
+                                // Its sender needn't ask again: the run goes on by itself then.
+                                self.stop_alls.defer_send(start);
+                                let _ = reply.send(SendOutcome::Paused {
+                                    delivered: Some(turn_receipt(&run_id)),
+                                    run_id,
+                                    reason: broca_protocol::PauseReason::AuthRequired,
+                                });
+                                return false;
+                            }
                             let mode =
                                 send_phase!(phases, SignIn, self.sign_in_recheck_mode().await);
                             if self.is_accepting_drain() {
@@ -2070,11 +2251,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 }
                 // A send that still waits keeps its key: a repeat is answered here, before the key
                 // can also become a steer, start a run or end one. This comes before its model and
-                // plan are looked at, since the session's choice can be another by now. A repeated
-                // interrupt goes on with its answer while a run is paused, which it may still have
-                // to end. A run that is active was told to stop by the first one, or started later,
-                // so the interrupt isn't about it.
-                let ends_pause = interrupting && self.run.is_none();
+                // plan are looked at, since the session's choice can be another by now. Only an
+                // ordinary interrupt goes on while a run is paused, which it may still have to end.
+                // A retry never interrupts an active run: the original send already signalled it
+                // or was queued for another run.
+                let ends_pause = interrupting && self.run.is_none() && self.running().is_some();
                 let mut waiting = None;
                 let mut compare_filled = false;
                 if identity.is_some() {
@@ -2087,12 +2268,36 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         delivery,
                         order: order.as_ref(),
                     };
-                    let answer =
-                        send_phase!(phases, QueueLookup, self.retry_of_queued_send(repeat).await);
+                    let answer = match send_phase!(
+                        phases,
+                        QueueLookup,
+                        self.retry_before_new_send(
+                            repeat,
+                            &key,
+                            ordered_by.as_ref().or(request.principal.as_ref()),
+                            senders.as_deref(),
+                            plan.as_deref(),
+                            opening_agent_id.as_ref(),
+                        )
+                        .await
+                    ) {
+                        Ok(answer) => answer,
+                        Err(outcome) => {
+                            let _ = reply.send(outcome);
+                            return false;
+                        }
+                    };
                     match answer {
                         None => {}
                         Some(answer) if queued::can_be_filled_in(&answer) => compare_filled = true,
-                        Some(answer) if ends_pause && queued::is_pending(&answer) => {
+                        Some(answer) if ends_pause && self.checks_queued_originals() => {
+                            if self.interrupt_for_pending(&answer).await {
+                                self.end_paused_for_send(mailbox, phases).await;
+                            }
+                            let _ = reply.send(answer);
+                            return false;
+                        }
+                        Some(answer) if ends_pause && self.ordinary_pending(&answer) => {
                             waiting = Some(answer);
                         }
                         Some(answer) => {
@@ -2148,7 +2353,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     ));
                     return false;
                 }
-                let steering = order.is_none() && delivery == broca_protocol::Delivery::Steer;
+                let requested_steer =
+                    order.is_none() && delivery == broca_protocol::Delivery::Steer;
+                let steering = requested_steer && !self.inert_run();
                 // A steer, an interrupt, or a delivery list that can join a run takes every
                 // runner parameter it left to the session from the session's latest run
                 // (llm-runner: a steer or interrupt "takes every parameter the runner freezes
@@ -2189,7 +2396,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                             return false;
                         }
                     };
-                    if selection.is_none() && !joins && !steering && !interrupting {
+                    if selection.is_none() && !joins && !requested_steer && !interrupting {
                         let _ = reply.send(SendOutcome::DeliveryRefused {
                             code: "invalid_params",
                             field: "model",
@@ -2244,7 +2451,14 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     let answer =
                         send_phase!(phases, QueueLookup, self.retry_of_queued_send(repeat).await);
                     match answer {
-                        Some(answer) if ends_pause && queued::is_pending(&answer) => {
+                        Some(answer) if ends_pause && self.checks_queued_originals() => {
+                            if self.interrupt_for_pending(&answer).await {
+                                self.end_paused_for_send(mailbox, phases).await;
+                            }
+                            let _ = reply.send(answer);
+                            return false;
+                        }
+                        Some(answer) if ends_pause && self.ordinary_pending(&answer) => {
                             waiting = Some(answer);
                         }
                         Some(answer) => {
@@ -2289,10 +2503,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 // A run paused for sign-in or an account limit still owns the session: another
                 // send is neither queued behind it nor driven against it. A steer can join a run
                 // paused for restart or waiting on a provider hold. An ordered send waits behind a pause,
-                // unless its list could start one. An interrupt can't end a run waiting on calls
-                // a provider holds; it ends any other paused run (`interrupt_paused`). A run
+                // unless its list could start one. An interrupt can't end a ToolHeld pause;
+                // an explicit spending close-out may still owe held-call cleanup. A run
                 // whose sign-in probe is still deciding is paused all the same.
-                if self.run.is_none() || self.sign_in_probing() {
+                if !self.inert_run() && (self.run.is_none() || self.sign_in_probing()) {
                     if let Some((paused, reason)) = self.paused() {
                         let paused_run = paused.clone();
                         let starts_runs = order
@@ -2403,29 +2617,43 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         .steer(start, stop_sequences_named, &mut reply, mailbox, phases)
                         .await;
                     let _ = reply.send(outcome);
-                } else if interrupting && self.run.is_some() {
+                } else if !self.inert_run() && interrupting && self.run.is_some() {
                     phases.details.branch = Some("interrupt_active");
                     // The order guarantees that the interrupt's message is durable and queued
                     // ahead of every plain send before the running run is told to stop. A crash
-                    // in between leaves the run unfinished with the interrupt at the queue's
-                    // head, which the next open seals and drains (`recover`). The run ends
-                    // `Cancelled`, and its end drains the interrupt.
+                    // in between leaves the record for recovery. The interrupt can end the run
+                    // even if an earlier interrupt with `refuse_spend_limit` blocks the next start.
                     let outcome = self
                         .queue(start, delivery, &mut reply, mailbox, phases)
                         .await;
-                    if matches!(outcome, SendOutcome::Pending { .. }) {
-                        if let Some(active) = &self.run {
+                    if self.verified_ordinary_pending(&outcome).await {
+                        if let Some(active) =
+                            self.run.as_ref().filter(|run| run.terminal_retry.is_none())
+                        {
                             send_phase!(phases, InterruptSignal, active.cancel.cancel());
                         }
                     }
                     let _ = reply.send(outcome);
-                } else if let Some((paused, _)) = self.paused().filter(|_| interrupting || steering)
+                } else if interrupting && self.terminal_waits_for_retry() {
+                    let outcome = self
+                        .interrupt_parked(start, &mut reply, mailbox, phases)
+                        .await;
+                    let _ = reply.send(outcome);
+                } else if interrupting && self.inert_run() && self.run.is_none() {
+                    phases.details.branch = Some("interrupt_parked");
+                    let outcome = self
+                        .interrupt_parked(start, &mut reply, mailbox, phases)
+                        .await;
+                    let _ = reply.send(outcome);
+                } else if let Some((paused, _)) = self
+                    .paused()
+                    .filter(|_| !self.inert_run() && (interrupting || steering))
                 {
                     // Only what the pause check above lets through gets here: an interrupt behind
                     // any pause but calls a provider holds, and a steer behind a restart.
                     let outcome = if interrupting {
                         phases.details.branch = Some("interrupt_paused");
-                        self.interrupt_paused(start, &mut reply, mailbox, phases)
+                        self.interrupt_parked(start, &mut reply, mailbox, phases)
                             .await
                     } else {
                         phases.details.branch = Some("steer_restart_paused");
@@ -2459,7 +2687,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     let outcome = self
                         .queue(start, delivery, &mut reply, mailbox.as_deref_mut(), phases)
                         .await;
-                    let queued = matches!(outcome, SendOutcome::Pending { .. });
+                    let queued = self.ordinary_pending(&outcome);
                     let _ = reply.send(outcome);
                     if queued {
                         self.drain_for(None, mailbox, phases).await;
@@ -2522,6 +2750,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     self.cancel_from(&run_id, at, principal.as_ref(), &scope)
                         .await,
                 );
+                false
+            }
+            LineageCmd::StopAll(ask) => {
+                Box::pin(self.stop_all(*ask)).await;
                 false
             }
             LineageCmd::Retract {
@@ -2858,49 +3090,6 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 );
             }
         }
-    }
-
-    /// The run recovery carries on or ends: the session's unfinished `run`, under the request
-    /// its start froze. The resumed run renders from its start record, not from this request;
-    /// the request names what the executor resolves the run's provider by.
-    fn recovery_start(
-        &self,
-        run: &broca_session_store::fold::operations::Run,
-    ) -> Result<Start, PartReadError> {
-        let start = run
-            .start
-            .as_ref()
-            .ok_or_else(|| format!("the run {} has no start in the session", run.run_id))
-            .map_err(PartReadError::Damaged)?;
-        let admission = admission_checked(start, &self.parts)?;
-        let request = serde_json::from_value(serde_json::json!({
-            "model": admission.model,
-            "input": [],
-            "tools": admission.tools,
-            "policy_allowed": admission.tools.iter().map(|tool| &tool.name).collect::<Vec<_>>(),
-            "tool_choice": admission.tool_choice,
-            "generation": admission.generation,
-            "stop_when": admission.stop_when,
-            "context_limit": admission.context_limit,
-            "on_restart": admission.on_restart,
-        }))
-        .map_err(|error| PartReadError::Damaged(format!("the run's frozen request: {error}")))?;
-        Ok(Start {
-            conversation_key: None,
-            run_id: RunId(run.run_id.clone()),
-            one_shot: false,
-            request,
-            title: None,
-            send_id: None,
-            identity: None,
-            sent_by: None,
-            scope: self.ownership().map_err(PartReadError::Damaged)?.scope,
-            // The run renders from its own start, which recorded any manifest and label.
-            manifest: None,
-            session_class: None,
-            prepared: Prepared::default(),
-            message_marks: None,
-        })
     }
 
     /// The first class a run recorded, including a later adoption on an unlabelled session.
@@ -3579,7 +3768,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// run a new send would have to wait behind.
     fn running(&self) -> Option<&broca_session_store::fold::operations::Run> {
         let run = self.session.operations().run.as_ref()?;
-        (run.finished.is_none() && (self.run.is_some() || run.paused.is_some())).then_some(run)
+        (run.finished.is_none() && (self.run.is_some() || run.paused.is_some() || self.inert_run()))
+            .then_some(run)
     }
 
     /// Whether the session recorded a send retried with the caller's `send_id` under run
@@ -3670,6 +3860,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 });
             }
         }
+        if self.terminal_spending.blocked(&active.run_id.0) {
+            return;
+        }
         if active.cancelling_pause == Some(broca_protocol::PauseReason::Restart)
             && self
                 .session
@@ -3696,8 +3889,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// The run's task ended: answer a sender still waiting whose run never started, then start
     /// the next queued send. If a drained run is refused at admission, end its queued send
     /// with the refusal and try the next one.
-    async fn finish_run(&mut self, end: Result<StoreRunEnd, tokio::task::JoinError>) {
-        if end.as_ref().is_err_and(|error| error.is_cancelled()) {
+    async fn finish_run(&mut self, mut end: Result<StoreRunEnd, tokio::task::JoinError>) {
+        let cancelled = end.as_ref().is_err_and(|error| error.is_cancelled());
+        self.close_run_payer_lane(cancelled).await;
+        if cancelled {
             // Runtime teardown can cancel the task before its actor stops polling. Leave the
             // run and queued sends untouched for crash recovery, not permanently failed.
             // A panic still follows the failure path below: the runner itself failed, and
@@ -3730,6 +3925,17 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         // Whatever the run's start stored of its send's media is the session's now; a run that
         // never wrote its start leaves nothing for the next one.
         self.held.clear();
+        if !active.started {
+            self.classify_unstarted_terminal(&active.run_id, &mut end);
+        }
+        let retry = active.terminal_retry.is_some();
+        self.classify_terminal_retry(&active, &end);
+        if self.finish_held_terminal(&active.run_id, retry).await {
+            if let Some(reply) = active.admitting {
+                let _ = reply.send(SendOutcome::Error(SAVE_SEND_FAILED.into()));
+            }
+            return;
+        }
         // A run task that panicked says nothing about whether the send could be
         // admitted, so its answer below stays unclassified.
         let task_failed = end.is_err();
@@ -3739,17 +3945,30 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 format!("the run's task ended without finishing: {error}"),
             ))),
         };
+        if self.park_refused_resume(&result) {
+            if self.marked_run_owes_end() || self.runnable_pause_interrupt().await {
+                self.end_paused().await;
+            }
+            return;
+        }
         let completed = result.is_ok();
         // The loop can write a pause before it returns, even if its final result is an error.
         // Stop or an accepted interrupt at that boundary wins over any pause continuation.
         let pause_owes_end = self.unfinished_run().is_some_and(|run| {
-            run.run_id == active.run_id.0
-                && run.paused.is_some()
-                && (run.cancel.is_some() || self.interrupt_waits_on_pause())
+            run.run_id == active.run_id.0 && (run.paused.is_some() || run.is_marked())
+        }) && (self
+            .unfinished_run()
+            .is_some_and(|run| run.cancel.is_some())
+            || self.runnable_pause_interrupt().await);
+        let spend_paused = result.as_ref().is_ok_and(|finished| {
+            matches!(
+                finished.paused,
+                Some(
+                    broca_protocol::PauseReason::SpendLimit
+                        | broca_protocol::PauseReason::SpendCheck
+                )
+            )
         });
-        let spend_paused = result
-            .as_ref()
-            .is_ok_and(|finished| finished.paused == Some(broca_protocol::PauseReason::SpendLimit));
         let malformed_spend_refusal = matches!(&result,
             Err(StoreRunError::Admission(broca_core::RunError::AccountSelectionRefused(refusal)))
                 if refusal.routing_code == broca_protocol::spend_budget::SPEND_LIMIT_REACHED);
@@ -3787,6 +4006,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 }
             }
         }
+        if self.finish_held_terminal(&active.run_id, retry).await {
+            return;
+        }
         let started = self
             .session
             .operations()
@@ -3816,7 +4038,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         && !(active.preserve_auth_pause
                             && run.paused == Some(broca_protocol::PauseReason::AuthRequired))
                         && !(self.spend_limit_timer.is_some()
-                            && run.paused == Some(broca_protocol::PauseReason::SpendLimit))
+                            && matches!(
+                                run.paused,
+                                Some(
+                                    broca_protocol::PauseReason::SpendLimit
+                                        | broca_protocol::PauseReason::SpendCheck
+                                )
+                            ))
                         && pauses::resume_failure_ends_run(run, error)
                 });
                 unfinished.then(|| match error {
@@ -3828,17 +4056,15 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         };
         let mut drain = true;
         let due_again = result.is_err() && !started && self.is_due_again(&active);
-        if !due_again {
+        // Keep any request to check again during the list wait until the account refusal settles.
+        if !due_again && (started || result.is_ok() || active.account_attempt.is_none()) {
             self.due_turn = None;
         }
         if let (true, Some(submission)) = (due_again, &active.submission) {
             // The model list changed, or could not be checked, right before the run's start. The
             // drain below asks about it again.
             if let Some(reply) = active.admitting {
-                let _ = reply.send(self.naming_vault_wait(SendOutcome::Pending {
-                    submission_id: submission.clone(),
-                    send_awaits: None,
-                }));
+                let _ = reply.send(self.pending_reply(submission.clone(), None, None).await);
             }
         } else if let (Some(submission), false, Err(error)) = (&active.submission, started, &result)
         {
@@ -3847,7 +4073,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 StoreRunError::Loop(error) => self.unstarted_run_refusal(error),
             };
             let settled = self
-                .settle_refused_send(submission, &active.run_id, error, active.start_by)
+                .settle_refused_send(
+                    submission,
+                    &active.run_id,
+                    error,
+                    active.start_by,
+                    active.account_attempt,
+                )
                 .await;
             if let Err(error) = settled {
                 // The send stays queued, and the queue behind it waits: the failed append left
@@ -3868,10 +4100,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             } else if let Some(reply) = active.admitting {
                 // A send whose sender waited on the run it drained into was queued first: it
                 // remains answered `pending`, waiting for its run or ended with the refusal.
-                let _ = reply.send(self.naming_vault_wait(SendOutcome::Pending {
-                    submission_id: submission.clone(),
-                    send_awaits: None,
-                }));
+                let _ = reply.send(self.pending_reply(submission.clone(), None, None).await);
             }
         } else if let Some(reply) = active.admitting {
             let waits = active.list_wait.as_ref();
@@ -3979,10 +4208,15 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         if let Some(message) = loop_failed {
             self.end_failed_run(&active.run_id, message).await;
         }
+        if self.finish_held_terminal(&active.run_id, retry).await {
+            return;
+        }
         self.finish_sign_in_check(sign_in_outcome).await;
         // The run's end, if it wrote one, is durable now: a run's last batch ends with a
         // barrier, and the run's task has returned.
-        self.release_finished_budget(&active.run_id).await;
+        if !retry {
+            self.release_finished_budget(&active.run_id).await;
+        }
         self.bill_owed().await;
         // A result can be deposited for a held call while its run is being stopped, too late for
         // the run to take it.
@@ -4025,61 +4259,6 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         self.arm_account_limit().await;
         self.arm_spend_limit(false).await;
         self.arm_idle_warm().await;
-    }
-
-    /// Ends the session's latest run `run_id`, whose loop stopped with `message` without writing
-    /// an end, as the loop ends a run with an error: a permanent error coded `runner_error`,
-    /// since sending the run again would meet the same fault. An end that can't be written leaves
-    /// the run as it was, logged.
-    async fn end_failed_run(&mut self, run_id: &RunId, message: String) {
-        let error = broca_protocol::ProviderError {
-            class: broca_protocol::ErrorClass::Permanent,
-            message,
-            provider_code: Some("runner_error".into()),
-            provider_details: None,
-            cause: None,
-            provider_subcode: None,
-            refusal: None,
-            status: None,
-            retry_after_secs: None,
-            resets_at_ms: None,
-            resets_at_source: None,
-            limit_window: None,
-            account_ref: None,
-            credential_id: None,
-            affordable_max_tokens: None,
-            account_continue: None,
-            media_failure: None,
-        };
-        let now = (self.now_ms)();
-        // A call a provider still holds is closed with the run, and nobody will collect its late
-        // result, so the provider is asked to withdraw it.
-        let held = self.executor.provider_held_lifecycle();
-        let facts = broca_session_loop::run::open_run_facts(&self.session, &self.parts)
-            .await
-            .inspect_err(|error| {
-                tracing::warn!(run_id = %run_id.0, ?error, "read the failed run's facts");
-            })
-            .ok();
-        if let Err(error) = broca_session_loop::run::end_run_with_error(
-            &mut self.durable(),
-            facts,
-            &run_id.0,
-            broca_protocol::RunFinishReason::Error,
-            &error,
-            now,
-            held.as_deref(),
-        )
-        .await
-        {
-            tracing::error!(
-                target: "broca.store_actor",
-                session = %self.key.session,
-                run_id = %run_id.0,
-                error = ?error,
-                "the end of a run whose loop failed could not be written",
-            );
-        }
     }
 
     /// Ends a queued send whose run was refused at admission: its retraction carries the
@@ -4147,212 +4326,6 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             },
         });
         self.append_own(record).await
-    }
-
-    /// Starts the first queued send that starts a run when the session is idle and its latest
-    /// run has ended. Queued ordered sends whose expiry has passed end first; an ordered send
-    /// whose list does not name `idle_start` is passed over and waits for a run started by
-    /// other work. A paused run holds the queue. The run's end returns through `finish_run`,
-    /// which drains again.
-    async fn drain(&mut self) {
-        self.drain_for(None, None, &mut send_preview::SendPhases::default())
-            .await;
-    }
-
-    /// [`Self::drain`], with the sender of the queued send `waiting` waiting on it: that sender
-    /// hears `active` once the run its send starts is durable, and `pending` when the drain
-    /// starts no run for it.
-    async fn drain_for(
-        &mut self,
-        mut waiting: Option<(broca_protocol::SubmissionId, oneshot::Sender<SendOutcome>)>,
-        mailbox: Option<&mut Commands>,
-        phases: &mut send_preview::SendPhases,
-    ) {
-        Box::pin(self.drain_once(&mut waiting, mailbox, phases)).await;
-        if let Some((submission_id, reply)) = waiting {
-            let _ = reply.send(SendOutcome::Pending {
-                submission_id,
-                send_awaits: None,
-            });
-        }
-    }
-
-    async fn drain_once(
-        &mut self,
-        waiting: &mut Option<(broca_protocol::SubmissionId, oneshot::Sender<SendOutcome>)>,
-        mut mailbox: Option<&mut Commands>,
-        phases: &mut send_preview::SendPhases,
-    ) {
-        if self.stopping
-            || self.holds_queue()
-            || self.run.is_some()
-            || self
-                .session
-                .operations()
-                .run
-                .as_ref()
-                .is_some_and(|run| run.finished.is_none())
-        {
-            return;
-        }
-        if let Err(error) = send_phase!(phases, DrainExpire, self.expire_ordered().await) {
-            // The sends stay queued, and the queue waits for the next drain.
-            tracing::error!(
-                target: "broca.store_actor",
-                session = %self.key.session,
-                error = %error,
-                "expired ordered sends could not be ended",
-            );
-            return;
-        }
-        if let Err(error) = self.end_vault_waits().await {
-            // As above: the queue waits for the next drain.
-            tracing::error!(
-                target: "broca.store_actor",
-                session = %self.key.session,
-                %error,
-                "a queued send that waited too long for the credential vault could not be ended",
-            );
-            return;
-        }
-        let first = match send_phase!(phases, DrainSelect, self.first_to_drain().await) {
-            Ok(Some(first)) => first,
-            Ok(None) => return self.retract_undeliverable().await,
-            Err((first, error)) => {
-                return self
-                    .settle_unreadable_drain(first, error, waiting, mailbox, phases)
-                    .await
-            }
-        };
-        if self.queued_send_waits(&first) {
-            return;
-        }
-        let list_wait = match self.due_list(&first) {
-            due_turn::DueList::Usable(wait) => wait,
-            due_turn::DueList::Waits => return,
-            due_turn::DueList::Refused(error) => {
-                let submission = broca_protocol::SubmissionId(first);
-                let run_id = crate::actor::run_id_of_queued(&submission);
-                let start_by = self.vault_start_limit(&submission);
-                match send_phase!(
-                    phases,
-                    DrainEnd,
-                    self.settle_refused_send(&submission, &run_id, error, start_by)
-                        .await
-                ) {
-                    Ok(()) => Box::pin(self.drain_once(waiting, mailbox, phases)).await,
-                    // The send stays queued, and the queue waits for the next drain.
-                    Err(error) => tracing::error!(
-                        target: "broca.store_actor",
-                        session = %self.key.session,
-                        submission_id = %submission.0,
-                        %error,
-                        "a queued send without a usable model list could not be ended",
-                    ),
-                }
-                return;
-            }
-        };
-        // An interrupt is first in the queue (`Operations::queue` keeps interrupts ahead of every
-        // plain send), so it drains first.
-        let own_admission = waiting.as_ref().is_some_and(|(id, _)| id.0 == first);
-        if !own_admission {
-            phases.ordered_history = send_preview::OrderedHistory::Off;
-        }
-        match send_phase!(
-            phases,
-            DrainLoad,
-            self.drained_start(&first, own_admission).await
-        ) {
-            Ok((mut start, mut drained)) => {
-                start.prepared.list_wait = list_wait;
-                let admitted = match self.session_class(start.session_class.as_deref()) {
-                    Ok(class) => {
-                        start.session_class = class;
-                        let started = std::time::Instant::now();
-                        let result = match self.take_session_model(&mut start).and_then(|()| {
-                            self.resolve_queued_tier(&mut start, drained.frozen_tier)
-                        }) {
-                            Ok(()) => {
-                                self.freeze_plan(&mut start, mailbox.as_deref_mut(), phases)
-                                    .await
-                            }
-                            Err(outcome) => Err(outcome),
-                        };
-                        phases.ordered_history = send_preview::OrderedHistory::Off;
-                        phases.plan += started.elapsed();
-                        result
-                    }
-                    Err(refusal) => Err(refusal),
-                };
-                match admitted {
-                    Ok(()) => {
-                        if self.is_accepting_drain() {
-                            return;
-                        }
-                        start.prepared.hooks = crate::actor::pre_user::drained_hooks(
-                            drained.hooks.take(),
-                            &start.request.input,
-                        );
-                        let reply = waiting
-                            .take_if(|(id, _)| *id == drained.submission)
-                            .map(|(_, reply)| reply);
-                        // The run's input points at the media the queued record stored.
-                        self.held = std::mem::take(&mut drained.media);
-                        self.start_run_with_preview(
-                            start,
-                            Some(drained),
-                            reply,
-                            StoreRunMode::Fresh,
-                            mailbox.as_deref_mut(),
-                            phases,
-                        )
-                        .await;
-                        // Preparation can end this send before spawning a run. Keep draining
-                        // only when the refusal was durable; a failed write leaves it queued.
-                        if self.run.is_none()
-                            && !self
-                                .session
-                                .operations()
-                                .queue
-                                .iter()
-                                .any(|pending| pending.submission_id == first)
-                        {
-                            Box::pin(self.drain_once(waiting, mailbox, phases)).await;
-                        }
-                    }
-                    Err(outcome) => {
-                        // The send can't start under the session's class or plan now. It waits, or
-                        // it ends as a drained send refused at admission ends and the next one is
-                        // tried.
-                        match send_phase!(
-                            phases,
-                            DrainEnd,
-                            self.settle_unprepared_send(
-                                &drained.submission,
-                                &start.run_id,
-                                outcome
-                            )
-                            .await
-                        ) {
-                            Ok(()) if self.is_queued(&drained.submission.0) => {}
-                            Ok(()) => Box::pin(self.drain_once(waiting, mailbox, phases)).await,
-                            Err(error) => tracing::error!(
-                                target: "broca.store_actor",
-                                session = %self.key.session,
-                                submission_id = %drained.submission.0,
-                                error = %error,
-                                "a queued send refused by the session's plan could not be ended",
-                            ),
-                        }
-                    }
-                }
-            }
-            Err(error) => {
-                self.settle_unreadable_drain(first, error, waiting, mailbox, phases)
-                    .await
-            }
-        }
     }
 
     /// Appends `record`, which this actor decided on its own, durable before it returns, and
@@ -4440,18 +4413,21 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             refetch,
             system_note,
             accepted_at_ms: Some((self.now_ms)()),
+            model_timing: None,
         });
         if service_tier::manifest_has_tier(&manifest) {
             if let Err(error) = self.require_tier_floor().await {
                 return SessionRefreshOutcome::Error(error.into());
             }
         }
+        let before = self.account_model_before_refresh().await;
         match self.append_own(record).await {
             Ok(()) => {
                 // What the new plan takes from a module counts at the running run's next hook call.
                 if let Err(error) = self.accepted_plan.set(Some(&manifest)) {
                     return SessionRefreshOutcome::Error(error);
                 }
+                self.account_model_refreshed(before);
                 if manifest
                     .plan
                     .as_json_text()
@@ -4536,18 +4512,30 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         run_id: &RunId,
         at: broca_records::record::RunCancelAt,
     ) -> CancelOutcome {
+        if self.terminal_quarantined(&run_id.0) {
+            return CancelOutcome::Error(crate::spend_card::terminal::REFUSAL.to_owned());
+        }
+        if let Some(outcome) = self.stop_pending_terminal(run_id, at).await {
+            return outcome;
+        }
         // The run's task can still be withdrawing held tool calls after its terminal is durable.
         // If a write failed and poisoned the session, the terminal may be in memory only.
         if !self.session.poisoned() && self.ended(run_id) {
             return CancelOutcome::NotActive;
         }
         if self.run.is_none() {
-            let Some(run) = self.session.operations().run.as_ref().filter(|run| {
-                run.run_id == run_id.0 && run.finished.is_none() && run.paused.is_some()
-            }) else {
+            let Some(run) = self
+                .session
+                .operations()
+                .run
+                .as_ref()
+                .filter(|run| run.run_id == run_id.0 && inert_guard::may_prepare_stop(run))
+            else {
                 return CancelOutcome::NotActive;
             };
-            let start = match self.recovery_start(run) {
+            let cancel = CancellationToken::new();
+            cancel.cancel();
+            let start = match self.cancelled_recovery_start(run, &cancel) {
                 Ok(start) => start,
                 Err(error) => return CancelOutcome::Error(error.into()),
             };
@@ -4555,21 +4543,23 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 broca_records::record::RunCancelAt::Now => CancelPoint::Now,
                 broca_records::record::RunCancelAt::StepBoundary => CancelPoint::StepBoundary,
             };
-            if let Err(error) = self
-                .append_own(Record::CancelRequest(CancelRequest {
-                    run_id: run_id.0.clone(),
-                    at: point,
-                }))
-                .await
-            {
-                return CancelOutcome::Error(error);
+            let already = self.terminal_held()
+                && (run.cancel == Some(CancelPoint::Now) || run.cancel == Some(point));
+            if !already {
+                if let Err(error) = self
+                    .append_own(Record::CancelRequest(CancelRequest {
+                        run_id: run_id.0.clone(),
+                        at: point,
+                    }))
+                    .await
+                {
+                    return CancelOutcome::Error(error);
+                }
             }
             // A parked run has no task to cancel. Resume with cancellation already requested:
             // ordinary pauses end immediately, and a held batch closes its calls and withdraws
             // them after its Cancelled end is durable. Neither cancel point waits for a result.
             self.close_releases_of_closing_run();
-            let cancel = CancellationToken::new();
-            cancel.cancel();
             self.account_limit_timer = None;
             self.start_run_under(start, None, None, StoreRunMode::Resume, cancel)
                 .await;
@@ -4678,6 +4668,7 @@ fn unserved_request(kind: RunKind, _retention: bool, ran: bool) -> Option<&'stat
 }
 
 mod account_limit_pause;
+mod account_refusal;
 mod admission;
 mod apply_view;
 pub(crate) use apply_view::SealedSummaryCache;
@@ -4686,6 +4677,7 @@ mod border;
 mod builders;
 mod cache_policy;
 mod collect;
+mod drain;
 mod due_turn;
 mod expiry;
 mod harness_export;
@@ -4696,6 +4688,7 @@ mod held_release;
 mod hook_plans;
 mod idle_warm;
 mod import;
+mod inert_guard;
 mod inline_import;
 mod keep_warm;
 mod late_hooks;
@@ -4706,15 +4699,23 @@ mod moved_here;
 mod ordered;
 mod park;
 mod pauses;
+mod payer_observation;
+mod pending_reply;
 mod plan_prefix;
 pub(crate) mod preview_warm;
 mod promote;
+mod queue_identity;
 mod queued;
+mod terminal_close;
+mod terminal_retry;
 #[cfg(test)]
 pub(crate) use queued::unsaved;
 pub(crate) use queued::DISK_FULL;
 pub(crate) mod recorded_warm;
 mod recovery_decision;
+mod selected_turn;
+#[cfg(test)]
+mod selected_turn_tests;
 pub(crate) use recovery_decision::{pause_interrupt_waits, recovery_changes_reads, recovery_mode};
 mod input_transform;
 mod queued_send_wait;
@@ -4735,12 +4736,14 @@ mod shutdown;
 pub(crate) use shutdown::withdraw_stopped_display;
 mod spend_limit_pause;
 mod steer;
+mod stop_all;
 mod timing;
 mod unserved;
-pub(crate) mod vault_wait;
+mod vault_wait;
 use unserved::{refuse, reopen};
 mod warm;
 mod writer_requests;
+pub(crate) use inert_guard::blocks_warm;
 pub(crate) use warm::run_config as warm_run_config;
 
 #[cfg(test)]
@@ -4767,6 +4770,8 @@ mod entries_comparison;
 mod harness_freeze_tests;
 #[cfg(test)]
 mod head_turn_tests;
+#[cfg(test)]
+mod history_identity_tests;
 #[cfg(test)]
 mod hold_cost;
 #[cfg(test)]
@@ -4820,6 +4825,8 @@ mod sign_in_schedule_tests;
 mod spend_limit_samples;
 #[cfg(test)]
 mod status_tests;
+#[cfg(test)]
+mod stop_all_tests;
 #[cfg(test)]
 mod subscribe_tests;
 #[cfg(test)]

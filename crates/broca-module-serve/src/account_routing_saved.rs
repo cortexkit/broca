@@ -15,13 +15,15 @@ use super::*;
 use broca_session_store::record::ValidatedRoutingAdmission;
 
 impl RoutingClient {
-    /// Sends a validated saved admission's params exactly as recorded, and accepts only an
-    /// approval of that request (see [`approves`]).
-    async fn account_for_saved(
+    /// Sends exactly the recorded params under the supplied deadline. Returns the checked
+    /// outcome and, only for a grant, the exclusive end of the right to start in epoch
+    /// milliseconds. Callers must check for a deadline that has already passed before calling,
+    /// and decide how to use the returned grant times.
+    pub(super) async fn account_for_saved(
         &self,
         saved: &ValidatedRoutingAdmission,
         deadline: tokio::time::Instant,
-    ) -> AccountForOutcome {
+    ) -> (AccountForOutcome, Option<u64>) {
         let params = saved.params_json();
         let check = |result: &Value| approves(result, saved);
         if saved.params.service_tier.is_some() {
@@ -31,7 +33,7 @@ impl RoutingClient {
         }
         // Keep the answer's level unchecked here, as a pinned admission does, and apply the
         // tierless rule to it below.
-        let mut outcome = self
+        let (mut outcome, admission_end) = self
             .send_account_for(&params, deadline, true, Some(&check))
             .await;
         if let AccountForOutcome::Chosen {
@@ -45,14 +47,17 @@ impl RoutingClient {
             ) {
                 Some(level) => *service_tier_chosen = Some(level),
                 None => {
-                    return AccountForOutcome::TierRefused(TierRefusal::Answer {
-                        asked: None,
-                        chosen: service_tier_chosen.take(),
-                    })
+                    return (
+                        AccountForOutcome::TierRefused(TierRefusal::Answer {
+                            asked: None,
+                            chosen: service_tier_chosen.take(),
+                        }),
+                        None,
+                    )
                 }
             }
         }
-        outcome
+        (outcome, admission_end)
     }
 }
 
@@ -72,7 +77,7 @@ fn tierless_level(chosen: Option<&str>, decided: bool) -> Option<String> {
 /// absent, but one that is present and invalid is never read as absent. Open-ended strings such
 /// as the admission state and reason code are not checked. The reasons name fields only, never
 /// their values.
-fn approves(result: &Value, saved: &ValidatedRoutingAdmission) -> Result<(), &'static str> {
+fn approves(result: &Value, saved: &ValidatedRoutingAdmission) -> Result<u64, &'static str> {
     has_answer_shape(result)?;
     let answer: cortexkit_role_routing::account::AccountForAnswer =
         serde_json::from_value(result.clone())
@@ -103,7 +108,7 @@ fn approves(result: &Value, saved: &ValidatedRoutingAdmission) -> Result<(), &'s
     {
         Err("the approval names another decision")
     } else {
-        Ok(())
+        Ok(answer.pin.admission_valid_until_ms)
     }
 }
 
@@ -186,7 +191,8 @@ pub async fn replay_saved_admission(
     };
     let run_id = params.admission_id.as_str();
     let deadline = tokio::time::Instant::now() + ADMISSION_BUDGET;
-    match client.account_for_saved(saved, deadline).await {
+    let (outcome, _) = client.account_for_saved(saved, deadline).await;
+    match outcome {
         AccountForOutcome::Chosen {
             account_id,
             credential_id,

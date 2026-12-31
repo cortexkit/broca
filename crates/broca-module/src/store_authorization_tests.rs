@@ -134,6 +134,7 @@ fn closed_authorization_compacts_mason_and_head_fixtures() {
                 ownership: Some(projected),
                 full_ownership: Some(full),
                 read_policy: Some(policy),
+                payer: None,
             }),
         );
         assert!(
@@ -178,6 +179,7 @@ fn closed_authorization_evicts_by_bytes_and_skips_oversized_ownership() {
             }),
             full_ownership: None,
             read_policy: Some(ReadPolicy::with_manifest(&manifest(1, 1))),
+            payer: None,
         })
     };
     let cache = AuthorizationCache::default();
@@ -202,4 +204,46 @@ fn closed_authorization_evicts_by_bytes_and_skips_oversized_ownership() {
     let memory = cache.memory();
     assert_eq!(memory.entries, 2);
     assert!(memory.estimated_bytes <= memory.max_bytes.unwrap());
+}
+
+#[test]
+fn closed_authorization_counts_the_stored_binding() {
+    let cache = AuthorizationCache::default();
+    let key = BindIdentity::new("/repo", "broca", "payer");
+    let keep = |bytes| {
+        let binding = broca_session_store::record::BillingBinding::initial(
+            true,
+            Some("a".repeat(bytes)),
+            Some("project".into()),
+            0,
+        )
+        .unwrap();
+        cache.keep(
+            &key,
+            StorageClass::Ordinary,
+            position(),
+            Arc::new(AuthorizationFacts {
+                ownership: Some(OwnershipChecks::default()),
+                full_ownership: None,
+                read_policy: None,
+                payer: Some(PayerFacts {
+                    session_id: Id128([2; 16]),
+                    incarnation: Id128([3; 16]),
+                    binding: Some(binding),
+                    episodes: 0,
+                    frozen: false,
+                    awaiting_admission: false,
+                    open_change: false,
+                    without_retention: false,
+                    has_policy: false,
+                    released: false,
+                }),
+            }),
+        );
+        cache.memory().counted_bytes.unwrap()
+    };
+    let short = keep(6);
+    let long = keep(306);
+    assert_eq!(long - short, 300);
+    assert_eq!(cache.memory().entries, 1);
 }

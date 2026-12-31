@@ -17,6 +17,8 @@ fn send(id: &str, key: &str, principal: Option<BindPrincipal>) -> StoreReadReque
         assigned: Some(RunId(id.into())),
         send_id: key.into(),
         principal,
+        include_replaced: false,
+        recheck_access: false,
     }
 }
 
@@ -77,6 +79,9 @@ async fn compared(m: &Module, request: &StoreReadRequest, state: &str) -> Value 
 
 fn queued(id: &str, receipt: Value) -> Record {
     Record::QueuedSend(QueuedSend {
+        wait_for_account: None,
+        replaces_send_id: None,
+        refuse_spend_limit: None,
         submission_id: format!("sub-{id}"),
         send_id: Some(id.into()),
         input: Vec::new(),

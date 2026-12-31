@@ -1,9 +1,11 @@
 //! Model-step reservations are held in memory across executor jobs, never in the log.
 
+use std::convert::Infallible;
 use std::future::Future;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 use broca_protocol::spend_budget::{
     CardPolicy, Kind, SpendLimitReached, UnpricedVerdictRequest, Verdict, VerdictRequest, MAX_NANOS,
@@ -11,12 +13,28 @@ use broca_protocol::spend_budget::{
 use broca_protocol::{BindIdentity, SessionScope, Usage};
 use broca_provider::spec::{CostSchedule, ONE_HOUR_WRITE_PER_INPUT};
 use broca_records::record::AuthSelection;
+use broca_session_store::head::SessionTriple;
 use broca_session_store::record::{RunStart, SpendLimitPause, SpendLimitQuestion};
 
-/// How long a question to the spending service may take. Without an answer by then the step goes
-/// on unchecked.
+use crate::payer_confirmation::{ConfirmationRefusal, PayerConfirmation, PayerPermit};
+
+use authorization::{Ordinary, Work};
+use paused::Paused;
+mod wait;
+pub use wait::{check_deadline, CheckWait};
+
+/// How long a spending check may take, including hold recovery and extension. On an outage, an
+/// ordinary run may dispatch unchecked, but a marked placement needs an answer about the send.
 pub const CHECK_BOUND: Duration = Duration::from_millis(300);
 const RELEASE_WINDOW: Duration = Duration::from_secs(120);
+
+/// The detail kept in a stored pause. Model Runner 0.4.291 can reopen a pause with the
+/// total and approval card, but rejects the chat if it also names the held amount or causes.
+pub fn stored_spend_limit_detail(mut detail: SpendLimitReached) -> SpendLimitReached {
+    detail.limit.held_nanos = None;
+    detail.causes = None;
+    detail
+}
 
 pub enum BudgetReply {
     Answer(Box<Verdict>),
@@ -38,8 +56,92 @@ pub enum Question {
     Release,
 }
 
+pub enum RecheckRequest {
+    Priced(VerdictRequest),
+    Unpriced(UnpricedVerdictRequest),
+}
+
+/// Stop may arrive before the client has sent the question, or while only its reply is
+/// outstanding. The session actor returns its known hold when the turn ends. Only a
+/// different hold from an outstanding reply needs separate cleanup.
+#[derive(Clone, Copy)]
+pub struct RecheckGuard<'a> {
+    pub cancel: &'a tokio_util::sync::CancellationToken,
+    pub known_hold: Option<&'a str>,
+    /// An unanswered check needs a catalog that confirms the Tracker was removed. Its declaration
+    /// can be missing while it is still starting.
+    pub confirm_removal: bool,
+}
+
+/// A checked candidate is never used for cleanup of an existing hold.
+#[derive(Clone, Copy)]
+pub enum CheckedQuestion<'a> {
+    Dispatch,
+    Paused,
+    LinkedDispatch(Handoff<'a>),
+    LinkedPaused(Handoff<'a>),
+}
+
+type Handoff<'a> = &'a (dyn Fn(&str, bool) + Send + Sync);
+
+impl CheckedQuestion<'_> {
+    /// Record the actual ID and whether the question was unpriced, at the first transport poll.
+    pub fn handed_off(self, request_id: &str, unpriced: bool) {
+        if let Self::LinkedDispatch(record) | Self::LinkedPaused(record) = self {
+            record(request_id, unpriced);
+        }
+    }
+}
+
+impl From<CheckedQuestion<'_>> for Question {
+    fn from(question: CheckedQuestion<'_>) -> Self {
+        match question {
+            CheckedQuestion::Dispatch | CheckedQuestion::LinkedDispatch(_) => Self::Dispatch,
+            CheckedQuestion::Paused | CheckedQuestion::LinkedPaused(_) => Self::Paused,
+        }
+    }
+}
+
+/// No question was submitted. These refusals must not enter budget owner outage handling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckedNonpayment {
+    Unsupported,
+    WrongSession,
+    NoConfirmation,
+    Expired,
+    Confirmation(ConfirmationRefusal),
+    Encoding,
+    RequestIdTooLong,
+}
+
+/// The same single-use payer candidate, narrowed to the priced form. There is no way to turn
+/// it back into a candidate for an unpriced question.
+pub struct PricedPermit(PayerPermit);
+
+impl PricedPermit {
+    pub fn candidate(&self) -> &PayerPermit {
+        &self.0
+    }
+}
+
+impl From<PayerPermit> for PricedPermit {
+    fn from(permit: PayerPermit) -> Self {
+        Self(permit)
+    }
+}
+
+pub enum CheckedUnpricedReply {
+    Reply(BudgetReply),
+    /// The owner did not declare support for the unpriced form of this question. Nothing was sent.
+    NeedsPriced(PricedPermit),
+}
+
 #[async_trait::async_trait]
 pub trait BudgetOwner: Send + Sync {
+    /// An unanswered spending question is not permission if a limit may still apply.
+    fn must_wait_for_verdict(&self) -> bool {
+        false
+    }
     /// Only confirmed plan coverage exempts a sign-in. A provider or login method alone
     /// cannot tell us whether the account selected for this step is covered.
     fn needs_check(&self, selection: &AuthSelection) -> bool;
@@ -50,6 +152,9 @@ pub trait BudgetOwner: Send + Sync {
     /// Only a complete roster without a spending service proves that no limit applies.
     async fn removed(&self) -> bool {
         false
+    }
+    async fn confirmed_removed(&self) -> bool {
+        self.removed().await
     }
     fn rates(&self, catalog_provider: &str, model: &str) -> Option<CostSchedule>;
     /// Rates for one standard step, including any separately quoted reasoning
@@ -78,6 +183,66 @@ pub trait BudgetOwner: Send + Sync {
         question: Question,
         deadline: Instant,
     ) -> BudgetReply;
+    /// Only a live direct spending pause can ask again. None means the unpriced form was
+    /// unsupported, not that an answer was lost or the run was stopped.
+    async fn recheck_verdict(
+        &self,
+        session: &BindIdentity,
+        scope: Option<&SessionScope>,
+        request: RecheckRequest,
+        guard: RecheckGuard<'_>,
+        deadline: Instant,
+    ) -> Option<BudgetReply> {
+        if guard.cancel.is_cancelled() {
+            return Some(BudgetReply::Unavailable);
+        }
+        match request {
+            RecheckRequest::Priced(request) => Some(
+                self.verdict(session, scope, request, Question::Paused, deadline)
+                    .await,
+            ),
+            RecheckRequest::Unpriced(request) => {
+                self.unpriced_verdict(session, scope, request, Question::Paused, deadline)
+                    .await
+            }
+        }
+    }
+    /// Ask one priced question, including a zero-estimate hold lookup. Implementations must not
+    /// use the ordinary question as a fallback for an unsupported checked operation.
+    async fn checked_verdict(
+        &self,
+        _permit: PricedPermit,
+        _confirmation: &dyn PayerConfirmation,
+        _request: VerdictRequest,
+        _question: CheckedQuestion<'_>,
+        _deadline: Instant,
+    ) -> Result<BudgetReply, CheckedNonpayment> {
+        Err(CheckedNonpayment::Unsupported)
+    }
+    async fn checked_unpriced_verdict(
+        &self,
+        _permit: PayerPermit,
+        _confirmation: &dyn PayerConfirmation,
+        _request: UnpricedVerdictRequest,
+        _question: CheckedQuestion<'_>,
+        _deadline: Instant,
+    ) -> Result<CheckedUnpricedReply, CheckedNonpayment> {
+        Err(CheckedNonpayment::Unsupported)
+    }
+    /// Look up a lost hold id at the end of a run. `None` means the owner cannot do this
+    /// without disturbing a pending approval. The hold must then expire on its own.
+    async fn lookup_for_release(
+        &self,
+        session: &BindIdentity,
+        scope: Option<&SessionScope>,
+        request: VerdictRequest,
+        deadline: Instant,
+    ) -> Option<BudgetReply> {
+        Some(
+            self.verdict(session, scope, request, Question::Release, deadline)
+                .await,
+        )
+    }
     /// A batch has no session. Its caller supplies the agent and project from the daemon's route.
     async fn batch_verdict(&self, _request: VerdictRequest, _deadline: Instant) -> BudgetReply {
         BudgetReply::Unavailable
@@ -103,6 +268,10 @@ pub trait BudgetOwner: Send + Sync {
         None
     }
     fn verdict_timed_out(&self) {}
+    /// True only when the original service answered the withdrawal for this question.
+    async fn withdraw(&self, _issuer: &str, _request_id: &str) -> bool {
+        false
+    }
     /// True for any acknowledged release, including a hold already gone on the owner.
     async fn release(&self, run_id: &str, hold_id: String) -> bool;
 }
@@ -111,7 +280,7 @@ pub trait BudgetOwner: Send + Sync {
 struct State {
     hold_id: Option<String>,
     checked_step: Option<u64>,
-    held_request: Option<(u64, Quote)>,
+    held_request: Option<HeldRequest>,
     latest: Option<SpendLimitReached>,
     // Keep the hold for cleanup, but look it up again before authorizing a new step.
     reopen: bool,
@@ -123,7 +292,23 @@ pub struct RunBudget {
     session: BindIdentity,
     state: Mutex<State>,
     /// The id that the run's hold was placed under, once the run's start was read.
-    hold_request_id: OnceLock<String>,
+    placement: OnceLock<HoldPlacement>,
+}
+
+#[derive(Debug)]
+enum HoldPlacement {
+    Legacy(String),
+    Marked(String),
+    Unusable,
+}
+
+/// A single step question. On a budget reply, `request.request_id` and `unpriced` say which form
+/// was selected, so a pause can be recorded under the same ID.
+pub struct CheckedStep<'a> {
+    pub run_id: &'a str,
+    pub step: u64,
+    pub request: VerdictRequest,
+    pub unpriced: bool,
 }
 
 #[derive(Clone)]
@@ -136,6 +321,19 @@ pub(crate) struct Quote {
     /// if the owner takes one. Once the step was asked about, this says how: a repeat must have
     /// or lack the estimate exactly as the first question did, whatever the catalog says by then.
     pub unpriced: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ReplyState {
+    Retained,
+    AwaitingAnswer,
+}
+
+#[derive(Clone)]
+struct HeldRequest {
+    step: u64,
+    quote: Quote,
+    reply: ReplyState,
 }
 
 /// The longest request id the budget contract allows, in bytes.
@@ -151,20 +349,36 @@ fn priced_step_id(run_id: &str, step: u64) -> String {
 /// and a pause recorded under either id says how to ask again after a restart. `None` when the id
 /// would be longer than the contract allows; such a step is asked about with an estimate of 0.
 fn unpriced_step_id(run_id: &str, step: u64) -> Option<String> {
-    let id = format!("{}:unpriced", priced_step_id(run_id, step));
+    let id = full_unpriced_step_id(run_id, step);
     (id.len() <= MAX_REQUEST_ID_BYTES).then_some(id)
+}
+
+fn full_unpriced_step_id(run_id: &str, step: u64) -> String {
+    format!("{}:unpriced", priced_step_id(run_id, step))
 }
 
 /// Whether the question `request_id` about step `step` had no estimate. `None` when it isn't a
 /// question about that step.
 pub(crate) fn asked_unpriced(run_id: &str, step: u64, request_id: &str) -> Option<bool> {
+    step_form(run_id, step, request_id)
+        .filter(|&unpriced| !unpriced || request_id.len() <= MAX_REQUEST_ID_BYTES)
+}
+
+fn step_form(run_id: &str, step: u64, request_id: &str) -> Option<bool> {
     if request_id == priced_step_id(run_id, step) {
         Some(false)
-    } else if unpriced_step_id(run_id, step).as_deref() == Some(request_id) {
+    } else if request_id == full_unpriced_step_id(run_id, step) {
         Some(true)
     } else {
         None
     }
+}
+
+fn require_id_length(id: &str) -> Result<(), CheckedNonpayment> {
+    if id.len() > MAX_REQUEST_ID_BYTES {
+        return Err(CheckedNonpayment::RequestIdTooLong);
+    }
+    Ok(())
 }
 
 /// A recorded sign-in for looking up the run's hold after a restart.
@@ -188,8 +402,18 @@ pub enum Recheck {
 enum Authorization {
     Ready,
     Paused(Box<SpendLimitPause>),
+    Refused,
     Removed,
     Unavailable,
+    HoldUnconfirmed,
+}
+
+#[derive(Debug)]
+pub(crate) enum DispatchBlocked {
+    AwaitingVerdict,
+    InvalidPlacement,
+    HoldUnconfirmed,
+    ExtensionUnconfirmed,
 }
 
 impl RunBudget {
@@ -198,17 +422,118 @@ impl RunBudget {
             owner,
             session,
             state: Mutex::new(State::default()),
-            hold_request_id: OnceLock::new(),
+            placement: OnceLock::new(),
         }
     }
 
+    /// Ask one priced question without changing the run's hold or approval state.
+    pub async fn checked_verdict(
+        &self,
+        permit: PayerPermit,
+        confirmation: Option<&dyn PayerConfirmation>,
+        request: VerdictRequest,
+        question: CheckedQuestion<'_>,
+        deadline: Instant,
+    ) -> Result<BudgetReply, CheckedNonpayment> {
+        self.check_target(&permit)?;
+        let confirmation = confirmation.ok_or(CheckedNonpayment::NoConfirmation)?;
+        self.owner
+            .checked_verdict(permit.into(), confirmation, request, question, deadline)
+            .await
+    }
+
+    /// Ask one step question. Only an explicit lack of unpriced capability allows the same
+    /// candidate to be used for the priced form. A hold lookup, if needed, is a separate question.
+    pub async fn checked_step(
+        &self,
+        permit: PayerPermit,
+        confirmation: Option<&dyn PayerConfirmation>,
+        step: &mut CheckedStep<'_>,
+        question: CheckedQuestion<'_>,
+        deadline: Instant,
+    ) -> Result<BudgetReply, CheckedNonpayment> {
+        Ok(self
+            .checked_step_with(permit, confirmation, step, question, deadline, true)
+            .await?
+            .expect("the priced form is allowed"))
+    }
+
+    /// `None` means the request was not sent, and a different form cannot be substituted.
+    async fn checked_step_with(
+        &self,
+        permit: PayerPermit,
+        confirmation: Option<&dyn PayerConfirmation>,
+        step: &mut CheckedStep<'_>,
+        question: CheckedQuestion<'_>,
+        deadline: Instant,
+        allow_priced: bool,
+    ) -> Result<Option<BudgetReply>, CheckedNonpayment> {
+        self.check_target(&permit)?;
+        let confirmation = confirmation.ok_or(CheckedNonpayment::NoConfirmation)?;
+        let priced = if step.unpriced {
+            let id = unpriced_step_id(step.run_id, step.step)
+                .ok_or(CheckedNonpayment::RequestIdTooLong)?;
+            let mut request = without_estimate(&id, &step.request);
+            request.card.clone_from(&step.request.card);
+            match self
+                .owner
+                .checked_unpriced_verdict(permit, confirmation, request, question, deadline)
+                .await?
+            {
+                CheckedUnpricedReply::Reply(reply) => {
+                    step.request.request_id = id;
+                    return Ok(Some(reply));
+                }
+                CheckedUnpricedReply::NeedsPriced(permit) if allow_priced => permit,
+                CheckedUnpricedReply::NeedsPriced(_) => return Ok(None),
+            }
+        } else {
+            permit.into()
+        };
+        let id = priced_step_id(step.run_id, step.step);
+        require_id_length(&id)?;
+        let mut request = step.request.clone();
+        request.request_id.clone_from(&id);
+        let reply = self
+            .owner
+            .checked_verdict(priced, confirmation, request, question, deadline)
+            .await?;
+        step.request.request_id = id;
+        step.unpriced = false;
+        Ok(Some(reply))
+    }
+
+    fn check_target(&self, permit: &PayerPermit) -> Result<(), CheckedNonpayment> {
+        self.check_address(permit.triple())
+    }
+
+    fn check_address(&self, triple: &SessionTriple) -> Result<(), CheckedNonpayment> {
+        // The stored project root uses Path::display formatting, matching the session address.
+        let project_root = self.session.project_root.display().to_string();
+        if triple.project_root != project_root
+            || triple.harness != self.session.harness
+            || triple.session != self.session.session
+        {
+            return Err(CheckedNonpayment::WrongSession);
+        }
+        Ok(())
+    }
+
     /// Notes the id that the run's hold was placed under, from the run's start. That is the run id,
-    /// unless routing admitted the run under a second id: then routing placed the hold under that
-    /// one, and a question under the run id would place another hold beside it, which nothing the
-    /// run costs is matched with. A later move to another account changes nothing here, because the
-    /// run keeps its hold.
+    /// unless the start records a second id for a routing grant or a saved routing pause. Asking
+    /// under the run id instead could open a second hold. A later move to another account does not
+    /// change the placement, because the run keeps its hold.
     pub fn started_with(&self, start: &RunStart) {
-        self.hold_request_id.get_or_init(|| {
+        self.placement.get_or_init(|| {
+            match start.queued_placement_id() {
+                Ok(Some(id)) => return HoldPlacement::Marked(id.to_owned()),
+                Err(error) => {
+                    tracing::warn!(target: "budget", run_id = %start.run_id, %error,
+                        "could not read the run's saved spending placement");
+                    return HoldPlacement::Unusable;
+                }
+                Ok(None) => {}
+            }
             let selection = start.auth_selection.as_ref().and_then(|selection| {
                 serde_json::from_value::<AuthSelection>(selection.clone())
                     .map_err(|error| {
@@ -217,15 +542,32 @@ impl RunBudget {
                     })
                     .ok()
             });
-            broca_records::admission_id::hold_id_besides_run_id(selection.as_ref(), &start.run_id)
+            HoldPlacement::Legacy(
+                broca_records::admission_id::hold_id_besides_run_id(
+                    selection.as_ref(),
+                    &start.run_id,
+                )
                 .unwrap_or(&start.run_id)
-                .to_owned()
+                .to_owned(),
+            )
         });
     }
 
+    pub(crate) fn has_usable_placement(&self) -> bool {
+        !matches!(self.placement.get(), Some(HoldPlacement::Unusable))
+    }
+
+    fn is_marked(&self) -> bool {
+        matches!(self.placement.get(), Some(HoldPlacement::Marked(_)))
+    }
+
     /// The id of the question that opens the run's hold or finds it again.
-    fn hold_request_id<'a>(&'a self, run_id: &'a str) -> &'a str {
-        self.hold_request_id.get().map_or(run_id, String::as_str)
+    fn hold_request_id<'a>(&'a self, run_id: &'a str) -> Option<&'a str> {
+        match self.placement.get() {
+            Some(HoldPlacement::Legacy(id) | HoldPlacement::Marked(id)) => Some(id),
+            Some(HoldPlacement::Unusable) => None,
+            None => Some(run_id),
+        }
     }
 
     pub fn learn_hold(&self, hold_id: String) {
@@ -244,6 +586,24 @@ impl RunBudget {
 
     pub fn has_hold(&self) -> bool {
         self.state.lock().unwrap().hold_id.is_some()
+    }
+
+    pub(crate) fn has_asked(&self) -> bool {
+        self.state.lock().unwrap().last_checked.is_some()
+    }
+
+    /// Return a known hold without waiting or asking about a question the run abandoned.
+    pub fn release_abandoned_hold(&self, run_id: &str) {
+        let hold = self.state.lock().unwrap().hold_id.take();
+        if let Some(hold) = hold {
+            // Reservation releases only this exact hold, detached on drop.
+            drop(Reservation::new(
+                self.owner.clone(),
+                self.session.clone(),
+                run_id.to_owned(),
+                Some(hold),
+            ));
+        }
     }
 
     /// Read the run only when neither its hold nor a checked sign-in is still in memory.
@@ -284,6 +644,9 @@ impl RunBudget {
         F: Fn() -> Read,
         Read: Future<Output = Result<Option<ReleaseAccount>, String>>,
     {
+        let Some(hold_request_id) = self.hold_request_id(run_id) else {
+            return true;
+        };
         let (hold, lookup) = {
             let state = self.state.lock().unwrap();
             (state.hold_id.clone(), state.last_checked.clone())
@@ -302,7 +665,7 @@ impl RunBudget {
                     Ok(Ok(Some(account))) => {
                         let lookup = HoldLookup {
                             scope: account.scope,
-                            request: request(self.hold_request_id(run_id), &account.selection, 0),
+                            request: request(hold_request_id, &account.selection, 0),
                         };
                         self.state.lock().unwrap().last_checked = Some(lookup.clone());
                         lookup
@@ -318,16 +681,19 @@ impl RunBudget {
                     }
                 },
             };
-            match self
-                .ask(
-                    lookup.scope.as_ref(),
-                    lookup.request,
-                    Question::Release,
-                    deadline.min(Instant::now() + self.owner.bound()),
-                )
-                .await
-            {
-                BudgetReply::Answer(verdict) => match *verdict {
+            let until = deadline.min(Instant::now() + self.owner.bound());
+            let ask = self.owner.lookup_for_release(
+                &self.session,
+                lookup.scope.as_ref(),
+                lookup.request,
+                until,
+            );
+            let Some(answer) = self.within(until, ask).await else {
+                return false;
+            };
+            match answer {
+                None => return true,
+                Some(BudgetReply::Answer(verdict)) => match *verdict {
                     Verdict::Allow {
                         hold_id: Some(hold),
                         ..
@@ -335,13 +701,15 @@ impl RunBudget {
                         self.learn_hold(hold.clone());
                         hold
                     }
-                    Verdict::Allow { .. } => return true,
+                    // A cleanup lookup also gets a refusal while a card is open. Retrying
+                    // after the person answers could claim an approval for a finished run.
+                    Verdict::Allow { .. } | Verdict::Refuse { .. } => return true,
                     _ => {
                         tracing::warn!(target: "budget.release", %run_id, "budget owner refused or carded a zero-estimate hold lookup during release");
                         return false;
                     }
                 },
-                BudgetReply::Removed | BudgetReply::Unavailable => return false,
+                Some(BudgetReply::Removed | BudgetReply::Unavailable) => return false,
             }
         };
         self.try_release(run_id, &hold_id, deadline).await
@@ -376,7 +744,22 @@ impl RunBudget {
     /// An accelerated price can be missing on a plan route. If there is no spending
     /// service at all, this estimate is not needed. Never assume that on a timeout.
     pub(crate) async fn owner_removed(&self) -> bool {
-        tokio::time::timeout(self.owner.bound(), self.owner.removed())
+        self.owner_absent(false).await
+    }
+
+    pub(crate) async fn owner_absent(&self, confirm_removal: bool) -> bool {
+        // A saved placement requires an answer about the send, even with a known hold.
+        if !self.has_usable_placement() || self.is_marked() {
+            return false;
+        }
+        let removal = async {
+            if confirm_removal {
+                self.owner.confirmed_removed().await
+            } else {
+                self.owner.removed().await
+            }
+        };
+        tokio::time::timeout(self.owner.bound(), removal)
             .await
             .unwrap_or(false)
     }
@@ -386,7 +769,11 @@ impl RunBudget {
     /// step can have its own outstanding refusal in the same process.
     pub(crate) fn needs_pause_read(&self, step: u64) -> bool {
         let state = self.state.lock().unwrap();
-        state.checked_step.is_none() || state.held_request.as_ref().is_some_and(|(n, _)| *n == step)
+        state.checked_step.is_none()
+            || state
+                .held_request
+                .as_ref()
+                .is_some_and(|held| held.step == step)
     }
 
     pub(crate) fn is_checked(&self, step: u64) -> bool {
@@ -427,23 +814,30 @@ impl RunBudget {
             .unwrap()
             .held_request
             .as_ref()
-            .filter(|(held_step, _)| *held_step == step)
-            .map(|(_, request)| request.clone())
+            .filter(|held| held.step == step)
+            .map(|held| held.quote.clone())
     }
 
     async fn ask(
         &self,
         scope: Option<&SessionScope>,
         request: VerdictRequest,
-        question: Question,
+        paused: Option<Paused<'_>>,
         deadline: Instant,
     ) -> BudgetReply {
-        let ask = self
-            .owner
-            .verdict(&self.session, scope, request, question, deadline);
-        self.within(deadline, ask)
-            .await
-            .unwrap_or(BudgetReply::Unavailable)
+        let answer = match paused {
+            Some(paused) => paused
+                .ask(self, scope, RecheckRequest::Priced(request), deadline)
+                .await
+                .flatten(),
+            None => {
+                let ask =
+                    self.owner
+                        .verdict(&self.session, scope, request, Question::Dispatch, deadline);
+                self.within(deadline, ask).await
+            }
+        };
+        answer.unwrap_or(BudgetReply::Unavailable)
     }
 
     /// The question's answer, or `None` once `deadline` has passed.
@@ -457,6 +851,22 @@ impl RunBudget {
         None
     }
 
+    /// `None` means the owner does not take this form of question, not that it failed to answer.
+    async fn ask_unpriced(
+        &self,
+        scope: Option<&SessionScope>,
+        request: UnpricedVerdictRequest,
+        question: Question,
+        deadline: Instant,
+    ) -> Option<BudgetReply> {
+        let ask = self
+            .owner
+            .unpriced_verdict(&self.session, scope, request, question, deadline);
+        self.within(deadline, ask)
+            .await
+            .unwrap_or(Some(BudgetReply::Unavailable))
+    }
+
     /// Asks about a step on the run's hold: without an estimate when the price is unknown and the
     /// owner takes such a question, else with one. `quote` then holds the question as asked.
     async fn ask_step(
@@ -464,15 +874,29 @@ impl RunBudget {
         scope: Option<&SessionScope>,
         (run_id, step): (&str, u64),
         quote: &mut Quote,
-        question: Question,
+        paused: Option<Paused<'_>>,
         deadline: Instant,
     ) -> BudgetReply {
         if let Some(id) = unpriced_step_id(run_id, step).filter(|_| quote.unpriced) {
             let request = without_estimate(&id, &quote.request);
-            let ask =
-                self.owner
-                    .unpriced_verdict(&self.session, scope, request, question, deadline);
-            match self.within(deadline, ask).await {
+            let answer = match paused {
+                Some(paused) => {
+                    paused
+                        .ask(self, scope, RecheckRequest::Unpriced(request), deadline)
+                        .await
+                }
+                None => {
+                    let ask = self.owner.unpriced_verdict(
+                        &self.session,
+                        scope,
+                        request,
+                        Question::Dispatch,
+                        deadline,
+                    );
+                    self.within(deadline, ask).await
+                }
+            };
+            match answer {
                 // A step previously asked without an estimate must not become a
                 // different, zero-priced question after an owner downgrade.
                 Some(None) if quote.request.request_id == id => return BudgetReply::Unavailable,
@@ -486,7 +910,7 @@ impl RunBudget {
         }
         quote.unpriced = false;
         quote.request.request_id = priced_step_id(run_id, step);
-        self.ask(scope, quote.request.clone(), question, deadline)
+        self.ask(scope, quote.request.clone(), paused, deadline)
             .await
     }
 
@@ -498,110 +922,67 @@ impl RunBudget {
         step: u64,
         cost: StepCost,
         reprice_usage: Option<Usage>,
-    ) -> Option<Box<SpendLimitPause>> {
+    ) -> Result<Option<Box<SpendLimitPause>>, DispatchBlocked> {
+        let hold_request_id = self
+            .hold_request_id(run_id)
+            .ok_or(DispatchBlocked::InvalidPlacement)?;
         let request = request(run_id, selection, cost.nanos);
-        self.remember_lookup(run_id, scope, &request);
+        self.remember_lookup(hold_request_id, scope, &request);
         match self
-            .authorize(
-                scope,
+            .authorize_step(
                 run_id,
-                step,
-                Quote {
-                    request,
-                    reprice_usage,
-                    unpriced: cost.unpriced,
+                hold_request_id,
+                HeldRequest {
+                    step,
+                    quote: Quote {
+                        request,
+                        reprice_usage,
+                        unpriced: cost.unpriced,
+                    },
+                    reply: ReplyState::Retained,
                 },
-                Question::Dispatch,
+                Ordinary {
+                    scope,
+                    paused: None,
+                },
             )
             .await
+            .unwrap_or_else(infallible)
         {
-            Authorization::Paused(pause) => Some(pause),
-            _ => {
-                // If a run crashes after a refusal or card but before its pause is durable,
-                // replay asks again. An owner outage at replay still allows that dispatch.
+            Authorization::Paused(pause) => Ok(Some(pause)),
+            Authorization::HoldUnconfirmed => Err(DispatchBlocked::HoldUnconfirmed),
+            Authorization::Refused => Err(DispatchBlocked::ExtensionUnconfirmed),
+            Authorization::Removed | Authorization::Unavailable if self.is_marked() => {
+                Err(DispatchBlocked::ExtensionUnconfirmed)
+            }
+            Authorization::Unavailable if self.owner.must_wait_for_verdict() => {
+                Err(DispatchBlocked::AwaitingVerdict)
+            }
+            Authorization::Ready | Authorization::Removed | Authorization::Unavailable => {
                 self.checked(step);
-                None
+                Ok(None)
             }
         }
     }
 
     fn remember_lookup(
         &self,
-        run_id: &str,
+        hold_request_id: &str,
         scope: Option<&SessionScope>,
         request: &VerdictRequest,
     ) {
-        let mut open = request.clone();
-        open.request_id = self.hold_request_id(run_id).to_owned();
-        open.hold_id = None;
-        open.est_cost_nanos = 0;
         self.state.lock().unwrap().last_checked = Some(HoldLookup {
             scope: scope.cloned(),
-            request: open,
+            request: Self::opening_request(hold_request_id, request),
         });
     }
 
-    async fn authorize(
-        &self,
-        scope: Option<&SessionScope>,
-        run_id: &str,
-        step: u64,
-        mut quote: Quote,
-        question: Question,
-    ) -> Authorization {
-        let deadline = Instant::now() + self.owner.bound();
-        let hold_id = match self.usable_hold() {
-            Some(hold) => hold,
-            None => {
-                let mut open = quote.request.clone();
-                open.request_id = self.hold_request_id(run_id).to_owned();
-                open.hold_id = None;
-                open.est_cost_nanos = 0;
-                match self.ask(scope, open, question, deadline).await {
-                    BudgetReply::Answer(verdict) => match *verdict {
-                        Verdict::Allow {
-                            hold_id: Some(hold),
-                            ..
-                        } => {
-                            self.learn_hold(hold.clone());
-                            hold
-                        }
-                        Verdict::Allow { .. } => return Authorization::Ready,
-                        verdict => {
-                            tracing::warn!(target: "budget", %run_id, "budget owner refused or carded a zero-estimate hold lookup");
-                            quote.request.request_id = self.hold_request_id(run_id).to_owned();
-                            return self.park(step, quote, verdict);
-                        }
-                    },
-                    other => return self.unanswered(other),
-                }
-            }
-        };
-        quote.request.hold_id = Some(hold_id);
-        match self
-            .ask_step(scope, (run_id, step), &mut quote, question, deadline)
-            .await
-        {
-            BudgetReply::Answer(verdict) => match *verdict {
-                Verdict::Allow { hold_id, .. } => {
-                    if let Some(hold) = hold_id {
-                        self.learn_hold(hold);
-                    } else {
-                        self.state.lock().unwrap().reopen = true;
-                    }
-                    Authorization::Ready
-                }
-                verdict => self.park(step, quote, verdict),
-            },
-            BudgetReply::Unavailable if question == Question::Paused => {
-                // The lookup may have been refused before the step had a
-                // price. The extension that just went unanswered now fixes
-                // the form of its retry, not that earlier lookup quote.
-                self.state.lock().unwrap().held_request = Some((step, quote));
-                Authorization::Unavailable
-            }
-            other => self.unanswered(other),
-        }
+    fn opening_request(hold_request_id: &str, request: &VerdictRequest) -> VerdictRequest {
+        let mut open = request.clone();
+        open.request_id = hold_request_id.to_owned();
+        open.hold_id = None;
+        open.est_cost_nanos = 0;
+        open
     }
 
     /// The run's hold, unless it must be looked up again before more is added to it.
@@ -610,9 +991,17 @@ impl RunBudget {
         state.hold_id.clone().filter(|_| !state.reopen)
     }
 
+    fn learn_step_hold(&self, hold_id: Option<String>) {
+        if let Some(hold) = hold_id {
+            self.learn_hold(hold);
+        } else {
+            self.state.lock().unwrap().reopen = true;
+        }
+    }
+
     /// Reserves the `nth` send of a refused step to a refusal fallback, on the run's hold.
-    /// `false` means a spending limit has no room for it. No card is asked for: the fallback is
-    /// optional, so nobody would be waiting on the person's answer.
+    /// `false` means the fallback did not get spending authorization. No card is asked for: the
+    /// fallback is optional, so nobody would be waiting on the person's answer.
     pub(crate) async fn reserve_fallback(
         &self,
         scope: Option<&SessionScope>,
@@ -622,75 +1011,34 @@ impl RunBudget {
         selection: &AuthSelection,
         estimate: u64,
     ) -> bool {
-        let deadline = Instant::now() + self.owner.bound();
-        let ask =
-            |id: String, estimate| request(&id, selection, estimate).with_card(CardPolicy::Never);
-        let hold_id = match self.usable_hold() {
-            Some(hold) => hold,
-            None => {
-                let open = ask(self.hold_request_id(run_id).to_owned(), 0);
-                match self.ask(scope, open, Question::Dispatch, deadline).await {
-                    BudgetReply::Answer(verdict) => match *verdict {
-                        Verdict::Allow {
-                            hold_id: Some(hold),
-                            ..
-                        } => {
-                            self.learn_hold(hold.clone());
-                            hold
-                        }
-                        // No limit applies.
-                        Verdict::Allow { .. } => return true,
-                        _ => return false,
-                    },
-                    // As for any other send, a spending service that doesn't answer holds
-                    // nothing back.
-                    BudgetReply::Removed | BudgetReply::Unavailable => return true,
-                }
+        let Some(hold_request_id) = self.hold_request_id(run_id) else {
+            return false;
+        };
+        match self
+            .authorize(
+                run_id,
+                hold_request_id,
+                Work::Fallback {
+                    step,
+                    nth,
+                    selection,
+                    estimate,
+                },
+                Ordinary {
+                    scope,
+                    paused: None,
+                },
+            )
+            .await
+            .unwrap_or_else(infallible)
+        {
+            Authorization::Ready => true,
+            Authorization::Removed => !self.is_marked(),
+            Authorization::Unavailable => !self.is_marked() && !self.owner.must_wait_for_verdict(),
+            Authorization::Paused(_) | Authorization::Refused | Authorization::HoldUnconfirmed => {
+                false
             }
-        };
-        let extend = ask(
-            format!("{}:fallback-{nth}", priced_step_id(run_id, step)),
-            estimate,
-        )
-        .with_hold_id(hold_id);
-        match self.ask(scope, extend, Question::Dispatch, deadline).await {
-            BudgetReply::Answer(verdict) => match *verdict {
-                Verdict::Allow { hold_id, .. } => {
-                    match hold_id {
-                        Some(hold) => self.learn_hold(hold),
-                        None => self.state.lock().unwrap().reopen = true,
-                    }
-                    true
-                }
-                _ => false,
-            },
-            BudgetReply::Removed | BudgetReply::Unavailable => true,
         }
-    }
-
-    fn unanswered(&self, reply: BudgetReply) -> Authorization {
-        // A missing extension reply does not invalidate its known hold. If there is a hold,
-        // the next step can use its whole deadline for the extension, not a second lookup.
-        if matches!(reply, BudgetReply::Removed) {
-            Authorization::Removed
-        } else {
-            Authorization::Unavailable
-        }
-    }
-
-    fn park(&self, step: u64, quote: Quote, verdict: Verdict) -> Authorization {
-        let Some(detail) = detail(verdict) else {
-            return Authorization::Unavailable;
-        };
-        let request_id = quote.request.request_id.clone();
-        let mut state = self.state.lock().unwrap();
-        state.held_request = Some((step, quote));
-        state.latest = Some(detail.clone());
-        Authorization::Paused(Box::new(SpendLimitPause {
-            detail,
-            request_id,
-            question: SpendLimitQuestion::BudgetOwner,
-        }))
     }
 
     pub(crate) async fn recheck(
@@ -699,19 +1047,50 @@ impl RunBudget {
         run_id: &str,
         step: u64,
         quote: Quote,
+        cancel: &CancellationToken,
+        confirm_removal: bool,
     ) -> Recheck {
-        self.remember_lookup(run_id, scope, &quote.request);
-        match self
-            .authorize(scope, run_id, step, quote, Question::Paused)
+        if cancel.is_cancelled() {
+            return Recheck::Waiting;
+        }
+        let Some(hold_request_id) = self.hold_request_id(run_id) else {
+            return Recheck::Waiting;
+        };
+        self.remember_lookup(hold_request_id, scope, &quote.request);
+        let answer = self
+            .authorize_step(
+                run_id,
+                hold_request_id,
+                HeldRequest {
+                    step,
+                    quote,
+                    reply: ReplyState::Retained,
+                },
+                Ordinary {
+                    scope,
+                    paused: Some(Paused {
+                        run_id,
+                        cancel,
+                        confirm_removal,
+                    }),
+                },
+            )
             .await
-        {
+            .unwrap_or_else(infallible);
+        if cancel.is_cancelled() {
+            return Recheck::Waiting;
+        }
+        match answer {
             Authorization::Ready => {
                 self.checked(step);
                 Recheck::Ready
             }
-            Authorization::Removed => self.resume_without_owner(run_id, step),
+            Authorization::Removed if !self.is_marked() => self.resume_without_owner(run_id, step),
             Authorization::Paused(pause) => Recheck::Refused(pause),
-            Authorization::Unavailable => Recheck::Waiting,
+            Authorization::Removed
+            | Authorization::Unavailable
+            | Authorization::Refused
+            | Authorization::HoldUnconfirmed => Recheck::Waiting,
         }
     }
 
@@ -726,6 +1105,10 @@ impl RunBudget {
         // the account move. Continuing the same step does not extend its hold again.
         self.checked(step);
     }
+}
+
+fn infallible<T>(never: Infallible) -> T {
+    match never {}
 }
 
 pub(crate) fn request(id: &str, selection: &AuthSelection, estimate: u64) -> VerdictRequest {
@@ -763,8 +1146,17 @@ fn detail(verdict: Verdict) -> Option<SpendLimitReached> {
     }
 }
 
+mod authorization;
+mod linked;
+mod paused;
 mod reservation;
+pub use linked::{
+    LinkedReservation, LinkedReservationError, LinkedReservationResult, PayerObservationSource,
+    PayerRefusal,
+};
 pub use reservation::Reservation;
+
+mod optional;
 
 /// The output tokens to expect for a first step or a side question. Routing can lower the
 /// requested maximum. Only the provider knows whether the renderer actually sends that cap.
@@ -908,6 +1300,266 @@ mod tests {
         }
     }
 
+    async fn checked_candidate(session: &BindIdentity) -> PayerPermit {
+        use broca_core::payer_observation::{
+            ObservedPayer, PayerObservation, PayerObservationKind,
+        };
+        use broca_session_store::backend::{MemoryBackend, SessionAddr};
+        use broca_session_store::head::SessionTriple;
+        use broca_session_store::keys::{Cipher, DeploymentKey};
+        use broca_session_store::session::Session;
+        use cortexkit_role_llm_runner::BillingOwner;
+
+        let store = MemoryBackend::default();
+        let mut writer = Session::create(
+            &store,
+            SessionAddr("checked-budget".into()),
+            SessionTriple {
+                project_root: session.project_root.display().to_string(),
+                harness: session.harness.clone(),
+                session: session.session.clone(),
+            },
+            &DeploymentKey::new(1, &[6; 32]).creating(Cipher::None),
+            false,
+        )
+        .await
+        .unwrap();
+        let scope = SessionScope {
+            owner: broca_protocol::BindPrincipal::Reserved {
+                module_id: "prefrontal-core".into(),
+            },
+            scope_ref: "fixture-scope".into(),
+            scope_epoch: 1,
+            flow_id: None,
+            sender: None,
+            agent_id: None,
+            run_id: None,
+            agent_id_frozen: false,
+        };
+        let observation = PayerObservation::from_service(
+            scope.clone(),
+            Instant::now() + Duration::from_secs(60),
+            PayerObservationKind::Live {
+                epoch: 1,
+                payer: ObservedPayer::Linked(BillingOwner::from_stamp(
+                    Some("fixture"),
+                    None,
+                    None,
+                    true,
+                )),
+            },
+        );
+        let crate::session_payer::PayerDecision::Linked(permit) =
+            crate::session_payer::decide_payer(&mut writer, &scope, Some(observation))
+                .await
+                .unwrap()
+        else {
+            panic!("the synthetic observation links a new session");
+        };
+        permit
+    }
+
+    struct NoSnapshotExpected;
+
+    impl PayerConfirmation for NoSnapshotExpected {
+        fn confirm_payer<'a>(
+            &'a self,
+            _: &'a PayerPermit,
+        ) -> crate::payer_confirmation::ConfirmationFuture<'a> {
+            panic!("a refused question should never ask for a snapshot");
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordsCheckedForms(Mutex<Vec<(bool, String)>>);
+
+    // The stand-in records which checked entry point RunBudget calls, without using a transport.
+    #[async_trait::async_trait]
+    impl BudgetOwner for RecordsCheckedForms {
+        fn needs_check(&self, _: &AuthSelection) -> bool {
+            true
+        }
+
+        fn rates(&self, _: &str, _: &str) -> Option<CostSchedule> {
+            None
+        }
+
+        async fn verdict(
+            &self,
+            _: &BindIdentity,
+            _: Option<&SessionScope>,
+            _: VerdictRequest,
+            _: Question,
+            _: Instant,
+        ) -> BudgetReply {
+            panic!("a checked step must not use the ordinary question");
+        }
+
+        async fn checked_verdict(
+            &self,
+            _: PricedPermit,
+            _: &dyn PayerConfirmation,
+            request: VerdictRequest,
+            question: CheckedQuestion<'_>,
+            _: Instant,
+        ) -> Result<BudgetReply, CheckedNonpayment> {
+            question.handed_off(&request.request_id, false);
+            self.0.lock().unwrap().push((false, request.request_id));
+            Ok(BudgetReply::answer(Verdict::allow()))
+        }
+
+        async fn checked_unpriced_verdict(
+            &self,
+            _: PayerPermit,
+            _: &dyn PayerConfirmation,
+            request: UnpricedVerdictRequest,
+            question: CheckedQuestion<'_>,
+            _: Instant,
+        ) -> Result<CheckedUnpricedReply, CheckedNonpayment> {
+            question.handed_off(&request.request_id, true);
+            self.0.lock().unwrap().push((true, request.request_id));
+            Ok(CheckedUnpricedReply::Reply(BudgetReply::answer(
+                Verdict::allow(),
+            )))
+        }
+
+        async fn release(&self, _: &str, _: String) -> bool {
+            panic!("one checked step must not release a hold");
+        }
+    }
+
+    #[tokio::test]
+    async fn checked_budget_unpriced_step_id_respects_the_limit() {
+        assert_checked_step_id_limit(true, ":step-42:unpriced").await;
+    }
+
+    #[tokio::test]
+    async fn checked_budget_priced_step_id_respects_the_limit() {
+        assert_checked_step_id_limit(false, ":step-42").await;
+    }
+
+    async fn assert_checked_step_id_limit(unpriced: bool, suffix: &str) {
+        let session = BindIdentity::new("/synthetic", "budget", "session");
+        let owner = Arc::new(RecordsCheckedForms::default());
+        let run = RunBudget::new(owner.clone(), session.clone());
+        run.learn_hold("run-hold".into());
+
+        for bytes in [MAX_REQUEST_ID_BYTES + 1, MAX_REQUEST_ID_BYTES] {
+            let run_id = "r".repeat(bytes - suffix.len());
+            let mut step = CheckedStep {
+                run_id: &run_id,
+                step: 42,
+                request: VerdictRequest::new("original", Kind::Model, 0).with_hold_id("run-hold"),
+                unpriced,
+            };
+            let original = serde_json::to_value(&step.request).unwrap();
+            let reply = run
+                .checked_step(
+                    checked_candidate(&session).await,
+                    Some(&NoSnapshotExpected),
+                    &mut step,
+                    CheckedQuestion::Dispatch,
+                    Instant::now() + CHECK_BOUND,
+                )
+                .await;
+            if bytes > MAX_REQUEST_ID_BYTES {
+                assert!(
+                    matches!(reply, Err(CheckedNonpayment::RequestIdTooLong)),
+                    "unpriced: {unpriced}"
+                );
+                assert!(owner.0.lock().unwrap().is_empty());
+                assert_eq!(serde_json::to_value(&step.request).unwrap(), original);
+            } else {
+                assert!(
+                    matches!(reply, Ok(BudgetReply::Answer(_))),
+                    "unpriced: {unpriced}"
+                );
+                let id = format!("{run_id}{suffix}");
+                assert_eq!(step.request.request_id, id);
+                assert_eq!(*owner.0.lock().unwrap(), [(unpriced, id)]);
+            }
+            assert_eq!(step.unpriced, unpriced);
+            assert_eq!(run.usable_hold().as_deref(), Some("run-hold"));
+            assert!(!run.has_asked() && run.latest().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn checked_budget_default_is_unsupported_for_both_forms() {
+        let owner = Arc::new(Owner::default());
+        let session = BindIdentity::new("/synthetic", "budget", "session");
+        let run = RunBudget::new(owner.clone(), session.clone());
+        let deadline = Instant::now() + CHECK_BOUND;
+        let request = VerdictRequest::new("run", Kind::Model, 0);
+        let reply = run
+            .checked_verdict(
+                checked_candidate(&session).await,
+                Some(&NoSnapshotExpected),
+                request.clone(),
+                CheckedQuestion::Dispatch,
+                deadline,
+            )
+            .await;
+        assert!(matches!(reply, Err(CheckedNonpayment::Unsupported)));
+        let mut step = CheckedStep {
+            run_id: "run",
+            step: 1,
+            request,
+            unpriced: true,
+        };
+        let reply = run
+            .checked_step(
+                checked_candidate(&session).await,
+                Some(&NoSnapshotExpected),
+                &mut step,
+                CheckedQuestion::Paused,
+                deadline,
+            )
+            .await;
+        assert!(matches!(reply, Err(CheckedNonpayment::Unsupported)));
+        assert!(owner.requests.lock().unwrap().is_empty());
+        assert_eq!(step.request.request_id, "run");
+        assert!(step.unpriced);
+        assert!(!run.has_hold() && !run.has_asked() && run.latest().is_none());
+    }
+
+    #[tokio::test]
+    async fn checked_budget_matches_all_three_session_fields_and_requires_confirmation() {
+        let owner = Arc::new(Owner::default());
+        let session = BindIdentity::new("/synthetic", "budget", "session");
+        for other in [
+            BindIdentity::new("/other", "budget", "session"),
+            BindIdentity::new("/synthetic", "other", "session"),
+            BindIdentity::new("/synthetic", "budget", "other"),
+        ] {
+            let run = RunBudget::new(owner.clone(), other);
+            let permit = checked_candidate(&session).await;
+            let reply = run
+                .checked_verdict(
+                    permit,
+                    Some(&NoSnapshotExpected),
+                    VerdictRequest::new("run", Kind::Model, 0),
+                    CheckedQuestion::Dispatch,
+                    Instant::now() + CHECK_BOUND,
+                )
+                .await;
+            assert!(matches!(reply, Err(CheckedNonpayment::WrongSession)));
+        }
+        let run = RunBudget::new(owner.clone(), session.clone());
+        let permit = checked_candidate(&session).await;
+        let reply = run
+            .checked_verdict(
+                permit,
+                None,
+                VerdictRequest::new("run", Kind::Model, 0),
+                CheckedQuestion::Dispatch,
+                Instant::now() + CHECK_BOUND,
+            )
+            .await;
+        assert!(matches!(reply, Err(CheckedNonpayment::NoConfirmation)));
+        assert!(owner.requests.lock().unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn spend_limit_step_extension_id_survives_loss_of_the_checked_step() {
         let selection = serde_json::from_value(
@@ -931,6 +1583,7 @@ mod tests {
                 None
             )
             .await
+            .unwrap()
             .is_none());
         assert!(run
             .check(
@@ -945,6 +1598,7 @@ mod tests {
                 None
             )
             .await
+            .unwrap()
             .is_none());
         // The check answered, but the sending process loses all its memory before dispatch.
         drop(run);
@@ -962,6 +1616,7 @@ mod tests {
                 None
             )
             .await
+            .unwrap()
             .is_none());
         let requests = owner.requests.lock().unwrap();
         assert_eq!(

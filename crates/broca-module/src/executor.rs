@@ -85,9 +85,22 @@ pub trait SendListCheck: Send + Sync {
 /// fake.
 #[async_trait]
 pub trait RunExecutor: Send + Sync + 'static {
+    /// Whether this executor can safely admit a queued send that opted in to wait for an account.
+    fn admits_replay_aware_sends(&self) -> bool {
+        false
+    }
+
     fn spend_budget(&self) -> Option<Arc<dyn broca_session_loop::spend_limit::BudgetOwner>> {
         None
     }
+
+    /// Local durable spending-card delivery, when installed by the executor.
+    fn spending_cards(&self) -> Option<Arc<crate::spend_card::delivery::Controller>> {
+        None
+    }
+    /// Ask the service that filed a spending-limit card to withdraw it after the run ends.
+    async fn withdraw_spend_limit(&self, _pause: &broca_session_store::record::SpendLimitPause) {}
+
     /// Normalize an explicit joining temperature only for compatibility comparison. The outer
     /// `None` means model facts are unavailable and the actor must compare the value literally;
     /// `Some(None)` means this model omits temperature. This never changes the running request.

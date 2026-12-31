@@ -130,6 +130,7 @@ async fn a_waiting_plan_is_not_in_force_until_it_applies() {
         refetch: Vec::new(),
         system_note: None,
         accepted_at_ms: None,
+        model_timing: None,
     });
     session.append(&[refresh], true).await.unwrap();
     let waiting = head(&session, &parts).await;
@@ -142,6 +143,7 @@ async fn a_waiting_plan_is_not_in_force_until_it_applies() {
         started_at_ms: None,
         account_ref: None,
         steers: Vec::new(),
+        answer_check: None,
     });
     let apply = Record::RefreshApplied(RefreshApplied {
         generation: 1,

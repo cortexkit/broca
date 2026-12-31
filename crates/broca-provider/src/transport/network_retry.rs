@@ -40,6 +40,22 @@ fn lost_connection(failure: &AttemptFailure) -> bool {
         && failure.error.retry_after_secs.is_none()
 }
 
+fn allows_network_wait(request: &PreparedHttpRequest) -> bool {
+    request
+        .before_attempt
+        .as_ref()
+        .is_none_or(|gate| gate.allows_network_wait())
+}
+
+fn exhausted_error(mut error: ProviderError, reason: &str) -> ProviderError {
+    if Refusal::of(&error).is_some() {
+        error.class = ErrorClass::Permanent;
+    } else {
+        name_connect_failure(&mut error, reason);
+    }
+    error
+}
+
 fn first_delay(request: &PreparedHttpRequest) -> Duration {
     if codex_retry::applies(request.family) {
         codex_retry::INITIAL_CONNECTION_RETRY_DELAY
@@ -79,6 +95,11 @@ impl NetworkRetry {
         error: ProviderError,
         next_attempt: u32,
     ) -> Result<bool, ProviderError> {
+        if !allows_network_wait(request) {
+            // End only this request. A caller that allows waiting still gets its own window.
+            record_decision("not_retryable", "network_wait_disabled");
+            return Err(exhausted_error(error, "connection failed"));
+        }
         if self.first_failure.is_none() {
             self.first_failure = Some(failed_at);
             log_wait(request, "waiting for the network");
@@ -186,6 +207,7 @@ impl NetworkRetry {
     ) -> Option<bool> {
         // Whatever refused the connection could be reached.
         if !backoff.seal.waits_out_outages()
+            || !allows_network_wait(request)
             || Refusal::of(error).is_some()
             || !self.network.can_tell(&request.url)
         {
@@ -236,19 +258,16 @@ impl NetworkRetry {
         if self.pending_error.is_none() || !self.remaining(clock).is_zero() {
             return None;
         }
-        let mut error = self.pending_error.take()?;
+        let error = self.pending_error.take()?;
         self.report_exit(request, "network wait expired");
         record_decision("wall_exhausted", "network_wait_expired");
         if let Some(refusal) = Refusal::of(&error) {
             self.refusals.gave_up(&request.url, refusal);
-            error.class = ErrorClass::Permanent;
-            return Some(error);
         }
-        name_connect_failure(
-            &mut error,
+        Some(exhausted_error(
+            error,
             "connection failed after waiting for the network",
-        );
-        Some(error)
+        ))
     }
 
     pub(super) fn starting_attempt(&mut self) {

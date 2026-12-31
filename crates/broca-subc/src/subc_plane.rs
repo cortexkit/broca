@@ -61,6 +61,8 @@ mod daemon_upgrade;
 mod held_release;
 mod late_registration;
 pub use held_release::release_held_call;
+mod payer_observation;
+pub use payer_observation::{describe_payer, observe_owner_bind_payer};
 pub use scope_reading::current_stamp;
 mod reconnect;
 use reconnect::earliest;
@@ -75,7 +77,7 @@ use scope_wait::{ScopeNow, ScopeQuestion, ScopeReads, ScopeWait};
 mod scoped_management;
 pub use scoped_management::{ScopedManagementRoute, ScopedRouteOpenError};
 mod tool_refusals;
-mod tool_routes;
+pub(crate) mod tool_routes;
 
 use crate::connection::ToolNonDelivery;
 

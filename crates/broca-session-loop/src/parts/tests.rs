@@ -7,6 +7,20 @@ use serde_json::{json, Value};
 
 use super::*;
 
+#[test]
+fn step_spend_question_refusal_is_transient_but_replay_conflict_is_damage() {
+    use broca_session_store::session::SessionError;
+
+    assert!(matches!(
+        PartReadError::session(&SessionError::StepSpendQuestionRefused("not admitted")),
+        PartReadError::Transient(_)
+    ));
+    assert!(matches!(
+        PartReadError::session(&SessionError::StepSpendQuestionFold("contradictory record")),
+        PartReadError::Damaged(_)
+    ));
+}
+
 /// A shared store in memory holding a tool list and a render config, and the parts naming them.
 fn store() -> (SharedParts, PartRef, PartRef) {
     let mut parts = SharedParts::new(Box::new(MemoryParts::default()));

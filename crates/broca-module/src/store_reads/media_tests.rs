@@ -48,7 +48,7 @@ async fn read(
 fn assert_picture(found: Option<StoredMedia>, n: u32) {
     let found = found.unwrap_or_else(|| panic!("picture {n} is not found"));
     assert_eq!(found.reference, reference(n));
-    assert_eq!(*found.bytes.unwrap(), bytes(n), "picture {n}");
+    assert_eq!(*found.bytes.unwrap().unwrap(), bytes(n), "picture {n}");
 }
 
 /// The objects fetched since the trace began, as how many saved indexes, how many pictures and
@@ -102,6 +102,9 @@ fn blocks(n: u32) -> Vec<NewInputMedia> {
 
 fn queued(n: u32) -> Record {
     Record::QueuedSend(QueuedSend {
+        wait_for_account: None,
+        replaces_send_id: None,
+        refuse_spend_limit: None,
         named_speaker: None,
         kept_notice: None,
         media: Vec::new(),
@@ -638,7 +641,7 @@ async fn a_picture_whose_newest_copy_is_gone_is_served_from_another_record() {
         .await
         .unwrap();
     let lost = read(&closed, &SettledRuns::default(), 0).await.unwrap();
-    let error = lost.bytes.unwrap_err();
+    let error = lost.bytes.unwrap().unwrap_err();
     assert!(error.contains("Missing"), "{error}");
 }
 

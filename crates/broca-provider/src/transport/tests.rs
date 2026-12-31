@@ -683,6 +683,7 @@ impl StreamNormalizer for AnthropicOverloadedNormalizer {
                 retry_after_secs: None,
                 provider_code: Some("overloaded_error".into()),
                 media_failure: None,
+                pool_reset: None,
                 resets_at_ms: None,
                 resets_at_source: None,
                 limit_window: None,
@@ -932,6 +933,7 @@ async fn connect_failure_has_no_sent_at() {
         None,
         (Duration::from_secs(5), None),
         &mut trace,
+        None,
     )
     .await
     .map(|(response, _)| response)
@@ -995,6 +997,7 @@ async fn redirects_stop_before_second_post() {
                 None,
                 (Duration::from_secs(5), None),
                 &mut trace,
+                None,
             )
             .await
             .map(|(response, _)| response)
@@ -1038,6 +1041,7 @@ async fn journaled_redirect_to_refused_connection_keeps_sent_evidence() {
             None,
             (Duration::from_secs(5), None),
             &mut trace,
+            None,
         )
         .await
         .map(|(response, _)| response);
@@ -2744,6 +2748,7 @@ fn in_band_retry_after_without_http_status_sets_the_delay_floor() {
         affordable_max_tokens: None,
         account_continue: None,
         media_failure: None,
+        pool_reset: None,
     };
     assert_eq!(retry_delay(&error, 0), Duration::from_millis(2_500));
 }
@@ -2768,6 +2773,7 @@ fn retry_after_delay_is_capped_at_one_hundred_twenty_seconds() {
         affordable_max_tokens: None,
         account_continue: None,
         media_failure: None,
+        pool_reset: None,
     };
     assert_eq!(retry_delay(&error, 0), Duration::from_secs(120));
 }
@@ -2792,6 +2798,7 @@ fn computed_backoff_doubles_from_two_seconds_to_a_thirty_second_cap() {
         affordable_max_tokens: None,
         account_continue: None,
         media_failure: None,
+        pool_reset: None,
     };
     for (failed_attempt_index, nominal_secs) in [
         (0, 2.0),
@@ -3118,6 +3125,7 @@ fn a_refused_service_tier_is_not_relabelled_an_exhausted_account() {
         affordable_max_tokens: None,
         account_continue: None,
         media_failure: None,
+        pool_reset: None,
     };
     let error = classify_account_limit_exhausted(
         WireFamilyId::AnthropicMessages,
@@ -3557,6 +3565,7 @@ fn chatgpt_http_refusals_keep_their_recorded_errors() {
         affordable_max_tokens: None,
         account_continue: None,
         media_failure: None,
+        pool_reset: None,
     };
     let usage_no_reset =
         r#"{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached"}}"#;
@@ -4064,6 +4073,7 @@ fn xai_spending_limit_403_is_billing_exhausted() {
             affordable_max_tokens: None,
             account_continue: None,
             media_failure: None,
+            pool_reset: None,
         };
         let classified = classify_account_limit_exhausted(
             WireFamilyId::OpenAiChat,
@@ -5577,6 +5587,10 @@ pub(super) mod certificate;
 pub(super) mod computer_tls;
 #[path = "tests/computer_tls_certs.rs"]
 mod computer_tls_certs;
+#[path = "tests/handoff_check.rs"]
+pub(super) mod handoff_check;
+#[path = "tests/handoff_http.rs"]
+mod handoff_http;
 #[path = "tests/http_pools.rs"]
 mod http_pools;
 #[path = "tests/network_retry.rs"]

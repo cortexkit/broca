@@ -83,6 +83,7 @@ async fn module_with(name: &str, billing: Option<StoreBilling>, new_sessions: Ci
         .with_idle_ttl(OPEN),
     ));
     let setup = StoreRuntimeSetup {
+        outgoing_receipts: None,
         state_root: dir.clone(),
         executor,
         idle_ttl: OPEN,
@@ -315,6 +316,7 @@ async fn a_head_is_refused_transient_until_the_new_storage_can_create_it() {
         module.registry.route_submission(
             &head,
             crate::session_cmd::ActorSend {
+                opening_agent_id: None,
                 list_wait: Default::default(),
                 session_class: Some(crate::registry::HEAD_SESSION_CLASS.into()),
                 retention: None,
@@ -361,6 +363,7 @@ async fn a_creating_send_is_refused_transient_until_the_new_storage_can_create_i
         module.registry.route_submission(
             &session,
             crate::session_cmd::ActorSend {
+                opening_agent_id: None,
                 list_wait: Default::default(),
                 session_class: Some("sidekick".into()),
                 retention: None,
@@ -440,6 +443,7 @@ async fn a_worker_plan_with_readers_is_refused_transient_until_the_key_loads() {
         module.registry.route_submission(
             &session,
             crate::session_cmd::ActorSend {
+                opening_agent_id: None,
                 list_wait: Default::default(),
                 session_class: Some("mason".into()),
                 retention: None,
@@ -511,6 +515,7 @@ async fn a_module_creating_plain_sessions_creates_the_next_one_plain() {
         .route_submission(
             &fresh,
             crate::session_cmd::ActorSend {
+                opening_agent_id: None,
                 list_wait: Default::default(),
                 session_class: None,
                 retention: None,
@@ -573,6 +578,7 @@ async fn a_run_ending_on_a_held_session_writes_one_spend_fact_under_todays_fact_
         .route_submission(
             &module.held,
             crate::session_cmd::ActorSend {
+                opening_agent_id: None,
                 list_wait: Default::default(),
                 session_class: None,
                 retention: None,
@@ -787,6 +793,7 @@ async fn new_sessions_and_setup_parts_use_the_configured_deployment_key() {
         .route_submission(
             new,
             crate::session_cmd::ActorSend {
+                opening_agent_id: None,
                 list_wait: Default::default(),
                 session_class: Some(crate::registry::HEAD_SESSION_CLASS.into()),
                 retention: None,

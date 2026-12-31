@@ -21,10 +21,11 @@
 //! including `Some(0)`, so "not measured" and "measured zero" never collapse. A required field
 //! is omitted when it holds its type's default (0, false, empty) and reads back as that default;
 //! a required field whose type has no default (enums, nested messages) is always written, and a
-//! record missing one is refused.
+//! record missing one is refused. A field declared `present` must appear even if its value is
+//! the type's default.
 //!
 //! Encoding is deterministic: fields are written in ascending number order (checked at compile
-//! time by the macros), defaults are omitted, and maps are written in key order. So equal values
+//! time by the macros), elidable defaults are omitted, and maps are written in key order. So equal values
 //! always encode to equal bytes, which content-addressed setup parts rely on.
 //!
 //! Decoding is strict, because stored bytes are also an attack surface for a codec of our own:
@@ -57,11 +58,24 @@ pub enum Wire {
 }
 
 /// A field's payload as read off the wire, before its type decodes it.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub enum Raw<'a> {
     Varint(u64),
     Fixed64(u64),
     Len(&'a [u8]),
+}
+
+impl fmt::Debug for Raw<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Varint(value) => f.debug_tuple("Varint").field(value).finish(),
+            Self::Fixed64(value) => f.debug_tuple("Fixed64").field(value).finish(),
+            Self::Len(bytes) => f
+                .debug_struct("Len")
+                .field("bytes_len", &bytes.len())
+                .finish(),
+        }
+    }
 }
 
 impl Raw<'_> {
@@ -836,8 +850,16 @@ impl Value for broca_protocol::text::Text {
 }
 
 /// Raw bytes. A newtype, because `Vec<u8>` would read as a repeated `u8` field.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ByteBuf(pub Vec<u8>);
+
+impl fmt::Debug for ByteBuf {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ByteBuf")
+            .field("len", &self.0.len())
+            .finish()
+    }
+}
 
 impl Value for ByteBuf {
     const WIRE: Wire = Wire::Len;

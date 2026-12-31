@@ -1,9 +1,30 @@
 //! Sends that wait in the queue behind the latest run: writing their queued record, and
 //! answering a retry of one still queued.
 
+use super::selected_turn::{current_send, PendingOriginal};
 use super::*;
 use crate::actor::pre_user::SentWords;
+use crate::session_cmd::{SendKey, SendPlan};
+use crate::store_status::outgoing::{requires_opening_name, Selected, SenderList};
+use broca_protocol::BindPrincipal;
+use broca_session_store::OpeningAgentId;
 use cortexkit_role_llm_runner::awaits::RunAwaits;
+use cortexkit_role_llm_runner::delivery_order::PlanSender;
+
+#[cfg(test)]
+mod outgoing_tests;
+
+fn guard_fresh_send(
+    selected: &Selected,
+    key: &SendKey,
+    sender: Option<&BindPrincipal>,
+    senders: SenderList<'_>,
+) -> Result<(), SendOutcome> {
+    match selected.matches_send(key, sender, senders) {
+        Ok(false) => Ok(()),
+        Ok(true) | Err(_) => Err(SendOutcome::ReplacedChatOutcomeUnknown),
+    }
+}
 
 // An end-to-end estimate after the drain deadline, covering the daemon's forwarding grace,
 // the old process's final seal, and the replacement's settings handshake and queue recovery.
@@ -232,25 +253,113 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         .await;
     }
 
-    /// The submission id of the first queued send that starts a run on an idle session: a plain
-    /// send, an ordered one whose list names `idle_start`, or a promoted one, which keeps its place.
-    /// An ordered send whose order can't
-    /// be read back is returned as the error, with why.
-    pub(super) async fn first_to_drain(&self) -> Result<Option<String>, (String, PartReadError)> {
-        // By position, without copying the queue: nothing here writes, so it doesn't change.
-        for index in 0..self.session.operations().queue.len() {
-            let pending = &self.session.operations().queue[index];
-            let starts = !pending.ordered
-                || pending.was_promoted()
-                || self
-                    .order_starts_runs(&pending.submission_id)
-                    .await
-                    .map_err(|error| (pending.submission_id.clone(), error))?;
+    /// Picks the first send that starts a run, or that must keep its place without starting one.
+    pub(super) async fn first_to_drain(&self) -> Result<FirstToDrain, (String, PartReadError)> {
+        let operations = self.session.operations();
+        let ambiguous = self.ambiguous_queued_ids();
+        for pending in &operations.queue {
+            let id_is_ambiguous = ambiguous.contains(pending.submission_id.as_str());
+            if operations.released_at_ms.is_some()
+                && (id_is_ambiguous || super::queue_identity::opted_in(pending))
+            {
+                continue;
+            }
+            if id_is_ambiguous {
+                // The caller must fence the shared ID before reading a particular occurrence.
+                return Ok(FirstToDrain::Ready(pending.submission_id.clone(), None));
+            }
+            let original = self.pending_original(pending).await;
+            if (matches!(original, PendingOriginal::Marked)
+                || (pending.spend_retry.is_some()
+                    && matches!(original, PendingOriginal::Unreadable(_))))
+                && !broca_session_loop::inert::starts_a_run(pending)
+            {
+                continue;
+            }
+            if let PendingOriginal::Unreadable(error) = original {
+                return if pending.spend_retry.is_some() {
+                    Ok(FirstToDrain::Held(pending.submission_id.clone()))
+                } else {
+                    Err((pending.submission_id.clone(), error))
+                };
+            }
+            let records = match &original {
+                PendingOriginal::Held | PendingOriginal::Marked => {
+                    return Ok(FirstToDrain::Held(pending.submission_id.clone()));
+                }
+                PendingOriginal::Retry => {
+                    return Ok(FirstToDrain::Retry(pending.submission_id.clone()));
+                }
+                PendingOriginal::Ordinary(records) => Some(records.as_slice()),
+                PendingOriginal::Legacy => None,
+                PendingOriginal::Unreadable(_) => unreachable!(),
+            };
+            let starts = self
+                .pending_starts_runs(pending, records)
+                .await
+                .map_err(|error| (pending.submission_id.clone(), error))?;
             if starts {
-                return Ok(Some(pending.submission_id.clone()));
+                let send = records
+                    .and_then(|records| current_send(records, pending.spend_retry.is_some()))
+                    .map(|(seq, send)| Box::new((seq, send.clone())));
+                return Ok(FirstToDrain::Ready(pending.submission_id.clone(), send));
             }
         }
-        Ok(None)
+        Ok(FirstToDrain::Empty)
+    }
+
+    pub(super) async fn queue_ready_to_drain(
+        &mut self,
+        phases: &mut send_preview::SendPhases,
+    ) -> bool {
+        if self.stopping
+            || self.run.is_some()
+            || self.unfinished_run().is_some()
+            || self.session.poisoned()
+        {
+            return false;
+        }
+        if self.holds_queue() {
+            // A restart drain or Stop everything can hold the queue as it opens. Rebuild the
+            // first saved account alarm without ending sends or asking for admission.
+            if self.executor.admits_replay_aware_sends()
+                && self
+                    .session
+                    .operations()
+                    .queue
+                    .iter()
+                    .any(super::queue_identity::opted_in)
+            {
+                if let Ok(FirstToDrain::Ready(first, _)) | Err((first, _)) =
+                    self.first_to_drain().await
+                {
+                    if !self.hold_guarded_queued_send(&first) {
+                        self.account_send_can_drain(&first, None);
+                    }
+                }
+            }
+            return false;
+        }
+        if let Err(error) = send_phase!(phases, DrainExpire, self.expire_ordered().await) {
+            // The sends stay queued, and the queue waits for the next drain.
+            tracing::error!(
+                target: "broca.store_actor",
+                session = %self.key.session,
+                error = %error,
+                "expired ordered sends could not be ended",
+            );
+            return false;
+        }
+        if let Err(error) = self.end_vault_waits().await {
+            tracing::error!(
+                target: "broca.store_actor",
+                session = %self.key.session,
+                %error,
+                "a queued send that waited too long for the credential vault could not be ended",
+            );
+            return false;
+        }
+        true
     }
 
     /// Settles the queued send `submission_id`, whose record, order or setup can't be read back
@@ -282,7 +391,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         match send_phase!(
             phases,
             DrainEnd,
-            self.settle_refused_send(&submission, &run_id, refusal, start_by)
+            self.settle_refused_send(&submission, &run_id, refusal, start_by, None)
                 .await
         ) {
             Ok(()) if self.is_queued(&submission.0) => {}
@@ -304,20 +413,46 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// damaged. Any other ends the send with the code, class and words of that answer.
     pub(super) async fn settle_unprepared_send(
         &mut self,
-        submission: &broca_protocol::SubmissionId,
+        drained: &Drained,
         run_id: &RunId,
         outcome: SendOutcome,
     ) -> Result<(), String> {
+        let submission = &drained.submission;
         if let SendOutcome::Transient(text) = &outcome {
             // The answer doesn't say why the plan couldn't be read, so the store is asked again.
             if !matches!(self.plan_reads(), Err(PartReadError::Damaged(_))) {
                 let refusal = broca_core::RunError::Transient(text.clone());
                 let start_by = self.vault_start_limit(submission);
                 return self
-                    .settle_refused_send(submission, run_id, refusal, start_by)
+                    .settle_refused_send(
+                        submission,
+                        run_id,
+                        refusal,
+                        start_by,
+                        drained.account_attempt,
+                    )
                     .await;
             }
         }
+        if self.is_account_refusal(submission, drained.account_attempt) {
+            return self
+                .settle_account_refusal(
+                    submission,
+                    run_id,
+                    account_refusal::Refusal::Preparation(outcome),
+                    drained.account_attempt,
+                )
+                .await;
+        }
+        self.end_unprepared_send(submission, run_id, outcome).await
+    }
+
+    pub(super) async fn end_unprepared_send(
+        &mut self,
+        submission: &broca_protocol::SubmissionId,
+        run_id: &RunId,
+        outcome: SendOutcome,
+    ) -> Result<(), String> {
         warn_refusal(
             &self.key,
             Some(&run_id.0),
@@ -432,7 +567,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             Err(outcome) => return outcome,
         };
         let first_deferred =
-            self.is_accepting_drain() && self.session.operations().owner.needs_admission();
+            self.leaves_runs_for_later() && self.session.operations().owner.needs_admission();
         let prepared = match self
             .transform_send(
                 start.prepared.list_wait.as_ref(),
@@ -463,6 +598,76 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         .await
     }
 
+    /// Refuses a repeat of a held send before an earlier use of its submission ID can answer.
+    pub(super) async fn held_queued_repeat(&self, run_id: &RunId) -> Option<SendOutcome> {
+        if !self.reads_selected_turns() {
+            return None;
+        }
+        self.queued_for_repeat(run_id, &format!("sub-{}", run_id.0))
+            .await
+            .err()
+    }
+
+    async fn queued_for_repeat(
+        &self,
+        run_id: &RunId,
+        submission_id: &str,
+    ) -> Result<Option<QueuedSend>, SendOutcome> {
+        let selected_turn_reuse = || SendOutcome::SendIdReuse {
+            differing: "delivery",
+        };
+        let selected = self.reads_selected_turns();
+        // A marked send cannot be repeated in an ordinary mode, even if its record is unreadable.
+        if selected
+            && self.session.operations().queue.iter().any(|pending| {
+                pending.submission_id == submission_id && pending.selected_turn == Some(true)
+            })
+        {
+            return Err(selected_turn_reuse());
+        }
+        let existing = self.queued(submission_id).await.map_err(|error| {
+            warn_refusal(&self.key, Some(&run_id.0), "look up a queued send", &error);
+            read_failed(&error, SEND_RECORD)
+        })?;
+        if selected && existing.as_ref().is_some_and(QueuedSend::is_selected_turn) {
+            return Err(selected_turn_reuse());
+        }
+        Ok(existing)
+    }
+
+    /// Only a queue miss can proceed as a fresh send. A repeat that needs more comparison or
+    /// still has to end a pause already has a live entry, so it also skips the displaced batch.
+    pub(super) async fn retry_before_new_send(
+        &self,
+        repeat: Repeat<'_>,
+        key: &SendKey,
+        sender: Option<&BindPrincipal>,
+        senders: Option<&[PlanSender]>,
+        first_plan: Option<&SendPlan>,
+        opening_agent_id: Option<&OpeningAgentId>,
+    ) -> Result<Option<SendOutcome>, SendOutcome> {
+        let answer = self.retry_of_queued_send(repeat).await;
+        if let Some((snapshot, base)) = self
+            .outgoing_receipts
+            .as_ref()
+            .filter(|_| answer.is_none() && key.send_id().is_some())
+        {
+            let senders = if self.session.operations().owner.needs_admission() {
+                SenderList::FirstSend(first_plan)
+            } else {
+                senders.map_or(SenderList::Unavailable, SenderList::Accepted)
+            };
+            let head = self.session.head();
+            let stored = self.session.operations().owner.opening_agent_id.as_ref();
+            let augmented = snapshot.with_incoming(base, stored, opening_agent_id);
+            guard_fresh_send(augmented.as_ref().unwrap_or(base), key, sender, senders)?;
+            if stored.is_none() && requires_opening_name(head) {
+                return Err(SendOutcome::ReplacedChatOutcomeUnknown);
+            }
+        }
+        Ok(answer)
+    }
+
     /// The answer to a send that repeats one still queued under the same id, compared with its
     /// record; `None` for a new send.
     pub(super) async fn retry_of_queued_send(&self, repeat: Repeat<'_>) -> Option<SendOutcome> {
@@ -471,8 +676,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             warn_refusal(&self.key, Some(&repeat.run_id.0), what, &error);
             Some(read_failed(&error, SEND_RECORD))
         };
-        let existing = match self.queued(&submission_id.0).await {
-            Err(error) => return unread("look up a queued send", error),
+        let existing = match self
+            .queued_for_repeat(repeat.run_id, &submission_id.0)
+            .await
+        {
+            Err(outcome) => return Some(outcome),
             Ok(existing) => existing?,
         };
         // The delivery order is part of a send's identity: a repeat asks for the same one.
@@ -481,7 +689,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             Ok(earlier) => earlier,
         };
         let same_order = match (repeat.order, &earlier) {
-            (None, None) => true,
+            (None, None) => !self
+                .session
+                .operations()
+                .bound_send(&submission_id.0)
+                .is_some_and(|entry| entry.ordered),
             (Some(order), Some(earlier)) => crate::actor::same_order(order, &earlier.order),
             _ => false,
         };
@@ -490,16 +702,23 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 differing: "delivery",
             });
         }
-        Some(self.naming_vault_wait(retry_of_queued(
-            &existing,
-            &repeat,
-            &self.parts,
-            submission_id,
-        )))
+        if let Some(refusal) = queued_retry_refusal(&existing, &repeat, &self.parts) {
+            return Some(refusal);
+        }
+        let restart = queue::send_awaits(&existing);
+        Some(
+            self.pending_reply(
+                submission_id,
+                restart.as_ref(),
+                earlier.as_ref().map(|earlier| &earlier.order),
+            )
+            .await,
+        )
     }
 
-    /// Tells the sender of a repeat what became of it, `answer`. When its send waits in the queue
-    /// of an idle session, that queue drains now.
+    /// A retry can nudge an idle queue, but never an account or spending wait. Even a repeat
+    /// of a later message would drain the queue from the front. Only new work
+    /// or a wake from the runner can ask for the account again.
     pub(super) async fn answer_repeat(
         &mut self,
         answer: SendOutcome,
@@ -508,9 +727,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         phases: &mut send_preview::SendPhases,
     ) {
         phases.details.branch = Some("queued_reply");
-        let waits = is_pending(&answer);
+        let drain = self.ordinary_pending(&answer)
+            && self.run.is_none()
+            && !self.session.operations().queue.iter().any(|pending| {
+                pending.account_wait.is_some() || pending.spend_check_wait().is_some()
+            });
         let _ = reply.send(answer);
-        if waits {
+        if drain {
             self.drain_for(None, mailbox, phases).await;
         }
     }
@@ -543,10 +766,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         } = start;
         let submission_id = broca_protocol::SubmissionId(format!("sub-{}", run_id.0));
         request.staged_uploads = None;
-        // A send accepted during the drain can be the session's first, or adopt or reopen its
-        // scope. Its record keeps the new scope, so the replacement opens tool routes under it.
-        let accepting_drain = self.is_accepting_drain();
-        let first_deferred = accepting_drain && self.session.operations().owner.needs_admission();
+        // A send accepted while no run may start can be the session's first, or adopt or reopen its
+        // scope. Its record keeps the new scope, so the run that starts later opens tool routes
+        // under it, also when that is after a restart.
+        let left_for_later = self.leaves_runs_for_later();
+        let first_deferred = left_for_later && self.session.operations().owner.needs_admission();
         let saves_plan_tier = first_deferred
             && manifest
                 .as_deref()
@@ -652,7 +876,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         }
         // Register for boot recovery before acknowledging the queue write, even if no run has
         // registered this session yet.
-        if accepting_drain {
+        if left_for_later {
             if let Err(error) = self.track_recovery() {
                 warn_refusal(
                     &self.key,
@@ -671,11 +895,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         // looks at its cancel token. Record the cancellation with the queued send: the pause's
         // write reads it and ends the run instead, and on reopen, where a queue entry alone still
         // waits for held calls, it ends the run too. Every other pause ends for the queued
-        // interrupt itself (`pause_interrupt_waits`).
+        // interrupt itself (`pause_interrupt_waits`). A marked run waiting on a provider is
+        // not interrupted, even if a close-out task is already working on a Stop.
         if delivery == broca_protocol::Delivery::Interrupt {
             if let Some(run) = self.unfinished_run().filter(|run| {
-                (run.paused == Some(broca_protocol::PauseReason::ToolHeld)
-                    || held_release::open_holds(run).next().is_some())
+                !run.is_marked()
+                    && (run.paused == Some(broca_protocol::PauseReason::ToolHeld)
+                        || held_release::open_holds(run).next().is_some())
                     && run.cancel != Some(CancelPoint::Now)
                     && self
                         .run
@@ -704,13 +930,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             );
             return unsaved(&error);
         }
+        self.bring_account_check_forward();
         if one_shot {
             self.one_shot_submissions.insert(submission_id.clone());
         }
-        SendOutcome::Pending {
-            submission_id,
-            send_awaits: send_awaits.map(Box::new),
-        }
+        self.pending_reply(submission_id, send_awaits.as_ref(), None)
+            .await
     }
 }
 
@@ -724,10 +949,6 @@ pub(super) struct Repeat<'a> {
     /// How a send without an `order` asks to be delivered.
     pub(super) delivery: broca_protocol::Delivery,
     pub(super) order: Option<&'a broca_protocol::DeliveryOrder>,
-}
-
-pub(super) fn is_pending(answer: &SendOutcome) -> bool {
-    matches!(answer, SendOutcome::Pending { .. })
 }
 
 /// Whether `answer`, to a repeat as it arrived, says that it differs in something that the session
@@ -745,16 +966,14 @@ pub(super) fn can_be_filled_in(answer: &SendOutcome) -> bool {
             .any(|(_, name)| name == differing)
 }
 
-/// A retry of a send still queued, compared with its record: the same payload is `pending`,
-/// and anything else is refused naming what differs. Its display marks, as admission
-/// normalized them, must be the ones the record kept; they are left out of the request's
+/// A retry of a send still queued is refused if its request differs. Its display marks, as
+/// admission normalized them, must be the ones the record kept; they are left out of the request's
 /// identity digest, so they're compared here.
-fn retry_of_queued(
+fn queued_retry_refusal(
     existing: &QueuedSend,
     repeat: &Repeat<'_>,
     parts: &dyn Parts,
-    submission_id: broca_protocol::SubmissionId,
-) -> SendOutcome {
+) -> Option<SendOutcome> {
     let Repeat {
         message_marks,
         identity,
@@ -763,7 +982,7 @@ fn retry_of_queued(
         order,
         ..
     } = *repeat;
-    let reuse = |differing| SendOutcome::SendIdReuse { differing };
+    let reuse = |differing| Some(SendOutcome::SendIdReuse { differing });
     let kept: Option<broca_protocol::MessageMarks> = match existing
         .message_marks
         .as_ref()
@@ -771,7 +990,11 @@ fn retry_of_queued(
         .transpose()
     {
         Ok(kept) => kept,
-        Err(error) => return SendOutcome::Error(format!("the queued send's marks: {error}")),
+        Err(error) => {
+            return Some(SendOutcome::Error(format!(
+                "the queued send's marks: {error}"
+            )))
+        }
     };
     if kept.as_ref().and_then(|marks| marks.speaks_for.as_ref())
         != message_marks.and_then(|marks| marks.speaks_for.as_ref())
@@ -813,19 +1036,15 @@ fn retry_of_queued(
     if stored.is_some_and(broca_core::admission::digest_yields) != repeat.request.urgent_yield {
         return reuse("yield");
     }
-    let pending = SendOutcome::Pending {
-        submission_id,
-        send_awaits: queue::send_awaits(existing).map(Box::new),
-    };
     // The digests are of both sends as they came. What broca filled in for the first one, such as
     // the model it left to the session, can be another by now and makes it no other send.
     if identity.is_some() && stored == identity {
-        return pending;
+        return None;
     }
     let mut request = repeat.request.clone();
     let queued = match queue::request_of(existing, parts) {
         Ok(queued) => queued,
-        Err(error) => return read_failed(&error, SEND_RECORD),
+        Err(error) => return Some(read_failed(&error, SEND_RECORD)),
     };
     if session_model::leaves_model(&request) && session_model::leaves_model(&queued) {
         request.model.clone_from(&queued.model);
@@ -839,9 +1058,14 @@ fn retry_of_queued(
     }
     match broca_core::submission_difference(&queued, &request) {
         None if same_input == Some(false) => reuse("input"),
-        None => pending,
+        None => None,
         Some(differing) => reuse(differing),
     }
+}
+
+#[cfg(all(test, feature = "test-clock"))]
+thread_local! {
+    pub(super) static DRAIN_REQUEST_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
@@ -853,10 +1077,16 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         &self,
         submission_id: &str,
         own_admission: bool,
+        original: Option<Box<(u64, QueuedSend)>>,
     ) -> Result<(Start, Drained), PartReadError> {
-        let send = self.queued(submission_id).await?.ok_or_else(|| {
-            PartReadError::Damaged(format!("the queued send {submission_id} has no record"))
-        })?;
+        #[cfg(all(test, feature = "test-clock"))]
+        DRAIN_REQUEST_LOADS.set(DRAIN_REQUEST_LOADS.get() + 1);
+        let (seq, send) = match original {
+            Some(record) => *record,
+            None => self.queued_record(submission_id).await?.ok_or_else(|| {
+                PartReadError::Damaged(format!("the queued send {submission_id} has no record"))
+            })?,
+        };
         // Read already, so what doesn't decode in it never will.
         let damaged = |name: &str, error: serde_json::Error| {
             PartReadError::Damaged(format!("the queued send's {name}: {error}"))
@@ -957,12 +1187,15 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .transpose()
             .map_err(|error| damaged("hooks", error))?;
         let written_at_ms = send.written_at_ms;
+        let account_attempt = (send.wait_for_account == Some(true))
+            .then(|| account_refusal::AccountAttempt::new(seq));
         let mut media = broca_session_loop::HeldInputMedia::default();
         media.hold_stored(&Record::QueuedSend(send));
         Ok((
             start,
             Drained {
                 submission,
+                account_attempt,
                 frozen_tier,
                 written_at_ms,
                 hooks,
@@ -976,6 +1209,16 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         &self,
         submission_id: &str,
     ) -> Result<Option<QueuedSend>, PartReadError> {
+        Ok(self
+            .queued_record(submission_id)
+            .await?
+            .map(|(_, send)| send))
+    }
+
+    pub(super) async fn queued_record(
+        &self,
+        submission_id: &str,
+    ) -> Result<Option<(u64, QueuedSend)>, PartReadError> {
         if !self
             .session
             .operations()
@@ -985,50 +1228,106 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         {
             return Ok(None);
         }
+        if self.reads_selected_turns() {
+            let records = Box::pin(self.current_queued_records(submission_id)).await?;
+            let bound = self
+                .session
+                .operations()
+                .bound_send(submission_id)
+                .is_some();
+            return current_send(&records, bound)
+                .map(|(seq, send)| (seq, send.clone()))
+                .map(Some)
+                .ok_or_else(|| missing_queued_record(submission_id));
+        }
         let records = self
             .session
             .find_id(IdKind::SubmissionId, submission_id)
             .await
             .map_err(|error| PartReadError::session(&error))?;
+        if self.reads_refusal_mode() {
+            let current = Record::current_queued_records(&records, submission_id);
+            match current_send(current, false) {
+                None => return Err(missing_queued_record(submission_id)),
+                Some((seq, send))
+                    if send.is_selected_turn() || send.refuse_spend_limit == Some(true) =>
+                {
+                    return Ok(Some((seq, send.clone())));
+                }
+                _ => {}
+            }
+        }
+        if let Some(current) = self
+            .session
+            .operations()
+            .exact_queued_records(&records, submission_id)
+        {
+            return current
+                .iter()
+                .find_map(|(seq, record)| match record {
+                    Record::QueuedSend(send) => Some((*seq, send.clone())),
+                    _ => None,
+                })
+                .map(Some)
+                .ok_or_else(|| missing_queued_record(submission_id));
+        }
         Ok(records
             .into_iter()
             .rev()
-            .find_map(|(_, record)| match record {
-                Record::QueuedSend(send) => Some(send),
+            .find_map(|(seq, record)| match record {
+                Record::QueuedSend(send) => Some((seq, send)),
                 _ => None,
             }))
     }
 
-    /// Withdraws a queued send before it runs according to `broca_core::retract_decision`: a
-    /// send already named by a run's start is too late; a send still queued gets a
-    /// `Retraction`, durable before the reply; anything else is not pending.
+    /// Withdraws a queued send before it runs. A start for a previous use of the ID does
+    /// not prevent withdrawal of a held or bound entry still in the queue.
     pub(super) async fn retract(
         &mut self,
         submission_id: broca_protocol::SubmissionId,
     ) -> RetractOutcome {
-        let records = match self
+        let bound = self
             .session
-            .find_id(IdKind::SubmissionId, &submission_id.0)
-            .await
-        {
-            Ok(records) => records,
-            Err(error) => return RetractOutcome::Error(format!("{error:?}")),
-        };
-        if records
-            .iter()
-            .any(|(_, record)| matches!(record, Record::RunStart(_)))
-        {
-            return RetractOutcome::AlreadyStarted;
-        }
-        if !self
+            .operations()
+            .bound_send(&submission_id.0)
+            .is_some();
+        let pending = self
             .session
             .operations()
             .queue
             .iter()
-            .any(|pending| pending.submission_id == submission_id.0)
-        {
+            .find(|pending| pending.submission_id == submission_id.0);
+        let held = match pending.filter(|_| !bound) {
+            Some(pending) => matches!(
+                self.pending_original(pending).await,
+                PendingOriginal::Held | PendingOriginal::Marked
+            ),
+            None => false,
+        };
+        // A start would remove a held or bound entry, so any earlier start is for another use.
+        if !bound && !held {
+            let records = match self
+                .session
+                .find_id(IdKind::SubmissionId, &submission_id.0)
+                .await
+            {
+                Ok(records) => records,
+                Err(error) => return RetractOutcome::Error(format!("{error:?}")),
+            };
+            if records
+                .iter()
+                .any(|(_, record)| matches!(record, Record::RunStart(_)))
+            {
+                return RetractOutcome::AlreadyStarted;
+            }
+        }
+        if pending.is_none() {
             return RetractOutcome::NotPending;
         }
+        let held_front = held
+            && self.run.is_none()
+            && self.unfinished_run().is_none()
+            && matches!(self.first_to_drain().await, Ok(FirstToDrain::Held(id)) if id == submission_id.0);
         // An ordered send a running run may deliver at its next boundary is withdrawn the same
         // way. The run builds each boundary's batch from the session's queue as the batch is
         // appended, and this actor appends nothing while it does: either the run delivered the
@@ -1043,10 +1342,18 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             Ok(seq) => {
                 if let Some(active) = self.run.as_mut() {
                     active.link.note_own(seq, &[record]);
+                } else if bound || held_front {
+                    self.drain().await;
                 }
                 RetractOutcome::Retracted
             }
             Err(error) => RetractOutcome::Error(format!("{error:?}")),
         }
     }
+}
+
+pub(super) fn missing_queued_record(submission_id: &str) -> PartReadError {
+    PartReadError::Damaged(format!(
+        "the queued send {submission_id} has no request record"
+    ))
 }

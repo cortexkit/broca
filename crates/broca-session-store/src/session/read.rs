@@ -820,8 +820,8 @@ impl<B: SessionBackend> Session<B> {
         mid: &str,
         lookup: &mut FactsLookup,
     ) -> Result<Option<u64>, SessionError> {
-        if let Some(ordinal) = self.window.facts.get(&seq) {
-            return Ok(Some(*ordinal));
+        if let Some(ordinal) = self.window.facts_ordinal(seq) {
+            return Ok(Some(ordinal));
         }
         SealedRange::folded(self)
             .facts_ordinal(seq, mid, lookup)

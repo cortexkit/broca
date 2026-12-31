@@ -2,9 +2,9 @@
 //! on the run's pause so the same request can be asked again once the person approves.
 //!
 //! Only the run's latest pause decides. A pause with saved evidence is replayed exactly; one
-//! without keeps the reconstruction older pauses always used. Any failure leaves the run
-//! waiting on that same pause, where it can still be cancelled, without falling back to a
-//! static, reused or earlier credential.
+//! without keeps the reconstruction older pauses always used, unless the run names a queued
+//! placement. Any failure leaves the run waiting on that same pause, where it can still be
+//! cancelled, without falling back to a static, reused or earlier credential.
 
 use super::{
     decode_recorded_render_config, AccountChoice, AdmissionList, AuthMode, AuthResolution,
@@ -15,7 +15,11 @@ use broca_module_serve::serves::GatewayListing;
 use broca_protocol::SessionScope;
 use broca_provider::service_tier::levels::TierRoute;
 use broca_provider::wire::FrozenRenderConfig;
-use broca_session_store::record::{Record, SpendLimitQuestion, ValidatedRoutingAdmission};
+use broca_session_loop::writer::Writer;
+use broca_session_store::fold::operations::Run;
+use broca_session_store::record::{Pause, Record, SpendLimitQuestion, ValidatedRoutingAdmission};
+use broca_session_store::session::SessionError;
+use serde_json::Value;
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -34,69 +38,108 @@ pub(super) struct SavedRecheck {
     provider_call_started: bool,
 }
 
-/// What a spending recheck may ask routing, from the run's latest pause alone: whether that
-/// pause is a refused routing admission, and the request it saved, if any. An earlier pause of
-/// the run is never consulted, even when it saved a request. `run` is the paused run's state as
-/// reconstructed from the session's records.
-pub(super) fn spend_recheck(
-    records: &[(u64, Record)],
+/// What a spending recheck may ask routing, from the latest pause alone. For a queued placement,
+/// search sealed history too: sealing can move the pause out of the open log. Without a readable
+/// pause there is no evidence for the saved request, and the run must not reconstruct it.
+pub(super) async fn spend_recheck(
+    writer: &impl Writer,
     run_id: &str,
-    run: Option<&broca_session_store::fold::operations::Run>,
+    prior: Option<&PriorRunView>,
+) -> Result<(bool, Option<Saved>), SessionError> {
+    let run = writer
+        .operations()
+        .run
+        .as_ref()
+        .filter(|run| run.run_id == run_id);
+    match run
+        .and_then(|run| run.start.as_ref())
+        .map(|start| start.queued_placement_id())
+    {
+        Some(Ok(Some(_))) => {
+            return Ok(match writer.newest_pause(run_id).await {
+                Ok(Some((_, pause))) => from_pause(&pause, run, prior),
+                Ok(None) | Err(_) => unusable(),
+            });
+        }
+        Some(Err(_)) => return Ok(unusable()),
+        _ => {}
+    }
+    let records = writer.open_log_records().await?;
+    Ok(records
+        .iter()
+        .rev()
+        .find_map(|(_, record)| match record {
+            Record::Pause(pause) if pause.run_id == run_id => Some(pause),
+            _ => None,
+        })
+        .map_or((false, None), |pause| from_pause(pause, run, prior)))
+}
+
+fn unusable() -> (bool, Option<Saved>) {
+    (true, Some(Saved::Unusable))
+}
+
+fn from_pause(
+    pause: &Pause,
+    run: Option<&Run>,
     prior: Option<&PriorRunView>,
 ) -> (bool, Option<Saved>) {
-    let Some(pause) = records.iter().rev().find_map(|(_, record)| match record {
-        Record::Pause(pause) if pause.run_id == run_id => Some(pause),
-        _ => None,
-    }) else {
-        return (false, None);
-    };
-    let admission = pause
-        .spend_limit
-        .as_ref()
-        .is_some_and(|spend| spend.question == SpendLimitQuestion::RoutingAdmission);
-    if pause.routing_admission.is_none() {
-        return (admission, None);
-    }
-    let (Some(run), Some(prior)) = (run, prior) else {
-        return (true, Some(Saved::Unusable));
-    };
-    let Some(start) = run.start.as_ref() else {
-        return (true, Some(Saved::Unusable));
-    };
-    let wire_mode_present = prior
-        .config
-        .frozen_render_config
-        .get("wire_mode")
-        .is_some_and(|mode| !mode.is_null());
-    let frozen_tier = broca_protocol::frozen_service_tier(&prior.config.frozen_render_config);
-    let saved = match pause.validated_routing_admission(wire_mode_present) {
-        // A readmission after an account move asks a new question. Only the original
-        // admission must match the decision (including its absence) on the run start.
-        // Either request can omit the tier during negotiation. An explicit tier must
-        // match the run: only routing's answer can lower it, not the saved question.
-        Ok(Some(admission))
-            if (prior.moved || admission.params.decision_id == start.route_decision_id)
-                && admission
-                    .params
-                    .service_tier
-                    .as_deref()
-                    .is_none_or(|tier| tier == frozen_tier) =>
+    let spend = pause.spend_limit.as_deref();
+    let is_admission =
+        spend.is_some_and(|spend| spend.question == SpendLimitQuestion::RoutingAdmission);
+    let Some((run, start)) = run.and_then(|run| Some((run, run.start.as_ref()?))) else {
+        if pause.routing_admission.is_some()
+            || spend.is_some_and(|spend| is_admission && spend.request_id != pause.run_id)
         {
-            Saved::Ready(Box::new(SavedRecheck {
-                admission,
-                started_scope: start
-                    .scope
-                    .as_ref()
-                    .map(|scope| serde_json::from_value(scope.clone()))
-                    .transpose()
-                    .map_err(|_| ()),
-                provider_call_started: run.provider_call_started,
-            }))
+            return unusable();
         }
-        _ => Saved::Unusable,
+        return (is_admission, None);
     };
-    // A pause that carries evidence is a routing admission's; the codec refuses any other.
-    (true, Some(saved))
+    let Ok(marker) = start.queued_placement_id() else {
+        return unusable();
+    };
+    if marker.is_some()
+        && (pause.reason != broca_protocol::PauseReason::SpendLimit || spend.is_none())
+    {
+        return unusable();
+    }
+    let render = prior.map_or(&Value::Null, |prior| &prior.config.frozen_render_config);
+    let admission = match pause.validated_routing_admission_for_start(start, render) {
+        Ok(Some(admission)) => admission,
+        Ok(None) => return (is_admission, None),
+        Err(_) => return unusable(),
+    };
+    let Some(prior) = prior else {
+        return unusable();
+    };
+    let frozen_tier = broca_protocol::frozen_service_tier(&prior.config.frozen_render_config);
+    let can_change_decision = prior.moved && (marker.is_none() || run.refrozen_auth.is_some());
+    // A readmission after an account move asks a new question. Only the original
+    // admission must match the decision (including its absence) on the run start.
+    // Either request can omit the tier during negotiation. An explicit tier must
+    // match the run: only routing's answer can lower it, not the saved question.
+    if !(can_change_decision || admission.params.decision_id == start.route_decision_id)
+        || admission
+            .params
+            .service_tier
+            .as_deref()
+            .is_some_and(|tier| tier != frozen_tier)
+    {
+        return unusable();
+    }
+    (
+        true,
+        Some(Saved::Ready(Box::new(SavedRecheck {
+            admission,
+            started_scope: start
+                .scope
+                .as_ref()
+                .map(|scope| serde_json::from_value(scope.clone()))
+                .transpose()
+                .map_err(|_| ()),
+            provider_call_started: run.provider_call_started,
+        }))),
+    )
 }
 
 /// Whether the run's current route still names the scope it started under. An unscoped run

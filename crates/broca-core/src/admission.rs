@@ -15,6 +15,10 @@ use broca_protocol::{
 use broca_records::record::{FrozenPlan, OpaqueJson, PlanManifest};
 use serde::{Deserialize, Serialize};
 
+mod selected_turn;
+
+pub use selected_turn::{selected_turn_identity_digest, SelectedTurnIdentityDigest};
+
 fn logical_input(request: &SubmissionRequest) -> std::borrow::Cow<'_, [Message]> {
     if request.content.is_empty() {
         return std::borrow::Cow::Borrowed(&request.input);

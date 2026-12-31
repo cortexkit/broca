@@ -12,6 +12,9 @@ use std::{
 
 mod refresh_commit;
 pub use refresh_commit::RidingRefresh;
+mod queue_boundary;
+pub use queue_boundary::QueueBoundary;
+pub(crate) use queue_boundary::QueueBoundaryState;
 
 use broca_core::cache_warm::SentRequestFacts;
 use broca_protocol::tags::ReplyCleaning;
@@ -23,6 +26,10 @@ use broca_session_store::record::{MediaObject, Placement, Record};
 use broca_session_store::session::{
     is_cut_boundary, is_floor_anchor, MediaError, NewInputMedia, Session, SessionError,
 };
+
+use crate::payer_confirmation::{PayerConfirmation, WriterSnapshot};
+
+use crate::answer_evidence::{Query, Row};
 
 /// A run appends one model attempt at a time. Its live observer takes the matching request
 /// facts during the append, without writing them to the session log.
@@ -36,6 +43,15 @@ pub struct RidingCandidate {
     pub model: broca_protocol::ModelHandle,
     pub view_version: u64,
     pub shape: Option<Arc<broca_core::request_shape::RequestShape>>,
+}
+
+/// A queued send lookup and the session head's reader requirement at the time of the lookup.
+#[derive(Debug)]
+pub struct SendRecords {
+    pub names_selected_turn: bool,
+    pub names_refusal_mode: bool,
+    /// Only errors from the indexed read go here, not errors reaching the session or catching up.
+    pub records: Result<Vec<Record>, SessionError>,
 }
 
 struct PendingRequest {
@@ -76,6 +92,11 @@ pub const SEALED_BATCH: u64 = 5;
 /// runtime, while a session's own backend may keep futures on one thread (WebAssembly).
 #[allow(async_fn_in_trait)]
 pub trait Writer {
+    /// Whether to record if a spending pause's resume and end share an append.
+    fn marks_spend_resumes(&self) -> bool {
+        false
+    }
+
     /// Before publishing a run that uses cycle guidance, require its reader feature in the
     /// state-root floor and the authenticated session head.
     async fn require_cycle_guidance(&mut self) -> Result<(), SessionError>;
@@ -90,6 +111,18 @@ pub trait Writer {
     /// Stamp new display-bearing terminal records under exclusive access to the actual writer.
     /// The caller must keep that access until it appends this batch. Do not use for copied history.
     fn record_tool_outcome_watermarks(&self, records: &mut [Record]) -> Result<(), SessionError>;
+
+    /// A complete batch failed a prerequisite before reaching this writer's append. The owner
+    /// can still need its terminal records to distinguish a refused end from an ordinary loop
+    /// error. Never report this after calling the inner append: its outcome may be uncertain.
+    async fn rejected_before_append(
+        &mut self,
+        _records: &[Record],
+        _barrier: bool,
+        error: SessionError,
+    ) -> SessionError {
+        error
+    }
 
     /// Appends `records` as one all-or-nothing batch and returns the first record's seq. With
     /// `barrier`, it returns only once the batch is durable.
@@ -130,9 +163,47 @@ pub trait Writer {
     /// is the session itself is always up to date.
     async fn caught_up(&mut self) -> Result<(), SessionError>;
 
-    /// Every ledger record that names the queued send `submission_id`, oldest first, from the
-    /// open log or sealed history: what the loop reads to deliver the send at a boundary.
-    async fn send_records(&mut self, submission_id: &str) -> Result<Vec<Record>, SessionError>;
+    /// Reads the actual session's address, stored scope and billing binding. Unlike an empty
+    /// append, this must fail on a poisoned writer. It neither appends nor syncs records.
+    async fn writer_snapshot(&self) -> Result<WriterSnapshot, SessionError> {
+        Err(SessionError::OwnerGone)
+    }
+
+    /// A witness from the actual open writer, not a copy of its folds or a send authorization.
+    fn issue_payer_validity_token(
+        &mut self,
+    ) -> Option<broca_session_store::session::PayerValidityToken> {
+        None
+    }
+
+    /// A borrowed confirmation that can keep the session unchanged through transport handoff.
+    fn payer_confirmation(&self) -> Option<&dyn PayerConfirmation> {
+        None
+    }
+
+    /// Whether the last observed head required the selected-turn reader. A shared writer learns
+    /// this at construction and refreshes it when catching up or reading a queued send.
+    fn names_selected_turn(&self) -> bool;
+
+    /// Whether the last observed head names the feature that requires checking original queued
+    /// sends for spending-refusal mode. A shared writer learns this at construction and refreshes
+    /// it when catching up or reading a queued send.
+    fn names_refusal_mode(&self) -> bool;
+
+    /// Begin watching the entries collected for one boundary. A shared writer invalidates an
+    /// ID's evidence if it folds a removal or another queued send for that ID before building
+    /// the batch, even if the head first requires the selected-turn reader during that boundary.
+    fn watch_queue_boundary(&self, submission_ids: &[&str]) -> QueueBoundary;
+
+    /// Ledger records naming the send, oldest first, from the open log or sealed history. A head
+    /// requiring the selected-turn reader limits the answer to the current use of `submission_id`.
+    /// The outer error means the writer failed, not that the send's indexed evidence is unreadable.
+    async fn send_records(&mut self, submission_id: &str) -> Result<SendRecords, SessionError>;
+
+    /// Fetches a piece of the recorded evidence for a natural end decision.
+    async fn answer_evidence(&self, _query: Query) -> Result<Row, SessionError> {
+        Err(SessionError::NotInMemory)
+    }
 
     /// Load only the account's newest accepted send, stopping at the cache lifetime boundary.
     /// `account` is what `broca_records::account_identity::evidence_account` names.
@@ -173,6 +244,14 @@ pub trait Writer {
 
     /// The session's id, which names the call keys of this session's tool calls.
     fn session_id(&self) -> String;
+
+    /// The history that owns newly recorded account observations. A replacement changes
+    /// this without renaming the session or any reports already waiting in the outbox.
+    fn account_history(&self) -> broca_session_store::codec::Id128;
+
+    fn account_report_prefix(&self) -> String {
+        broca_session_store::codec::hex(&self.account_history().0)
+    }
 
     /// The seq the next appended record will take.
     fn next_seq(&self) -> u64;
@@ -522,6 +601,21 @@ pub trait Writer {
 }
 
 impl<B: SessionBackend> Writer for Session<B> {
+    async fn answer_evidence(&self, query: Query) -> Result<Row, SessionError> {
+        Ok(match query {
+            Query::Page { first, last } => {
+                Row::Records(self.records_between_released(first, last).await?)
+            }
+            Query::Indexed { kind, id } => Row::Records(self.find_id(kind, &id).await?),
+            Query::Ledger(seq) => Row::Record(self.ledger_record(seq).await?.map(Box::new)),
+            Query::Entry(ordinal) => Row::Entry(self.entries(ordinal, 1).await?.pop()),
+            Query::Ordinal(mid) => Row::Number(self.find_message(&mid).await?),
+            Query::AppliedViewSeq => {
+                Row::Number(self.applied_request_view().map(|at| at.seq.get()))
+            }
+        })
+    }
+
     fn record_tool_outcome_watermarks(&self, records: &mut [Record]) -> Result<(), SessionError> {
         Session::record_tool_outcome_watermarks(self, records)
     }
@@ -828,7 +922,7 @@ impl<B: SessionBackend> Writer for Session<B> {
     }
 
     async fn append(&mut self, records: &[Record], barrier: bool) -> Result<u64, SessionError> {
-        Session::append(self, records, barrier).await
+        Session::append(self, records, barrier || must_be_durable(records)).await
     }
 
     async fn append_input_media(
@@ -837,7 +931,25 @@ impl<B: SessionBackend> Writer for Session<B> {
         media: Vec<NewInputMedia>,
         barrier: bool,
     ) -> Result<(u64, Vec<Record>), SessionError> {
-        Session::append_input_media(self, records, media, barrier).await
+        Session::append_input_media(self, records, media, barrier || must_be_durable(records)).await
+    }
+
+    async fn writer_snapshot(&self) -> Result<WriterSnapshot, SessionError> {
+        if self.poisoned() {
+            return Err(SessionError::Poisoned);
+        }
+        Ok(WriterSnapshot {
+            triple: self.head().triple.clone(),
+            session_id: self.head().session_id,
+            recorded_scope: self.operations.owner.scope.clone(),
+            binding: self.operations.owner.billing_binding().cloned(),
+        })
+    }
+
+    fn issue_payer_validity_token(
+        &mut self,
+    ) -> Option<broca_session_store::session::PayerValidityToken> {
+        Session::issue_payer_validity_token(self)
     }
 
     async fn append_input_media_with_verified(
@@ -850,13 +962,46 @@ impl<B: SessionBackend> Writer for Session<B> {
         Session::append_input_media_with_verified(self, records, media, verified, barrier).await
     }
 
-    async fn send_records(&mut self, submission_id: &str) -> Result<Vec<Record>, SessionError> {
-        Ok(self
+    fn names_selected_turn(&self) -> bool {
+        self.head()
+            .features
+            .iter()
+            .any(|name| name == broca_records::floor::SELECTED_TURN_FEATURE)
+    }
+
+    fn watch_queue_boundary(&self, submission_ids: &[&str]) -> QueueBoundary {
+        // The direct writer has exclusive access from collection through append.
+        QueueBoundary::new(
+            self.names_selected_turn(),
+            self.names_refusal_mode(),
+            submission_ids,
+        )
+    }
+
+    fn names_refusal_mode(&self) -> bool {
+        self.head()
+            .features
+            .iter()
+            .any(|name| name == broca_records::floor::PREPAID_REFUSAL_FEATURE)
+    }
+
+    async fn send_records(&mut self, submission_id: &str) -> Result<SendRecords, SessionError> {
+        let names_selected_turn = self.names_selected_turn();
+        let records = self
             .find_id(IdKind::SubmissionId, submission_id)
-            .await?
-            .into_iter()
-            .map(|(_, record)| record)
-            .collect())
+            .await
+            .map(|mut records| {
+                if names_selected_turn {
+                    let current_len = Record::current_queued_records(&records, submission_id).len();
+                    records.drain(..records.len() - current_len);
+                }
+                records.into_iter().map(|(_, record)| record).collect()
+            });
+        Ok(SendRecords {
+            names_selected_turn,
+            names_refusal_mode: self.names_refusal_mode(),
+            records,
+        })
     }
 
     async fn append_with(
@@ -884,6 +1029,10 @@ impl<B: SessionBackend> Writer for Session<B> {
 
     fn session_id(&self) -> String {
         broca_session_store::codec::hex(&self.head().session_id.0)
+    }
+
+    fn account_history(&self) -> broca_session_store::codec::Id128 {
+        self.head().account_history()
     }
 
     fn next_seq(&self) -> u64 {
@@ -1112,9 +1261,11 @@ pub(crate) async fn conversation_restoring<W: Writer>(
 /// or pauses the run, or it places a message that waited into the running turn. Listeners hear of
 /// a record only once it is durable. Without this they would hear of a person's message only when
 /// the step ends, after the words of the reply to it.
+/// A billing binding must also be durable before a reader can rely on it. The payer decision
+/// is the only production caller that appends a new binding or lock through `Writer`.
 pub fn must_be_durable(records: &[Record]) -> bool {
     records.iter().any(|record| match record {
-        Record::RunEnd(_) | Record::Pause(_) => true,
+        Record::RunEnd(_) | Record::Pause(_) | Record::BillingBinding(_) => true,
         Record::Input(input) => matches!(
             input.placement,
             Placement::Steer | Placement::Delivered | Placement::DeliveredTurnSystem
@@ -1142,6 +1293,11 @@ impl StepPlanApply {
     /// The stored refresh manifest that this step made effective.
     pub fn manifest(&self) -> &broca_session_store::fold::operations::ManifestRef {
         &self.manifest
+    }
+
+    /// The ledger sequence of the `RefreshApplied` record that made this manifest effective.
+    pub fn apply_seq(&self) -> u64 {
+        self.apply_seq
     }
 }
 

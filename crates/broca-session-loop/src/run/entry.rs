@@ -3,6 +3,224 @@
 use super::*;
 use crate::parts::NotingFailure;
 
+/// Writes the run's start, naming the setup parts [`store_setup`] stored. `refusal_schedule` is
+/// what [`refusal_schedule`] decided. `facts` includes the previous numbering checkpoint and
+/// any routing question abandoned in the opening batch. `enrolled` is the
+/// record of the session's move onto the current compaction contract when this run makes it,
+/// which its start's batch carries, and `last`, a pause or end the run starts with.
+pub(super) async fn admit<W: Writer>(
+    writer: &mut W,
+    admission: &Admission,
+    setup: Setup,
+    refusal_schedule: Option<Value>,
+    facts: StartFacts<'_>,
+    enrolled: Option<broca_session_store::record::CompactionEnrolled>,
+    last: Option<Record>,
+) -> Result<u64, LoopError> {
+    let Setup {
+        parts: setup,
+        manifest_rest,
+        hooks_manifest,
+        render_identity,
+    } = setup;
+    let tool_names = admission
+        .tools
+        .iter()
+        .map(|tool| tool.name.clone())
+        .collect();
+    let mut config = serde_json::Map::new();
+    if writer.admit_mid_run_apply() || mid_run::declared(writer.operations()) {
+        config.insert("mid_run_apply".into(), json!(true));
+    }
+    config.insert("tool_choice".into(), json!(admission.tool_choice));
+    config.insert("generation".into(), json!(admission.generation));
+    if let Some(limit) = admission.asked_context_limit {
+        config.insert("asked_context_limit".into(), json!(limit));
+    }
+    if admission.routed_limits {
+        config.insert("routed_limits".into(), json!(true));
+        if let Some(limits) = &admission.route_limits {
+            config.insert("route_limits".into(), json!(limits));
+        }
+    }
+    if !admission.provider_options.is_null() {
+        config.insert(
+            "provider_options".into(),
+            admission.provider_options.clone(),
+        );
+    }
+    // A plan that asks for part numbers in the model's view freezes that on the run, as today.
+    if frozen_render_tags(admission) {
+        config.insert("render_tags".into(), json!(true));
+    }
+    // Computed tag rules start after the highest number the session has shown.
+    config.insert(
+        "computed_tags".into(),
+        json!({ "checkpoint": facts.checkpoint }),
+    );
+    config.insert("context_epoch".into(), json!(0));
+    if !admission.stop_when.is_empty() {
+        config.insert("stop_when".into(), json!(admission.stop_when));
+    }
+    if let Some(budget) = &admission.budget {
+        config.insert("budget".into(), json!(budget));
+    }
+    if admission.account_limit_pause {
+        config.insert("account_limit_pause".into(), json!(true));
+    }
+    // The members the current run config serializes only when set.
+    for (key, value) in [
+        (
+            "turn_directives_v1",
+            to_value(admission.directives.as_ref())?,
+        ),
+        ("work_class", to_value(admission.work_class.as_ref())?),
+        ("account_route", to_value(admission.account_route.as_ref())?),
+        (
+            "served_provider",
+            to_value(admission.served_provider.as_ref())?,
+        ),
+        ("trust_id", to_value(admission.trust_id.as_ref())?),
+        ("variant", to_value(admission.variant.as_ref())?),
+        (
+            "context_management",
+            to_value(admission.context_management.as_ref())?,
+        ),
+        (
+            "tools_were_omitted",
+            admission.tools_were_omitted.then_some(json!(true)),
+        ),
+    ] {
+        if let Some(value) = value {
+            config.insert(key.into(), value);
+        }
+    }
+    let mut choices = serde_json::Map::new();
+    choices.insert("config".into(), Value::Object(config));
+    if !admission.transport.is_empty() {
+        choices.insert("transport".into(), json!(admission.transport));
+    }
+    if let Some(hooks) = hooks_manifest {
+        choices.insert(broca_session_store::record::HOOKS_MANIFEST.into(), hooks);
+    }
+    if let Some(rest) = manifest_rest {
+        choices.insert("manifest".into(), rest);
+    }
+    let mut record = facts.record_choices(admission)?;
+    if let Some(id) =
+        spend_limit::queued_placement_id(last.as_ref(), admission, writer.operations())
+    {
+        record.insert("queued_placement_id".into(), json!(id));
+    }
+    choices.insert("record".into(), Value::Object(record));
+    let mut records = Vec::new();
+    if writer.operations().setup_changed(&setup, &admission.model) {
+        records.push(Record::SetupStub(SetupStub {
+            parts: setup.clone(),
+            model: admission.model.clone(),
+            tool_names,
+            render_key: Some(
+                crate::parts::render_key(&admission.render_config).map_err(LoopError::Parts)?,
+            ),
+        }));
+    }
+    let message_marks = to_value(admission.send.message_marks.as_ref())?;
+    records.push(Record::RunStart(Box::new(RunStart {
+        imported_ids: None,
+        render_identity,
+        model_follow: None,
+        refuse_spend_limit: None,
+        named_speaker: broca_session_store::record::marks_name_speaker(message_marks.as_ref()),
+        kept_notice: broca_session_store::record::marks_kept_notice(message_marks.as_ref()),
+        message_marks,
+        run_id: admission.run_id.clone(),
+        model: admission.model.clone(),
+        setup,
+        renderer_version: admission.renderer_version,
+        submission_id: admission.send.submission_id.clone(),
+        send_id: admission.send.send_id.clone(),
+        request_identity_digest: admission.send.request_identity_digest.clone(),
+        ts_ms: admission.ts_ms,
+        written_at_ms: admission.written_at_ms,
+        session_class: admission.send.session_class.clone(),
+        retention_secs: admission.send.retention_secs,
+        title: admission.send.title.clone(),
+        context_limit: admission.context_limit,
+        service_tier: admission.service_tier.map(|tier| tier.as_str().to_owned()),
+        route_decision_id: admission.route_decision_id.clone(),
+        compaction_plan_version: admission.compaction_plan_version,
+        auth_selection: admission
+            .auth_selection
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|e| LoopError::Parts(e.to_string()))?,
+        run_choices: Some(Value::Object(choices)),
+        origin: Some(json!({ "kind": "fresh" })),
+        principal: to_value(admission.send.principal.as_ref())?,
+        scope: to_value(admission.send.scope.as_ref())?,
+        hooks: to_value(admission.send.hooks.as_ref())?,
+        keep_warm: admission
+            .keep_warm
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|e| LoopError::Parts(e.to_string()))?,
+        on_restart: admission
+            .on_restart
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|e| LoopError::Parts(e.to_string()))?,
+        seeded: None,
+        refusal_schedule,
+    })));
+    for message in &admission.input {
+        records.push(Record::Input(Input {
+            media: Vec::new(),
+            run_id: admission.run_id.clone(),
+            placement: Placement::RunInput,
+            message: Arc::new(message.clone()),
+            written_at_ms: admission.written_at_ms,
+            submission_id: None,
+            notice: None,
+            tags_v1: None,
+            receipt_seq: None,
+            pruned: Vec::new(),
+        }));
+    }
+    records.extend(plan_notes::change_records(admission, writer));
+    // So is the session's enrollment, in the same batch as the start that moves it onto the
+    // contract: once the batch commits, the session is enrolled for good.
+    if let Some(enrolled) = enrolled {
+        records.push(Record::CompactionEnrolled(enrolled));
+    }
+    // And the storage policy the send freezes: the batch that holds the send holds its policy.
+    if let Some(policy) = &admission.send.retention_policy {
+        records.push(Record::Retention(broca_session_store::record::Retention {
+            event: broca_session_store::record::RetentionEvent::Set,
+            at_ms: admission.written_at_ms.or(admission.ts_ms).unwrap_or(0),
+            policy: Some(policy.clone()),
+        }));
+    }
+    records.extend(last);
+    // The start's seq is the one the batch took, which a writer shared with the session actor
+    // knows only once it is appended.
+    let position = records
+        .iter()
+        .position(|record| matches!(record, Record::RunStart(_)))
+        .expect("the batch holds the run's start") as u64;
+    if crate::repetition::requires_cycle_guidance(&admission.render_config) {
+        writer.require_cycle_guidance().await?;
+    }
+    // The start's render config stores the persistent reasoning mode. Require `record-fields/v8`
+    // so older builds do not resume the run without that mode.
+    if persistent::holds_mode(admission) {
+        writer.require_persistent_reasoning().await?;
+    }
+    let first = writer.append(&records, true).await?;
+    Ok(first + position)
+}
+
 impl From<SessionError> for LoopError {
     fn from(error: SessionError) -> Self {
         LoopError::Session(error)
@@ -44,6 +262,31 @@ fn previous_is_import(run: &broca_session_store::fold::operations::Run) -> Resul
         &start.model,
         provider_options.unwrap_or(&Value::Null),
     ))
+}
+
+pub(super) struct StartFacts<'a> {
+    /// Highest part number the session has shown; the run's numbering continues after it.
+    pub(super) checkpoint: u64,
+    pub(super) abandoned_routing_admission: Option<&'a str>,
+}
+
+impl StartFacts<'_> {
+    pub(super) fn record_choices(
+        &self,
+        admission: &Admission,
+    ) -> Result<serde_json::Map<String, Value>, LoopError> {
+        let mut record = serde_json::Map::new();
+        if let Some(version) = admission.marker_order_version {
+            record.insert("marker_order_version".into(), json!(version));
+        }
+        if let Some(sent_by) = to_value(admission.send.sent_by.as_ref())? {
+            record.insert("sent_by".into(), sent_by);
+        }
+        if let Some(id) = self.abandoned_routing_admission {
+            record.insert("abandoned_routing_admission".into(), json!(id));
+        }
+        Ok(record)
+    }
 }
 
 /// Runs `admission` to its end on the session behind `writer`.
@@ -213,6 +456,16 @@ where
     // refused at a spending limit in one batch with its pause, or with its end when its caller
     // already cancelled it: such a start is never durable alone.
     let (starting, starts_at) = spend_limit::starting_record(seams, &admission)?.unzip();
+    // The question belongs to the terminal batch. Writing a Pause here would tell
+    // subscribers that the run waited for a person when it never did.
+    let abandoned_routing_admission = match &starting {
+        Some(Record::RunEnd(_)) => seams
+            .account_continue
+            .and_then(|accounts| accounts.spend_at_admission())
+            .map(|question| spend_limit::abandoned_admission(question, &admission.run_id))
+            .transpose()?,
+        _ => None,
+    };
     if let Some(ready) = &seams.model_call_ready {
         ready.may_start_run().await.map_err(LoopError::Refused)?;
     }
@@ -221,7 +474,10 @@ where
         &admission,
         setup,
         refusal_schedule,
-        checkpoint,
+        StartFacts {
+            checkpoint,
+            abandoned_routing_admission,
+        },
         enrolled,
         starting,
     )
@@ -273,7 +529,7 @@ where
                     seams,
                     compaction.as_ref(),
                     previous_cut_run,
-                    Some(preparing),
+                    (Some(preparing), None),
                 ))
                 .await?
             }

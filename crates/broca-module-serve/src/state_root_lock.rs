@@ -59,7 +59,7 @@ pub fn advertise_to_doctor(root: &Path) {
 /// The held lock on one state root. Dropping it releases the lock.
 #[derive(Debug)]
 pub struct StateRootLock {
-    file: File,
+    _file: File,
     path: PathBuf,
 }
 
@@ -72,8 +72,8 @@ impl StateRootLock {
     /// Keep the lock until the process exits. The descriptor is deliberately leaked: the lock
     /// must outlast every task the runtime leaves behind when `main` returns, and the kernel
     /// releases it when the process ends.
-    pub fn hold_until_exit(self) {
-        std::mem::forget(self.file);
+    pub fn hold_until_exit(self) -> &'static Self {
+        Box::leak(Box::new(self))
     }
 }
 
@@ -165,7 +165,7 @@ fn acquire_on_any_drive(root: &Path) -> Result<StateRootLock, StateRootLockError
             error,
         })?;
     match file.try_lock() {
-        Ok(()) => Ok(StateRootLock { file, path }),
+        Ok(()) => Ok(StateRootLock { _file: file, path }),
         Err(TryLockError::WouldBlock) => Err(StateRootLockError::Held {
             root: root.to_path_buf(),
             lock: path,

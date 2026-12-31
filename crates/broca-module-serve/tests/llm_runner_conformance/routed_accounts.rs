@@ -156,7 +156,7 @@ pub(super) async fn session_live(
     }
     // Mock model calls have no billable attempt records. Step-event fixtures use the native
     // provider and its test vault so their events join to real durable attempt identities.
-    if step_fixture {
+    if step_fixture || spending_fixture(session) {
         let peer = RecordingRoutingPeer::new("apikey", fixture("apikey")?)
             .map_err(|error| HarnessError::new(error.to_string()))?;
         subject
@@ -188,7 +188,13 @@ pub(super) fn needs_vault_runner(session: &str) -> bool {
     session.contains("routed-account")
         || session.contains("account_route")
         || step_events::fixture_session(session)
+        || spending_fixture(session)
         || fork_answer::routed_session(session)
+}
+
+pub(super) fn spending_fixture(session: &str) -> bool {
+    cfg!(all(debug_assertions, feature = "test-answer-check"))
+        && session.starts_with("cf-spend-on-reminder-")
 }
 
 /// Whether a routed-account runner whose state root is `state_root` was started for a session of
@@ -389,7 +395,18 @@ impl Router {
             .ok_or_else(|| HarnessError::new("routing request has no method"))?;
         // Forward the received parameters intact; identity comes from the daemon's bind,
         // never from caller.runner or any other request member.
-        peer.request(&runner, method, request["params"].clone())
+        let mut reply = peer.request(&runner, method, request["params"].clone())?;
+        if spending_fixture(&self.session) && method == "route.account_for" {
+            // Routing admits the paid account with a hold. The runner can ask the budget service
+            // if it may send the first model request without first looking up an existing hold.
+            if let Some(admission) = reply.get_mut("result").and_then(Value::as_object_mut) {
+                admission.insert(
+                    "budget_hold".into(),
+                    json!({"hold_id":"fixture-admission-hold", "expires_at_ms": 4_102_444_800_000_u64}),
+                );
+            }
+        }
+        Ok(reply)
     }
 }
 
@@ -673,8 +690,8 @@ pub(super) async fn serve_websocket(
             .unwrap()
             .get(&session)
             .map_or(0, Vec::len);
-        let text = if warm {
-            String::new()
+        let (text, request_number) = if warm {
+            (String::new(), None)
         } else {
             let turn = shared
                 .scripts
@@ -695,7 +712,8 @@ pub(super) async fn serve_websocket(
                     }
                 }
             }
-            shared.record_model_ingress(&session, response, &text_bytes(&wire));
+            let request_number =
+                shared.record_model_ingress(&session, response, &text_bytes(&wire));
             shared
                 .requests
                 .lock()
@@ -710,11 +728,11 @@ pub(super) async fn serve_websocket(
                 .entry(session.clone())
                 .or_default()
                 .push(wire.clone());
-            text
+            (text, Some(request_number))
         };
         // A model hold applies here as on the HTTP stand-in: a case that holds a routed
         // ChatGPT step must see the request arrive and stay unanswered until it releases it.
-        let gate = (!warm).then(|| shared.claim_model_hold(&session)).flatten();
+        let gate = request_number.and_then(|number| shared.claim_model_hold(&session, number));
         if let Some(gate) = gate {
             shared.model_hold_event(&session, "held before routed response");
             HoldGate::set(&gate.arrived, &gate.arrived_wake);

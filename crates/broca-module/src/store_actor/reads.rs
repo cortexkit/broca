@@ -32,13 +32,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             && self.run.is_none()
             && self.session.operations().run.as_ref().is_some_and(|run| {
                 run.finished.is_none()
-                    && recovery_mode(run, self.freeze_keeps_run()).is_some()
+                    && recovery_mode(self.session.operations()).is_some()
                     // The draining process has its dependencies, but cannot resume the run.
                     // Serve the durable pause just as when the replacement is still starting.
                     && !(run.paused == Some(broca_protocol::PauseReason::Restart)
                         && run.cancel.is_none()
                         && (self.module_is_draining() || !self.restart_resumes_ready())
-                        && !self.interrupt_waits_on_pause())
+                        && !self.verified_pause_interrupt)
             })
         {
             return crate::store_reads::StoreReadOutcome::Refused(crate::serve::ServeError::Open(

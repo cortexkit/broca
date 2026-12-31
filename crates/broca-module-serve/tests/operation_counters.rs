@@ -385,12 +385,18 @@ async fn health_check_stream_chunks_session_reads_and_actor_opens_start_at_zero_
         .filter(|operation| !matches!(operation.as_str(), "session.read" | "run.cancel"))
         .enumerate()
     {
+        // A malformed stop is refused with the caller's access, before a request is counted.
+        let params = if operation == "session.stop_all" {
+            serde_json::json!({"request_id": "count-once"})
+        } else {
+            serde_json::json!({})
+        };
         write_request(
             &mut client_writer,
             7,
             1,
             10 + index as u64,
-            serde_json::json!({"method": operation, "params": {}}),
+            serde_json::json!({"method": operation, "params": params}),
         )
         .await;
         let reply = tokio::time::timeout(Duration::from_secs(2), read_one(&mut client_reader))

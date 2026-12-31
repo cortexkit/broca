@@ -73,6 +73,7 @@ pub(super) fn send(
     let order = order.map(|modes| serde_json::from_value(json!({ "modes": modes })).unwrap());
     let command = LineageCmd::Send {
         send: crate::session_cmd::ActorSend {
+            opening_agent_id: None,
             list_wait: wait.clone(),
             session_class: None,
             retention: None,

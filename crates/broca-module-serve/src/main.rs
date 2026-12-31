@@ -23,6 +23,8 @@ use tokio::net::TcpStream;
 
 mod doctor;
 mod log_crate_policy;
+mod restore_command;
+mod restore_start;
 mod state_format;
 
 const DEFAULT_MODULE_ID: &str = "broca";
@@ -69,6 +71,21 @@ fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("doctor")) {
         let args: Vec<_> = std::env::args_os().skip(2).collect();
         return Ok(doctor::run(&args));
+    }
+    let mut args = std::env::args_os().skip(1);
+    match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
+        Some("--causes") if args.next().is_none() => {
+            println!(
+                "{}",
+                serde_json::to_string(&restore_command::CAUSES.to_list())?
+            );
+            return Ok(ExitCode::SUCCESS);
+        }
+        Some("restore") => {
+            let call = cortexkit_restore::call::Call::parse_or_exit(args);
+            return Ok(run_runtime(restore_command::run(&call))?);
+        }
+        _ => (),
     }
     broca_provider::tls::install_crypto_provider();
     let startup_at = Instant::now();
@@ -269,7 +286,7 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     // then it never reads the file. Under a daemon that doesn't, it reads broca.jsonc.
     let mock_provider_path = launch_mock_provider_path();
     // One broca per state root: take the lock before settings arrive and before any store opens.
-    lock_state_root(&state_root)?;
+    let root_lock = lock_state_root(&state_root)?;
     startup.finished("state_root_lock");
     // Retry delays, listings and connections from before a laptop's sleep are checked again after
     // it only when someone notices the wake.
@@ -316,6 +333,34 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
         .map(str::to_owned);
     let part_folders = broca_module_serve::part_folders::part_folders();
     let stop_signal = shutdown_signal()?;
+    // The restore needs the service registration, but must finish before the
+    // databases, session recovery or any work from a previous run can start.
+    let outgoing_receipts = match Box::pin(restore_start::complete(root_lock, &gated, &conn_path))
+        .await
+    {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            // While a restore is running, the module stays unready and the transaction
+            // writes progress markers for the service. Serve diagnostics only after it stops.
+            tracing::error!(target: "lifecycle", %error, "chat restore blocked startup");
+            let controls = broca_module_serve::serve::serve_blocked(
+                &conn_path,
+                gated.connection,
+                gated.registration,
+                &module_id,
+                gated.consumer_routes,
+                &state_root,
+                broca_module_serve::serve::StartupBlock::RESTORE,
+            );
+            return tokio::select! {
+                _ = stop_signal => die_as_signalled(),
+                end = controls => match end? {
+                    ServeEnd::Goodbye => Ok(()),
+                    end => Err(ServeIoError(format!("lost the diagnostic connection: {}", end.label())).into()),
+                },
+            };
+        }
+    };
     // Refuse unsupported markers before the stall log or any durable store is opened.
     state_format::prepare(&state_root).map_err(ServeIoError)?;
     let _stall_watchdog = broca_module_serve::stall::start(&state_root)?;
@@ -469,7 +514,7 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
         held_resumer.clone(),
     )
     .map_err(|e| ServeIoError(format!("open late-results store: {e}")))?;
-    held_runtime.install_held_release(held_routes);
+    held_runtime.install_held_release(held_routes.clone());
     startup.finished("late_results_store_open");
     held_runtime.publish_for_health();
     let plane =
@@ -594,14 +639,18 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
         )),
     );
     // Sessions and System One's own batches ask the spending service over one connection.
-    let spend_budget: Arc<dyn broca_session_loop::spend_limit::BudgetOwner> =
-        Arc::new(spend_budget::Client::new(
-            plan_conn.clone(),
-            broca_protocol::BindIdentity::new(&state_root, "broca", "budget"),
-            scope_describer.clone(),
-            listing_cache.clone(),
-        ));
-    executor_impl = executor_impl.with_spend_budget(Arc::clone(&spend_budget));
+    let budget_client = spend_budget::Client::new(
+        plan_conn.clone(),
+        broca_protocol::BindIdentity::new(&state_root, "broca", "budget"),
+        scope_describer.clone(),
+        listing_cache.clone(),
+    );
+    let spend_budget = Arc::new(if broca_module::spend_card::WAITS_FOR_SPENDING_CHECKS {
+        budget_client.start_locked(&state_root).await?
+    } else {
+        budget_client
+    });
+    executor_impl = executor_impl.with_spend_budget(spend_budget.clone());
     startup.finished("plan_consumer_and_executor");
     let mut vault_gauge = broca_module_serve::serve::VaultGauge::not_in_use();
     let mut classifier_router = None;
@@ -825,12 +874,22 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
         broca_module::store_open::StoreSlot::awaiting_key(&state_root, None)
             .creating(session_storage.new_sessions()),
     );
+    let sweep_store = Arc::clone(&store_slot);
+    retention.set_exchange_sweeper(move |now, stopping| {
+        let runtime = sweep_store.runtime();
+        let unloaded = broca_session_store::keys::DeploymentKey::unloaded(None);
+        let deployment = runtime
+            .as_ref()
+            .map_or(&unloaded, |runtime| runtime.deployment());
+        broca_module_serve::store_replacement::sweep_exchanges(root_lock, deployment, now, stopping)
+    });
     broca_module_serve::store_key::publish(Arc::clone(&store_slot));
     // Session writers hand durable run events to the bus service, which queues them for publication.
     let store_run_events =
         broca_module_serve::bus_events::StoreRunEvents::new(run_index.as_ref().unwrap().clone());
     let store_setup = broca_module::store_open::StoreRuntimeSetup {
         state_root: state_root.clone(),
+        outgoing_receipts: outgoing_receipts.map(Arc::new),
         executor: executor.clone(),
         idle_ttl: idle_ttl.unwrap_or(broca_module::actor::IDLE_TTL),
         import_roots: broca_module_serve::config::ImportConfig::from_settings(&settings)
@@ -876,7 +935,7 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
             .set_route_fact_outbox(store_run_events.clone());
     }
     let mut opener_builder =
-        broca_module::DefaultOpener::new(lease_store, executor, Arc::clone(&store_slot))
+        broca_module::DefaultOpener::new(lease_store, executor.clone(), Arc::clone(&store_slot))
             .with_backup_classes(backup_class_names)
             .with_step_events(step_events.clone());
     if let Some(ttl) = idle_ttl {
@@ -888,7 +947,16 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
         &store_setup.part_folders,
     );
     registry.set_session_address_inventory(run_index.as_ref().unwrap().clone());
+    registry.set_session_stopper(held_routes);
     let registry = Arc::new(registry);
+    let _ended_cards = executor::ended_cards::install(
+        &registry,
+        &executor,
+        &held_runtime.store,
+        &spend_budget,
+        &scope_describer,
+    )
+    .await;
     // `session.restore_from_backup` repairs sessions kept in the session store after their files
     // came back from a backup, holding each one it writes as a move does.
     registry.set_store_restorer(Arc::new(
@@ -1008,7 +1076,7 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
         let service = service
             .with_export(run_index.as_ref().unwrap().clone())
             .with_clairic(clairic)
-            .with_spend_budget(spend_budget);
+            .with_spend_budget(spend_budget.clone());
         // Model tools may send only with a sign-in the vault lists as billed per token. Attached
         // after `with_clairic`, which this rebuilds, and before the tool forks are made, so
         // every fork inherits it. Without a vault the tools present no credential to check.
@@ -1095,6 +1163,10 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
         revoke_drain.clone(),
         registry.stopping_signal(),
     );
+    let _routing_hints = bus_connector.spawn_routing_hints(registry.stopping_signal(), {
+        let registry = registry.clone();
+        move || registry.routing_changed()
+    });
     let held_calls = Arc::new(broca_module_serve::llm_tools::held::HeldCalls::new(
         grants_store,
         broca_module_serve::serve::process_launch_id().into(),
@@ -1434,6 +1506,11 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
                 // exists to remove. Do not demote it while that grep is part of the placement.
             log_serve_return_shutdown(sealed, cause, in_flight_at_goodbye, &report);
             let end = result?;
+            if broca_module::spend_card::WAITS_FOR_SPENDING_CHECKS
+                && matches!(end, ServeEnd::Goodbye) && sealed && report.complete
+            {
+                spend_budget.save_after_drain().await;
+            }
             // A registration channel can't be dialled again, so a broca that loses it must be
             // started anew, and the daemon's supervisor treats a clean exit it didn't ask for as a
             // stop. Only the daemon's own GOODBYE ends such a broca cleanly.
@@ -1607,12 +1684,14 @@ fn log_serve_return_shutdown(
 /// boot recovery step (fence-index rebuild, cut reconcile, crash-orphan seal, System One release)
 /// assume no other process is doing the same work on the same files. A held lock exits at once,
 /// non-zero, so the daemon counts a failed start and backs off; see `state_root_lock`.
-fn lock_state_root(state_root: &std::path::Path) -> Result<(), ServeIoError> {
+fn lock_state_root(
+    state_root: &std::path::Path,
+) -> Result<&'static broca_module_serve::state_root_lock::StateRootLock, ServeIoError> {
     match broca_module_serve::state_root_lock::acquire(state_root) {
         Ok(lock) => {
-            lock.hold_until_exit();
+            let held = lock.hold_until_exit();
             broca_module_serve::state_root_lock::advertise_to_doctor(state_root);
-            Ok(())
+            Ok(held)
         }
         Err(error) => {
             tracing::error!(

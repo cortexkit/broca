@@ -38,6 +38,13 @@ pub(super) fn promotes(method: &str) -> bool {
     method == cortexkit_role_llm_runner::ops::SESSION_PROMOTE
 }
 
+/// Whether `method` stops everything its session runs. It keeps the session's turn only until the
+/// session's writer has taken it: the tool modules may need seconds to answer, and what is sent
+/// meanwhile is queued by the writer.
+pub(super) fn stops_everything(method: &str) -> bool {
+    method == cortexkit_role_llm_runner::ops::SESSION_STOP_ALL
+}
+
 /// Refuses `method` on a session that is moving, moved away or was left.
 pub(super) async fn check_access<H: ServeHandler>(
     handler: &H,
@@ -108,6 +115,13 @@ pub(super) async fn authorize_route_request<H: ServeHandler>(
         };
         handler
             .authorize_session_cancel(session, bind.principal.as_ref(), &bind.scope, at)
+            .await
+    } else if stops_everything(method) {
+        broca_module::stop_all::check_params(params)?;
+        // Whoever may stop the run at once may stop what it started.
+        let now = Some(broca_records::record::RunCancelAt::Now);
+        handler
+            .authorize_session_cancel(session, bind.principal.as_ref(), &bind.scope, now)
             .await
     } else if method == OP_WARM {
         // A refresh sends a paid request on the session's account.

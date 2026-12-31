@@ -274,6 +274,7 @@ impl Side {
             .route_submission(
                 &self.key,
                 crate::session_cmd::ActorSend {
+                    opening_agent_id: None,
                     list_wait: Default::default(),
                     session_class: None,
                     retention: None,
@@ -495,6 +496,7 @@ async fn an_idle_start_send_routing_cant_admit_yet_is_pending_on_both_surfaces_a
         .route_submission(
             &side.key,
             crate::session_cmd::ActorSend {
+                opening_agent_id: None,
                 list_wait: Default::default(),
                 session_class: None,
                 retention: None,

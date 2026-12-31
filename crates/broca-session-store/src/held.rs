@@ -77,6 +77,7 @@ no_heap!(
     f64,
     std::time::Duration,
     std::time::Instant,
+    crate::setup::SetupKey,
     broca_protocol::usage::Usage,
     broca_protocol::content::Role,
     broca_protocol::content::MediaKind,

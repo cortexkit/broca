@@ -44,8 +44,9 @@
 //! is what tells routing the test worked, so it lifts that block. A plain attempt report or
 //! `run_finished` never lifts one.
 //! Reports are sent once, in order, from a task of their own: they never block a run and are
-//! never resent after possible delivery. `run_finished` also ends the run's lease in routing,
-//! so broca never sends `route.account_release`.
+//! never resent after possible delivery. `run_finished` also ends the run's lease in routing.
+//! A run that ends paused on a spending question to routing asks `route.account_release`
+//! separately to withdraw the card, even when routing had not granted an admission.
 
 #[path = "account_routing_model_retired.rs"]
 mod model_retired;
@@ -68,7 +69,9 @@ use broca_protocol::{
 };
 use broca_provider::transport::OAUTH_NOT_ALLOWED_FOR_ORGANIZATION;
 use broca_provider::GOOGLE_TOS_VIOLATION;
-use broca_records::record::{ACCOUNT_DECISION_ROUTED, ACCOUNT_DECISION_UNREACHABLE};
+use broca_records::record::{
+    ConversationKeySource, ACCOUNT_DECISION_ROUTED, ACCOUNT_DECISION_UNREACHABLE,
+};
 use broca_session_store::fold::operations::Run;
 use broca_subc::vault::{ScopedCredential, ScopedList};
 use cortexkit_role_llm_runner::errors::CATALOG_WITHDRAWN;
@@ -81,6 +84,7 @@ mod account_routing_scope;
 use account_routing_scope::ScopedRouting;
 #[path = "account_routing_admission_ids.rs"]
 mod admission_ids;
+pub use admission_ids::UnstartedQuestion;
 use admission_ids::{AsksFor, NewAdmissionIds};
 use broca_records::admission_id::is_of_run;
 #[path = "account_routing_saved.rs"]
@@ -92,9 +96,11 @@ pub use account_routing_refused::RefusedAdmission;
 #[path = "account_routing_tier.rs"]
 mod tier;
 pub use tier::TierRefusal;
+pub mod queued;
 
 use crate::auth_routing::{AuthMethod, CredentialId};
 use crate::catalog_trust::CatalogTrustReader;
+use crate::routing_capabilities::CapabilitySupport;
 
 /// Choose the account for one admission.
 pub const ACCOUNT_FOR_OP: &str = "route.account_for";
@@ -982,42 +988,70 @@ struct ErrorBodyView {
 
 /// Read one `route.account_for` reply.
 pub fn classify_account_for_reply(reply: Result<Vec<u8>, Vec<u8>>) -> AccountForOutcome {
-    let received_at_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
-    classify_account_for_reply_at(reply, received_at_ms)
+    classify_account_for_reply_at(reply, receipt_time_ms())
 }
 
-/// A check a successful `route.account_for` result must pass; its error names what is wrong.
-type ApprovalCheck<'a> = dyn Fn(&Value) -> Result<(), &'static str> + Sync + 'a;
+fn receipt_time_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+/// A check a successful `route.account_for` result must pass. It returns the exclusive end of
+/// the right to start in epoch milliseconds, or names a rejected field without its value.
+type ApprovalCheck<'a> = dyn Fn(&Value) -> Result<u64, &'static str> + Sync + 'a;
 
 /// [`classify_account_for_reply`] for an exchange whose successful `result` must pass `check`
 /// first. Routing's refusal text is not logged.
 fn checked_account_for_reply(
     reply: Result<Vec<u8>, Vec<u8>>,
     check: &ApprovalCheck<'_>,
-) -> AccountForOutcome {
-    if let Ok(body) = &reply {
-        let checked = serde_json::from_slice::<Value>(body)
-            .map_err(|_| "reply is not JSON")
-            .and_then(|parsed| check(&parsed["result"]));
-        if let Err(why) = checked {
-            return AccountForOutcome::Unreachable(why.to_owned());
+) -> (AccountForOutcome, Option<u64>) {
+    let admission_end = match &reply {
+        Ok(body) => {
+            match serde_json::from_slice::<Value>(body)
+                .map_err(|_| "reply is not JSON")
+                .and_then(|parsed| check(&parsed["result"]))
+            {
+                Ok(end) => Some(end),
+                Err(why) => return (AccountForOutcome::Unreachable(why.to_owned()), None),
+            }
         }
-    }
-    let received_at_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
-    classify_reply(reply, received_at_ms, false)
+        Err(_) => None,
+    };
+    (
+        classify_reply(reply, receipt_time_ms(), false, None),
+        admission_end,
+    )
 }
 
 fn classify_account_for_reply_at(
     reply: Result<Vec<u8>, Vec<u8>>,
     received_at_ms: u64,
 ) -> AccountForOutcome {
-    classify_reply(reply, received_at_ms, true)
+    classify_reply(reply, received_at_ms, true, None)
+}
+
+/// A selection can restrict which accounts may pay for the run. The grant must
+/// answer that admission, not merely name a credential from the offered list.
+struct DecisionGrant<'a> {
+    admission: &'a str,
+    decision: &'a str,
+    moved: bool,
+}
+
+impl DecisionGrant<'_> {
+    fn matches(&self, result: &Value) -> bool {
+        // After a confirmed move Routing answers with the serving decision,
+        // while the request still names the original selection.
+        !self.admission.is_empty()
+            && !self.decision.is_empty()
+            && result["admission"]["id"].as_str() == Some(self.admission)
+            && result["reason"]["decision_id"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty() && (self.moved || id == self.decision))
+    }
 }
 
 /// Reads a reply. `log_message` says whether routing's refusal text may be logged: a replayed
@@ -1026,6 +1060,7 @@ fn classify_reply(
     reply: Result<Vec<u8>, Vec<u8>>,
     received_at_ms: u64,
     log_message: bool,
+    expected: Option<DecisionGrant<'_>>,
 ) -> AccountForOutcome {
     match reply {
         Ok(body) => {
@@ -1036,6 +1071,11 @@ fn classify_reply(
                 }
             };
             let result = &parsed["result"];
+            if expected.is_some_and(|grant| !grant.matches(result)) {
+                return AccountForOutcome::Unreachable(
+                    "routing did not confirm the requested admission and decision".into(),
+                );
+            }
             let account_id = result["account"]["account_id"].as_str();
             let credential_id = result["account"]["credential_id"].as_str();
             match (account_id, credential_id) {
@@ -1133,15 +1173,13 @@ fn classify_reply(
                     } else {
                         detail["reset_at_ms"].as_u64()
                     };
-                    let reset_wait = resets_at_ms
-                        .map(|reset| reset.saturating_sub(received_at_ms).div_ceil(1000));
-                    let retry_after_s = if code == "account_hold" && resets_at_ms.is_some() {
-                        reset_wait
-                    } else {
-                        asked_pause(&detail)
-                            .map(|pause| pause.as_millis().div_ceil(1000) as u64)
-                            .or(reset_wait)
-                    };
+                    // Routing can include a margin in its relative hint. Its absolute
+                    // recheck wins, even if the hint would make us ask sooner.
+                    let retry_after_s = resets_at_ms
+                        .map(|at| at.saturating_sub(received_at_ms).div_ceil(1000))
+                        .or_else(|| {
+                            asked_pause(&detail).map(|d| d.as_millis().div_ceil(1000) as u64)
+                        });
                     let class = classify_routing_refusal(code, &detail);
                     AccountForOutcome::Refused(AccountSelectionRefusal {
                         routing_code: code.to_string(),
@@ -1626,6 +1664,27 @@ pub struct RoutingClient {
     list_trust: OnceLock<Arc<CatalogTrustReader>>,
 }
 
+/// Only a chat turn can wait for spending approval. A side question also checks that
+/// routing returned the service level of the request it was forked from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AccountCall {
+    Turn,
+    Completion,
+    Fork,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AdmissionCardPolicy {
+    Unchanged,
+    PreferNever,
+    RequireNever,
+}
+
+enum AdmissionOptionsError {
+    Deadline,
+    CardSupportUnconfirmed(CapabilitySupport),
+}
+
 /// One `route.account_for` exchange, with what the caller needs beyond its outcome.
 struct Admission {
     outcome: AccountForOutcome,
@@ -1709,19 +1768,37 @@ impl RoutingClient {
     pub async fn renew_account(
         &self,
         request: &cortexkit_role_routing::account::AccountForRequest,
+        capabilities: &[String],
     ) -> Result<cortexkit_role_routing::account::AccountForAnswer, RoutingCallError> {
-        use cortexkit_role_routing::account::{parse_account_for_request, AccountMode};
+        use cortexkit_role_routing::account::{parse_account_for_request_serving, AccountMode};
         if request.mode() != AccountMode::Renew || request.expected_pin.is_none() {
             return Err(RoutingCallError::Invalid(
                 "renewal requires mode renew and expected_pin".into(),
             ));
         }
-        parse_account_for_request(
+        parse_account_for_request_serving(
             &serde_json::to_value(request)
                 .map_err(|error| RoutingCallError::Invalid(error.to_string()))?,
+            capabilities,
         )
         .map_err(|error| RoutingCallError::Invalid(format!("invalid renewal: {error:?}")))?;
         self.classifier_rpc("route.account_for", request).await
+    }
+
+    /// A replay or a reopened route can reach another router. It must not get a request
+    /// asking for no card unless it understands that choice. Never retry by dropping it.
+    async fn request_with_card_policy(&self, body: Vec<u8>, needs_policy: bool) -> RoutingReply {
+        if !needs_policy {
+            return self.transport.request(body).await;
+        }
+        self.transport
+            .request_where_declared(
+                body,
+                &[cortexkit_role_routing::capabilities::ACCOUNT_FOR_CARD],
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .await
+            .unwrap_or_else(|| Err("routing no longer declares account_for_card".into()))
     }
 
     /// Typed classifier operations share the LLM account client's transport and deadlines.
@@ -1730,12 +1807,17 @@ impl RoutingClient {
         method: &str,
         params: &impl serde::Serialize,
     ) -> Result<T, RoutingCallError> {
-        let body = serde_json::to_vec(&json!({"method":method,"params":params}))
+        let rpc = json!({"method": method, "params": params});
+        let needs_policy = method == ACCOUNT_FOR_OP && rpc["params"].get("card").is_some();
+        let body = serde_json::to_vec(&rpc)
             .map_err(|error| RoutingCallError::Invalid(error.to_string()))?;
-        let reply = tokio::time::timeout(ADMISSION_BUDGET, self.transport.request(body))
-            .await
-            .map_err(|_| RoutingCallError::Unavailable("routing timed out".into()))?
-            .map_err(RoutingCallError::Unavailable)?;
+        let reply = tokio::time::timeout(
+            ADMISSION_BUDGET,
+            self.request_with_card_policy(body, needs_policy),
+        )
+        .await
+        .map_err(|_| RoutingCallError::Unavailable("routing timed out".into()))?
+        .map_err(RoutingCallError::Unavailable)?;
         match reply {
             Ok(body) => {
                 #[derive(serde::Deserialize)]
@@ -1896,7 +1978,7 @@ impl RoutingClient {
         params: Value,
         deadline: tokio::time::Instant,
     ) -> AccountForOutcome {
-        self.account_for_inner(params, deadline, false)
+        self.account_for_inner(params, deadline, AccountCall::Turn)
             .await
             .outcome
     }
@@ -1908,7 +1990,9 @@ impl RoutingClient {
         params: Value,
         deadline: tokio::time::Instant,
     ) -> AccountForOutcome {
-        self.account_for_inner(params, deadline, true).await.outcome
+        self.account_for_inner(params, deadline, AccountCall::Fork)
+            .await
+            .outcome
     }
 
     /// The outcome of a routing request that got no reply: the run's scope ended, when that is
@@ -1920,15 +2004,15 @@ impl RoutingClient {
         }
     }
 
-    /// Asks routing after negotiating the optional members it declares. `pinned` is a fork's
-    /// admission, whose caller compares the chosen level itself.
+    /// Asks routing after negotiating the optional members it declares.
     async fn account_for_inner(
         &self,
         mut params: Value,
         deadline: tokio::time::Instant,
-        pinned: bool,
+        call: AccountCall,
     ) -> Admission {
-        // An admission that names no level must not gain a discovery RPC or its failure modes.
+        let pinned = call == AccountCall::Fork;
+        // A plain turn that names no level must not gain a discovery RPC for it.
         // One that names a level never goes out without it: routing would admit the run at
         // Standard while its request asked the provider for the named level.
         if let Some(asked) = tier::asked(&params).filter(|_| !pinned) {
@@ -1953,49 +2037,20 @@ impl RoutingClient {
                 };
             }
         }
-        // A router that doesn't declare `account_head_turn` refuses the member, so a head's turn
-        // asks it as any other run. So does one whose description can't be read: the member
-        // only moves the run ahead of background work, and the admission still stands without it.
-        if params.get("head_turn").is_some() {
-            let declared = match tokio::time::timeout_at(
-                deadline,
-                self.transport
-                    .capability(cortexkit_role_routing::capabilities::ACCOUNT_HEAD_TURN),
-            )
-            .await
-            {
-                Ok(support) => support == crate::routing_capabilities::CapabilitySupport::Declared,
-                Err(_) => return AccountForOutcome::NoDecisionWithinBudget.into(),
-            };
-            if !declared {
-                params
-                    .as_object_mut()
-                    .expect("account_for params are an object")
-                    .remove("head_turn");
+        let card = if call == AccountCall::Turn {
+            AdmissionCardPolicy::Unchanged
+        } else {
+            AdmissionCardPolicy::PreferNever
+        };
+        if let Some(negotiate) = self.negotiate_admission_options(&mut params, card, deadline) {
+            if negotiate.await.is_err() {
+                return AccountForOutcome::NoDecisionWithinBudget.into();
             }
         }
-        // Likewise `warm_credential`: without it routing picks the moved session's account as it
-        // would a new session's, which only costs the prompt cache the old account held.
-        if params.get("warm_credential").is_some() {
-            let declared = match tokio::time::timeout_at(
-                deadline,
-                self.transport
-                    .capability(cortexkit_role_routing::capabilities::ACCOUNT_WARM_CREDENTIAL),
-            )
-            .await
-            {
-                Ok(support) => support == crate::routing_capabilities::CapabilitySupport::Declared,
-                Err(_) => return AccountForOutcome::NoDecisionWithinBudget.into(),
-            };
-            if !declared {
-                params
-                    .as_object_mut()
-                    .expect("account_for params are an object")
-                    .remove("warm_credential");
-            }
-        }
-        let outcome = self.send_account_for(&params, deadline, pinned, None).await;
-        let refused_at_spend_limit = !pinned
+        let (outcome, _) = self.send_account_for(&params, deadline, pinned, None).await;
+        // Only a chat can wait for approval and replay the admission. A completion
+        // returns the refusal to its caller, even on a router without card policy.
+        let refused_at_spend_limit = call == AccountCall::Turn
             && matches!(&outcome, AccountForOutcome::Refused(refusal)
                 if refusal.routing_code == SPEND_LIMIT_REACHED);
         Admission {
@@ -2004,36 +2059,124 @@ impl RoutingClient {
         }
     }
 
+    /// An unhinted turn has no capability checks to await. Level checking belongs to the caller.
+    fn negotiate_admission_options<'a>(
+        &'a self,
+        params: &'a mut Value,
+        card: AdmissionCardPolicy,
+        deadline: tokio::time::Instant,
+    ) -> Option<impl std::future::Future<Output = Result<(), AdmissionOptionsError>> + 'a> {
+        use cortexkit_role_routing::capabilities::{
+            ACCOUNT_FOR_CARD, ACCOUNT_HEAD_TURN, ACCOUNT_WARM_CREDENTIAL,
+        };
+
+        let head = params.get("head_turn").is_some();
+        let warm = params.get("warm_credential").is_some();
+        if !head && !warm && card == AdmissionCardPolicy::Unchanged {
+            return None;
+        }
+        Some(async move {
+            // Undeclared hints would be refused. Without them the run loses only queue priority
+            // or prompt cache affinity, so an unreadable description also drops the hints.
+            for (present, field, capability) in [
+                (head, "head_turn", ACCOUNT_HEAD_TURN),
+                (warm, "warm_credential", ACCOUNT_WARM_CREDENTIAL),
+            ] {
+                if present {
+                    let support = tokio::time::timeout_at(deadline, self.capability(capability))
+                        .await
+                        .map_err(|_| AdmissionOptionsError::Deadline)?;
+                    if support != CapabilitySupport::Declared {
+                        params
+                            .as_object_mut()
+                            .expect("account_for params are an object")
+                            .remove(field);
+                    }
+                }
+            }
+            if card != AdmissionCardPolicy::Unchanged {
+                let support = tokio::time::timeout_at(deadline, self.capability(ACCOUNT_FOR_CARD))
+                    .await
+                    .map_err(|_| AdmissionOptionsError::Deadline)?;
+                if support == CapabilitySupport::Declared {
+                    params["card"] = json!(cortexkit_role_routing::account::AccountCard::Never);
+                } else if card == AdmissionCardPolicy::RequireNever {
+                    return Err(AdmissionOptionsError::CardSupportUnconfirmed(support));
+                }
+            }
+            Ok(())
+        })
+    }
+
     /// Sends `params` exactly as given, after any negotiation, and reads the answer: the same
     /// deadline, reply parsing and service level check for every admission. With
     /// `caller_checks_tier` the chosen level is returned unchecked, for a caller that compares it
     /// itself. `approval_check`, when given, must accept the `result` of a successful reply, or
     /// the reply is unusable; such an exchange also keeps routing's refusal text out of the log,
-    /// since it may quote the request.
+    /// since it may quote the request. Only a checked grant carries its admission end.
     async fn send_account_for(
         &self,
         params: &Value,
         deadline: tokio::time::Instant,
         caller_checks_tier: bool,
         approval_check: Option<&ApprovalCheck<'_>>,
-    ) -> AccountForOutcome {
+    ) -> (AccountForOutcome, Option<u64>) {
         let body = match serde_json::to_vec(&json!({ "method": ACCOUNT_FOR_OP, "params": params }))
         {
             Ok(body) => body,
             Err(error) => {
-                return AccountForOutcome::Unreachable(format!("encode request: {error}"))
+                return (
+                    AccountForOutcome::Unreachable(format!("encode request: {error}")),
+                    None,
+                )
             }
         };
         let started = std::time::Instant::now();
-        let mut outcome =
-            match tokio::time::timeout_at(deadline, self.transport.request(body)).await {
-                Err(_) => AccountForOutcome::NoDecisionWithinBudget,
-                Ok(Err(cause)) => self.no_reply(cause),
-                Ok(Ok(reply)) => match approval_check {
-                    None => classify_account_for_reply(reply),
+        let question = self
+            .unstarted_question()
+            .zip(params["admission_id"].as_str());
+        let request = async {
+            if let Some((question, id)) = question {
+                question.asking(id, deadline);
+            }
+            self.request_with_card_policy(body, params.get("card").is_some())
+                .await
+        };
+        let (mut outcome, admission_end) = match tokio::time::timeout_at(deadline, request).await {
+            Err(_) => (AccountForOutcome::NoDecisionWithinBudget, None),
+            Ok(Err(cause)) => {
+                let outcome = self.no_reply(cause);
+                if let (AccountForOutcome::ScopeEnded { .. }, Some((question, id))) =
+                    (&outcome, question)
+                {
+                    question.forget(id);
+                }
+                (outcome, None)
+            }
+            Ok(Ok(reply)) => {
+                let (outcome, admission_end) = match approval_check {
+                    None => {
+                        let grant = params["decision_id"]
+                            .as_str()
+                            .map(|decision| DecisionGrant {
+                                admission: params["admission_id"].as_str().unwrap_or_default(),
+                                decision,
+                                moved: matches!(
+                                    self.asks_for,
+                                    AsksFor::Started { moved: true, .. }
+                                ),
+                            });
+                        (classify_reply(reply, receipt_time_ms(), true, grant), None)
+                    }
                     Some(check) => checked_account_for_reply(reply, check),
-                },
-            };
+                };
+                // A chosen account can still be refused by the tier check below.
+                if let Some((question, _)) = question {
+                    question.answered(&outcome);
+                }
+                (outcome, admission_end)
+            }
+        };
         if matches!(&outcome, AccountForOutcome::Refused(refusal)
             if self.refused_for_list(&refusal.routing_code))
         {
@@ -2073,7 +2216,9 @@ impl RoutingClient {
             outcome = %outcome.kind(),
             "route.account_for round trip",
         );
-        outcome
+        let admission_end =
+            admission_end.filter(|_| matches!(outcome, AccountForOutcome::Chosen { .. }));
+        (outcome, admission_end)
     }
 
     /// Read one frozen account's quota over the same transport as account selection. Each warm
@@ -2769,6 +2914,87 @@ pub struct ChoiceInputs<'a> {
     pub warm_credential: Option<&'a str>,
 }
 
+impl ChoiceInputs<'_> {
+    fn conversation<'a>(&'a self, derived: &'a str) -> (&'a str, ConversationKeySource) {
+        if let Some(key) = self.conversation_key {
+            (key, ConversationKeySource::Caller)
+        } else if let Some(key) = self.inherited_conversation_key {
+            (key, ConversationKeySource::Inherited)
+        } else {
+            (derived, ConversationKeySource::Session)
+        }
+    }
+
+    fn routing_hints(&self) -> Result<bool, AccountSelectionRefusal> {
+        if self.caller_named_account && (self.pool.is_some() || self.credential_id.is_some()) {
+            return Err(AccountSelectionRefusal {
+                routing_code: "invalid_request".into(),
+                retry_after_s: None,
+                resets_at_ms: None,
+                routing_detail: Some(Box::new(json!({"field":"auth.account"}))),
+                decision_id: None,
+                class: classify_refusal("invalid_request"),
+            });
+        }
+        Ok(self.pool.is_some() || self.credential_id.is_some() || self.account_route.is_some())
+    }
+
+    fn pins_credential(&self, hinted: bool) -> bool {
+        self.caller_named_account && self.decision_id.is_none() && !hinted
+    }
+
+    // Routing can't tell a pinned paid key from an unhinted key run. It won't spend a paid
+    // key on a model subscriptions also serve unless a decision names the key.
+    fn keeps_static_key(&self, hinted: bool) -> bool {
+        self.static_credential.method == AuthMethod::ApiKey && self.pins_credential(hinted)
+    }
+
+    fn candidates(&self, listing: &ScopedList, pinned: bool) -> Candidates {
+        let method = self.static_credential.method;
+        if pinned {
+            // Routing still admits a pinned account under the same blocks as any other.
+            return Candidates::pinned(listing, method, &self.static_credential.to_id_string());
+        }
+        // For an alternate route, the credentials are listed under the routing provider,
+        // not under the catalog provider the run's model names.
+        let (provider, _) = admitted_names(
+            self.account_route,
+            &self.static_credential.provider,
+            self.model,
+        );
+        match method {
+            AuthMethod::ApiKey => Candidates::api_keys(listing, provider, self.catalog_serves),
+            AuthMethod::Gateway => Candidates::gateway_keys(listing, provider),
+            _ => Candidates::from_listing(listing, method, provider),
+        }
+    }
+
+    fn request_params(
+        &self,
+        conversation_key: &str,
+        admission_id: &str,
+        candidates: &Candidates,
+        warm_credential: Option<&str>,
+    ) -> Value {
+        account_for_params(&AccountForRequest {
+            account_route: self.account_route,
+            decision_id: self.decision_id,
+            service_tier: self.service_tier,
+            pool: self.pool,
+            credential_id: self.credential_id,
+            provider: &self.static_credential.provider,
+            model: self.model,
+            conversation_key,
+            admission_id,
+            initial_input_bytes: self.initial_input_bytes,
+            candidates,
+            hold_cap: self.hold_cap,
+            head_turn: self.head_turn,
+            warm_credential,
+        })
+    }
+}
+
 fn decision(
     path: &str,
     admission_id: Option<String>,
@@ -2851,22 +3077,18 @@ fn warm_credential<'a>(
     inputs: &ChoiceInputs<'a>,
     hinted: bool,
     candidates: &Candidates,
-) -> Option<&'a str> {
-    let credential = inputs.warm_credential?;
+) -> Result<Option<&'a str>, &'a str> {
+    let Some(credential) = inputs.warm_credential else {
+        return Ok(None);
+    };
     if inputs.caller_named_account || hinted {
-        return None;
+        return Ok(None);
     }
     let offered = candidates
         .accounts
         .iter()
         .any(|candidate| candidate.credential_id == credential);
-    if !offered {
-        tracing::info!(
-            credential,
-            "account choice: the moved session's last credential isn't offered here; routing picks afresh"
-        );
-    }
-    offered.then_some(credential)
+    offered.then_some(Some(credential)).ok_or(credential)
 }
 
 /// Decide how a fresh run's account is chosen, asking routing when there is a choice to make.
@@ -2914,17 +3136,7 @@ where
     L: std::future::Future<Output = Option<Arc<ScopedList>>>,
 {
     let derived = conversation_key(inputs.session);
-    let conversation = inputs
-        .conversation_key
-        .or(inputs.inherited_conversation_key)
-        .unwrap_or(&derived);
-    let key_source = if inputs.conversation_key.is_some() {
-        broca_records::record::ConversationKeySource::Caller
-    } else if inputs.inherited_conversation_key.is_some() {
-        broca_records::record::ConversationKeySource::Inherited
-    } else {
-        broca_records::record::ConversationKeySource::Session
-    };
+    let (conversation, key_source) = inputs.conversation(&derived);
     let decision = |path: &str, admission_id, decision_id| {
         // Only an account routing granted holds an admission to report: routing reserves the
         // admission id this `account_for` names, whether or not the send carried a decision, and
@@ -2946,26 +3158,8 @@ where
     let method = inputs.static_credential.method;
     let provider = inputs.static_credential.provider.as_str();
     let mut admission = client.admission_id_of(inputs.run_id);
-    let hinted =
-        inputs.pool.is_some() || inputs.credential_id.is_some() || inputs.account_route.is_some();
-    if inputs.caller_named_account && (inputs.pool.is_some() || inputs.credential_id.is_some()) {
-        return Err(ChoiceRefusal::Refused(AccountSelectionRefusal {
-            routing_code: "invalid_request".into(),
-            retry_after_s: None,
-            resets_at_ms: None,
-            routing_detail: Some(Box::new(json!({"field":"auth.account"}))),
-            decision_id: None,
-            class: classify_refusal("invalid_request"),
-        }));
-    }
-    // One exception for now: a caller that pins a paid key with no routing decision keeps it
-    // without asking. Routing won't spend a paid key on a model subscriptions also serve unless
-    // a decision names the key, and it can't yet tell such a pin from an unhinted key run.
-    if method == AuthMethod::ApiKey
-        && inputs.caller_named_account
-        && inputs.decision_id.is_none()
-        && !hinted
-    {
+    let hinted = inputs.routing_hints().map_err(ChoiceRefusal::Refused)?;
+    if inputs.keeps_static_key(hinted) {
         client.counters.bump("pinned");
         return Ok(AccountChoice::Static(decision(
             broca_records::record::ACCOUNT_DECISION_PINNED,
@@ -2980,52 +3174,32 @@ where
     let Ok(Some(listing)) = tokio::time::timeout_at(deadline, listing).await else {
         return Err(ChoiceRefusal::Unavailable(RoutingUnavailable::unreachable()));
     };
-    // The candidates are credentials of the provider the request names: the account route's,
-    // when the caller gave one. A paid-key run on `anthropic/<model>` routed through the
-    // `anthropic-platform` pool asks for `anthropic-platform`, and its keys are filed under that
-    // provider, not under the catalog provider the run's model names.
-    let requested = inputs
-        .account_route
-        .map_or(provider, |route| route.provider.as_str());
-    let pinned_credential = inputs.caller_named_account && inputs.decision_id.is_none() && !hinted;
-    let candidates = if pinned_credential {
-        // A caller that names its account offers routing that account alone: routing still
-        // admits the run, so a pinned run is under the same blocks as any other.
-        Candidates::pinned(&listing, method, &inputs.static_credential.to_id_string())
-    } else if method == AuthMethod::ApiKey {
-        Candidates::api_keys(&listing, requested, inputs.catalog_serves)
-    } else if method == AuthMethod::Gateway {
-        Candidates::gateway_keys(&listing, requested)
-    } else {
-        Candidates::from_listing(&listing, method, requested)
-    };
+    let pinned_credential = inputs.pins_credential(hinted);
+    let candidates = inputs.candidates(&listing, pinned_credential);
     let request = |admission_id: &str| {
-        account_for_params(&AccountForRequest {
-            account_route: inputs.account_route,
-            decision_id: inputs.decision_id,
-            service_tier: inputs.service_tier,
-            pool: inputs.pool,
-            credential_id: inputs.credential_id,
-            provider,
-            model: inputs.model,
-            conversation_key: conversation,
-            admission_id,
-            initial_input_bytes: inputs.initial_input_bytes,
-            candidates: &candidates,
-            hold_cap: inputs.hold_cap,
-            head_turn: inputs.head_turn,
-            warm_credential: warm_credential(&inputs, hinted, &candidates),
-        })
+        let warm = warm_credential(&inputs, hinted, &candidates).unwrap_or_else(|credential| {
+            tracing::info!(
+                credential,
+                "account choice: the moved session's last credential isn't offered here; routing picks afresh"
+            );
+            None
+        });
+        inputs.request_params(conversation, admission_id, &candidates, warm)
     };
     if inputs.hold_cap.evidence_unknown {
         HOLD_CAP_UNKNOWN.fetch_add(1, Ordering::Relaxed);
     }
+    let call = if broca_module::completion_session::is_completion_session(inputs.session) {
+        AccountCall::Completion
+    } else {
+        AccountCall::Turn
+    };
     let mut answer = client
-        .account_for_inner(request(&admission), deadline, false)
+        .account_for_inner(request(&admission), deadline, call)
         .await;
     if let Some(new) = client.id_after_conflict(inputs.run_id, &admission, &answer.outcome) {
         answer = client
-            .account_for_inner(request(&new), deadline, false)
+            .account_for_inner(request(&new), deadline, call)
             .await;
         admission = new;
     }
@@ -3050,9 +3224,8 @@ where
         selection.account_decision = Some(decision(ACCOUNT_DECISION_UNREACHABLE, None, None));
         Ok(AccountChoice::Reused(Box::new(selection), method))
     };
-    // A spending pause can only keep a request made under the run id. Without one, the run is
-    // refused instead of paused: a new send asks again under the same new id when it is repeated,
-    // and a queued one ends with the refusal.
+    // A spending pause can only keep a request made under the run id. A refusal under a rotated
+    // id cannot become a pause; the send can take back the question instead.
     if let Some(params) = refused_params.filter(|_| admission == inputs.run_id) {
         *refused = Some(Box::new(RefusedAdmission::new(
             *params,
@@ -3187,7 +3360,7 @@ where
             )))
         }
         AccountForOutcome::SelectionDisabled { decision_id } => {
-            if hinted {
+            if hinted || inputs.decision_id.is_some() {
                 return Err(ChoiceRefusal::Refused(AccountSelectionRefusal {
                     routing_code: SELECTION_DISABLED.into(),
                     retry_after_s: None,
@@ -3980,9 +4153,8 @@ impl RunReporter {
     }
 }
 
-/// A report's `event_id`: the record it reports, as its session's id and the record's sequence
-/// number in that session's log. `None` for a run with no session id to name it by, counted as
-/// a failed observation.
+/// The account history and the record's sequence identify an observation. Without the
+/// history, count the failed observation rather than inventing a new id on a retry.
 fn event_id_or_count(
     client: &RoutingClient,
     store_session: Option<&str>,

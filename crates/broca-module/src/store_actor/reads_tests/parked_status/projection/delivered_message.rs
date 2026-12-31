@@ -24,6 +24,7 @@ pub(super) fn steer(id: &str) -> Record {
 fn step(run: &str, seq: u64, place: Option<Option<&str>>) -> Record {
     Record::StepStart(StepStart {
         run_id: run.into(),
+        answer_check: None,
         step_id: 1,
         mid: None,
         started_at_ms: None,

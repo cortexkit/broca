@@ -1,6 +1,8 @@
 use super::*;
 use crate::step_events::{StepEventPublisher, StepEvents};
+use crate::store_run_events::RunEventSink;
 use broca_protocol::ProviderControl;
+use broca_session_store::codec::hex;
 use broca_session_store::keys::Cipher;
 use serde_json::{json, Value};
 
@@ -204,6 +206,178 @@ async fn scenario(cipher: Cipher, with_bus: bool, fail: bool, interrupted: bool)
 async fn durable_step_events_match(cipher: Cipher) {
     scenario(cipher, true, false, false).await;
     scenario(cipher, true, false, true).await;
+}
+
+#[derive(Default)]
+struct RunBatches(std::sync::Mutex<Vec<broca_store::bus_events::RunEventBatch>>);
+
+impl RunEventSink for RunBatches {
+    fn durable(
+        &self,
+        session: &BindIdentity,
+        epoch: &str,
+        _: u64,
+        events: Vec<broca_protocol::run_events::RunEvent>,
+    ) -> Option<broca_session_store::session::AppendWait> {
+        self.0
+            .lock()
+            .unwrap()
+            .push(broca_store::bus_events::RunEventBatch {
+                session: session.clone(),
+                epoch: epoch.to_owned(),
+                events,
+            });
+        None
+    }
+}
+
+async fn append_and_check_event_identities(
+    mut session: Session<MemoryBackend>,
+    key: &BindIdentity,
+    records: &[broca_session_store::record::Record],
+) -> (Vec<String>, Value) {
+    use broca_session_store::record::Record;
+    use broca_store::{bus_events::RunEventStore, SqliteStore};
+    use sha2::{Digest, Sha256};
+
+    let physical = hex(&session.head().incarnation.0);
+    let first_seq = session.next_seq();
+    let batches = Arc::new(RunBatches::default());
+    let (calls, mut inbox) = mpsc::unbounded_channel();
+    let events = StepEvents::start_on_bus(Arc::new(Capture { calls, fail: false }));
+    crate::store_run_events::observe(&mut session, key, batches.clone());
+    let mut actor = super::super::StoreActor::new(
+        key.clone(),
+        session,
+        Arc::new(executor(Vec::new(), None)),
+        Box::new(broca_session_loop::parts::MemoryParts::default()),
+    )
+    .with_step_events(&events);
+    actor.session.append(records, true).await.unwrap();
+    let (subject, body) =
+        broca_test_support::wait_for("durable step publication", inbox.recv(), || {
+            key.session.clone()
+        })
+        .await
+        .unwrap();
+    let step =
+        cortexkit_role_llm_runner::step_events::decode_step_finished(&subject, &body).unwrap();
+    let attempt = records
+        .iter()
+        .position(|record| matches!(record, Record::Attempt(_)))
+        .unwrap();
+    assert_eq!(step.seq, first_seq + attempt as u64);
+    assert_eq!(step.log_incarnation, physical);
+    assert_eq!(step.session_ref, broca_core::agent_session_ref(key));
+
+    let outbox = SqliteStore::open_in_memory().unwrap();
+    let account = "box_test";
+    outbox.enable_bus_events(account).unwrap();
+    let names = cortexkit_bus_naming::AccountNames::derive(account).unwrap();
+    let mut keys = Vec::new();
+    for mut batch in std::mem::take(&mut *batches.0.lock().unwrap()) {
+        assert_eq!(batch.epoch, physical);
+        assert!(outbox
+            .record_run_events(&batch.session, &batch.epoch, &mut batch.events, 0)
+            .unwrap());
+        for event in batch.events {
+            let subject = event.subject(&names).unwrap();
+            let tuple = json!([physical, event.run_id, event.seq, subject, null]);
+            let hash = format!("{:x}", Sha256::digest(serde_json::to_vec(&tuple).unwrap()));
+            let (owner, bytes) = outbox
+                .get_bus_event(&hash)
+                .unwrap()
+                .expect("physical event key resolves");
+            assert_eq!(owner, *key);
+            assert_eq!(bytes, event.jcs().unwrap());
+            keys.push(hash);
+        }
+    }
+    assert_eq!(keys.len(), 2, "the run start and end have durable keys");
+    (
+        keys,
+        json!([
+            step.runner,
+            step.session_ref,
+            step.log_incarnation,
+            step.seq
+        ]),
+    )
+}
+
+#[tokio::test]
+async fn marked_forks_keep_physical_run_and_step_event_identities() {
+    use broca_session_store::backend::SessionAddr;
+    use broca_session_store::keys::DeploymentKey;
+
+    let source = module(script(false)).await;
+    assert!(matches!(
+        source.send("physical-run", "hello", None).await,
+        SendOutcome::Active { .. }
+    ));
+    source.closed().await;
+    let records: Vec<_> = source
+        .load()
+        .await
+        .open_log_records()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(_, record)| record)
+        .collect();
+
+    let backend = MemoryBackend::default();
+    let deployment = DeploymentKey::new(1, &[7; 32]);
+    let key = BindIdentity::new("/synthetic/project", "broca", "main");
+    let other = BindIdentity::new("/synthetic/project", "broca", "unaffected");
+    for bind in [&key, &other] {
+        let addr = SessionAddr(broca_core::session_addr(bind));
+        Session::create(
+            &backend,
+            addr,
+            crate::store_open::triple(bind),
+            &deployment,
+            false,
+        )
+        .await
+        .unwrap()
+        .close()
+        .await
+        .unwrap();
+    }
+
+    let fork = backend.snapshot();
+    let addr = SessionAddr(broca_core::session_addr(&key));
+    let served =
+        crate::store_actor::history_identity_tests::mark_head(&fork, &addr, &deployment).await;
+    let mut projected = Vec::new();
+    for (branch, marked) in [(backend, false), (fork, true)] {
+        let mut identities = Vec::new();
+        for bind in [&key, &other] {
+            let addr = SessionAddr(broca_core::session_addr(bind));
+            let session = Session::load(
+                branch.snapshot(),
+                addr,
+                &crate::store_open::triple(bind),
+                &deployment,
+            )
+            .await
+            .unwrap();
+            let should_be_marked = marked && bind == &key;
+            assert_eq!(session.head().history_identity.is_some(), should_be_marked);
+            if should_be_marked {
+                assert_eq!(hex(&session.head().served_incarnation().0), served);
+                assert_ne!(hex(&session.head().incarnation.0), served);
+            }
+            identities.push(append_and_check_event_identities(session, bind, &records).await);
+        }
+        projected.push(identities);
+    }
+    assert_ne!(
+        projected[0][0], projected[0][1],
+        "a different chat has different physical event identities"
+    );
+    assert_eq!(projected[0], projected[1]);
 }
 
 async fn handoff_evidence(new_storage: bool) {

@@ -52,6 +52,7 @@ impl LineageOpener for Opener {
         Ok(ActorHandle {
             tx,
             gen,
+            session_id: None,
             run_in_flight: Arc::new(AtomicU64::new(0)),
             first_episode: Arc::default(),
         })

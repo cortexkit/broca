@@ -96,6 +96,19 @@ impl Hold {
 
 type UsageCallback = Arc<dyn Fn(RunUsage) + Send + Sync>;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CallBoundary {
+    Returning,
+    ReleaseAccounting,
+}
+
+/// A barrier inside a poll, where yielding would let the select poll cancellation again.
+struct PollHold {
+    boundary: CallBoundary,
+    arrived: oneshot::Sender<()>,
+    resume: std::sync::mpsc::Receiver<()>,
+}
+
 /// What the fork's model calls answer, in order, and what they were asked.
 #[derive(Default)]
 struct ForkScript {
@@ -103,6 +116,7 @@ struct ForkScript {
     calls: Mutex<Vec<Call>>,
     hold: tokio::sync::Mutex<Option<Hold>>,
     hold_release: tokio::sync::Mutex<Option<Hold>>,
+    hold_poll: Mutex<Option<PollHold>>,
     /// Usage each call reports before it answers.
     report: Mutex<Option<RunUsage>>,
     /// Keeps an idle usage writer waiting after the call answers.
@@ -124,6 +138,34 @@ impl ForkScript {
     /// Holds the next call; the returned pair says when it arrived and lets it go.
     async fn hold_next(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         Hold::install(&self.hold).await
+    }
+
+    fn hold_at(
+        &self,
+        boundary: CallBoundary,
+    ) -> (oneshot::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (arrived, arrival) = oneshot::channel();
+        let (resume, resumed) = std::sync::mpsc::channel();
+        *self.hold_poll.lock().unwrap() = Some(PollHold {
+            boundary,
+            arrived,
+            resume: resumed,
+        });
+        (arrival, resume)
+    }
+
+    fn at_boundary(&self, boundary: CallBoundary) {
+        let hold = self
+            .hold_poll
+            .lock()
+            .unwrap()
+            .take_if(|hold| hold.boundary == boundary);
+        if let Some(hold) = hold {
+            hold.arrived.send(()).unwrap();
+            hold.resume
+                .recv_timeout(broca_test_support::EVENT_HANG_GUARD)
+                .expect("the test must release the fork call's poll");
+        }
     }
 }
 
@@ -412,6 +454,7 @@ impl RunExecutor for StoreLoop {
         {
             on_step(spend_of(usage));
         }
+        self.forks.at_boundary(CallBoundary::Returning);
         outcome
     }
 
@@ -426,6 +469,7 @@ impl RunExecutor for StoreLoop {
     }
 
     fn fork_release_failed(&self, _admission_id: &str) -> bool {
+        self.forks.at_boundary(CallBoundary::ReleaseAccounting);
         self.forks
             .release_fails
             .swap(false, std::sync::atomic::Ordering::SeqCst)
@@ -695,6 +739,7 @@ impl Rig {
             .route_submission(
                 &self.key,
                 broca_module::session_cmd::ActorSend {
+                    opening_agent_id: None,
                     list_wait: Default::default(),
                     session_class: None,
                     retention: None,
@@ -1442,6 +1487,121 @@ async fn an_ask_in_flight_makes_the_fork_busy_and_an_end_lets_it_finish() {
     assert_eq!(
         code(&rig.ask(1, &fork, "after", "q").await.unwrap_err()),
         "fork_ended"
+    );
+}
+
+/// `session.stop_all` cuts the question that is being answered: its caller gets what a failed model
+/// call gives, with the usage so far, and the fork takes the next question.
+#[tokio::test]
+async fn stopping_everything_cuts_the_question_being_answered() {
+    let mut rig = Rig::head("stop-all", vec![text_step("a", "head reply")]).await;
+    let fork = rig.prepare(1).await.unwrap();
+    let idle = rig.prepare(1).await.unwrap();
+    *rig.forks.report.lock().unwrap() = Some(usage(17, 3, 5));
+    let (arrival, release) = rig.forks.hold_next().await;
+    let held = rig
+        .send_request(1, ask_params(&fork, "held", "held question"))
+        .await;
+    arrival.await.unwrap();
+    let stopped = rig
+        .call(3, "session.stop_all", json!({"request_id": "stop"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        stopped["runner"]["items"],
+        json!([{"kind": "side_question", "id": fork, "label": "Side question",
+            "outcome": "stopped"}]),
+        "the fork {idle} has no question going on"
+    );
+    let answer = outcome(&rig.reply_to(held).await).unwrap();
+    assert_eq!(answer["finish"], "model_error", "{answer}");
+    assert_eq!(answer["answer"], "", "{answer}");
+    assert_eq!(answer["usage"]["output_tokens"], 5, "{answer}");
+    let admission = rig.forks.calls()[0].admission_id.clone();
+    assert_eq!(*rig.forks.released.lock().unwrap(), [admission]);
+    drop(release);
+
+    assert_eq!(
+        rig.ask(1, &fork, "held", "held question").await.unwrap(),
+        answer
+    );
+    rig.forks.answer(answered("next answer"));
+    let next = rig.ask(1, &fork, "next", "next question").await.unwrap();
+    assert_eq!(next["answer"], "next answer");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_all_omits_a_settled_question_before_its_answer_is_stored() {
+    let mut rig = Rig::head("stop-settled", vec![text_step("a", "head reply")]).await;
+    let fork = rig.prepare(1).await.unwrap();
+    let (arrived, resume) = rig.forks.hold_at(CallBoundary::ReleaseAccounting);
+    rig.forks.answer(answered("settled answer"));
+    let held = rig
+        .send_request(1, ask_params(&fork, "ask", "question"))
+        .await;
+    broca_test_support::wait_for(
+        "the settled call reaches release accounting",
+        arrived,
+        String::new,
+    )
+    .await
+    .unwrap();
+
+    let stopped = rig
+        .call(3, "session.stop_all", json!({"request_id": "stop"}))
+        .await
+        .unwrap();
+    // Ending the fork takes the lock and checks for interrupted attempts. The live answer
+    // still belongs to the ask, even though stopping it is no longer possible.
+    let ended = rig.end(1, &fork).await;
+    resume.send(()).unwrap();
+    assert_eq!(ended.unwrap(), json!({"fork_id": fork, "ended": true}));
+    let answer = outcome(&rig.reply_to(held).await).unwrap();
+    assert_eq!(answer["answer"], "settled answer");
+    assert_eq!(stopped["runner"]["items"], json!([]));
+    assert!(rig.forks.released.lock().unwrap().is_empty());
+    assert_eq!(rig.ask(1, &fork, "ask", "question").await.unwrap(), answer);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_all_can_win_while_the_model_call_is_returning_ready() {
+    let mut rig = Rig::head("stop-returning", vec![text_step("a", "head reply")]).await;
+    let fork = rig.prepare(1).await.unwrap();
+    let (arrived, resume) = rig.forks.hold_at(CallBoundary::Returning);
+    rig.forks.answer(ForkCallOutcome::Answered {
+        answer: "too late".into(),
+        finish: "stop".into(),
+        usage: usage(17, 3, 5),
+    });
+    let held = rig
+        .send_request(1, ask_params(&fork, "ask", "question"))
+        .await;
+    broca_test_support::wait_for("the call is returning its result", arrived, String::new)
+        .await
+        .unwrap();
+
+    let stopped = rig
+        .call(3, "session.stop_all", json!({"request_id": "stop"}))
+        .await
+        .unwrap();
+    let again = rig
+        .call(3, "session.stop_all", json!({"request_id": "stop-again"}))
+        .await
+        .unwrap();
+    resume.send(()).unwrap();
+    assert_eq!(
+        stopped["runner"]["items"],
+        json!([{"kind": "side_question", "id": fork, "label": "Side question",
+            "outcome": "stopped"}])
+    );
+    assert_eq!(again["runner"]["items"], json!([]));
+    let answer = outcome(&rig.reply_to(held).await).unwrap();
+    assert_eq!(answer["finish"], "model_error", "{answer}");
+    assert_eq!(answer["answer"], "", "{answer}");
+    assert_eq!(answer["usage"]["output_tokens"], 5, "{answer}");
+    assert!(
+        rig.forks.released.lock().unwrap().is_empty(),
+        "the manager must not release a completed call's admission again"
     );
 }
 

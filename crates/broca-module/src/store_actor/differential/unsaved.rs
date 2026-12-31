@@ -18,6 +18,7 @@ async fn a_message_the_disk_refused_can_be_sent_again() {
             .route_submission(
                 &store.key,
                 crate::session_cmd::ActorSend {
+                    opening_agent_id: None,
                     list_wait: Default::default(),
                     session_class: None,
                     retention: None,

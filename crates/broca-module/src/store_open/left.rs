@@ -4,7 +4,8 @@
 use super::*;
 use broca_records::move_fence::left::{self, Left};
 use broca_records::part_names;
-use broca_session_store::head::Residence;
+use broca_session_store::codec::hex;
+use broca_session_store::head::{self, Residence};
 
 /// Why a session frozen for a move to another harness isn't done yet, or `None` when it is. A
 /// queued send that only waits for a run to ride on starts none, so it stays behind with the
@@ -28,9 +29,7 @@ pub(crate) fn unfinished(
 
 /// Whether the queued send `pending` starts a run of its own on an idle session. One that doesn't
 /// only rides along with a run that something else starts.
-pub(crate) fn starts_a_run(pending: &broca_session_store::fold::operations::Pending) -> bool {
-    !pending.waits_for_run.unwrap_or(false)
-}
+pub(crate) use broca_session_loop::inert::starts_a_run;
 
 /// The name this store has in a part's reference.
 pub const PART_STORE: &str = "broca";
@@ -84,25 +83,17 @@ pub enum MoveAccess {
 impl StoreRuntime {
     /// The mark that the session at `addr` was left, or `None` when it wasn't.
     ///
-    /// A mark names one incarnation, so one that outlived its session says nothing about a
-    /// session created at the address since. Where that can't be decided, because the mark or
-    /// the session's head can't be read, the session is not taken for one that runs: a mark that
-    /// is damaged or from a later build is an error, and an unreadable head leaves the mark in
-    /// force.
+    /// Only the head's own history can close it. When a head is unreadable, a possible mark
+    /// must still keep the session closed.
     pub(crate) fn left_mark(&self, addr: &SessionAddr) -> Result<Option<Left>, OpenError> {
-        let Some(mark) = left::read_left(&self.state_root, &addr.0).map_err(|error| {
+        #[cfg(all(test, feature = "test-clock"))]
+        self.closed_payer_test
+            .probe(super::closed_payer::Probe::LeftMark);
+        self.check_left_mark(addr, false).map_err(|error| {
             tracing::warn!(session = %addr.0, %error, "read the mark that a session was left");
             OpenError::Open(
                 "broca could not check whether this session's chat went on elsewhere.".into(),
             )
-        })?
-        else {
-            return Ok(None);
-        };
-        Ok(match self.stored_incarnation(addr) {
-            Ok(None) => None,
-            Ok(Some(incarnation)) if incarnation != mark.incarnation => None,
-            Ok(Some(_)) | Err(_) => Some(mark),
         })
     }
 
@@ -110,11 +101,49 @@ impl StoreRuntime {
     /// for if it was. Unlike [`Self::left_mark`], this errs also when only the session's head
     /// can't be read: the mark may be about an earlier session at the address.
     pub(crate) fn was_left(&self, addr: &SessionAddr) -> Result<bool, String> {
-        let mark = left::read_left(&self.state_root, &addr.0).map_err(|error| error.to_string())?;
-        let Some(mark) = mark else {
-            return Ok(false);
-        };
-        Ok(self.stored_incarnation(addr)? == Some(mark.incarnation))
+        self.check_left_mark(addr, true).map(|mark| mark.is_some())
+    }
+
+    fn check_left_mark(
+        &self,
+        addr: &SessionAddr,
+        require_head: bool,
+    ) -> Result<Option<Left>, String> {
+        let history = self.stored_head_bytes(addr).and_then(|bytes| {
+            bytes
+                .map(|bytes| head::stored_history(&bytes).map_err(|error| format!("{error:?}")))
+                .transpose()
+        });
+        let read_error = |error: std::io::Error| error.to_string();
+        match history {
+            Ok(Some((incarnation, history))) => left::matching(
+                &self.state_root,
+                &addr.0,
+                &hex(&incarnation.0),
+                history.map(|id| hex(&id.0)).as_deref(),
+            )
+            .map_err(read_error),
+            Ok(None) => {
+                // Preserve the refusal for an unreadable legacy mark even without a head.
+                left::read_left(&self.state_root, &addr.0).map_err(read_error)?;
+                Ok(None)
+            }
+            Err(error) => {
+                let legacy = left::read_left(&self.state_root, &addr.0).map_err(read_error)?;
+                if legacy.is_some() && !require_head {
+                    return Ok(legacy);
+                }
+                if legacy.is_some()
+                    || left::left_addresses(&self.state_root)
+                        .map_err(read_error)?
+                        .contains(&addr.0)
+                {
+                    return Err(error);
+                }
+                // With no possible mark, leave the original head error to the open.
+                Ok(None)
+            }
+        }
     }
 
     /// Whether the session `key` is a part of a chat here: it was left, and holds messages that
@@ -255,9 +284,8 @@ impl StoreRuntime {
         broca_records::move_fence::cut_fence(&self.state_root, &locator)
     }
 
-    /// Reads which parts the sessions here need, once in a state root's life, so that a part
-    /// without a name can be told from one whose name was lost with a restore from a backup.
-    /// Until that is done no part is released. Once it was, this does nothing.
+    /// Reads which parts the sessions here need when the index is incomplete, including after
+    /// an exchange. Until that is done no part is released.
     ///
     /// Only durable sessions are read. A name is written before the session that needs it, so
     /// names are missing only where a backup brought sessions back, and it brings back no
@@ -460,7 +488,7 @@ impl StoreRuntime {
 }
 
 /// The names under which a move can bring the session `key` here.
-fn names_in_moves(key: &BindIdentity) -> [String; 3] {
+pub fn names_in_moves(key: &BindIdentity) -> [String; 3] {
     let root = key.project_root.to_string_lossy();
     let addr = SessionAddr(broca_core::session_addr(key));
     [

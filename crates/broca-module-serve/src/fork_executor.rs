@@ -764,24 +764,8 @@ fn fork_finish(
 ) -> Option<&'static str> {
     use broca_protocol::FinishReason;
     match finish_reason {
-        FinishReason::Stop => Some("end_turn"),
+        reason if reason.is_natural_end(raw) => Some("end_turn"),
         FinishReason::Length => Some("max_tokens"),
-        // `Other` is a provider reason none of the named ones match, or no reason at all. A
-        // head's run takes such a reply as a completed answer (its loop keys on the message,
-        // not the reason), so a fork does too. The few provider tokens that land in `Other`
-        // although the call failed or was refused are named here instead: a Responses
-        // response that failed or was cancelled, and a Gemini image safety stop.
-        FinishReason::Other => match raw {
-            Some(
-                "failed"
-                | "cancelled"
-                | "IMAGE_SAFETY"
-                | "IMAGE_PROHIBITED_CONTENT"
-                | "IMAGE_RECITATION",
-            ) => None,
-            _ => Some("end_turn"),
-        },
-        // A refusal, a provider error, or a tool-call finish without a call is a failed call.
-        FinishReason::ContentFilter | FinishReason::Error | FinishReason::ToolCalls => None,
+        _ => None,
     }
 }

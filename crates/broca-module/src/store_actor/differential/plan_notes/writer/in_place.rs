@@ -149,6 +149,7 @@ async fn send_with_pending_preview(
     assert!(commands
         .try_send(LineageCmd::Send {
             send: crate::session_cmd::ActorSend {
+                opening_agent_id: None,
                 list_wait: Default::default(),
                 session_class: None,
                 retention: None,
@@ -943,6 +944,7 @@ async fn start_with_writer_using_shape(
     let (reply, answer) = tokio::sync::oneshot::channel();
     let command = LineageCmd::Send {
         send: crate::session_cmd::ActorSend {
+            opening_agent_id: None,
             list_wait: Default::default(),
             session_class: None,
             retention: None,
@@ -1150,6 +1152,7 @@ async fn preview_after_seal(read_fails: bool) {
     let (reply, answer) = oneshot::channel();
     let command = LineageCmd::Send {
         send: crate::session_cmd::ActorSend {
+            opening_agent_id: None,
             list_wait: Default::default(),
             session_class: None,
             retention: None,

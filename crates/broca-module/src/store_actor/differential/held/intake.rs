@@ -16,6 +16,8 @@ use tokio_util::sync::CancellationToken;
 
 #[path = "intake/harness_freeze.rs"]
 mod harness_freeze;
+#[path = "intake/marked.rs"]
+mod marked;
 
 /// Keep the writer open through the operation under test. Registering a call in SQLite can
 /// take longer than the idle interval. Reopening would read the chat from storage and add a
@@ -122,6 +124,7 @@ impl HeldDelivery for Delivery {
             .route_submission(
                 &registration.bind,
                 crate::session_cmd::ActorSend {
+                    opening_agent_id: None,
                     list_wait: Default::default(),
                     session_class: None,
                     retention: None,
@@ -1312,6 +1315,7 @@ async fn new_storage_ended_run_does_not_deliver_into_later_run(cipher: Cipher) {
         .route_submission(
             &side.key,
             crate::session_cmd::ActorSend {
+                opening_agent_id: None,
                 list_wait: Default::default(),
                 session_class: None,
                 retention: None,

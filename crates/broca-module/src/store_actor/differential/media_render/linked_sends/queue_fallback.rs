@@ -163,13 +163,14 @@ async fn queued_staging_owns_its_bytes_after_expiry(cipher: Cipher) {
         "{outcome:?}"
     );
     let staging = store.side.dir.join("media-uploads");
-    let metadata = staging.join("refs").join(&id);
-    let mut value: Value = serde_json::from_slice(&std::fs::read(&metadata).unwrap()).unwrap();
-    value["expires"] = json!(0);
-    std::fs::write(&metadata, serde_json::to_vec(&value).unwrap()).unwrap();
+    std::fs::remove_file(staging.join("refs").join(&id)).unwrap();
+    std::fs::remove_file(staging.join("objects").join(&id)).unwrap();
     // Neither staging nor a link lookup can rescue this upload as the queue drains.
     std::fs::remove_file(staging.join("uploads.lock")).unwrap();
-    std::fs::create_dir(links::origin(&store.side)).unwrap();
+    let origin = links::origin(&store.side);
+    assert_eq!(std::fs::read(&origin).unwrap().len(), 16);
+    std::fs::remove_file(&origin).unwrap();
+    std::fs::create_dir(origin).unwrap();
     store.side.release_to_idle().await;
     let sent = store.sent();
     let body = String::from_utf8_lossy(sent.last().unwrap().as_ref().unwrap());

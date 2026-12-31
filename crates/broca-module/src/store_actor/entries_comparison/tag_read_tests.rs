@@ -881,6 +881,7 @@ async fn app_message_session() -> Side {
         .route_submission(
             &side.key,
             crate::session_cmd::ActorSend {
+                opening_agent_id: None,
                 list_wait: Default::default(),
                 session_class: None,
                 retention: None,

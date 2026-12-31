@@ -37,12 +37,28 @@ fn format_numbers_never_change() {
             "record-fields/v22",
             "record-fields/v23",
             "record-fields/v38",
+            "record-fields/v24",
+            "record-fields/v25",
+            "record-fields/v26",
+            "record-fields/v27",
+            "record-fields/v28",
+            "record-fields/v29",
+            "record-fields/v30",
+            "record-fields/v32",
+            "record-fields/v31",
+            "record-fields/v37",
+            "record-fields/v35",
+            "record-fields/v36",
+            "record-fields/v33",
+            "record-fields/v34",
+            "restore-sends/v1",
         ],
         "A name's place in FORMAT_FEATURES is its format number, and floors on people's \
          computers already hold these numbers. Never insert, move or remove a name. Add a new one \
          at the end of FORMAT_FEATURES and of this list, and raise `formats.sessions` in \
          release-manifest.json to the new length."
     );
+    assert_eq!(SESSIONS_FORMAT, 44);
 }
 
 #[test]
@@ -60,6 +76,118 @@ fn every_placement_feature_has_one_format_number() {
 
 fn format_text(floor: &Path) -> String {
     std::fs::read_to_string(floor.with_file_name(FORMAT_FLOOR_FILENAME)).unwrap()
+}
+
+#[test]
+fn model_choice_is_readable_without_raising_the_write_floor() {
+    assert_eq!(MODEL_CHOICE_FEATURE, "record-fields/v29");
+    assert!(session_formats_read().contains(&MODEL_CHOICE_FEATURE));
+
+    let floor = scratch("format-model-choice").join(FEATURE_FLOOR_FILENAME);
+    raise_floor(&floor, WRITTEN_RECORD_FIELDS_FEATURES).unwrap();
+    assert!(!read_floor(&floor).unwrap().contains(MODEL_CHOICE_FEATURE));
+    assert_eq!(format_text(&floor), "{\"floors\":{\"sessions\":8}}\n");
+
+    raise_floor(&floor, &[SPEND_RETRY_FEATURE]).unwrap();
+    assert_eq!(format_text(&floor), "{\"floors\":{\"sessions\":34}}\n");
+    raise_floor(&floor, &[MODEL_CHOICE_FEATURE]).unwrap();
+    assert_eq!(format_text(&floor), "{\"floors\":{\"sessions\":35}}\n");
+}
+
+#[test]
+fn selected_turn_is_readable_without_raising_the_write_floor() {
+    assert_eq!(SELECTED_TURN_FEATURE, "record-fields/v32");
+    assert!(session_formats_read().contains(&SELECTED_TURN_FEATURE));
+
+    let floor = scratch("format-selected-turn").join(FEATURE_FLOOR_FILENAME);
+    raise_floor(&floor, WRITTEN_RECORD_FIELDS_FEATURES).unwrap();
+    assert!(!read_floor(&floor).unwrap().contains(SELECTED_TURN_FEATURE));
+    assert_eq!(format_text(&floor), "{\"floors\":{\"sessions\":8}}\n");
+
+    raise_floor(&floor, &[SELECTED_TURN_FEATURE]).unwrap();
+    assert_eq!(format_text(&floor), "{\"floors\":{\"sessions\":37}}\n");
+}
+
+#[test]
+fn a_v28_reader_cannot_cover_a_floor_that_names_v30() {
+    let floor = scratch("format-prepaid-refusal").join(FEATURE_FLOOR_FILENAME);
+    // Placement refuses a candidate if even one required name is missing from its table.
+    let missing = |known: &[&str]| -> Vec<String> {
+        read_floor(&floor)
+            .unwrap()
+            .into_iter()
+            .filter(|name| !known.contains(&name.as_str()))
+            .collect()
+    };
+    let v28_reader = &FORMAT_FEATURES[..34];
+    raise_floor(&floor, WRITTEN_RECORD_FIELDS_FEATURES).unwrap();
+    assert!(missing(v28_reader).is_empty());
+    assert_eq!(format_text(&floor), "{\"floors\":{\"sessions\":8}}\n");
+
+    raise_floor(&floor, &[PREPAID_REFUSAL_FEATURE]).unwrap();
+    assert_eq!(missing(v28_reader), ["record-fields/v30"]);
+    assert!(missing(&placement_features().collect::<Vec<_>>()).is_empty());
+    assert_eq!(format_text(&floor), "{\"floors\":{\"sessions\":36}}\n");
+}
+
+#[test]
+fn step_spend_question_is_readable_without_raising_the_write_floor() {
+    assert_eq!(STEP_SPEND_QUESTION_FEATURE, "record-fields/v36");
+    assert!(session_formats_read().contains(&STEP_SPEND_QUESTION_FEATURE));
+
+    let floor = scratch("format-step-spend-question").join(FEATURE_FLOOR_FILENAME);
+    raise_floor(&floor, WRITTEN_RECORD_FIELDS_FEATURES).unwrap();
+    assert!(!read_floor(&floor)
+        .unwrap()
+        .contains(STEP_SPEND_QUESTION_FEATURE));
+    assert_eq!(format_text(&floor), "{\"floors\":{\"sessions\":8}}\n");
+
+    raise_floor(&floor, &[STEP_SPEND_QUESTION_FEATURE]).unwrap();
+    let number = FORMAT_FEATURES
+        .iter()
+        .position(|name| *name == STEP_SPEND_QUESTION_FEATURE)
+        .unwrap()
+        + 1;
+    assert_eq!(
+        format_text(&floor),
+        format!("{{\"floors\":{{\"sessions\":{number}}}}}\n")
+    );
+}
+
+#[test]
+fn replaced_history_is_readable_without_raising_the_default_floor() {
+    assert_eq!(SESSIONS_FORMAT, 44);
+    assert!(KNOWN_FEATURES.ends_with(&["record-fields/v33", "record-fields/v34"]));
+    assert!(session_formats_read().contains(&"record-fields/v33"));
+    assert!(session_formats_read().contains(&"record-fields/v34"));
+    assert!(!WRITTEN_RECORD_FIELDS_FEATURES.contains(&REPLACED_HISTORY_FEATURE));
+    assert!(!WRITTEN_RECORD_FIELDS_FEATURES.contains(&OPENING_AGENT_ID_FEATURE));
+
+    let floor = scratch("format-replaced-history").join(FEATURE_FLOOR_FILENAME);
+    raise_floor(&floor, WRITTEN_RECORD_FIELDS_FEATURES).unwrap();
+    assert_eq!(format_text(&floor), "{\"floors\":{\"sessions\":8}}\n");
+    assert!(!read_floor(&floor).unwrap().contains("record-fields/v33"));
+
+    raise_floor(&floor, &[REPLACED_HISTORY_FEATURE]).unwrap();
+    assert_eq!(format_text(&floor), "{\"floors\":{\"sessions\":42}}\n");
+    assert!(read_floor(&floor).unwrap().contains("record-fields/v33"));
+    assert!(!read_floor(&floor).unwrap().contains("record-fields/v34"));
+    raise_floor(&floor, &[OPENING_AGENT_ID_FEATURE]).unwrap();
+    assert_eq!(format_text(&floor), "{\"floors\":{\"sessions\":43}}\n");
+    assert!(read_floor(&floor).unwrap().contains("record-fields/v34"));
+}
+
+#[test]
+fn restore_sends_raises_the_store_floor_but_is_not_a_session_format() {
+    assert!(!session_formats_read().contains(&RESTORE_SENDS_FEATURE));
+    assert!(!KNOWN_FEATURES.contains(&RESTORE_SENDS_FEATURE));
+    let floor = scratch("format-restore-sends").join(FEATURE_FLOOR_FILENAME);
+    raise_floor(&floor, &[RESTORE_SENDS_FEATURE]).unwrap();
+    assert_eq!(format_text(&floor), "{\"floors\":{\"sessions\":44}}\n");
+    assert_eq!(
+        read_floor(&floor).unwrap(),
+        ["restore-sends/v1".to_owned()].into()
+    );
 }
 
 #[test]

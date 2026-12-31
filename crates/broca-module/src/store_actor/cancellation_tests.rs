@@ -498,3 +498,117 @@ async fn a_boundary_stop_of_a_starting_run_ends_it() {
     assert_eq!(run.run_id, "r2");
     assert_eq!(run.finished, Some(RunFinishReason::Cancelled));
 }
+
+/// A request to stop everything whose caller is `reply`'s other end, recorded in `requests`.
+fn stop_ask(
+    requests: &Arc<broca_store::SqliteStore>,
+    reply: tokio::sync::oneshot::Sender<crate::stop_all::Ended>,
+) -> (crate::stop_all::Ask, tokio::sync::oneshot::Sender<()>) {
+    let (held, hold) = tokio::sync::oneshot::channel();
+    let ask = crate::stop_all::Ask {
+        request_id: "stop".into(),
+        requests: Arc::clone(requests),
+        recorded: Arc::default(),
+        run_id: Some(broca_protocol::RunId("r1".into())),
+        sender: None,
+        hold,
+        reply,
+    };
+    (ask, held)
+}
+
+async fn assert_nothing_stopped(fixture: &Fixture) {
+    let records = fixture.actor.session.open_log_records().await.unwrap();
+    assert!(!records
+        .iter()
+        .any(|(_, record)| matches!(record, Record::CancelRequest(_))));
+    let run = fixture.actor.run.as_ref().unwrap();
+    assert!(!run.cancel.is_cancelled());
+    assert!(!fixture.actor.leaves_runs_for_later());
+}
+
+/// The caller went away before the session's writer came to its request. Its end of the hold lives on
+/// here, so a writer that took it would keep the queue standing.
+#[tokio::test]
+async fn a_stop_that_died_in_the_mailbox_stops_and_holds_nothing() {
+    let mut fixture = Fixture::new(executor(Vec::new(), Some(Arc::new(Notify::new())))).await;
+    fixture.send("r1").await;
+    let requests = Arc::new(broca_store::SqliteStore::open_in_memory().unwrap());
+    for named in [true, false] {
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        let (mut ask, _held) = stop_ask(&requests, reply);
+        if !named {
+            ask.run_id = None;
+        }
+        drop(answer);
+        let closes = fixture
+            .actor
+            .handle(LineageCmd::StopAll(Box::new(ask)))
+            .await;
+        assert!(!closes);
+        assert_nothing_stopped(&fixture).await;
+    }
+    let address = broca_core::session_addr(&tests::bind());
+    let turn = requests.begin_stop_all(&address, "stop", "unrecorded", 1);
+    assert_eq!(turn.unwrap(), "unrecorded");
+}
+
+/// The caller goes away while its run is looked up: the request isn't even recorded.
+#[tokio::test]
+async fn a_stop_whose_caller_left_during_the_lookup_does_nothing() {
+    let mut fixture = Fixture::new(executor(Vec::new(), Some(Arc::new(Notify::new())))).await;
+    fixture.send("r1").await;
+    let requests = Arc::new(broca_store::SqliteStore::open_in_memory().unwrap());
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    let (ask, _held) = stop_ask(&requests, reply);
+    fixture.actor.stop_alls.looked_up = Some(Box::new(move || drop(answer)));
+    fixture.actor.stop_all(ask).await;
+    assert!(fixture.actor.stop_alls.looked_up.is_none());
+    assert_nothing_stopped(&fixture).await;
+    let address = broca_core::session_addr(&tests::bind());
+    let turn = requests.begin_stop_all(&address, "stop", "unrecorded", 1);
+    assert_eq!(turn.unwrap(), "unrecorded");
+}
+
+/// The caller goes away while the request is being recorded.
+#[tokio::test]
+async fn a_stop_whose_caller_left_during_its_record_cancels_nothing() {
+    let mut fixture = Fixture::new(executor(Vec::new(), Some(Arc::new(Notify::new())))).await;
+    fixture.send("r1").await;
+    let path = broca_test_support::scratch_root()
+        .join(format!("stop-all-caller-left-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let requests = Arc::new(broca_store::SqliteStore::open(&path).unwrap());
+    // Another connection's write keeps the record waiting.
+    let other = broca_store::open_sqlite_writer(&path, rusqlite::OpenFlags::default()).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    let (ask, _held) = stop_ask(&requests, reply);
+    {
+        let mut stopping = Box::pin(fixture.actor.stop_all(ask));
+        assert!(futures::FutureExt::now_or_never(&mut stopping).is_none());
+        drop(answer);
+        other.execute_batch("COMMIT").unwrap();
+        stopping.await;
+    }
+    assert_nothing_stopped(&fixture).await;
+}
+
+/// The request runs out of time before its turn is recorded. It is answered that nothing was stopped,
+/// so nothing may be stopped for it afterwards, even while its caller still listens.
+#[tokio::test]
+async fn a_stop_given_up_before_its_record_cancels_nothing() {
+    let mut fixture = Fixture::new(executor(Vec::new(), Some(Arc::new(Notify::new())))).await;
+    fixture.send("r1").await;
+    let requests = Arc::new(broca_store::SqliteStore::open_in_memory().unwrap());
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    let (ask, _held) = stop_ask(&requests, reply);
+    assert!(!ask.recorded.give_up());
+    fixture.actor.stop_all(ask).await;
+    let answer = answer.await.unwrap();
+    assert!(
+        !matches!(answer, crate::stop_all::Ended::Stopped(_)),
+        "{answer:?}"
+    );
+    assert_nothing_stopped(&fixture).await;
+}

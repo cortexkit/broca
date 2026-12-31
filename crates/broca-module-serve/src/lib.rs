@@ -78,6 +78,7 @@ pub mod state_root;
 pub mod state_root_lock;
 pub mod step_events;
 pub mod store_key;
+pub mod store_replacement;
 pub mod store_restore;
 pub mod system_one;
 pub mod transport_config;

@@ -4,11 +4,12 @@ use futures::executor::block_on;
 
 use super::*;
 use crate::record::{InputMedia, Record};
-use crate::session::NewInputMedia;
+use crate::session::{ImportMedia, NewInputMedia};
 
 cipher_tests!(
     a_medium_brought_or_held_once_reads_back_on_every_message_that_names_it,
     a_medium_whose_bytes_nobody_brings_is_refused_with_nothing_written,
+    a_medium_named_as_lost_is_kept_as_a_reference_without_bytes,
 );
 
 type Archive<'a> = Session<&'a MemoryBackend>;
@@ -158,5 +159,52 @@ fn a_medium_whose_bytes_nobody_brings_is_refused_with_nothing_written(cipher: Ci
         session.seal_import_end(1).await.unwrap();
         let read = sealed_pictures(&backend, cipher, &session, 1).await;
         assert_eq!(read, (Some(asked), Some(answered)));
+    });
+}
+
+/// Only the picture that is named as lost may come without its bytes. Its message reads back
+/// whole, and a later import that has the bytes again stores them for its own message.
+fn a_medium_named_as_lost_is_kept_as_a_reference_without_bytes(cipher: Cipher) {
+    block_on(async {
+        let backend = MemoryBackend::default();
+        let mut session = archive(&backend, cipher).await;
+        let (asked, answered) = pictures("gone");
+        let lost = |bytes: &[u8]| ImportMedia {
+            brought: Vec::new(),
+            lost: [image(bytes).sha256].into(),
+        };
+        let without = rows(0, "gone", |_| false);
+        let refused = without.append_with(&mut session, lost(&asked), ids_through(0));
+        let SessionError::Fold(said) = refused.await.unwrap_err() else {
+            panic!("another error");
+        };
+        let named = image(&answered).sha256;
+        assert!(
+            said.contains(&format!("names the medium {named} without")),
+            "{said}"
+        );
+
+        let first = rows(0, "gone", |new| new.part.is_some());
+        let media = ImportMedia {
+            brought: first.media.clone(),
+            ..lost(&asked)
+        };
+        let written = first.append_with(&mut session, media, ids_through(0));
+        written.await.unwrap();
+        session.seal_import_end(1).await.unwrap();
+        let read = sealed_pictures(&backend, cipher, &session, 0).await;
+        assert_eq!(read, (None, Some(answered.clone())));
+        let part = session.sealed_part().await.unwrap().unwrap();
+        let opened = open(&backend, cipher, &part).await.unwrap();
+        let kept = opened.media(FIRST, 1, None).await.unwrap().unwrap();
+        assert_eq!(kept.reference, image(&asked));
+
+        let again = rows(1, "gone", |_| true);
+        again.append(&mut session, ids_through(1)).await.unwrap();
+        session.seal_import_end(1).await.unwrap();
+        let read = sealed_pictures(&backend, cipher, &session, 1).await;
+        assert_eq!(read, (Some(asked), Some(answered.clone())));
+        let read = sealed_pictures(&backend, cipher, &session, 0).await;
+        assert_eq!(read, (None, Some(answered)));
     });
 }

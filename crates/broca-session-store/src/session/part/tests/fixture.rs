@@ -346,6 +346,8 @@ pub(super) fn start(run: &str, seeded: bool) -> Record {
         refusal_schedule: None,
         imported_ids: None,
         render_identity: None,
+        model_follow: None,
+        refuse_spend_limit: None,
         message_marks: None,
     }))
 }
@@ -525,6 +527,7 @@ pub(super) fn setup() -> Record {
 pub(super) fn step(run: &str, step_id: u64) -> Record {
     Record::StepStart(StepStart {
         run_id: run.into(),
+        answer_check: None,
         step_id,
         mid: None,
         started_at_ms: None,
@@ -706,8 +709,19 @@ impl Rows {
         session: &mut Session<B>,
         ids: Vec<(String, u64)>,
     ) -> Result<(), SessionError> {
+        self.append_with(session, self.media.clone().into(), ids)
+            .await
+    }
+
+    /// [`Rows::append`] with other media than the rows' own.
+    pub(super) async fn append_with<B: SessionBackend>(
+        &self,
+        session: &mut Session<B>,
+        media: crate::session::ImportMedia,
+        ids: Vec<(String, u64)>,
+    ) -> Result<(), SessionError> {
         session
-            .append_import(&self.records, self.media.clone(), ids, &import_receipt())
+            .append_import(&self.records, media, ids, &import_receipt())
             .await
             .map(|_| ())
     }

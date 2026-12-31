@@ -91,11 +91,15 @@ impl Event {
             | Self::Collect
             | Self::AccountLimit(_)
             | Self::SignInsChanged
+            | Self::RoutingChanged
             | Self::SpendLimit
             | Self::QueuedSend
+            | Self::QueuedExpiry
             | Self::KeyLoaded
             | Self::ListChecked
+            | Self::StopAllOver
             | Self::RestartRetry
+            | Self::TerminalRetry
             | Self::VaultDeadline => None,
         }
     }

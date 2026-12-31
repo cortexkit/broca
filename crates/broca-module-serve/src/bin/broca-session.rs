@@ -1864,7 +1864,7 @@ enum RunTurnRefusal {
 }
 
 /// What a person is told about a message of which nobody can tell whether it was delivered.
-const DELIVERY_UNKNOWN: &str = "the session's storage was damaged, so broca can't tell whether this message was delivered; read the session before you write it again, since it may have run";
+const DELIVERY_UNKNOWN: &str = "the session's storage was damaged or came from a backup, so broca can't tell whether this message was delivered; read the session before you write it again, since it may have run";
 
 impl std::fmt::Display for RunTurnRefusal {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

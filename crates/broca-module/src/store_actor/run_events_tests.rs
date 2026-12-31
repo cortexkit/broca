@@ -413,6 +413,240 @@ async fn a_routed_run_hands_its_end_and_another_run_none() {
     }
 }
 
+#[tokio::test]
+async fn restored_independent_senders_do_not_reuse_a_run_id() {
+    use broca_records::floor::REPLACED_HISTORY_FEATURE;
+    use broca_session_store::{backend::SessionBackend, codec::Id128, head, record::Record};
+    let backup = MemoryBackend::default();
+    let addr = SessionAddr(ADDR.into());
+    let initial = Session::create(&backup, addr.clone(), triple(), &deployment(), false)
+        .await
+        .unwrap();
+    let original = initial.head().session_id;
+    drop(initial);
+    let mut runs = Vec::new();
+    for (marker, module, id) in [
+        (31, "first-module", "shared"),
+        (32, "other-module", "shared"),
+        (32, "other-module", "fresh"),
+        (31, "first-module", ""),
+        (32, "other-module", ""),
+    ] {
+        let backend: &'static MemoryBackend = Box::leak(Box::new(backup.snapshot()));
+        let (bytes, version) = backend.read_head(&addr).await.unwrap().unwrap();
+        let (mut saved, key) = head::open(&bytes, &deployment()).unwrap();
+        saved.history_identity = Some(Id128([marker; 16]));
+        saved.features.push(REPLACED_HISTORY_FEATURE.into());
+        saved.features.sort_unstable();
+        saved.features.dedup();
+        backend
+            .require_features(&[REPLACED_HISTORY_FEATURE])
+            .unwrap();
+        backend
+            .write_head(&addr, &head::seal(&saved, &key), Some(version), version + 1)
+            .await
+            .unwrap();
+        let session = Session::load(backend, addr.clone(), &triple(), &deployment())
+            .await
+            .unwrap();
+        assert_eq!(session.head().session_id, original);
+        let principal = broca_protocol::BindPrincipal::Reserved {
+            module_id: module.into(),
+        };
+        let parts = SharedParts::new(Box::new(MemoryParts::default()));
+        let mut executor = executor(vec![text_step("a1", "done")], None);
+        executor.auth_selection = Some(routed());
+        let sink = Arc::new(Ends::default());
+        let actor = StoreActor::new(bind(), session, Arc::new(executor), Box::new(parts.clone()))
+            .with_readers(Arc::new(move || backend))
+            .with_run_events(Arc::clone(&sink) as Arc<dyn RunEventSink>);
+        let (commands, receiver) = mpsc::unbounded_channel();
+        let served = tokio::spawn(actor.serve(receiver));
+        let commands = Commands::over(commands, backend);
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        let mut req = super::tests::untooled(module);
+        req.principal = Some(principal.clone());
+        req.scope = broca_protocol::SendScope::DaemonWithoutScopes;
+        commands
+            .send(crate::actor::LineageCmd::Send {
+                send: crate::session_cmd::ActorSend {
+                    opening_agent_id: None,
+                    list_wait: Default::default(),
+                    session_class: None,
+                    retention: None,
+                    stop_sequences_named: false,
+                    conversation_key: None,
+                    title: None,
+                    run_id: None,
+                    request: Box::new(req),
+                    kind: crate::executor::RunKind::FreshOrResume,
+                    key: SendKey::SendId(id.into()),
+                    skip_materialization: false,
+                    delivery: broca_protocol::Delivery::Queue,
+                    plan: None,
+                    order: None,
+                },
+                reply,
+            })
+            .unwrap();
+        let result = answer.await.unwrap();
+        let SendOutcome::Active { run_id, .. } = result else {
+            panic!("{result:?}")
+        };
+        idle(&commands).await;
+        drop(commands);
+        let session = served.await.unwrap();
+        let starts = session
+            .open_log_records()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|(_, record)| {
+                if let Record::RunStart(start) = record {
+                    Some(start)
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(starts.len(), 1);
+        assert_eq!(starts[0].run_id, run_id.0);
+        assert_eq!(starts[0].send_id.as_deref(), Some(id));
+        assert_eq!(
+            starts[0].principal.as_ref(),
+            Some(&serde_json::json!(principal))
+        );
+        let ends = std::mem::take(&mut *sink.0.lock().unwrap());
+        assert_eq!(ends.len(), 1);
+        assert_eq!(ends[0].run_id, run_id.0);
+        session.close().await.unwrap();
+        let mut sealed = Session::load(backend, addr.clone(), &triple(), &deployment())
+            .await
+            .unwrap();
+        sealed.seal(None, 42).await.unwrap();
+        sealed.close().await.unwrap();
+        let (bytes, version) = backend.read_head(&addr).await.unwrap().unwrap();
+        let (mut saved, key) = head::open(&bytes, &deployment()).unwrap();
+        saved.history_identity = Some(Id128([47; 16]));
+        backend
+            .write_head(&addr, &head::seal(&saved, &key), Some(version), version + 1)
+            .await
+            .unwrap();
+        let reopened = Session::load(backend, addr.clone(), &triple(), &deployment())
+            .await
+            .unwrap();
+        let (repeat, senders) = crate::store_status::sender_send_run_id(
+            &reopened, &parts, None, id, &principal, 0, None,
+        )
+        .await
+        .unwrap();
+        assert!(senders.expect("no plan means no predecessors").is_empty());
+        let receipt = reopened.find_run_start(&repeat.0).await.unwrap().unwrap();
+        assert_eq!(receipt.principal, Some(serde_json::json!(principal)));
+        assert_eq!(receipt.send_id.as_deref(), Some(id));
+        assert_eq!(repeat, run_id);
+        runs.push((run_id, ends[0].event_id.clone()));
+    }
+    assert_ne!(
+        runs[1].0, runs[2].0,
+        "different message IDs must be different turns"
+    );
+    assert_ne!(
+        runs[0].1, runs[1].1,
+        "reports distinguish the two histories"
+    );
+    assert_ne!(
+        runs[0].0, runs[1].0,
+        "different senders on two histories reused a run ID"
+    );
+    assert_ne!(runs[3].0, runs[4].0, "an empty key is not an absent key");
+}
+
+#[tokio::test]
+async fn replacements_do_not_reuse_account_reports_at_the_same_position() {
+    use broca_records::floor::REPLACED_HISTORY_FEATURE;
+    use broca_session_store::{
+        backend::SessionBackend,
+        codec::{hex, Id128},
+        head,
+    };
+
+    let backup = MemoryBackend::default();
+    let addr = SessionAddr(ADDR.into());
+    let initial = Session::create(&backup, addr.clone(), triple(), &deployment(), false)
+        .await
+        .unwrap();
+    let original = initial.head().session_id;
+    drop(initial);
+    let mut reports = Vec::new();
+    for (marker, run) in [(31, "r1"), (32, "r2")] {
+        let backend: &'static MemoryBackend = Box::leak(Box::new(backup.snapshot()));
+        let (bytes, version) = backend.read_head(&addr).await.unwrap().unwrap();
+        let (mut saved, key) = head::open(&bytes, &deployment()).unwrap();
+        let identity = Id128([marker; 16]);
+        saved.history_identity = Some(identity);
+        saved.features.push(REPLACED_HISTORY_FEATURE.into());
+        saved.features.sort_unstable();
+        saved.features.dedup();
+        backend
+            .require_features(&[REPLACED_HISTORY_FEATURE])
+            .unwrap();
+        backend
+            .write_head(&addr, &head::seal(&saved, &key), Some(version), version + 1)
+            .await
+            .unwrap();
+        let session = Session::load(backend, addr.clone(), &triple(), &deployment())
+            .await
+            .unwrap();
+        assert_eq!(session.head().session_id, original);
+        let sink = Arc::new(Ends::default());
+        let mut executor = executor(vec![text_step("a1", "hello")], None);
+        executor.auth_selection = Some(routed());
+        let actor = StoreActor::new(
+            bind(),
+            session,
+            Arc::new(executor),
+            Box::new(SharedParts::new(Box::new(MemoryParts::default()))),
+        )
+        .with_readers(Arc::new(move || backend))
+        .with_run_events(Arc::clone(&sink) as Arc<dyn RunEventSink>);
+        let (commands, receiver) = mpsc::unbounded_channel();
+        let served = tokio::spawn(actor.serve(receiver));
+        let commands = Commands::over(commands, backend);
+        assert!(matches!(
+            send(&commands, run, "first").await,
+            SendOutcome::Active { .. }
+        ));
+        idle(&commands).await;
+        drop(commands);
+        let session = served.await.unwrap();
+        let ends = std::mem::take(&mut *sink.0.lock().unwrap());
+        assert_eq!(ends.len(), 1);
+        assert_eq!(ends[0].run_id, run);
+        let seq = session
+            .open_log_records()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|(_, r)| matches!(r, broca_session_store::record::Record::RunEnd(_)))
+            .unwrap()
+            .0;
+        reports.push((
+            seq,
+            ends[0].event_id.clone(),
+            format!("{}:{seq}", hex(&identity.0)),
+        ));
+    }
+    assert_eq!(reports[0].0, reports[1].0);
+    assert_ne!(
+        reports[0].1, reports[1].1,
+        "Routing would discard a new report as a repeat"
+    );
+    for (_, id, expected) in reports {
+        assert_eq!(id, expected);
+    }
+}
+
 /// A routed run cancelled while paused ends outside any run task, so no reporter is left to
 /// tell routing; its end is still handed over, for the stored report.
 #[tokio::test]

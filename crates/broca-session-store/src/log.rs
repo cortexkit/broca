@@ -26,6 +26,7 @@
 //! durable. Whether damage is debris of unsynced writes or corruption of acknowledged bytes is
 //! recovery's decision, made from that bound; this module only reports.
 
+use std::fmt;
 use std::io::{self, Write};
 
 use crate::codec::DecodeError;
@@ -89,6 +90,13 @@ impl From<FrameError> for LogError {
     }
 }
 
+pub(crate) fn batch_count(len: usize) -> Result<u16, LogError> {
+    u16::try_from(len)
+        .ok()
+        .filter(|count| *count > 0)
+        .ok_or(LogError::BatchTooLarge(len))
+}
+
 /// The seq of the last record of each stream before a log's first record: the back-links the
 /// log's first record of each stream names.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -123,7 +131,7 @@ fn frame_stream(stream: Stream) -> FrameStream {
 
 /// One encoded append: the bytes to write in one call, and what the log looks like once they
 /// land.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Encoded {
     pub bytes: Vec<u8>,
     frames: u32,
@@ -132,6 +140,19 @@ pub struct Encoded {
     next_seq: u64,
     last: ChainBase,
     last_seq: Option<u64>,
+}
+
+impl fmt::Debug for Encoded {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Encoded")
+            .field("bytes_len", &self.bytes.len())
+            .field("frames", &self.frames)
+            .field("first_seq", &self.first_seq)
+            .field("next_seq", &self.next_seq)
+            .field("last", &self.last)
+            .field("last_seq", &self.last_seq)
+            .finish()
+    }
 }
 
 impl Encoded {
@@ -293,10 +314,7 @@ impl LogEncoder {
         if self.frame_index == 0 {
             return Err(LogError::CheckpointNotFirst);
         }
-        let count = u16::try_from(records.len())
-            .ok()
-            .filter(|count| *count > 0)
-            .ok_or(LogError::BatchTooLarge(records.len()))?;
+        let count = batch_count(records.len())?;
         let first = self.next_seq;
         let mut last = self.last;
         let mut bytes = Vec::new();
@@ -341,10 +359,7 @@ impl LogEncoder {
         if self.frame_index == 0 {
             return Err(LogError::CheckpointNotFirst);
         }
-        let count = u16::try_from(records.len())
-            .ok()
-            .filter(|count| *count > 0)
-            .ok_or(LogError::BatchTooLarge(records.len()))?;
+        let count = batch_count(records.len())?;
         let first = records[0].0;
         let final_seq = records.last().expect("non-empty").0;
         let ordered = records.windows(2).all(|pair| pair[1].0 > pair[0].0)
@@ -536,7 +551,6 @@ pub enum LogEnd {
 }
 
 /// A log as read: its checkpoint, its records with their seqs, and how it ends.
-#[derive(Debug)]
 pub struct ReadLog {
     pub checkpoint: Vec<u8>,
     /// Records of complete batches only: an incomplete batch never committed. Empty when the
@@ -562,6 +576,23 @@ pub struct ReadLog {
     /// Where each complete batch starts in the log, in the order of `batches`: a length the log
     /// can be cut back to and still end on a complete batch.
     pub batch_starts: Vec<u64>,
+}
+
+impl fmt::Debug for ReadLog {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReadLog")
+            .field("checkpoint_len", &self.checkpoint.len())
+            .field("records", &self.records)
+            .field("end", &self.end)
+            .field("durable_bound", &self.durable_bound)
+            .field("complete_through", &self.complete_through)
+            .field("frames", &self.frames)
+            .field("last", &self.last)
+            .field("last_seq", &self.last_seq)
+            .field("batches", &self.batches)
+            .field("batch_starts", &self.batch_starts)
+            .finish()
+    }
 }
 
 /// One complete batch, as a [`LogReader`] reads it: where it starts in the log, its records with

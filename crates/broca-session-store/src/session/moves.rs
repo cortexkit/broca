@@ -392,6 +392,7 @@ fn string<'a>(bytes: &mut &'a [u8]) -> Result<&'a [u8], Error> {
 
 mod files;
 mod held;
+mod history;
 #[cfg(any(test, feature = "fs-override"))]
 pub use files::stops;
 pub use files::{

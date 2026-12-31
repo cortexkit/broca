@@ -256,6 +256,7 @@ mod tests {
     #[test]
     fn every_sentence_keeps_the_daemons_rule() {
         for sentence in [
+            super::super::StartupBlock::RESTORE.summary,
             VAULT_AWAY,
             VAULT_AWAY_CACHED,
             NO_MODEL_LIST,

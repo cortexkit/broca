@@ -738,7 +738,7 @@ pub(crate) async fn history_head_of<B: SessionBackend>(
         .map(|named| named.part.through.ordinal)
         .collect();
     Ok(HistoryHead {
-        incarnation: broca_session_store::codec::hex(&head.incarnation.0),
+        incarnation: broca_session_store::codec::hex(&head.served_incarnation().0),
         history_version: crate::store_exposure::display_history_version(
             head.history_version,
             crate::store_exposure::clean_imports(&session.operations),

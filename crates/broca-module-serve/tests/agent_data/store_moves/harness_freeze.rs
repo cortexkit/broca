@@ -3,11 +3,20 @@ use broca_session_store::record::{HarnessFrozen, Record};
 
 #[tokio::test]
 async fn harness_freeze_refuses_real_prepare_even_when_closed_or_sealed() {
+    assert_real_prepare_refuses_harness_freeze(Cipher::XChaCha20Poly1305).await;
+}
+
+#[tokio::test]
+async fn plain_harness_freeze_refuses_real_prepare_even_when_closed_or_sealed() {
+    assert_real_prepare_refuses_harness_freeze(Cipher::None).await;
+}
+
+async fn assert_real_prepare_refuses_harness_freeze(cipher: Cipher) {
     let door = Arc::new(FakeDoor::default());
     let source = rig(
         root("store-harness-frozen"),
         door.clone(),
-        DeploymentKey::new(7, &[4; 32]),
+        DeploymentKey::new(7, &[4; 32]).creating(cipher),
     )
     .await;
     let mut from = Wire::new(&source, entorhinal(), true).await;

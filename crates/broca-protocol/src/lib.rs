@@ -160,6 +160,29 @@ pub fn serve_tool_routes_for_test() {
     TEST_TOOL_ROUTES.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Storing an end-of-turn reminder raises the session format. The public release
+/// before the first one that offers this group must already read that format.
+pub const ANSWER_CHECK_SERVED: bool = false;
+
+#[cfg(all(debug_assertions, feature = "test-answer-check"))]
+static TEST_ANSWER_CHECK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether admission and discovery offer `answer_check` on this runner.
+pub fn answer_check_served() -> bool {
+    #[cfg(all(debug_assertions, feature = "test-answer-check"))]
+    if TEST_ANSWER_CHECK.load(std::sync::atomic::Ordering::Relaxed)
+        || std::env::var_os("BROCA_TEST_ANSWER_CHECK").is_some_and(|v| v == "1")
+    {
+        return true;
+    }
+    ANSWER_CHECK_SERVED
+}
+
+#[cfg(all(debug_assertions, feature = "test-answer-check"))]
+pub fn serve_answer_check_for_test() {
+    TEST_ANSWER_CHECK.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// `fork_idle_s`: how long a fork lives after its prepare or its last answered ask.
 pub const FORK_IDLE_S: u64 = 600;
 

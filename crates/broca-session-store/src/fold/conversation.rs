@@ -25,8 +25,8 @@ use broca_protocol::ids::ToolCallId;
 use crate::codec::Digest;
 use crate::fold::Bound;
 use crate::record::{
-    EntryFacts, Marker, Notice, PartKind, PartRef, Placement, Record, RideEnvelope, Stream,
-    TurnFacts,
+    answer_check, EntryFacts, Marker, Notice, PartKind, PartRef, Placement, Record, RideEnvelope,
+    Stream, TurnFacts,
 };
 
 mod tool_repetition;
@@ -45,6 +45,10 @@ pub enum FoldError {
     /// A message other than a run's own input arrived while an assistant message was still
     /// waiting for replies, where it would land between a call and its result.
     InputInsideToolTurn,
+    /// An answer-check reminder is not a plain text input for a run.
+    InvalidAnswerCheckInput(&'static str),
+    /// An answer-check mark is misplaced, or its entry facts are invalid or changed.
+    InvalidAnswerCheckNotice(&'static str),
     /// An assistant message arrived while another was still waiting for replies.
     AssistantInsideToolTurn,
     /// The cut's repetition checkpoint did not contain readable stop counters.
@@ -75,7 +79,16 @@ crate::message! {
         /// The ride envelope, when the text was delivered with one: requests render it after
         /// the result through the runner's ride rules, and never join it into the result.
         5 opt ride: RideEnvelope,
-    }
+    } => validate_delivered
+}
+
+fn validate_delivered(delivered: &Delivered) -> Result<(), crate::codec::DecodeError> {
+    answer_check::validate_plain_notice(delivered.notice.as_ref()).map_err(|why| {
+        crate::codec::DecodeError::new(
+            "Delivered.notice",
+            crate::codec::DecodeErrorKind::BadValue(why),
+        )
+    })
 }
 
 crate::message! {
@@ -1009,6 +1022,12 @@ impl Conversation {
         }
         match record {
             Record::Input(input) => {
+                if input.placement == Placement::AnswerCheck {
+                    crate::placement::validate_answer_check_input(input)
+                        .map_err(FoldError::InvalidAnswerCheckInput)?;
+                }
+                answer_check::validate_plain_notice(input.notice.as_ref())
+                    .map_err(FoldError::InvalidAnswerCheckNotice)?;
                 if self.open.is_some() {
                     // A new run's input ends a turn its interrupted run left unanswered: that
                     // turn never reached the conversation and never will. Any other input there
@@ -1165,6 +1184,8 @@ impl Conversation {
                 }
             }
             Record::ResultAppend(append) => {
+                answer_check::validate_plain_notice(append.notice.as_ref())
+                    .map_err(FoldError::InvalidAnswerCheckNotice)?;
                 // A ride (text with an envelope) is never joined into the stored result, in
                 // either layout: requests render it after the result through the runner's ride
                 // rules, and reads serve the result as the tool returned it. Text without one is
@@ -1206,6 +1227,7 @@ impl Conversation {
                 }
             }
             Record::EntryFacts(facts) => {
+                answer_check::validate_facts(facts).map_err(FoldError::InvalidAnswerCheckNotice)?;
                 if facts.imported_display.is_some()
                     && (!self.session.imported_displays || facts.native || facts.run_id.is_some())
                 {
@@ -1213,11 +1235,20 @@ impl Conversation {
                 }
                 let start = self.window_start();
                 if self.open.is_some() && facts.ordinal == self.placed + 1 {
+                    let old = self
+                        .open_entry
+                        .as_ref()
+                        .and_then(|entry| entry.facts.as_deref());
+                    answer_check::validate_replacement(old, facts)
+                        .map_err(FoldError::InvalidAnswerCheckNotice)?;
                     self.open_entry
                         .get_or_insert_with(EntryState::default)
                         .facts = Some(Arc::clone(facts));
                 } else if facts.ordinal >= start && facts.ordinal <= self.placed {
-                    self.entries[(facts.ordinal - start) as usize].facts = Some(Arc::clone(facts));
+                    let entry = &mut self.entries[(facts.ordinal - start) as usize];
+                    answer_check::validate_replacement(entry.facts.as_deref(), facts)
+                        .map_err(FoldError::InvalidAnswerCheckNotice)?;
+                    entry.facts = Some(Arc::clone(facts));
                     self.changes.state(facts.ordinal);
                 } else if facts.ordinal > self.placed {
                     return Err(FoldError::FactsWithoutEntry(facts.ordinal));

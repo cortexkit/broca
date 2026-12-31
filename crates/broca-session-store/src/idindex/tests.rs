@@ -53,6 +53,8 @@ fn start(run: &str, send: Option<&str>) -> Record {
         kept_notice: None,
         imported_ids: None,
         render_identity: None,
+        model_follow: None,
+        refuse_spend_limit: None,
         message_marks: None,
         run_id: run.into(),
         model: model(),
@@ -93,6 +95,43 @@ fn end(run: &str) -> Record {
         interrupt_reason: None,
         error: None,
     })
+}
+
+#[test]
+fn explicit_empty_send_keys_only_need_indexing_on_replacement_runs() {
+    let replaced = format!("{}abc", super::REPLACEMENT_RUN_PREFIX);
+    for (run, send, indexed) in [
+        ("run-sid-abc", Some(""), false),
+        (replaced.as_str(), None, false),
+        (replaced.as_str(), Some(""), true),
+    ] {
+        let queued = Record::QueuedSend(QueuedSend {
+            submission_id: format!("sub-{run}"),
+            send_id: send.map(str::to_owned),
+            named_speaker: None,
+            kept_notice: None,
+            media: Vec::new(),
+            input: Vec::new(),
+            setup: Vec::new(),
+            written_at_ms: None,
+            ts_ms: None,
+            request: None,
+            receipt: None,
+            delivery: None,
+            message_marks: None,
+            wait_for_account: None,
+            replaces_send_id: None,
+            refuse_spend_limit: None,
+        });
+        for record in [queued, start(run, send)] {
+            assert_eq!(super::names(&record, IdKind::SendId, ""), indexed);
+            assert!(super::names(
+                &record,
+                IdKind::SubmissionId,
+                &format!("sub-{run}")
+            ));
+        }
+    }
 }
 
 /// Each record kind names the ids its fields hold, under the right kind, and no others.
@@ -140,6 +179,9 @@ fn records_name_their_ids() {
         ])
     );
     let queued = Record::QueuedSend(QueuedSend {
+        wait_for_account: None,
+        replaces_send_id: None,
+        refuse_spend_limit: None,
         named_speaker: None,
         kept_notice: None,
         media: Vec::new(),
@@ -172,6 +214,7 @@ fn records_name_their_ids() {
         refetch: Vec::new(),
         system_note: None,
         accepted_at_ms: None,
+        model_timing: None,
     });
     assert_eq!(
         ids(&refresh),

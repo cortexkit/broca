@@ -192,8 +192,6 @@ pub async fn export(runtime: &StoreRuntime, session: &BindIdentity) -> Result<Ve
         .class_of(session)
         .map_err(unavailable)?
         .ok_or_else(|| unavailable("store head missing"))?;
-    let mark = broca_records::move_fence::left::read_left(runtime.state_root(), &addr.0)
-        .map_err(unavailable)?;
     let backend =
         LocalBackend::for_state_root(class.store_root(runtime.state_root()), runtime.state_root());
     let (_, version) = backend
@@ -202,12 +200,20 @@ pub async fn export(runtime: &StoreRuntime, session: &BindIdentity) -> Result<Ve
         .ok_or_else(|| unavailable("store head missing"))?;
     let deployment = runtime.deployment();
     let pinned = Export::pinned(&backend, &addr, version, class.name(), deployment).await;
-    let mut export = pinned
-        .and_then(|export| match &mark {
-            Some(mark) => export.left(mark, &addr, deployment),
-            None => Ok(export),
-        })
-        .map_err(failure)?;
+    let mut export = pinned.map_err(failure)?;
+    let (head, _) = export.head(&addr, deployment).map_err(failure)?;
+    let mark = broca_records::move_fence::left::matching(
+        runtime.state_root(),
+        &addr.0,
+        &broca_session_store::codec::hex(&head.incarnation.0),
+        head.history_identity
+            .map(|id| broca_session_store::codec::hex(&id.0))
+            .as_deref(),
+    )
+    .map_err(unavailable)?;
+    if let Some(mark) = mark {
+        export = export.left(&mark, &addr, deployment).map_err(failure)?;
+    }
     export.checks = snapshot::store_snapshot(&export, deployment)
         .await
         .map_err(unavailable)?;

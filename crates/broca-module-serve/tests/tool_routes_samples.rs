@@ -7,6 +7,8 @@ mod delivery_rig;
 mod entries_samples;
 #[path = "tool_routes_samples/interrupted.rs"]
 mod interrupted_samples;
+#[path = "tool_routes_samples/stopped.rs"]
+mod stopped;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

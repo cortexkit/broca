@@ -23,6 +23,9 @@ use crate::retention::RetentionService;
 use crate::store_open::StoreRuntime;
 use crate::LineageRegistry;
 
+#[cfg(feature = "test-clock")]
+#[path = "retention_store_tests/closed_bind.rs"]
+mod closed_bind;
 #[path = "retention_store_tests/closed_view_slots.rs"]
 mod closed_view_slots;
 #[path = "retention_store_tests/damaged.rs"]
@@ -46,6 +49,10 @@ mod ledger_deadline;
 mod ledger_position;
 #[path = "retention_store_tests/released_notes.rs"]
 mod released_notes;
+#[path = "retention_store_tests/spending_card.rs"]
+mod spending_card;
+#[path = "retention_store_tests/stop_requests.rs"]
+mod stop_requests;
 #[path = "retention_store_tests/unstarted.rs"]
 mod unstarted;
 
@@ -240,6 +247,8 @@ fn store_start(run: &str, retention: Option<u64>, ts: u64) -> Record {
     Record::RunStart(Box::new(RunStart {
         imported_ids: None,
         render_identity: None,
+        model_follow: None,
+        refuse_spend_limit: None,
         message_marks: None,
         named_speaker: None,
         kept_notice: None,
@@ -316,6 +325,9 @@ fn store_queued(retention: Option<u64>, ts: u64) -> Record {
         ..Receipt::default()
     };
     Record::QueuedSend(QueuedSend {
+        wait_for_account: None,
+        replaces_send_id: None,
+        refuse_spend_limit: None,
         media: Vec::new(),
         message_marks: None,
         named_speaker: None,
@@ -392,6 +404,31 @@ async fn a_pass_deletes_nothing_by_a_clock_that_jumped() {
         .retention_pass(&rig.service, false, &mut since_full, &mut startup)
         .await;
     assert!(!rig.holds(&key), "a believed clock deletes the session");
+}
+
+#[tokio::test]
+async fn exchange_cleanup_runs_off_the_pass_only_with_a_believed_clock_after_start() {
+    let rig = Rig::new("exchange-cleanup", Duration::from_secs(60)).await;
+    let mut time = rig.service.clock.now_ms();
+    let saved = rig.ephemeral().join("retention-clock.json");
+    // The test supplies two clock readings without changing real time or sleeping.
+    std::fs::create_dir_all(rig.ephemeral()).unwrap();
+    std::fs::write(&saved, r#"{"believed_ms":1000}"#).unwrap();
+    let (observed, mut work) = tokio::sync::mpsc::unbounded_channel();
+    rig.service
+        .set_exchange_sweeper(move |at, _| observed.send(at).unwrap());
+    let queue = |at, full, startup| {
+        rig.service
+            .sweep_exchanges_after_start(at, full, startup, rig.registry.stopping_signal())
+    };
+    assert!(queue(time, true, false).is_none(), "the clock jumped");
+    time = 2_000;
+    assert!(queue(time, true, true).is_none(), "startup full pass");
+    assert!(queue(time, false, false).is_none(), "incremental pass");
+    let work_task = queue(time, true, false).expect("hourly pass with believed time");
+    work_task.await.unwrap();
+    assert_eq!(work.try_recv().unwrap(), time);
+    assert!(work.try_recv().is_err());
 }
 
 /// The first pass after an update finds no time saved by an earlier one. If the clock is two years

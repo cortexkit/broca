@@ -65,6 +65,7 @@ pub(super) async fn send_warm_legacy(
             affordable_max_tokens: None,
             account_continue: None,
             media_failure: None,
+            pool_reset: None,
         }))
     };
     let exchange = async {
@@ -80,6 +81,7 @@ pub(super) async fn send_warm_legacy(
                 );
             }
             client.ask_warm_check().await?;
+            client.claim_warm_handoff(false).await?;
             let sent_at_ms = now_millis();
             let response = attempt_request_builder(
                 client,
@@ -216,6 +218,7 @@ async fn send_warm_journaled(
             affordable_max_tokens: None,
             account_continue: None,
             media_failure: None,
+            pool_reset: None,
         }))
     };
     let mut id = None;
@@ -265,11 +268,11 @@ async fn send_warm_journaled(
                     .map_err(|error| broca_core::WarmFailure::Provider(Box::new(error)))?,
                 );
             }
-            // Should the check say no, or the warm end while it is asked, the reservation is
-            // closed as never sent. Nothing may be awaited between a yes and the send below.
+            // Until the send is handed off, a refusal or timeout closes the reservation as
+            // never sent.
             envelope.sent = AttemptSent::No;
             envelope.outcome = Outcome::Cancelled;
-            client.ask_warm_check().await?;
+            client.claim_warm_handoff(true).await?;
             envelope.outcome = Outcome::default();
             let sent_at_ms = now_millis();
             envelope.sent_at_ms = Some(sent_at_ms);

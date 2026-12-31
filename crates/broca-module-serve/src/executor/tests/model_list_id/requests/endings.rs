@@ -208,11 +208,11 @@ impl Computer {
         self.start_with(url, record, |executor, _| executor).await
     }
 
-    async fn start_with(
+    async fn start_with<E: RunExecutor>(
         &self,
         url: &str,
         record: CatalogTrust,
-        configure: impl FnOnce(LiveLoopExecutor, &Arc<TestTrust>) -> LiveLoopExecutor,
+        configure: impl FnOnce(LiveLoopExecutor, &Arc<TestTrust>) -> E,
     ) -> Broca {
         let trust = Arc::new(TestTrust::open(&self.root.join("trust"), record));
         let routing = Arc::new(RoutingClient::new(
@@ -270,6 +270,7 @@ impl Broca {
             .route_submission(
                 &session(),
                 broca_module::session_cmd::ActorSend {
+                    opening_agent_id: None,
                     list_wait: Default::default(),
                     session_class: None,
                     retention: None,

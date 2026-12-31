@@ -145,6 +145,7 @@ async fn a_one_shot_run_keeps_the_plain_time_limit() {
             .route_submission(
                 &rig.key,
                 crate::session_cmd::ActorSend {
+                    opening_agent_id: None,
                     list_wait: Default::default(),
                     session_class: None,
                     retention: None,

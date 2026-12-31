@@ -25,6 +25,7 @@ use broca_session_store::backend::SessionAddr;
 use broca_session_store::keys::DeploymentKey;
 
 mod follow;
+pub mod restore;
 
 const CREDENTIAL_PREFIX: &str = "opaque:broca-deployment:";
 

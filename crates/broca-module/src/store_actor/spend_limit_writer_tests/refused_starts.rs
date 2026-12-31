@@ -39,11 +39,21 @@ async fn a_refused_input_ends_its_run_even_when_a_spending_limit_would_pause_it(
     let mut fixture = Fixture::refusing_input("refused-at-limit", Lane::Admission).await;
     fixture.start().await;
     assert!(fixture.holds_refused_run("at the limit"));
+    assert_unused_admission(&fixture, Some(RUN)).await;
     assert_eq!(fixture.actor.spend_deadline(), None);
     for now in [START + 60_000, RESET] {
         fixture.tick(now).await;
     }
     assert!(fixture.holds_refused_run("after the limit cleared"));
+    assert!(fixture.executor.budget.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_refused_input_without_a_routing_question_has_nothing_to_withdraw() {
+    let mut fixture = Fixture::refusing_input("refused-no-card", Lane::Api).await;
+    fixture.start().await;
+    assert!(fixture.holds_refused_run("no routing question"));
+    assert_unused_admission(&fixture, None).await;
 }
 
 /// The process ends after each durable write of the refused run, and the next one opens the

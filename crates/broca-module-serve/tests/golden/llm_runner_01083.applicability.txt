@@ -1,0 +1,23 @@
+PASS stop_all_holds_queued_send
+PASS stop_all_turn_not_ended_is_retryable
+PASS stop_all_same_request_id_at_once
+PASS stop_all_provider_on_two_computers
+N/A fork_answer_cleans_answer: fork_answer_cleans_answer: the session shows no part numbers, or shown_part_number is unsupported
+N/A session_hold_waiting_send: missing groups: session_hold
+N/A session_hold_revision: missing groups: session_hold
+N/A session_hold_join: missing groups: session_hold
+N/A session_hold_restart: missing groups: session_hold
+N/A session_hold_stranger: missing groups: session_hold
+N/A start_refused: adapter cannot arrange a pre-step refusal for the queued send
+N/A turn_end_stamp_read_opt_in: runner does not declare turn_end_stamp
+N/A turn_end_stamp_no_word: runner does not declare turn_end_stamp
+PASS turn_end_stamp_read_undeclared_refused
+N/A turn_end_stamp_display_row: runner does not declare turn_end_stamp
+N/A turn_end_stamp_run_started: runner does not declare turn_end_stamp
+N/A turn_end_stamp_head_plan_reply: runner does not declare turn_end_stamp
+N/A turn_end_stamp_mid_run_apply: runner does not declare turn_end_stamp
+N/A on_spend_limit_refuse_before_start: missing groups: on_spend_limit
+N/A on_spend_limit_refuse_mid_run: missing groups: on_spend_limit
+N/A on_spend_limit_absent_pauses: missing groups: on_spend_limit
+N/A on_spend_limit_send_id_reuse: missing groups: on_spend_limit
+N/A on_spend_limit_invalid_refused: missing groups: on_spend_limit

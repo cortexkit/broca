@@ -51,6 +51,17 @@ async fn retained_with(
     executor: Arc<dyn RunExecutor>,
     billing: Option<crate::store_billing::StoreBilling>,
 ) -> Retained {
+    retained_with_snapshot(dir, cipher, idle, executor, billing, None).await
+}
+
+async fn retained_with_snapshot(
+    dir: std::path::PathBuf,
+    cipher: Cipher,
+    idle: Duration,
+    executor: Arc<dyn RunExecutor>,
+    billing: Option<crate::store_billing::StoreBilling>,
+    snapshot: Option<crate::store_status::outgoing::Snapshot>,
+) -> Retained {
     let leases = Arc::new(FileLeaseStore::new(dir.join("leases")));
     let service = Arc::new(RetentionService::new(&dir, leases.clone()).unwrap());
     let runtime = crate::store_open::StoreRuntime::open(
@@ -61,8 +72,12 @@ async fn retained_with(
     )
     .await
     .unwrap();
-    let runtime = Arc::new(match billing {
+    let runtime = match billing {
         Some(billing) => runtime.with_billing(billing),
+        None => runtime,
+    };
+    let runtime = Arc::new(match snapshot {
+        Some(snapshot) => runtime.with_outgoing_receipts(snapshot),
         None => runtime,
     });
     let registry = LineageRegistry::new(Arc::new(
@@ -116,6 +131,7 @@ impl Retained {
             .route_submission(
                 &self.module.key,
                 crate::session_cmd::ActorSend {
+                    opening_agent_id: None,
                     list_wait: Default::default(),
                     session_class: None,
                     retention,
@@ -669,6 +685,7 @@ impl Retained {
             .route_submission(
                 &self.module.key,
                 crate::session_cmd::ActorSend {
+                    opening_agent_id: None,
                     list_wait: Default::default(),
                     session_class: None,
                     retention,
@@ -758,6 +775,26 @@ fn released(
     crate::actor::ReleaseOutcome::Released(state)
 }
 
+async fn first_message(rig: &Retained) -> (u64, u64, String) {
+    let view = rig
+        .runtime
+        .current_view(&rig.module.key)
+        .await
+        .unwrap()
+        .unwrap();
+    view.records_from(0)
+        .await
+        .unwrap()
+        .into_iter()
+        .find_map(|(_, record)| match record {
+            broca_session_store::record::Record::EntryFacts(facts) => {
+                Some((facts.ordinal, facts.tag_base, facts.mid.clone()))
+            }
+            _ => None,
+        })
+        .expect("the first message has durable entry facts")
+}
+
 /// Its owner's release deletes an idle session at once, which then reads as never there, answers
 /// a repeated release `absent`, and starts again at its next send.
 async fn a_released_idle_session_is_deleted_at_once(cipher: Cipher) {
@@ -796,27 +833,9 @@ async fn forgetting_a_release_restarts_counts_with_a_fresh_first_message_id(ciph
     let address = broca_core::session_addr(key);
     store.record_session(&address, key).unwrap();
     rig.module.registry.complete_part_names().await;
-    let first = |rig: &Retained| {
-        let runtime = rig.runtime.clone();
-        let key = rig.module.key.clone();
-        async move {
-            let view = runtime.current_view(&key).await.unwrap().unwrap();
-            view.records_from(0)
-                .await
-                .unwrap()
-                .into_iter()
-                .find_map(|(_, record)| match record {
-                    broca_session_store::record::Record::EntryFacts(facts) => {
-                        Some((facts.ordinal, facts.tag_base, facts.mid.clone()))
-                    }
-                    _ => None,
-                })
-                .expect("the first message has durable entry facts")
-        }
-    };
     rig.send_kept("r1", Keep::forever(), Some(owner())).await;
     rig.idle().await;
-    let before = first(&rig).await;
+    let before = first_message(&rig).await;
     // What a caller can still name of the session after it is gone.
     let old = rig.module.registry.head(key).await.unwrap();
     let resume = || crate::fanout::FromCursor::Resume {
@@ -854,7 +873,7 @@ async fn forgetting_a_release_restarts_counts_with_a_fresh_first_message_id(ciph
     );
     rig.send_kept("r2", Keep::forever(), Some(owner())).await;
     rig.idle().await;
-    let after = first(&rig).await;
+    let after = first_message(&rig).await;
     assert_eq!(before.0, 1);
     assert_eq!((after.0, after.1), (before.0, before.1));
     let prefix = |mid: &str| {
@@ -887,6 +906,129 @@ async fn forgetting_a_release_restarts_counts_with_a_fresh_first_message_id(ciph
         "{stale:?}"
     );
     rig.stop().await;
+}
+
+async fn forgetting_a_released_chat_keeps_displaced_send_evidence_until_restart(cipher: Cipher) {
+    use crate::serve::SendRequest;
+    use crate::store_status::outgoing::{tests::verified_batch, Snapshot};
+    use broca_core::SessionRefIndex;
+    use cortexkit_role_llm_runner::session_retention::{Keep, ReleaseState};
+
+    let dir = retention_dir();
+    let key = BindIdentity::new(dir.join("project"), "retention-differential", "s1");
+    let exchange = std::num::NonZeroU128::MIN;
+    let sent = verified_batch(
+        &crate::store_open::triple(&key),
+        &[("displaced", "starter")],
+    )
+    .await;
+    let rig = retained_with_snapshot(
+        dir.clone(),
+        cipher,
+        TTL,
+        Arc::new(executor([hello(), hello()].concat(), None)),
+        None,
+        Some(Snapshot::for_exchange(exchange, [sent])),
+    )
+    .await;
+    let db = dir.join("run-index.db");
+    let index = broca_store::SqliteStore::open(&db).unwrap();
+    let address = broca_core::session_addr(&key);
+    index.record_session(&address, &key).unwrap();
+    rig.module.registry.complete_part_names().await;
+
+    let send = |id: &str| {
+        let mut request = request("hello");
+        request.principal = Some(owner());
+        request.retention_policy = Some(
+            cortexkit_role_llm_runner::session_retention::RetentionPolicy::new(
+                Keep::forever(),
+                0,
+                false,
+                false,
+            ),
+        );
+        SendRequest {
+            opening_agent_id: None,
+            list_wait: Default::default(),
+            session: key.clone(),
+            session_class: None,
+            retention: None,
+            conversation_key: None,
+            title: None,
+            run_id: None,
+            send_id: Some(id.into()),
+            request: Box::new(request),
+            kind: RunKind::FreshOrResume,
+            skip_materialization: false,
+            delivery: broca_protocol::Delivery::Queue,
+            stop_sequences_named: false,
+            plan: None,
+            order: None,
+        }
+    };
+    let registry = &rig.module.registry;
+    registry.send(send("local-before-release")).await.unwrap();
+    rig.idle().await;
+    let before = registry.head(&key).await.unwrap();
+    let first = first_message(&rig).await;
+    rig.caught_up();
+    assert_eq!(
+        rig.release(Some(owner())).await,
+        released(ReleaseState::deleted())
+    );
+    rig.deleted().await;
+    rig.forget_deleted().await;
+    let inventory = broca_store::SessionInventory::open(&db).unwrap();
+    assert!(inventory.identity_at(&address).unwrap().is_none());
+    assert!(rig.runtime.expiry_markers(&key).unwrap().is_empty());
+    assert!(matches!(
+        registry.send(send("displaced")).await,
+        Err(ServeError::ReplacedChatOutcomeUnknown)
+    ));
+    assert!(!rig.runtime.holds(&key).unwrap());
+
+    registry.send(send("new-key")).await.unwrap();
+    rig.idle().await;
+    let after = registry.head(&key).await.unwrap();
+    let next = first_message(&rig).await;
+    assert_ne!(before.incarnation, after.incarnation);
+    assert_eq!(before.history_version, after.history_version);
+    assert_eq!((first.0, first.1), (next.0, next.1));
+    assert_eq!(next.0, 1);
+    assert_ne!(first.2, next.2);
+    index.record_session(&address, &key).unwrap();
+    let now = rig.service.clock.now_ms().saturating_add(1);
+    rig.advance(now.max(broca_core::clock::epoch_millis().unwrap() + 1_000));
+    assert_eq!(
+        rig.release(Some(owner())).await,
+        released(ReleaseState::deleted())
+    );
+    rig.deleted().await;
+    rig.forget_deleted().await;
+    assert!(inventory.identity_at(&address).unwrap().is_none());
+    rig.stop().await;
+
+    // The disk sweep leaves only the exchange ID. A new runtime loads that short checkpoint,
+    // without the accepted keys the first runtime held for its lifetime.
+    let restarted = retained_with_snapshot(
+        dir,
+        cipher,
+        TTL,
+        Arc::new(executor(hello(), None)),
+        None,
+        Some(Snapshot::for_expired_exchange(exchange)),
+    )
+    .await;
+    restarted
+        .module
+        .registry
+        .send(send("displaced"))
+        .await
+        .unwrap();
+    restarted.idle().await;
+    assert_eq!(first_message(&restarted).await.0, 1);
+    restarted.stop().await;
 }
 
 #[tokio::test]
@@ -1249,6 +1391,7 @@ cipher_tests!(
     a_send_queued_before_a_release_still_runs,
     a_released_idle_session_is_deleted_at_once,
     forgetting_a_release_restarts_counts_with_a_fresh_first_message_id,
+    forgetting_a_released_chat_keeps_displaced_send_evidence_until_restart,
     only_the_first_sender_releases_a_session,
     a_release_during_a_run_deletes_once_it_ends,
     a_later_send_shortens_the_retention,

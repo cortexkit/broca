@@ -131,6 +131,8 @@ pub(crate) fn start(run: &str, setup: Vec<PartRef>, seeded: bool) -> Record {
         refusal_schedule: None,
         imported_ids: None,
         render_identity: None,
+        model_follow: None,
+        refuse_spend_limit: None,
         message_marks: None,
     }))
 }
@@ -221,6 +223,7 @@ pub(crate) fn facts(ordinal: u64) -> Record {
 pub(crate) fn step_start(run: &str, step: u64) -> Record {
     Record::StepStart(StepStart {
         run_id: run.into(),
+        answer_check: None,
         step_id: step,
         mid: None,
         started_at_ms: None,
@@ -258,6 +261,7 @@ pub(crate) fn attempt(run: &str, step: u64) -> Record {
         stopped_usage: None,
         estimated: Vec::new(),
         stopped_after_start: None,
+        prepaid_refusal: None,
     }))
 }
 

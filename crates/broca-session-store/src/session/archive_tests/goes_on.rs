@@ -58,6 +58,7 @@ fn delivered(run: &str, call: &str) -> Record {
         notice: Some(Notice {
             sender: "example-module".into(),
             template: None,
+            answer_check: None,
         }),
         written_at_ms: None,
         send_id: Some("s-1".into()),
@@ -207,6 +208,7 @@ fn an_own_message_is_found_beside_an_id_with_its_number(cipher: Cipher) {
                     facts(next, asked.clone(), 190, None),
                     Record::StepStart(crate::record::StepStart {
                         run_id: "r1".into(),
+                        answer_check: None,
                         step_id: 1,
                         mid: Some(answered.clone()),
                         started_at_ms: None,

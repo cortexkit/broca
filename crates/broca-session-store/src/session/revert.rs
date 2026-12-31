@@ -337,6 +337,8 @@ impl<B: SessionBackend> Session<B> {
         let Some(located) = located else {
             return refuse(RevertRefusal::NotRunInput);
         };
+        // The replacement log includes the change intent and the revert before the resend.
+        let (_, prepaid_refusal) = self.check_private_preparation(&resend, true, 2).await?;
         let through = records
             .iter()
             .rev()
@@ -345,12 +347,20 @@ impl<B: SessionBackend> Session<B> {
             .or(self.head.transcript_dir.as_ref().map(|dir| dir.last_seq))
             .unwrap_or(located.seq);
 
+        // The resend goes straight into the replacement log, without append's feature checks.
+        let model_choice = super::store_features::check_model_choice_records(&resend)?;
+        self.fence_queue_cut(&records).await?;
+        if model_choice {
+            self.require_record_feature(broca_records::floor::MODEL_CHOICE_FEATURE)
+                .await?;
+        }
         let change = random_id();
         let intent = Record::ChangeIntent(ChangeIntent {
             change,
             kind: ChangeKind::Revert,
             cut: Some(located.seq),
         });
+        self.fence_prepaid_refusal_records(prepaid_refusal).await?;
         let intent_seq = self.append(std::slice::from_ref(&intent), true).await?;
         let mut records = records;
         records.push((intent_seq, intent));
@@ -546,11 +556,7 @@ impl<B: SessionBackend> Session<B> {
             history_version,
             tag_high,
         });
-        let mut ledger: Vec<(u64, Record)> = records
-            .iter()
-            .filter(|(_, record)| record.stream() == Stream::Ledger)
-            .cloned()
-            .collect();
+        let (mut ledger, segment_features) = super::store_features::ledger_for_segment(records);
         ledger.push((reverted_seq, reverted.clone()));
         let mut settled = crate::fold::operations::Operations::clone(&self.operations);
         settled.open_change = None;
@@ -583,7 +589,7 @@ impl<B: SessionBackend> Session<B> {
                 checkpoint.transcript_base,
             )
         };
-        self.fence_checkpoint(&settled)?;
+        self.fence_checkpoint(&settled, segment_features).await?;
         let checkpoint_body = Checkpoint {
             covers_through: reverted_seq,
             next_seq: reverted_seq + 1,

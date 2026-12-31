@@ -128,6 +128,9 @@ fn receipt(id: &str, module: &str) -> [Record; 2] {
     let submission_id = format!("sub-{id}");
     [
         Record::QueuedSend(QueuedSend {
+            wait_for_account: None,
+            replaces_send_id: None,
+            refuse_spend_limit: None,
             submission_id: submission_id.clone(),
             send_id: Some(id.into()),
             input: Vec::new(),

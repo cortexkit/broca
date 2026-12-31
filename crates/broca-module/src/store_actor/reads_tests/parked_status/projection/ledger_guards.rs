@@ -129,6 +129,8 @@ async fn an_open_send_status_finds_a_sealed_empty_key_in_its_deletion_generation
         assigned: None,
         send_id: String::new(),
         principal: None,
+        include_replaced: false,
+        recheck_access: false,
     };
     let StoreReadOutcome::Stored {
         deletion_generation,

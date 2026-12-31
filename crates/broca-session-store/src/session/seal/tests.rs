@@ -15,6 +15,8 @@ use crate::session::{Session, SessionError};
 
 mod harness_freeze_tests;
 mod held_result_tests;
+mod spend_resume;
+mod spending_pair;
 
 cipher_tests!(
     a_cut_seals_below_it_and_the_session_loads_back_the_same,
@@ -125,6 +127,8 @@ fn start(run: &str) -> Record {
         kept_notice: None,
         imported_ids: None,
         render_identity: None,
+        model_follow: None,
+        refuse_spend_limit: None,
         message_marks: None,
         run_id: run.into(),
         model: model(),

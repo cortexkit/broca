@@ -5,14 +5,16 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use broca_catalog::live::{family_for_method, AuthMode, CachePolicy, WireFamilyId};
-use broca_core::{AllowAll, OutputEvent, RunError, RunSummary};
+use broca_core::{OutputEvent, RunError, RunSummary};
 use broca_module::executor::{CreatingPlanSelection, RunExecutor, RunKind};
 use broca_module_serve::catalog_trust::{
     next_request_withdrawn, CatalogTrustReader, FrozenListId, SendList,
 };
 use broca_protocol::caller::{PauseReason, RunFinishReason};
 use broca_protocol::error::{ErrorClass, ProviderError};
-use broca_protocol::{AuthRequest, BindIdentity};
+#[cfg(test)]
+use broca_protocol::AuthRequest;
+use broca_protocol::BindIdentity;
 use broca_provider::credential_refresh::{
     ExpiringRefresh, ExpiringRefreshFuture, RefreshFuture, RefreshedSecret, RejectedRefresh,
     SecretRefresher, SharedSecretRefresher,
@@ -28,9 +30,15 @@ mod account_choice;
 mod account_listing;
 mod account_persona;
 mod admission_list;
+mod approval;
 mod cache_markers;
+#[path = "ended_cards.rs"]
+pub(crate) mod ended_cards;
 mod extra_spend;
-use account_choice::{resume_asks_routing, resumed_choice, EpisodeAccountPreference};
+use account_choice::{
+    caller_auth_for_episode, episode_auth_context, preserve_billing_vault_snapshot,
+    resume_asks_routing, resumed_choice, EpisodeAccountPreference, EpisodeAuthContext,
+};
 pub use account_listing::refresh_listing;
 use account_listing::{latest_listing, login_to_wait_for, vault_login_is_missing};
 use account_persona::{persona_for_resumed_account, refreeze_persona};
@@ -54,60 +62,6 @@ mod session_transport;
 mod settled_run;
 mod sign_in_project;
 mod warm_budget;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EpisodeAuthContext {
-    FreshSession,
-    NewEpisode,
-    Resume,
-}
-
-fn episode_auth_context(
-    fresh_episode: bool,
-    session_has_prior_episode: bool,
-) -> EpisodeAuthContext {
-    if !fresh_episode {
-        EpisodeAuthContext::Resume
-    } else if session_has_prior_episode {
-        EpisodeAuthContext::NewEpisode
-    } else {
-        EpisodeAuthContext::FreshSession
-    }
-}
-
-fn caller_auth_for_episode(
-    auth: Option<&AuthRequest>,
-    context: EpisodeAuthContext,
-) -> Result<(Option<AuthMethod>, Option<&str>), RunError> {
-    let Some(auth) = auth else {
-        return Ok((None, None));
-    };
-    if context == EpisodeAuthContext::Resume {
-        return Err(RunError::Config(
-            "auth pin refused: this send is a genuine resume of an unfinished episode; \
-                 a fresh run (a new session or a new episode after the prior episode finishes) \
-                 would honor the pin"
-                .into(),
-        ));
-    }
-    let method = AuthMethod::from_token(&auth.method).ok_or_else(|| {
-        RunError::Config(format!(
-            "unknown auth method '{}'; accepted methods are 'apikey', 'oauth', \
-                 'antigravity', and 'chatgpt'",
-            auth.method
-        ))
-    })?;
-    Ok((Some(method), auth.account.as_deref()))
-}
-
-fn preserve_billing_vault_snapshot(
-    selection: &mut Option<broca_core::AuthSelection>,
-    frozen: Option<&broca_core::AuthSelection>,
-) {
-    if let (Some(selection), Some(frozen)) = (selection, frozen) {
-        selection.billing_vault_facts = frozen.billing_vault_facts.clone();
-    }
-}
 
 /// The full auth resolution for a run: how to authenticate, whether to pause for re-auth,
 /// what to freeze, and (for the consistency guard) which method was chosen. NO `Debug`
@@ -593,6 +547,7 @@ pub fn vault_outcome_to_decision(result: Result<VaultToken, VaultError>) -> Auth
             affordable_max_tokens: None,
             account_continue: None,
             media_failure: None,
+            pool_reset: None,
         })),
         Err(e @ VaultError::Transport(_)) => AuthDecision::FailAdmissionTransient(format!(
             "credentials service unreachable (transient — retry): {e}"
@@ -1218,7 +1173,7 @@ fn store_seams<'a, P: broca_core::provider::Provider>(
         // Keep tool waits alive during grace so eligible calls can hand back a held reply.
         stop: control.stop_requested.clone().unwrap_or_default(),
         held,
-        approval: &AllowAll,
+        approval: approval::policy(),
         hook_plane: control.hook_plane.clone(),
         now_ms: now,
         session_address: Some(broca_core::session_addr(&req.session)),
@@ -2289,6 +2244,7 @@ struct StoreAdmissionHold {
 /// threads the admission ack so the coordinator admits a run only once it's durable.
 pub struct LiveLoopExecutor {
     spend_budget: Option<Arc<dyn broca_session_loop::spend_limit::BudgetOwner>>,
+    ended_cards: broca_module::spend_card::Startup,
     runner_module: String,
     /// broca's state root. It keeps the random seed this installation derives its Claude Code
     /// and ChatGPT device ids from, so subscription requests name the same device every run.
@@ -2379,6 +2335,7 @@ impl LiveLoopExecutor {
         Self {
             runner_module: "broca".into(),
             spend_budget: None,
+            ended_cards: Default::default(),
             state_root: state_root.into(),
             plane,
             hooks: None,
@@ -2615,7 +2572,9 @@ impl LiveLoopExecutor {
         // A run that has started and may not go on under its list asks nobody for an account. It
         // goes on with what it has, and ends before its next step. One that waits for an approval
         // would never get there, so it ends here.
-        let list_gone = match prior_run.as_ref().filter(|_| resume_asks) {
+        let list_gone = match prior_run.as_ref().filter(|_| {
+            resume_asks && !matches!(job.saved_admission, Some(saved_admission::Saved::Unusable))
+        }) {
             Some(prior) => self.frozen_list_refusal(&prior.config).await,
             None => None,
         };
@@ -2672,6 +2631,7 @@ impl LiveLoopExecutor {
                                 .and_then(|selection| selection.account_decision.as_ref())
                                 .and_then(|decision| decision.admission_id.as_deref())
                                 .or((!fresh_episode).then_some(job.req.run_id.0.as_str())),
+                            moved,
                         },
                         model_list,
                         (job.conversation_key.as_deref(), inherited_key),
@@ -3400,8 +3360,8 @@ impl LiveLoopExecutor {
     /// starts with, the frozen credential selection, the reporter of its account evidence
     /// to routing, and its frozen context limit. Returns the reporter too, for the run's
     /// end. `durable_head` is the seq of the session's last durable record: the reporter
-    /// names only records at or below it. `store_session` is a run in the session store's
-    /// session id, which its event ids are named by.
+    /// names only records at or below it. `store_session` names the history that produced
+    /// these account observations, which can change when a backup replaces the chat.
     #[allow(clippy::too_many_arguments)]
     fn episode_control(
         &self,
@@ -3689,16 +3649,9 @@ impl LiveLoopExecutor {
                 .await;
         let (recheck_spend_admission, saved_admission) = if mode == StoreRunMode::RecheckSpendLimit
         {
-            let records = writer
-                .open_log_records()
+            saved_admission::spend_recheck(writer, &req.run_id.0, history.prior_run.as_ref())
                 .await
-                .map_err(|error| StoreRunError::Loop(error.into()))?;
-            let run = writer
-                .operations()
-                .run
-                .as_ref()
-                .filter(|run| run.run_id == req.run_id.0);
-            saved_admission::spend_recheck(&records, &req.run_id.0, run, history.prior_run.as_ref())
+                .map_err(|error| StoreRunError::Loop(error.into()))?
         } else {
             (false, None)
         };
@@ -3830,7 +3783,7 @@ impl LiveLoopExecutor {
             &account_choice,
             context_limit,
             served_provider,
-            Some(writer.session_id()),
+            Some(writer.account_report_prefix()),
         );
         if let Some(reporter) = &account_reporter {
             if let Some(target) = broca_module_serve::account_routing::admitted_target(
@@ -3923,6 +3876,13 @@ impl LiveLoopExecutor {
             }
             None => Box::pin(broca_session_loop::resume(writer, parts, &seams)).await,
         };
+        if fresh_episode
+            && moves.spend_at_admission.is_some()
+            && finished.is_ok()
+            && self.spending_cards().is_none()
+        {
+            send_start::withdraw_unused_admission(model_list, self.routing.as_deref(), writer);
+        }
         // A run that moved to another account at a quota wall reports its end under the
         // credential it moved to.
         let moved = moves.moved();
@@ -4520,14 +4480,19 @@ impl LiveLoopExecutor {
 }
 
 include!("fork_executor.rs");
-
 #[async_trait]
 impl RunExecutor for LiveLoopExecutor {
+    fn spending_cards(&self) -> Option<Arc<broca_module::spend_card::delivery::Controller>> {
+        self.ended_cards.controller()
+    }
     fn send_list_check(&self) -> Option<Arc<dyn broca_module::executor::SendListCheck>> {
         self.send_list.clone().map(|list| list as _)
     }
     fn spend_budget(&self) -> Option<Arc<dyn broca_session_loop::spend_limit::BudgetOwner>> {
         self.spend_budget.clone()
+    }
+    async fn withdraw_spend_limit(&self, pause: &broca_session_store::record::SpendLimitPause) {
+        ended_cards::withdraw_legacy(self, pause).await;
     }
     fn joining_temperature(
         &self,
@@ -4537,7 +4502,6 @@ impl RunExecutor for LiveLoopExecutor {
     ) -> Option<Option<f64>> {
         broca_catalog::live::joining_temperature(model, frozen_render_config, requested)
     }
-
     async fn fork_call(
         &self,
         job: broca_module::executor::ForkCallJob,
@@ -4943,15 +4907,9 @@ impl RunExecutor for LiveLoopExecutor {
                 &out,
             )
             .await;
-        if let (Some(send), Err(_)) = (model_list.send(), &result) {
-            use broca_session_loop::writer::Writer as _;
-            let run = writer.operations().run.as_ref();
-            if run.is_none_or(|run| run.run_id != req.run_id.0) {
-                let refused = send.refused(&model_list, self.routing.as_ref());
-                if let Some(answer) = refused.await {
-                    result = Err(broca_module::executor::StoreRunError::Admission(answer));
-                }
-            }
+        if let Some(send) = model_list.send() {
+            send.finish(&model_list, self.routing.as_deref(), &writer, &mut result)
+                .await;
         }
         broca_module::executor::StoreRunEnd { parts, result }
     }

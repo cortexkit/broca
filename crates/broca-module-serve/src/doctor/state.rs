@@ -9,9 +9,35 @@ use super::{code, count, finding};
 const NOT_INITIALIZED: &str =
     "Model Runner hasn't started on this computer yet, so there's nothing to check.";
 const FORMAT_REMOVED: &str = "Model Runner won't start because its data folder uses a storage format this version no longer runs. To start fresh, move that folder aside; its chats stay there.";
+const RESTORE_UNFINISHED: &str =
+    "The chat restore or Undo is not complete. If it has stopped, run `ck restore`.";
+const MARKER_UNREADABLE: &str =
+    "Model Runner cannot check a startup marker. Check the data folder before starting it again.";
 const NEWER_THAN_PROGRAM: &str = "Chats on this computer were saved by a newer Model Runner, so this version can't open them. Run `ck upgrade` to install the newest release.";
 
-pub(super) fn checks(root: &Path, root_exists: bool) -> Result<Vec<Finding>, CheckError> {
+pub(super) fn restore_unfinished() -> Finding {
+    finding(
+        "state.restore_unfinished",
+        Severity::Error,
+        RESTORE_UNFINISHED,
+        Vec::new(),
+    )
+}
+
+pub(super) fn marker_unreadable() -> Finding {
+    finding(
+        "state.marker_unreadable",
+        Severity::Error,
+        MARKER_UNREADABLE,
+        Vec::new(),
+    )
+}
+
+pub(super) fn checks(
+    root: &Path,
+    root_exists: bool,
+    unsupported_format: bool,
+) -> Result<Vec<Finding>, CheckError> {
     if !root_exists {
         return Ok(vec![finding(
             "state.not_initialized",
@@ -22,22 +48,13 @@ pub(super) fn checks(root: &Path, root_exists: bool) -> Result<Vec<Finding>, Che
     }
 
     let mut findings = Vec::new();
-    let marker = root.join(broca_store::STATE_FORMAT_MARKER);
-    match std::fs::symlink_metadata(&marker) {
-        Ok(_) => {
-            // Startup's own marker reader supplies the verdict. Its diagnostic quotes the marker,
-            // so it stays out of doctor evidence and is deliberately discarded here.
-            if crate::state_format::prepare(root).is_err() {
-                findings.push(finding(
-                    "state.format_removed",
-                    Severity::Error,
-                    FORMAT_REMOVED,
-                    Vec::new(),
-                ));
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => return Err(CheckError),
+    if unsupported_format {
+        findings.push(finding(
+            "state.format_removed",
+            Severity::Error,
+            FORMAT_REMOVED,
+            Vec::new(),
+        ));
     }
 
     let floor =

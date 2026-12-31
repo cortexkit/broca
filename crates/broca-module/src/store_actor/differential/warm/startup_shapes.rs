@@ -56,6 +56,7 @@ async fn startup_request_shape_warm_spends_its_budget_on_the_newest_idle_heads()
             .route_submission(
                 key,
                 crate::session_cmd::ActorSend {
+                    opening_agent_id: None,
                     list_wait: Default::default(),
                     session_class: Some("head".into()),
                     retention: None,

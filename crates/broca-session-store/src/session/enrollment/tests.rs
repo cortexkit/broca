@@ -9,13 +9,15 @@ use broca_protocol::request::ModelHandle;
 use futures::executor::block_on;
 
 use crate::backend::{MemoryBackend, SessionAddr, SessionBackend};
+use crate::codec::Message as _;
 use crate::fold::conversation::Conversation;
 use crate::fold::operations::{FoldError, Operations};
 use crate::head::SessionTriple;
 use crate::keys::{Cipher, DeploymentKey};
 use crate::record::{
-    Assistant, CompactionEnrolled, EnrolledEntries, EnrolledEntry, EntryFacts, Input, Notice,
-    Placement, Record, ResultAppend, RunEnd, RunStart, ToolReply, TranscriptReverted,
+    Assistant, CompactionEnrolled, EnrolledEntries, EnrolledEntry, EnrollmentOverlayRef,
+    EntryFacts, Input, Notice, Placement, Record, ResultAppend, RunEnd, RunStart, ToolReply,
+    TranscriptReverted,
 };
 use crate::session::{RevertRefusal, Session, SessionError};
 
@@ -28,7 +30,45 @@ cipher_tests!(
     a_revert_off_the_contract_records_no_high,
     a_seal_that_would_change_the_enrollment_refuses_before_it_commits,
     the_enrollment_is_checked_once_per_read_of_its_object,
+    answer_check_notice_in_an_enrollment_object_is_damage,
 );
+
+fn answer_check_notice_in_an_enrollment_object_is_damage(cipher: Cipher) {
+    block_on(async {
+        let backend = MemoryBackend::default();
+        let mut session = Session::create(&backend, addr(), triple(), &deployment(cipher), false)
+            .await
+            .unwrap();
+        let mut marked = decisions();
+        marked.entries[3].notice = Some(Notice {
+            answer_check: Some(true),
+            ..crate::placement::runner_notice()
+        });
+        let before = backend.object_names(&addr());
+        let next = session.next_seq();
+        assert!(matches!(session.put_enrollment(&marked).await,
+            Err(SessionError::EnrollmentDamaged(reason)) if reason.contains("answer-check")));
+        assert_eq!(backend.object_names(&addr()), before);
+        assert_eq!(session.next_seq(), next);
+
+        let named = EnrollmentOverlayRef {
+            log: session.log,
+            generation: session.head().generation,
+            seq: next,
+        };
+        let name = super::enrollment_name(&named);
+        let key = session.key.frame_key();
+        backend.set_object(
+            &addr(),
+            &name,
+            key.seal_unit(name.as_bytes(), &marked.encode()),
+        );
+        assert!(
+            matches!(super::read_overlay(&backend, &addr(), &key, &named, 1).await,
+            Err(SessionError::EnrollmentDamaged(reason)) if reason.contains(&name) && reason.contains("answer-check"))
+        );
+    });
+}
 
 /// How many enrollment entries this thread has checked so far.
 fn ordinals_checked() -> u64 {
@@ -100,6 +140,8 @@ fn start(run: &str, contract: bool) -> Record {
         kept_notice: None,
         imported_ids: None,
         render_identity: None,
+        model_follow: None,
+        refuse_spend_limit: None,
         message_marks: None,
         run_id: run.into(),
         model: model(),
@@ -297,6 +339,7 @@ fn decisions() -> EnrolledEntries {
         notice: (ordinal == 4).then(|| Notice {
             sender: "occipital".into(),
             template: None,
+            answer_check: None,
         }),
     };
     EnrolledEntries {

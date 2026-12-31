@@ -6,10 +6,11 @@ use std::sync::Mutex;
 use broca_protocol::caller::RunFinishReason;
 use broca_protocol::content::ToolOutputPart;
 use broca_session_store::backend::{MemoryBackend, SessionAddr};
+use broca_session_store::codec::{put_one, put_req, Message as _};
 use broca_session_store::head::SessionTriple;
 use broca_session_store::keys::{Cipher, DeploymentKey};
 use broca_session_store::record::{ImportReceipt, RunEnd, RunStart};
-use broca_session_store::session::Session;
+use broca_session_store::session::{ImportMedia, MediaError, Session, SessionError};
 use futures::executor::block_on;
 
 use super::generated::{chat, seen, Dice};
@@ -18,40 +19,20 @@ use super::*;
 use crate::{restore_source, Converted, Fetch, MediumBytes};
 
 fn run_start() -> Record {
-    let start: RunStart = RunStart {
-        run_id: "import".into(),
-        model: ModelHandle::new("import", "import"),
-        setup: Vec::new(),
-        renderer_version: 0,
-        submission_id: None,
-        send_id: None,
-        request_identity_digest: None,
-        ts_ms: None,
-        written_at_ms: None,
-        session_class: None,
-        retention_secs: None,
-        title: None,
-        context_limit: None,
-        service_tier: None,
-        route_decision_id: None,
-        compaction_plan_version: Some(5),
-        auth_selection: None,
-        run_choices: None,
-        origin: None,
-        principal: None,
-        scope: None,
-        hooks: None,
-        keep_warm: None,
-        on_restart: None,
-        seeded: Some(true),
-        refusal_schedule: None,
-        imported_ids: None,
-        render_identity: None,
-        message_marks: None,
-        named_speaker: None,
-        kept_notice: None,
-    };
-    Record::RunStart(Box::new(start))
+    let mut body = Vec::new();
+    put_req(&mut body, 1, false, &"import".to_owned());
+    put_req(&mut body, 2, false, &ModelHandle::new("import", "import"));
+    put_req(&mut body, 4, false, &0u32); // The default renderer version is omitted on disk.
+    put_one(&mut body, 16, false, &5u32); // compaction_plan_version
+    put_one(&mut body, 26, false, &true); // seeded
+    let record = Record::RunStart(Box::new(RunStart::decode(&body).unwrap()));
+
+    // The original seeded import fixture's encoded body.
+    assert_eq!(
+        record.encode_body().as_slice(),
+        b"\x12\x06import\x22\x10\x12\x06import\x22\x06import\x80\x02\x05\xa0\x03\x01"
+    );
+    record
 }
 
 /// Store the page as the first messages of a session that starts at `first`, and read its rows.
@@ -69,7 +50,7 @@ async fn stored(page: &Converted, first: u64, tag_before: u64) -> Vec<Row> {
     let mut session = create.await.unwrap();
 
     let mut records = vec![run_start()];
-    let mut media = Vec::new();
+    let mut media = ImportMedia::default();
     for row in &page.rows {
         row.clone()
             .into_records("import", &mut records, &mut media)
@@ -109,7 +90,7 @@ async fn stored(page: &Converted, first: u64, tag_before: u64) -> Vec<Row> {
 
     let entries = session.entries(first, page.rows.len() + 1).await.unwrap();
     let mut rows = Vec::new();
-    for entry in entries {
+    for (entry, row) in entries.into_iter().zip(&page.rows) {
         let mut media = Vec::new();
         for (block, content) in entry.message.content.iter().enumerate() {
             let named: Vec<_> = match content {
@@ -129,15 +110,22 @@ async fn stored(page: &Converted, first: u64, tag_before: u64) -> Vec<Row> {
                 _ => Vec::new(),
             };
             for (part, reference) in named {
-                let named = session
-                    .named_media(&reference.sha256)
-                    .await
-                    .unwrap()
-                    .unwrap();
+                let named = session.named_media(&reference.sha256).await.unwrap();
+                let bytes = match session.named_media_bytes(&named.unwrap()).await {
+                    Ok(bytes) => bytes.into(),
+                    Err(SessionError::Media(MediaError::Missing(_))) => {
+                        MediumBytes::gone(reference.sha256.as_str(), reference.byte_size)
+                    }
+                    Err(error) => panic!("{error:?}"),
+                };
+                let given = row.media.iter();
+                let mut given =
+                    given.filter(|given| (given.block, given.part) == (block as u32, part));
+                assert_eq!(bytes.is_gone(), given.next().unwrap().bytes.is_gone());
                 media.push(RowMedium {
                     block: block as u32,
                     part,
-                    bytes: session.named_media_bytes(&named).await.unwrap().into(),
+                    bytes,
                 });
             }
         }
@@ -254,7 +242,7 @@ fn a_picture_is_fetched_when_its_row_is_stored() {
     // Other bytes than the digest names are never stored.
     let wrong = MediumBytes::fetched("0".repeat(64), held.size(), fetch);
     let page = own_rows(vec![shown(wrong, Some((3, 2)))], 1, 0).unwrap();
-    let (mut records, mut media) = (Vec::new(), Vec::new());
+    let (mut records, mut media) = (Vec::new(), ImportMedia::default());
     let row = page.rows[0].clone();
     let refused = row
         .into_records("import", &mut records, &mut media)
@@ -264,4 +252,57 @@ fn a_picture_is_fetched_when_its_row_is_stored() {
         "{refused}"
     );
     assert!(records.is_empty());
+}
+
+/// A picture that somebody deleted from the harness's own files. Its message is stored with the
+/// reference alone and comes back as it was, and the pictures beside it keep their bytes.
+#[test]
+fn a_picture_that_is_gone_leaves_its_reference() {
+    let digest = |bytes: &[u8]| MediumBytes::from(bytes.to_vec()).sha256();
+    let lost = |size: Option<(u64, u64)>| {
+        let mut file = FileMedia::inline("image/png", Some(4321));
+        (file.width, file.height) = (size.map(|size| size.0), size.map(|size| size.1));
+        file
+    };
+    let gone = MediumBytes::gone(digest(b"deleted"), 4321);
+    assert!(gone.read().is_err());
+    for size in [Some((3, 2)), None] {
+        let mut kept = FileMedia::inline("image/png", Some(png().len() as u64));
+        (kept.width, kept.height) = (Some(3), Some(2));
+        let files = [("0", lost(size), gone.clone()), ("1", kept, png().into())];
+        let parts = files.iter();
+        let parts = parts.map(|(id, file, _)| Part::new(*id, PartBody::File(file.clone())));
+        let mut asked = row(1, 0, Role::User, parts.collect());
+        asked.media = files
+            .map(|(part, _, bytes)| Medium {
+                part: part.into(),
+                attachment: None,
+                mime: "image/png".into(),
+                bytes,
+            })
+            .into();
+        let page = own_rows(vec![asked.clone()], 1, 0).unwrap();
+        let rows = block_on(stored(&page, 1, 0));
+        assert_eq!(rows[0].message, page.rows[0].message, "{size:?}");
+        let ContentBlock::Media(reference) = &rows[0].message.content[0] else {
+            panic!("{:?}", rows[0].message);
+        };
+        assert_eq!(
+            (&*reference.sha256, reference.byte_size),
+            (&*gone.sha256(), 4321)
+        );
+        assert_eq!(
+            reference.width.zip(reference.height),
+            size.map(|(w, h)| (w as u32, h as u32))
+        );
+        assert_eq!(reference.mime, "image/png");
+        let bytes: Vec<_> = rows[0]
+            .media
+            .iter()
+            .map(|medium| medium.bytes.is_gone())
+            .collect();
+        assert_eq!(bytes, [true, false]);
+        let source = restore_source(&rows, &page.places).unwrap();
+        assert_eq!(seen(&source), seen(&[asked]), "{size:?}");
+    }
 }

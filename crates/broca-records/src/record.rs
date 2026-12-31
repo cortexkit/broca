@@ -663,9 +663,13 @@ pub enum SendEndReason {
     /// The credential vault was restarting and didn't come back within the five minutes that the
     /// send waits for it, so its run never started. Stored only in a `Retraction`, as above.
     CredentialVaultUnavailable,
-    /// The session's stored log was damaged while the send waited, so nothing says whether it was
-    /// delivered. The repair ends it, and it must never be sent again. The session store writes
-    /// this one in a shape of its own, which only [`SendEndReason::from_stored`] reads.
+    /// The person chose another model or service level before the message, sent again for the
+    /// earlier choice, could start (llm-runner §9.39). Stored only in a `Retraction`, as above.
+    SelectionChanged,
+    /// Nothing says whether the send was delivered, so it must never be sent again: the session's
+    /// stored log was damaged while it waited, and the repair ended it, or the session came from a
+    /// backup made while it waited. Both are stored in a shape of their own, which only
+    /// [`SendEndReason::from_stored`] reads.
     #[serde(skip)]
     DeliveryUnknown,
 }
@@ -673,7 +677,8 @@ pub enum SendEndReason {
 impl SendEndReason {
     /// The reason that a session's record stores as `stored`.
     pub fn from_stored(stored: &Value) -> Result<Self, serde_json::Error> {
-        // `Session::recover` in broca-session-store writes `{"code", "cause"}`.
+        // `Session::recover` in broca-session-store and `settle_restored` in broca-session-loop
+        // write `{"code", "cause"}`.
         if stored.get("code").and_then(Value::as_str) == Some("delivery_unknown") {
             return Ok(Self::DeliveryUnknown);
         }
@@ -690,7 +695,8 @@ impl SendEndReason {
             | SendEndReason::RoutingRefused
             | SendEndReason::StartRefused
             | SendEndReason::SpendLimitReached
-            | SendEndReason::CredentialVaultUnavailable => "not_delivered",
+            | SendEndReason::CredentialVaultUnavailable
+            | SendEndReason::SelectionChanged => "not_delivered",
             SendEndReason::DeliveryUnknown => "finished",
         }
     }

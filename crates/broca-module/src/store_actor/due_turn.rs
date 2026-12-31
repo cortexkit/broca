@@ -21,6 +21,7 @@ pub(super) struct DueTurn {
     submission: String,
     wait: SendListWait,
     checking: Option<Checking>,
+    check_account_again: bool,
 }
 
 /// The wait for the list that is going on. It ends when nobody needs its answer any more. The
@@ -62,6 +63,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             submission: first.to_owned(),
             wait: SendListWait::for_due_turn(),
             checking: None,
+            check_account_again: false,
         });
         if let Some(checking) = &due.checking {
             if !checking.0.is_finished() {
@@ -78,7 +80,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 DueList::Waits
             }
             Turn::Refused(error) => {
-                self.due_turn = None;
+                if self.queued_opted_in(first).is_none() {
+                    self.due_turn = None;
+                }
                 DueList::Refused(error)
             }
         }
@@ -99,13 +103,45 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .is_some_and(|due| due.checking.is_some())
     }
 
+    pub(super) fn due_turn_matches(&self, first: &str) -> bool {
+        self.due_turn
+            .as_ref()
+            .is_some_and(|due| due.submission == first)
+    }
+
+    pub(super) fn due_submission(&self) -> Option<&str> {
+        self.due_turn.as_ref().map(|due| due.submission.as_str())
+    }
+
+    pub(super) fn mark_due_account_check(&mut self) -> bool {
+        if self
+            .due_submission()
+            .and_then(|first| self.queued_opted_in(first))
+            .is_some()
+        {
+            if let Some(due) = &mut self.due_turn {
+                due.check_account_again = true;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(super) fn finish_due_account_check(&mut self, first: &str) -> bool {
+        self.due_turn
+            .take_if(|due| due.submission == first)
+            .is_some_and(|due| due.check_account_again)
+    }
+
     /// Whether the run of the due send may not start under the list it was prepared from. The send
     /// is then still queued and is asked about again, with what is left of its time.
     pub(super) fn is_due_again(&self, active: &ActiveRun) -> bool {
-        active
-            .submission
-            .as_ref()
-            .is_some_and(|submission| self.is_queued(&submission.0))
+        // For an opted-in send, the refusal decides when or whether to check the list again.
+        active.account_attempt.is_none()
+            && active
+                .submission
+                .as_ref()
+                .is_some_and(|submission| self.is_queued(&submission.0))
             && active
                 .list_wait
                 .as_ref()
@@ -158,6 +194,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 .run
                 .as_ref()
                 .is_some_and(|active| active.run_id == *run_id),
+            // It says nothing about other runs until this one's start is decided, so one that
+            // names another run waits as well, but in its order.
+            LineageCmd::StopAll(ask) => self.run.as_ref().is_some_and(|active| {
+                let named = ask.run_id.as_ref();
+                named.is_none_or(|run_id| *run_id == active.run_id)
+            }),
             _ => false,
         }
     }
@@ -188,7 +230,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             }
             return;
         }
-        if !matches!(self.first_to_drain().await, Ok(Some(first)) if first == due.submission) {
+        if self
+            .session
+            .operations()
+            .bound_send(&due.submission)
+            .is_some()
+            || !matches!(self.first_to_drain().await, Ok(FirstToDrain::Ready(first, _)) if first == due.submission)
+        {
             self.due_turn = None;
             self.drain().await;
         }

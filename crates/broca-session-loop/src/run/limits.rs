@@ -231,6 +231,15 @@ pub(super) async fn resumed_reasoning_deadline<W: Writer>(
     {
         return Ok(false);
     }
+    let raw = last_raw_finish_reason(writer).await?;
+    Ok(reasoning_deadline_exceeded(render_config, raw.as_deref()))
+}
+
+/// Recover the provider's final token for the last completed step, if it supplied one.
+pub(super) async fn last_raw_finish_reason<W: Writer>(
+    writer: &W,
+) -> Result<Option<String>, LoopError> {
+    let run = run_state(writer);
     let mut records = writer.open_run_tail(&run.run_id, 0).await?;
     if records.is_empty() {
         records = writer.open_log_records().await?;
@@ -244,10 +253,9 @@ pub(super) async fn resumed_reasoning_deadline<W: Writer>(
         })
         .filter(|end| end.step_id == run.completed_steps)
         .and_then(|end| end.fallback.as_ref())
-        .is_some_and(|fallback| {
-            reasoning_deadline_exceeded(
-                render_config,
-                fallback.parse()["raw_finish_reason"].as_str(),
-            )
+        .and_then(|fallback| {
+            fallback.parse()["raw_finish_reason"]
+                .as_str()
+                .map(str::to_owned)
         }))
 }

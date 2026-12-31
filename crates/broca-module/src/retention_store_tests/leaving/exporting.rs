@@ -16,6 +16,9 @@ use cortexkit_role_llm_runner::sealed::{ExportAnswer, ExportRequest};
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
 
+#[path = "exporting/marked.rs"]
+mod marked;
+
 const READER: &str = "other-runner";
 
 pub(super) fn picture() -> Vec<u8> {
@@ -576,10 +579,8 @@ async fn files_are_read_one_at_a_time_and_packages_made_one_at_a_time() {
     page.await.unwrap();
 }
 
-/// Whoever takes the chat in would ask for the file and never get it, so the message is named
-/// instead.
 #[tokio::test]
-async fn a_file_without_stored_bytes_refuses_the_export() {
+async fn a_file_without_stored_bytes_is_named_and_its_page_is_gone() {
     let rig = brief("export-lost-file").await;
     let key = rig.key("chat");
     let mut message = user_message(1, 0);
@@ -596,10 +597,53 @@ async fn a_file_without_stored_bytes_refuses_the_export() {
     rig.seed_in(CLASS, &key, &records, false).await;
     let mut whole = request("k");
     (whole.sealed, whole.through_mid) = (false, "m1".into());
-    let refused = rig.export_as(&key, Some(&owner()), &whole).await;
-    let refused = refused.unwrap_err();
-    assert_eq!(refused.code(), "harness_move_unsupported");
-    assert!(refused.message().contains("message 1"), "{refused:?}");
+    let answer = rig.export_as(&key, Some(&owner()), &whole).await.unwrap();
+    assert_eq!(
+        (answer.media.count, answer.media.bytes),
+        (1, picture().len() as u64)
+    );
+    let (_, entries) = rig.package(&answer).await;
+    let Part::File(file) = &entries[0].parts[1] else {
+        panic!("{entries:?}");
+    };
+    let refused = rig.file(&answer, &file.media_ref).await.unwrap_err();
+    assert_eq!(refused.code(), "harness_move_media_gone");
+    assert_eq!(
+        refused.detail(),
+        Some(json!({"sha256": hex(&Sha256::digest(picture()))}))
+    );
+}
+
+#[tokio::test]
+async fn a_deleted_stored_file_still_answers_retryably() {
+    let rig = brief("export-deleted-file").await;
+    let key = rig.key("chat");
+    seed(&rig, &key).await;
+    let answer = rig.export(&key, "k").await;
+    let (_, entries) = rig.package(&answer).await;
+    let Part::File(file) = &entries[0].parts[1] else {
+        panic!("{entries:?}");
+    };
+    rig.closed(&key).await;
+    let files: Vec<_> = rig
+        .session_files(&key)
+        .into_keys()
+        .filter(|path| path.to_string_lossy().contains("-media-"))
+        .collect();
+    assert_eq!(files.len(), 1, "{files:?}");
+    std::fs::remove_file(rig.root.join(&files[0])).unwrap();
+    let refused = rig.file(&answer, &file.media_ref).await.unwrap_err();
+    assert_eq!(refused.code(), "transient");
+    let refused = crate::uploads::media_read(
+        &rig.registry,
+        &key,
+        json!({"sha256": file.sha256, "offset": 0, "length": 1}),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(refused, ServeError::Open(message, _) if message.contains("broca could not read the attachment"))
+    );
 }
 
 #[tokio::test]
@@ -667,6 +711,85 @@ async fn only_the_owner_exports_and_only_the_reader_and_the_owner_read() {
         rig.page_as(&owner(), id, 0, 9).await,
         rig.page_as(&module(READER), id, 0, 9).await
     );
+}
+
+#[tokio::test]
+async fn selected_turn_keeps_a_frozen_chat_busy_and_refuses_harness_export() {
+    let rig = brief("export-selected-turn").await;
+    let key = rig.key("frozen");
+    seed_chat(&rig, &key, &[selected_turn(), freeze()]).await;
+    let view = rig.runtime.current_view(&key).await.unwrap().unwrap();
+    assert_eq!(view.operations.queue[0].selected_turn, Some(true));
+    assert_eq!(
+        crate::store_open::left::unfinished(&view.operations),
+        Some("send_queued")
+    );
+
+    let before = rig.files();
+    assert_eq!(rig.registry.slot_state(&key), None);
+    let refused = rig
+        .export_as(&key, Some(&owner()), &request("k"))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), "harness_move_not_frozen");
+    assert_eq!(rig.files(), before);
+    let after = rig.runtime.current_view(&key).await.unwrap().unwrap();
+    assert_eq!(after.operations.queue, view.operations.queue);
+}
+
+fn selected_turn() -> Record {
+    let Record::QueuedSend(mut queued) = store_queued(None, ENDED_MS) else {
+        unreachable!("store_queued constructs a queued send");
+    };
+    queued.send_id = Some("selected-send".into());
+    queued.delivery = Some("selected_turn".into());
+    queued.replaces_send_id = Some("previous-send".into());
+    queued.request = Some(
+        json!({
+            "model": {"provider_module_id": "synthetic", "model_id": "fixture"},
+            "service_tier_level": null,
+        })
+        .into(),
+    );
+    Record::QueuedSend(queued)
+}
+
+#[cfg(feature = "test-clock")]
+#[tokio::test]
+async fn selected_turn_boot_sweep_opens_once_per_boot_and_keeps_the_candidate() {
+    use crate::store_open::{recovery, recovery_index};
+    let rig = Rig::new("boot-selected-turn", Duration::from_secs(60)).await;
+    let key = rig.key("waiting");
+    seed_chat(&rig, &key, &[selected_turn()]).await;
+    let root = CLASS.store_root(&rig.root);
+    recovery::register_candidate(&root, &addr(&key)).unwrap();
+    recovery_index::prepare_complete_for_test(&root).unwrap();
+    let view = rig.runtime.current_view(&key).await.unwrap().unwrap();
+    let rig = rig.restarted().await;
+    assert_eq!(rig.registry.slot_state(&key), None);
+    let sweep = rig.registry.recover_store_crash_orphans().await.unwrap();
+    assert_eq!((sweep.recovered, sweep.retired), (1, 0), "{sweep:?}");
+    assert!(sweep.unfinished.is_empty(), "{sweep:?}");
+    assert!(recovery_index::registered_for_test(&root, &addr(&key)));
+    let repeated = rig
+        .registry
+        .recover_store_sessions_left(&sweep.unfinished)
+        .await
+        .unwrap();
+    assert_eq!(repeated.inspected, 0);
+    let after = rig.runtime.current_view(&key).await.unwrap().unwrap();
+    let new: Vec<_> = after
+        .open_log_records()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|(seq, _)| *seq >= view.next_seq())
+        .collect();
+    assert!(
+        matches!(new.as_slice(), [(_, Record::WriterOpened(_))]),
+        "{new:?}"
+    );
+    assert_eq!(after.operations.queue, view.operations.queue);
 }
 
 #[tokio::test]

@@ -208,6 +208,7 @@ async fn ordered(
     commands
         .send(LineageCmd::Send {
             send: crate::session_cmd::ActorSend {
+                opening_agent_id: None,
                 list_wait: Default::default(),
                 session_class: None,
                 retention: None,

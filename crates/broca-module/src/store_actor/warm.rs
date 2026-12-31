@@ -68,6 +68,16 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> St
         reply: oneshot::Sender<WarmOutcome>,
         idle_auto: bool,
     ) {
+        if self.current_terminal_quarantined() || self.current_pending_terminal() {
+            let _ = reply.send(WarmOutcome::Error(
+                crate::spend_card::terminal::REFUSAL.to_owned(),
+            ));
+            return;
+        }
+        if !idle_auto && self.blocks_latest_warm() {
+            let _ = reply.send(WarmOutcome::Error(unserved("session.warm")));
+            return;
+        }
         // At most one warm per session at a time, as today: a second would only repeat the
         // first's effect and cost.
         if self.warm.is_some() {

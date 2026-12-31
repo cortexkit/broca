@@ -24,6 +24,8 @@ fn start(run: &str, seeded: bool) -> Record {
     Record::RunStart(Box::new(RunStart {
         imported_ids: None,
         render_identity: None,
+        model_follow: None,
+        refuse_spend_limit: None,
         message_marks: None,
         named_speaker: None,
         kept_notice: None,
@@ -72,6 +74,7 @@ fn pause(run: &str, reason: PauseReason, ts_ms: u64) -> Record {
 fn step(run: &str) -> Record {
     Record::StepStart(StepStart {
         run_id: run.into(),
+        answer_check: None,
         step_id: 2,
         mid: None,
         started_at_ms: None,

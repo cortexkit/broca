@@ -1,6 +1,9 @@
 //! Rebuild a request as of its recorded provider attempt.
 
-use crate::{parts::Parts, writer::Writer};
+use crate::{
+    parts::Parts,
+    writer::{SendRecords, Writer},
+};
 use broca_core::RecordedRequest;
 use broca_protocol::{BindIdentity, RunId, StepId};
 use broca_session_store::fold::{conversation::Conversation, operations::Operations};
@@ -476,7 +479,27 @@ impl<W: Writer> Writer for Before<'_, W> {
         // The session as it stood before a seq: nothing appends to it.
         Ok(())
     }
-    async fn send_records(&mut self, _: &str) -> Result<Vec<Record>, SessionError> {
+    async fn writer_snapshot(
+        &self,
+    ) -> Result<crate::payer_confirmation::WriterSnapshot, SessionError> {
+        self.writer.writer_snapshot().await
+    }
+    fn payer_confirmation(&self) -> Option<&dyn crate::payer_confirmation::PayerConfirmation> {
+        self.writer.payer_confirmation()
+    }
+    fn names_selected_turn(&self) -> bool {
+        self.writer.names_selected_turn()
+    }
+
+    fn names_refusal_mode(&self) -> bool {
+        self.writer.names_refusal_mode()
+    }
+
+    fn watch_queue_boundary(&self, submission_ids: &[&str]) -> crate::writer::QueueBoundary {
+        self.writer.watch_queue_boundary(submission_ids)
+    }
+
+    async fn send_records(&mut self, _: &str) -> Result<SendRecords, SessionError> {
         Err(SessionError::OwnerGone)
     }
     async fn append_with(
@@ -494,6 +517,10 @@ impl<W: Writer> Writer for Before<'_, W> {
     }
     fn session_id(&self) -> String {
         self.writer.session_id()
+    }
+
+    fn account_history(&self) -> broca_session_store::codec::Id128 {
+        self.writer.account_history()
     }
     fn next_seq(&self) -> u64 {
         self.writer.next_seq()

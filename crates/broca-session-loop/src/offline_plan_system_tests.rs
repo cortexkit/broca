@@ -106,6 +106,7 @@ async fn a_rebuilt_step_renders_the_applied_plans_system_text_as_sent() {
                 refetch: Vec::new(),
                 system_note: None,
                 accepted_at_ms: None,
+                model_timing: None,
             })],
             true,
         )

@@ -13,7 +13,7 @@ use broca_session_store::backend::{LocalBackend, SessionAddr};
 use broca_session_store::keys::DeploymentKey;
 use broca_session_store::session::Session;
 
-use super::{triple, StoreRuntime, StoreSlot};
+use super::{triple, RootParts, StoreRuntime, StoreSlot};
 use crate::executor::RunExecutor;
 use crate::opener::DefaultOpener;
 use crate::registry::{LineageOpener as _, StoreCreation};
@@ -22,8 +22,12 @@ use crate::LineageRegistry;
 #[cfg(feature = "test-clock")]
 #[path = "store_open_tests/head_fallback.rs"]
 mod head_fallback;
+#[path = "store_open_tests/history_identity.rs"]
+mod history_identity;
 #[path = "store_open_tests/open_waits.rs"]
 mod open_waits;
+#[path = "store_open_tests/outgoing_receipts.rs"]
+mod outgoing_receipts;
 #[cfg(feature = "test-clock")]
 #[path = "store_open_tests/receipt_cache.rs"]
 mod receipt_cache;
@@ -61,6 +65,55 @@ async fn runtime(root: &Path) -> Arc<StoreRuntime> {
         .await
         .unwrap(),
     )
+}
+
+#[tokio::test]
+async fn only_startup_prepares_recovery_candidate_directories() {
+    let root = state_root("setup-only");
+    let class_root = StorageClass::Durable.store_root(&root);
+    std::fs::create_dir(&class_root).unwrap();
+    let _parts = RootParts::new(&class_root, &root, Arc::new(deployment()));
+    assert!(!class_root.join("recovery-candidates").exists());
+
+    let _runtime = runtime(&root).await;
+    for class in StorageClass::ALL {
+        assert!(class.store_root(&root).join("recovery-candidates").is_dir());
+    }
+}
+
+#[tokio::test]
+async fn cold_setup_readers_find_parts_under_the_second_loaded_key() {
+    use broca_session_loop::parts::Parts as _;
+    use broca_session_store::keys::Cipher;
+    use broca_session_store::record::PartKind;
+    use broca_session_store::setup::{SetupKey, SetupStore};
+
+    let root = state_root("setup-keys");
+    let class_root = StorageClass::Durable.store_root(&root);
+    let backend = LocalBackend::for_state_root(&class_root, &root);
+    let deployment = Arc::new(deployment());
+    let other = DeploymentKey::new(2, &[8; 32]);
+    let (encrypted, _) = SetupStore::new(&backend, &other.setup_key())
+        .put(PartKind::Tools, b"[9]")
+        .await
+        .unwrap();
+    let (plain, _) = SetupStore::new(&backend, &SetupKey::plain())
+        .put(PartKind::Tools, b"[1]")
+        .await
+        .unwrap();
+    deployment.set_granted([1, 2].into());
+    assert!(deployment.install(other));
+
+    let parts = RootParts::new(&class_root, &root, deployment);
+    let encrypted_reader = parts.for_cipher(Cipher::XChaCha20Poly1305);
+    let plain_reader = parts.for_cipher(Cipher::None);
+    assert_eq!(
+        encrypted_reader.get(&encrypted).unwrap(),
+        serde_json::json!([9])
+    );
+    assert_eq!(plain_reader.get(&plain).unwrap(), serde_json::json!([1]));
+    assert!(encrypted_reader.get(&plain).is_err());
+    assert!(plain_reader.get(&encrypted).is_err());
 }
 
 #[tokio::test]
@@ -328,7 +381,7 @@ async fn closed_read_fixture(
 /// The retention clock's time in [`closed_read_fixture_in`]'s state root: later than every
 /// record the fixture writes.
 #[cfg(feature = "test-clock")]
-const FIXTURE_NOW_MS: u64 = 1_800_000_000_000;
+pub(crate) const FIXTURE_NOW_MS: u64 = 1_800_000_000_000;
 
 /// [`closed_read_fixture`], kept in the root of `class`, whose runs start with `retention_secs`,
 /// with `extra` appended. The retention clock reads [`FIXTURE_NOW_MS`].
@@ -789,8 +842,12 @@ mod authorization;
 #[path = "store_open_tests/parked_status.rs"]
 mod parked_status;
 
+#[cfg(all(debug_assertions, feature = "test-clock"))]
+#[path = "store_open_tests/queue_reads.rs"]
+mod queue_reads;
+
 #[cfg(feature = "test-clock")]
-async fn paused_closed_read_fixture(
+pub(crate) async fn paused_closed_read_fixture(
     name: &str,
 ) -> (PathBuf, Arc<StoreRuntime>, LineageRegistry, BindIdentity) {
     paused_closed_read_fixture_until(name, PAUSED_RESUME_MS).await
@@ -1019,7 +1076,7 @@ async fn stored_read_future_stays_small() {
             crate::store_reads::StoreReadRequest::Page(Default::default()),
             None,
             None,
-            false,
+            (false, None),
         )
     });
     eprintln!("stored read future bytes={bytes}");
@@ -1519,6 +1576,7 @@ async fn record_fields_floor_raise_failure_keeps_the_store_unavailable() {
 
     let slot = StoreSlot::awaiting_key(&root, 1).creating(Cipher::None);
     let setup = super::StoreRuntimeSetup {
+        outgoing_receipts: None,
         state_root: root.clone(),
         executor: Arc::new(NoRuns),
         idle_ttl: Duration::from_secs(60),

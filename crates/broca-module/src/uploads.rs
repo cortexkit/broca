@@ -535,12 +535,13 @@ async fn store_media_read(
     generation: &crate::store_status::MediaReadGeneration,
 ) -> Result<serde_json::Value, ServeError> {
     let media = read_medium(registry, store, session, &request.sha256, generation).await?;
-    let media = media
-        .ok_or_else(|| ServeError::Upload(UploadError::new("unknown_media", &request.sha256)))?;
+    let unknown = || ServeError::Upload(UploadError::new("unknown_media", &request.sha256));
+    let media = media.ok_or_else(unknown)?;
+    let bytes = media.bytes.ok_or_else(unknown)?;
     request
         .check(media.reference.byte_size)
         .map_err(|field| ServeError::Upload(UploadError::invalid(field, &request.sha256)))?;
-    let bytes = media.bytes.map_err(|error| {
+    let bytes = bytes.map_err(|error| {
         tracing::warn!(?session, digest = %request.sha256, ?error, "read stored media");
         ServeError::Open(
             format!("broca could not read the attachment {}. Try again. If it keeps failing, broca's log has the cause.", request.sha256),
@@ -551,8 +552,8 @@ async fn store_media_read(
     media_reply(request, media.reference, &bytes)
 }
 
-/// The medium with digest `sha256` that a record of the session `session` names, read whole into
-/// the memory that every read of it shares, or from there.
+/// The medium with digest `sha256` that a record of `session` names. Stored bytes are read whole
+/// into shared memory. An absent session or unknown digest is not a known, unstored medium.
 pub(crate) async fn stored_medium(
     registry: &LineageRegistry,
     store: &crate::store_open::StoreRuntime,

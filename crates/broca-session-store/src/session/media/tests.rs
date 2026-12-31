@@ -7,16 +7,18 @@ use sha2::{Digest as _, Sha256};
 
 use super::{MediaError, NewMedia};
 use crate::backend::{MemoryBackend, SessionAddr, SessionBackend};
-use crate::codec::hex;
+use crate::codec::{hex, Message as _};
 use crate::head::SessionTriple;
 use crate::keys::{Cipher, DeploymentKey};
 use crate::record::{
-    Assistant, EntryFacts, Input, MediaObject, Placement, QueuedSend, Record, RunEnd, RunStart,
-    Steer, ToolReply,
+    Assistant, EntryFacts, Input, MediaObject, ModelFollow, Placement, QueuedSend, Record, RunEnd,
+    RunStart, Steer, ToolReply,
 };
+use crate::session::tests::billing_binding::{binding, named_link};
 use crate::session::{NewInputMedia, Reverted, Session, SessionError};
 
 mod copies;
+mod private_batches;
 mod upload_links;
 
 cipher_tests!(
@@ -29,9 +31,11 @@ cipher_tests!(
     a_named_medium_read_still_checks_later_sealed_blocks,
     a_sends_media_are_stored_under_its_record_and_its_copies_point_at_them,
     a_sends_media_that_dont_match_are_refused_before_anything_is_written,
+    spend_mode_conflicts_refuse_before_storing_input_media,
     a_crash_while_storing_a_sends_media_never_leaves_a_record_without_its_bytes,
     a_changed_or_moved_input_medium_reads_as_corrupt,
     a_media_object_moved_onto_another_name_for_the_same_bytes_reads_as_corrupt,
+    billing_binding_is_checked_before_writing_media_objects,
 );
 
 fn triple() -> SessionTriple {
@@ -74,6 +78,8 @@ fn start(run: &str, send: &str) -> Record {
         kept_notice: None,
         imported_ids: None,
         render_identity: None,
+        model_follow: None,
+        refuse_spend_limit: None,
         message_marks: None,
         run_id: run.into(),
         model: model(),
@@ -193,6 +199,36 @@ fn facts(ordinal: u64, mid: String) -> Record {
     }))
 }
 
+#[test]
+fn sparse_fact_sequences_and_earlier_announcements_keep_their_own_ordinals() {
+    let mut index = super::OpenLogIndex::default();
+    for (seq, ordinal, mid) in [
+        (5, 901, "g1.5"),
+        (9, 902, "g1.7"),
+        (10, 903, "g1.3"),
+        (11, 904, "g2.7"),
+        (12, 905, "g2.5"),
+        (17, 906, "source"),
+    ] {
+        index.note(seq, &facts(ordinal, mid.into()));
+    }
+    for (seq, ordinal) in [
+        (3, 903),
+        (5, 901),
+        (7, 902),
+        (9, 902),
+        (10, 903),
+        (11, 904),
+        (12, 905),
+        (17, 906),
+    ] {
+        assert_eq!(index.facts_ordinal(seq), Some(ordinal), "{seq}");
+    }
+    for seq in [0, 4, 8, 13, 18, u64::MAX] {
+        assert_eq!(index.facts_ordinal(seq), None);
+    }
+}
+
 /// A tool result with a text part, then one media part per image.
 fn reply(run: &str, id: &str, images: &[&[u8]]) -> Record {
     let mut parts = vec![serde_json::json!({"kind": "text", "text": "photos"})];
@@ -231,6 +267,261 @@ fn media_objects(backend: &MemoryBackend) -> Vec<String> {
         .into_iter()
         .filter(|name| name.contains("/a/") && name.contains("-media-"))
         .collect()
+}
+
+#[test]
+fn private_batches_validate_every_medium_before_any_write() {
+    use broca_records::floor::PREPAID_REFUSAL_FEATURE;
+
+    block_on(async {
+        let images = [b"first image".as_slice(), b"second image".as_slice()];
+        let mismatched = [images[0], b"wrong second image".as_slice()];
+        let backend = MemoryBackend::default();
+        let key = deployment(Cipher::None);
+        let mut session = Session::create(&backend, addr(), triple(), &key, false)
+            .await
+            .unwrap();
+        let before_head = backend.read_head(&addr()).await.unwrap();
+        let (log, _) = session.open_log();
+        let end = backend.log_end(&addr(), &log).await.unwrap();
+        let before_log = backend.read_log(&addr(), &log, 0..end).await.unwrap();
+        let before_objects = backend.object_names(&addr());
+
+        let Record::RunStart(mut marked) = start("r", "send-key") else {
+            unreachable!()
+        };
+        marked.refuse_spend_limit = Some(true);
+        let records = [Record::RunStart(marked.clone()), reply("r", "c", &images)];
+        let error = session
+            .append_media(&records, parts(1, &mismatched), true)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            SessionError::Media(MediaError::Mismatch { record: 1, part: 2 })
+        ));
+        assert_eq!(backend.object_names(&addr()), before_objects);
+
+        let Record::Input(mut photo) = input("r", "photos") else {
+            unreachable!()
+        };
+        photo.message = photo_message("photos", &images).into();
+        let records = [Record::RunStart(marked), Record::Input(photo)];
+        let error = session
+            .append_input_media(&records, blocks(1, 0, &mismatched), true)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            SessionError::Media(MediaError::Mismatch { record: 1, part: 2 })
+        ));
+        assert_eq!(backend.object_names(&addr()), before_objects);
+
+        let result = session
+            .prepare_import_without_receipt(&records, blocks(1, 0, &mismatched), Vec::new())
+            .await;
+        assert!(matches!(
+            result,
+            Err(SessionError::Media(MediaError::Mismatch {
+                record: 1,
+                part: 2
+            }))
+        ));
+        assert_eq!(backend.object_names(&addr()), before_objects);
+        assert_eq!(backend.read_head(&addr()).await.unwrap(), before_head);
+        assert_eq!(backend.log_end(&addr(), &log).await.unwrap(), end);
+        assert_eq!(
+            backend.read_log(&addr(), &log, 0..end).await.unwrap(),
+            before_log
+        );
+        assert!(!session.head().names(PREPAID_REFUSAL_FEATURE));
+    });
+}
+
+#[test]
+fn placement_only_tool_media_keeps_the_legacy_write_order() {
+    block_on(async {
+        for placed in [false, true] {
+            let backend = MemoryBackend::default();
+            let mut session =
+                Session::create(&backend, addr(), triple(), &deployment(Cipher::None), false)
+                    .await
+                    .unwrap();
+            let Record::RunStart(mut start) = start("r", "send-key") else {
+                unreachable!()
+            };
+            if placed {
+                start.submission_id = Some("sub-r".into());
+                start.run_choices = Some(
+                    serde_json::json!({"record": {"queued_placement_id": "r:0123456789abcdef"}}),
+                );
+                assert!(start.queued_placement_id().unwrap().is_some());
+            }
+            let records = [
+                Record::RunStart(start),
+                reply("r", "c", &[b"first", b"second"]),
+            ];
+            let error = session
+                .append_media(&records, parts(1, &[b"first", b"wrong"]), true)
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                error,
+                SessionError::Media(MediaError::Mismatch { record: 1, part: 2 })
+            ));
+            assert_eq!(media_objects(&backend).len(), 1);
+        }
+    });
+}
+
+fn invalid_follow() -> Record {
+    let Record::RunStart(mut start) = start("other", "other-send") else {
+        unreachable!()
+    };
+    start.model_follow = Some(Box::new(ModelFollow {
+        tier: Some("invalid".into()),
+    }));
+    Record::RunStart(start)
+}
+
+#[test]
+fn input_media_append_refuses_invalid_model_choice_without_storing_objects() {
+    block_on(async {
+        let backend = MemoryBackend::default();
+        let mut session =
+            Session::create(&backend, addr(), triple(), &deployment(Cipher::None), false)
+                .await
+                .unwrap();
+        let a = b"queued image".as_slice();
+        let records = [queued("sub", &[a]), invalid_follow()];
+        let at = session.next_seq();
+        let error = session
+            .append_input_media(&records, blocks(0, 0, &[a]), true)
+            .await;
+        assert!(
+            media_objects(&backend).is_empty(),
+            "a refused batch must not publish input media"
+        );
+        assert!(
+            matches!(error, Err(SessionError::InvalidModelChoice(_))),
+            "{error:?}"
+        );
+        assert_eq!(session.next_seq(), at);
+        session
+            .append_input_media(&records[..1], blocks(0, 0, &[a]), true)
+            .await
+            .unwrap();
+        assert_eq!(media_objects(&backend).len(), 1);
+        session.close().await.unwrap();
+    });
+}
+
+#[test]
+fn tool_media_append_refuses_invalid_model_choice_without_storing_objects() {
+    block_on(async {
+        let backend = MemoryBackend::default();
+        let mut session =
+            Session::create(&backend, addr(), triple(), &deployment(Cipher::None), false)
+                .await
+                .unwrap();
+        let mid = session.message_id(2);
+        session
+            .append(
+                &[start("run", "send"), input("run", "photo"), facts(1, mid)],
+                true,
+            )
+            .await
+            .unwrap();
+        let mid = session.message_id(1);
+        session
+            .append(&[assistant("run", vec![call("c1")]), facts(2, mid)], true)
+            .await
+            .unwrap();
+
+        let a = b"tool image".as_slice();
+        let records = [reply("run", "c1", &[a]), invalid_follow()];
+        let at = session.next_seq();
+        let error = session.append_media(&records, parts(0, &[a]), true).await;
+        assert!(
+            media_objects(&backend).is_empty(),
+            "a refused batch must not publish tool media"
+        );
+        assert!(
+            matches!(error, Err(SessionError::InvalidModelChoice(_))),
+            "{error:?}"
+        );
+        assert_eq!(session.next_seq(), at);
+        session
+            .append_media(&records[..1], parts(0, &[a]), true)
+            .await
+            .unwrap();
+        assert_eq!(media_objects(&backend).len(), 1);
+        session.close().await.unwrap();
+    });
+}
+
+fn billing_binding_is_checked_before_writing_media_objects(cipher: Cipher) {
+    block_on(async {
+        let store = MemoryBackend::default();
+        let mut session = Session::create(&store, addr(), triple(), &deployment(cipher), false)
+            .await
+            .unwrap();
+        let head = store.read_head(&addr()).await.unwrap();
+        let (log, offset) = session.open_log();
+        let bytes = store.read_log(&addr(), &log, 0..offset).await.unwrap();
+        let state = (session.operations.encode(), session.conversation.encode());
+        let images = [b"fixture image".as_slice()];
+        let result = session
+            .append_media(
+                &[
+                    reply("r0", "c0", &images),
+                    binding(false, None, Some(" "), false),
+                ],
+                parts(0, &images),
+                true,
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(SessionError::BillingBindingRefused(
+                "invalid billing binding members"
+            ))
+        ));
+        assert!(store.object_names(&addr()).is_empty());
+
+        let input = queued("sub-1", &images);
+        let result = session
+            .append_input_media(
+                &[input.clone(), start("r0", "s0"), named_link(false)],
+                blocks(0, 0, &images),
+                true,
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(SessionError::BillingBindingRefused(
+                "a previously used session cannot take a first linked billing binding"
+            ))
+        ));
+        assert!(store.object_names(&addr()).is_empty());
+        assert_eq!(store.read_head(&addr()).await.unwrap(), head);
+        assert_eq!(store.log_end(&addr(), &log).await.unwrap(), offset);
+        assert_eq!(
+            store.read_log(&addr(), &log, 0..offset).await.unwrap(),
+            bytes
+        );
+        assert_eq!(
+            (session.operations.encode(), session.conversation.encode()),
+            state
+        );
+        assert!(!session.poisoned());
+        session
+            .append_input_media(&[input], blocks(0, 0, &images), true)
+            .await
+            .unwrap();
+        assert_eq!(media_objects(&store).len(), 1);
+        session.close().await.unwrap();
+    });
 }
 
 /// One run that calls the photo tool once and gets `images`, then answers. Its input is
@@ -671,6 +962,9 @@ fn photo_message(text: &str, images: &[&[u8]]) -> Message {
 /// A queued send whose one message holds `images` after its text.
 fn queued(submission: &str, images: &[&[u8]]) -> Record {
     Record::QueuedSend(QueuedSend {
+        wait_for_account: None,
+        replaces_send_id: None,
+        refuse_spend_limit: None,
         named_speaker: None,
         kept_notice: None,
         media: Vec::new(),
@@ -700,6 +994,67 @@ fn blocks(record: usize, message: u32, images: &[&[u8]]) -> Vec<NewInputMedia> {
             bytes: bytes.to_vec(),
         })
         .collect()
+}
+
+fn spend_mode_conflicts_refuse_before_storing_input_media(cipher: Cipher) {
+    block_on(async {
+        let store = MemoryBackend::default();
+        let addr = addr();
+        let mut session =
+            Session::create(&store, addr.clone(), triple(), &deployment(cipher), false)
+                .await
+                .unwrap();
+        let before_head = store.read_head(&addr).await.unwrap();
+        let before_objects = store.object_names(&addr);
+        let first = session.next_seq();
+        let images = [b"queued image".as_slice()];
+        for (before, after) in [(None, Some(true)), (Some(true), None), (None, Some(false))] {
+            let Record::QueuedSend(mut send) = queued("submission", &images) else {
+                unreachable!();
+            };
+            send.refuse_spend_limit = before;
+            let Record::RunStart(mut start) = start("r", "send-key") else {
+                unreachable!();
+            };
+            start.submission_id = Some(send.submission_id.clone());
+            start.refuse_spend_limit = after;
+            let error = session
+                .append_input_media(
+                    &[Record::QueuedSend(send), Record::RunStart(start)],
+                    blocks(0, 0, &images),
+                    true,
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(error, SessionError::Fold(why) if why.contains("RefuseSpendLimit")));
+            assert_eq!(
+                store.object_names(&addr),
+                before_objects,
+                "wrote input media before refusing the batch"
+            );
+            assert_eq!(store.read_head(&addr).await.unwrap(), before_head);
+            assert_eq!(session.next_seq(), first);
+            assert!(session.operations.queue.is_empty());
+            assert!(!session.poisoned());
+        }
+        let Record::QueuedSend(mut send) = queued("submission", &images) else {
+            unreachable!();
+        };
+        send.refuse_spend_limit = Some(true);
+        let (seq, records) = session
+            .append_input_media(&[Record::QueuedSend(send)], blocks(0, 0, &images), true)
+            .await
+            .unwrap();
+        assert_eq!(seq, first);
+        let [Record::QueuedSend(send)] = records.as_slice() else {
+            unreachable!();
+        };
+        assert_eq!(send.media.len(), 1);
+        assert_eq!(store.object_names(&addr).len(), before_objects.len() + 1);
+        assert!(session
+            .head()
+            .names(broca_records::floor::PREPAID_REFUSAL_FEATURE));
+    });
 }
 
 /// A queued send's and a steer's media are stored under the record that accepts them, durable

@@ -11,6 +11,8 @@ use broca_session_store::{
 mod adopted;
 #[path = "store_moves/harness_freeze.rs"]
 mod harness_freeze;
+#[path = "store_moves/replacement.rs"]
+mod replacement;
 #[path = "store_moves/sealed_history.rs"]
 mod sealed_history;
 
@@ -30,6 +32,7 @@ async fn rig_awaiting_key(
     std::fs::create_dir_all(&path).unwrap();
     let slot = Arc::new(broca_module::store_open::StoreSlot::awaiting_key(&path, 7));
     let setup = broca_module::store_open::StoreRuntimeSetup {
+        outgoing_receipts: None,
         state_root: path.clone(),
         executor: Arc::new(NoRuns),
         idle_ttl: std::time::Duration::from_secs(60),
@@ -203,6 +206,12 @@ async fn store_move_plain_and_encrypted_roundtrip_release_and_move_back() {
                     "session.send",
                     json!({"prompt":"hi", "model":{"provider":"stub","model":"m"}}),
                 )
+                .await,
+            "session_moving",
+        );
+        assert_code(
+            reader
+                .management("session.stop_all", json!({"request_id": "stop"}))
                 .await,
             "session_moving",
         );

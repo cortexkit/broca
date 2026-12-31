@@ -33,6 +33,7 @@ pub(super) struct Prepared {
     earlier: Earlier,
     pub(super) converted: broca_neutral::Converted,
     records: Records,
+    gone_media: usize,
     /// For a chat with a compaction provider, what its list is made with beside the messages.
     listing: Option<MoveSetup>,
 }
@@ -101,6 +102,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             ))));
         };
         let prepared = self.prepare_move_in(&command).await.map_err(stays)?;
+        let gone_media = prepared.gone_media;
         // The names come first: from the moment the session needs a part, nobody may delete it.
         let naming = self.session.address().clone();
         let earlier = &prepared.earlier.beginning.earlier;
@@ -116,6 +118,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         staging.discard(&attempt);
         drop(named);
         let receipt = written?;
+        if gone_media != 0 {
+            tracing::warn!(target: "store_import", count = gone_media, "imported a chat with missing media");
+        }
         Ok(StoreOutcome::MovedIn(self.moved_in(&receipt)))
     }
 
@@ -158,6 +163,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             None => None,
         };
         let media = package::read_media(command.packages.as_ref(), &package).await?;
+        let gone_media = media.values().filter(|bytes| bytes.is_none()).count();
         let made = {
             let (package, command) = (Arc::clone(&package), command.clone());
             let start = earlier.beginning.start;
@@ -185,6 +191,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             earlier,
             converted,
             records,
+            gone_media,
             listing,
         })
     }
@@ -206,6 +213,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             earlier,
             converted,
             records,
+            gone_media: _,
             listing,
         } = prepared;
         let backend = staging

@@ -21,16 +21,10 @@ fn the_first_two_principals_answer_scope_adoption_as_all_do() {
             module_id: module_id.into(),
         })
         .collect();
-    let owner = Owner {
-        episodes: 4,
-        first_principal: Some(reserved("a")),
-        any_unrecorded_principal: false,
-        principals: vec![reserved("a"), reserved("b")],
-        scope: None,
-        first_start: None,
-        adopted_session_class: None,
-        opened_plan: None,
-    };
+    let mut owner = Owner::default();
+    owner.episodes = 4;
+    owner.first_principal = Some(reserved("a"));
+    owner.principals = vec![reserved("a"), reserved("b")];
     let kept = ownership(&owner).unwrap().recorded_principals;
     for asked in all.iter().chain(std::iter::once(&BindPrincipal::Reserved {
         module_id: "e".into(),

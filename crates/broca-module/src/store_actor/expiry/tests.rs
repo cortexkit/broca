@@ -22,6 +22,8 @@ fn start(run: &str, ts: u64) -> Record {
     Record::RunStart(Box::new(RunStart {
         imported_ids: None,
         render_identity: None,
+        model_follow: None,
+        refuse_spend_limit: None,
         message_marks: None,
         named_speaker: None,
         kept_notice: None,
@@ -177,6 +179,7 @@ async fn first_retained_send_after_open_does_not_read_the_sealed_transcript() {
     actor
         .handle(LineageCmd::Send {
             send: crate::session_cmd::ActorSend {
+                opening_agent_id: None,
                 list_wait: Default::default(),
                 session_class: None,
                 retention: Some(SECONDS + 1),
@@ -234,6 +237,9 @@ async fn ledger_retention_matches_the_full_fold_across_seal_and_reopen() {
         ),
         (
             Record::QueuedSend(QueuedSend {
+                wait_for_account: None,
+                replaces_send_id: None,
+                refuse_spend_limit: None,
                 submission_id: "sub-queued".into(),
                 send_id: None,
                 input: Vec::new(),

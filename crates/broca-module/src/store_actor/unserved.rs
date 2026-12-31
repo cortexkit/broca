@@ -8,6 +8,9 @@ use super::*;
 pub(super) fn reopen(command: LineageCmd) {
     const CLOSING: &str = "session actor is closing";
     match command {
+        LineageCmd::ObserveOwnerPayer { reply, .. } => {
+            let _ = reply.send(crate::session_cmd::OwnerPayerReply::Closed);
+        }
         LineageCmd::RepairRetention { reply } => {
             let _ = reply.send(Err(CLOSING.into()));
         }
@@ -39,6 +42,7 @@ pub(super) fn reopen(command: LineageCmd) {
         LineageCmd::Retract { reply, .. } => {
             let _ = reply.send(RetractOutcome::Reopen);
         }
+        LineageCmd::StopAll(ask) => drop(ask),
         LineageCmd::SessionAdopt { reply, .. } => drop(reply),
         LineageCmd::Promote { reply, .. } => drop(reply),
         LineageCmd::SessionRefresh { reply, .. } => {
@@ -81,6 +85,9 @@ pub(super) fn reopen(command: LineageCmd) {
 /// Answers a command this actor doesn't serve yet with its refusal, writing nothing.
 pub(super) fn refuse(command: LineageCmd) {
     match command {
+        LineageCmd::ObserveOwnerPayer { reply, .. } => {
+            let _ = reply.send(crate::session_cmd::OwnerPayerReply::Refused);
+        }
         LineageCmd::CutLock { reply, .. } => {
             let (release, _) = oneshot::channel();
             let _ = reply.send(crate::actor::CutLockReply {
@@ -150,6 +157,7 @@ pub(super) fn refuse(command: LineageCmd) {
         | LineageCmd::Status { .. }
         | LineageCmd::Cancel { .. }
         | LineageCmd::CancelFrom { .. }
+        | LineageCmd::StopAll(_)
         | LineageCmd::Retract { .. }
         | LineageCmd::Promote { .. }
         | LineageCmd::SessionAdopt { .. }

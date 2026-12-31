@@ -232,7 +232,8 @@ pub fn chain_base(body: &[u8]) -> Result<ChainBase, String> {
 /// A small record of either stream, built from the input: log and segment entry points need
 /// records that decode, and what they hold doesn't matter to those readers.
 pub fn small_record(input: &mut Input<'_>) -> Record {
-    match input.byte() % 4 {
+    let selector = input.byte();
+    match selector % 4 {
         0 => Record::StepStart(StepStart {
             run_id: input.string(),
             step_id: input.number(),
@@ -240,6 +241,7 @@ pub fn small_record(input: &mut Input<'_>) -> Record {
             started_at_ms: None,
             account_ref: None,
             steers: Vec::new(),
+            answer_check: (selector & 4 != 0).then_some(true),
         }),
         1 => Record::Marker(Marker {
             view_version: input.number(),
@@ -627,12 +629,22 @@ fn head_checkpoint_in(data: &[u8], cipher: Cipher) {
                 }
             };
             let sealed = head::seal(&head, &key);
-            let (opened, _) = head::open(&sealed, &deployment).expect("a sealed head opens");
-            assert_eq!(opened, head);
+            // The input chose the fields. A correctly authenticated but contradictory head
+            // must still fail with its semantic error.
+            let expected = head.check_beginning();
+            let check = |deployment: &DeploymentKey| match (
+                &expected,
+                head::open(&sealed, deployment).map(|(head, _)| head),
+            ) {
+                (Ok(()), Ok(opened)) => assert_eq!(opened, head),
+                (Err(expected), Err(head::HeadError::Decode(error))) => {
+                    assert_eq!(&error, expected)
+                }
+                (expected, result) => panic!("head semantics {expected:?}; open result {result:?}"),
+            };
+            check(&deployment);
             if cipher == Cipher::None {
-                let (opened, _) =
-                    head::open(&sealed, &unloaded).expect("a plain head opens without the key");
-                assert_eq!(opened, head);
+                check(&unloaded);
             }
         }
     }

@@ -12,7 +12,7 @@ struct Router {
     declares: bool,
     discovery: AtomicUsize,
     sent: Mutex<Vec<Value>>,
-    reply: Vec<u8>,
+    reply: Option<Result<Vec<u8>, Vec<u8>>>,
 }
 
 impl Router {
@@ -22,6 +22,10 @@ impl Router {
 
     /// Answers with exactly these bytes.
     fn answering(declares: bool, reply: Vec<u8>) -> Arc<Self> {
+        Self::with_reply(declares, Some(Ok(reply)))
+    }
+
+    fn with_reply(declares: bool, reply: Option<Result<Vec<u8>, Vec<u8>>>) -> Arc<Self> {
         Arc::new(Self {
             declares,
             discovery: AtomicUsize::new(0),
@@ -51,7 +55,10 @@ impl RoutingTransport for Router {
         let request: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(request["method"], ACCOUNT_FOR_OP);
         self.sent.lock().unwrap().push(request["params"].clone());
-        Ok(Ok(self.reply.clone()))
+        match &self.reply {
+            Some(reply) => Ok(reply.clone()),
+            None => std::future::pending().await,
+        }
     }
 }
 
@@ -166,6 +173,221 @@ async fn replay_listed(
     let cache = ListingCache::default();
     cache.store(listing.clone());
     replay_saved_admission(&client, saved, &cache, &|_| false, None).await
+}
+
+#[tokio::test]
+async fn checked_dispatch_exposes_the_admission_and_hold_ends_without_treating_them_as_a_clock() {
+    let (params, saved) = saved(json!({}));
+    let mut reply = chosen("apikey:a", None);
+    reply["result"]["pin"]["admission_valid_until_ms"] = json!(20);
+    reply["result"]["budget_hold"] = json!({"hold_id": "example-hold", "expires_at_ms": 30});
+
+    let router = Router::new(false, reply.clone());
+    let client = RoutingClient::new(router.clone(), AccountSelectionConfig::default());
+    let deadline = tokio::time::Instant::now() + ADMISSION_BUDGET;
+    let (outcome, admission_end) = client.account_for_saved(&saved, deadline).await;
+    assert!(
+        matches!(outcome, AccountForOutcome::Chosen { budget_hold: Some(hold), .. }
+        if hold.expires_at_ms == 30)
+    );
+    assert_eq!(admission_end, Some(20));
+    assert_eq!(
+        router.sent.lock().unwrap().as_slice(),
+        std::slice::from_ref(&params)
+    );
+    assert_eq!(client.counters.get("routed"), 0);
+
+    for (object, field) in [
+        ("pin", "admission_valid_until_ms"),
+        ("budget_hold", "expires_at_ms"),
+        ("account", "method"),
+    ] {
+        let mut malformed = reply.clone();
+        malformed["result"][object]
+            .as_object_mut()
+            .unwrap()
+            .remove(field);
+        let router = Router::new(false, malformed);
+        let client = RoutingClient::new(router.clone(), AccountSelectionConfig::default());
+        let deadline = tokio::time::Instant::now() + ADMISSION_BUDGET;
+        let (outcome, admission_end) = client.account_for_saved(&saved, deadline).await;
+        assert!(
+            matches!(outcome, AccountForOutcome::Unreachable(_)),
+            "missing {field}"
+        );
+        assert_eq!(admission_end, None, "missing {field}");
+        assert_eq!(
+            router.sent.lock().unwrap().as_slice(),
+            std::slice::from_ref(&params)
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn checked_dispatch_uses_the_absolute_deadline_but_spending_replay_keeps_its_budget() {
+    let (params, saved) = saved(json!({}));
+    let router = Router::with_reply(false, None);
+    let client = RoutingClient::new(router.clone(), AccountSelectionConfig::default());
+    let start = tokio::time::Instant::now();
+    let deadline = start + Duration::from_millis(100);
+    tokio::time::advance(Duration::from_millis(40)).await;
+    let (outcome, admission_end) = client.account_for_saved(&saved, deadline).await;
+    assert!(matches!(outcome, AccountForOutcome::NoDecisionWithinBudget));
+    assert_eq!(admission_end, None);
+    assert!((deadline..=deadline + Duration::from_millis(1)).contains(&tokio::time::Instant::now()));
+
+    let start = tokio::time::Instant::now();
+    let choice = replay(&router, &saved, &["apikey:a"]).await;
+    assert!(
+        matches!(choice, Err(ChoiceRefusal::Unavailable(unavailable))
+        if unavailable == RoutingUnavailable::no_decision_within_budget(1500))
+    );
+    assert!((Duration::from_millis(1500)..=Duration::from_millis(1501))
+        .contains(&(tokio::time::Instant::now() - start)));
+    assert_eq!(*router.sent.lock().unwrap(), [params.clone(), params]);
+    assert_eq!(router.discovery.load(Ordering::SeqCst), 0);
+}
+
+type LogFields = BTreeMap<String, String>;
+type LogEvent = (tracing::Level, LogFields);
+
+struct AccountLogs(Arc<Mutex<Vec<LogEvent>>>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for AccountLogs {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        struct Fields(LogFields);
+        impl tracing::field::Visit for Fields {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0.insert(field.name().into(), format!("{value:?}"));
+            }
+
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                self.0.insert(field.name().into(), value.into());
+            }
+        }
+
+        if event.metadata().target() == "accounts" {
+            let mut fields = Fields(BTreeMap::new());
+            event.record(&mut fields);
+            self.0
+                .lock()
+                .unwrap()
+                .push((*event.metadata().level(), fields.0));
+        }
+    }
+}
+
+#[tokio::test]
+async fn spending_replay_keeps_its_mapping_counters_and_log_sentences() {
+    use tracing::instrument::WithSubscriber;
+    use tracing_subscriber::prelude::*;
+
+    let (_, saved) = saved(json!({}));
+    let reply = |value| Ok(serde_json::to_vec(&value).unwrap());
+    let refusal = |code| {
+        Err(serde_json::to_vec(&json!({"code": code,
+        "message": "private-router-message", "detail": {"private": "private-router-detail"}}))
+        .unwrap())
+    };
+    for (expected, answer, counter, warning) in [
+        (
+            "routed",
+            reply(chosen("apikey:a", None)),
+            Some("routed"),
+            None,
+        ),
+        (
+            "invalid_pick",
+            reply(chosen("apikey:b", None)),
+            Some("invalid_pick"),
+            Some(
+                "routing approved an account the saved admission did not offer, or broca no \
+                  longer offers; the run keeps waiting on its spending pause",
+            ),
+        ),
+        (
+            "tier_refused",
+            reply(chosen("apikey:a", Some("fast"))),
+            Some("tier_refused"),
+            Some("the run keeps waiting on its spending pause"),
+        ),
+        (
+            "admission_conflict",
+            refusal("admission_conflict"),
+            Some("refused"),
+            None,
+        ),
+        (
+            "unreachable",
+            refusal("auth_required"),
+            None,
+            Some(
+                "routing gave the saved admission no account; the run keeps waiting on its \
+                  spending pause",
+            ),
+        ),
+    ] {
+        let router = Router::with_reply(false, Some(answer));
+        let client = RoutingClient::new(router.clone(), AccountSelectionConfig::default());
+        let cache = ListingCache::default();
+        cache.store(listing(&["apikey:a"]));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry().with(AccountLogs(events.clone()));
+        let choice = replay_saved_admission(&client, &saved, &cache, &|_| false, None)
+            .with_subscriber(subscriber)
+            .await;
+        let kind = match &choice {
+            Ok(AccountChoice::Routed { .. }) => "routed",
+            Err(ChoiceRefusal::Unavailable(unavailable)) => unavailable.reason.as_str(),
+            Err(ChoiceRefusal::ServiceTier(_)) => "tier_refused",
+            Err(ChoiceRefusal::Refused(refusal)) => {
+                assert_eq!(
+                    refusal.routing_detail.as_deref(),
+                    Some(&json!({"private": "private-router-detail"}))
+                );
+                refusal.routing_code.as_str()
+            }
+            _ => panic!("unexpected spending replay result: {choice:?}"),
+        };
+        assert_eq!(kind, expected);
+        let incremented: Vec<_> = client
+            .counters
+            .snapshot()
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(_, count)| count.as_u64().unwrap() != 0)
+            .map(|(name, count)| (name.clone(), count.as_u64().unwrap()))
+            .collect();
+        assert_eq!(
+            incremented,
+            counter
+                .map(|name| (name.to_owned(), 1))
+                .into_iter()
+                .collect::<Vec<_>>(),
+            "{expected}"
+        );
+        let events = events.lock().unwrap();
+        let warnings: Vec<_> = events
+            .iter()
+            .filter(|(level, _)| *level == tracing::Level::WARN)
+            .map(|(_, fields)| fields["message"].as_str())
+            .collect();
+        assert_eq!(
+            warnings,
+            warning.into_iter().collect::<Vec<_>>(),
+            "{expected}"
+        );
+        if matches!(expected, "admission_conflict" | "unreachable") {
+            let refusal = events
+                .iter()
+                .find(|(_, fields)| fields["message"] == "route.account_for refusal")
+                .unwrap();
+            assert_eq!(refusal.1["error_message"], "<none>");
+            assert!(!format!("{events:?}").contains("private-router-"));
+        }
+        assert_eq!(router.sent.lock().unwrap().len(), 1);
+    }
 }
 
 #[tokio::test]

@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use broca_core::FileLeaseStore;
 use broca_records::session_storage::StorageClass;
-use broca_session_store::backend::{LocalBackend, SessionAddr};
+use broca_session_store::backend::{LocalBackend, SessionAddr, SessionBackend};
 use broca_session_store::keys::Cipher;
 use broca_session_store::record::Placement;
 use broca_session_store::session::MAX_BATCH_RECORDS;
@@ -71,6 +71,162 @@ impl Module {
             .unwrap()
             .expect("the session reads")
     }
+}
+
+#[tokio::test]
+async fn selected_turn_staged_import_uses_head_when_staging_floor_is_missing() {
+    use crate::store_import_stage::ImportStaging;
+    use broca_records::floor::{read_floor, FEATURE_FLOOR_FILENAME, SELECTED_TURN_FEATURE};
+    use broca_session_store::backend::SessionBackend as _;
+    use broca_session_store::record::QueuedSend;
+
+    for cipher in CIPHERS {
+        let rig = Source::new("import-selected-turn");
+        let root = rig.dir.join("state");
+        let store = StorageClass::Durable.store_root(&root);
+        let key = Arc::new(deployment_in(cipher));
+        let backend = LocalBackend::for_state_root(&store, &root);
+        let addr = address();
+        let triple = crate::store_open::triple(&bind());
+        let live = Session::create(backend, addr.clone(), triple.clone(), &key, false)
+            .await
+            .unwrap();
+        let version = live.head_version();
+        let staging = FsImportStaging::new(&root, store.clone(), Arc::clone(&key));
+        let attempt = "selected-turn";
+        let mut staged = live
+            .stage_replacement(staging.begin(attempt).unwrap(), 10, None)
+            .await
+            .unwrap();
+        staged
+            .append(
+                &[Record::QueuedSend(QueuedSend {
+                    submission_id: "synthetic-submission".into(),
+                    send_id: Some("synthetic-send".into()),
+                    input: Vec::new(),
+                    setup: Vec::new(),
+                    ts_ms: None,
+                    receipt: None,
+                    request: Some(
+                        json!({
+                            "model": {"provider_module_id": "synthetic", "model_id": "fixture"},
+                            "service_tier_level": null,
+                        })
+                        .into(),
+                    ),
+                    delivery: Some("selected_turn".into()),
+                    written_at_ms: None,
+                    media: Vec::new(),
+                    message_marks: None,
+                    named_speaker: None,
+                    kept_notice: None,
+                    wait_for_account: None,
+                    replaces_send_id: Some("previous-send".into()),
+                    refuse_spend_limit: None,
+                })],
+                true,
+            )
+            .await
+            .unwrap();
+        staged.close().await.unwrap();
+        live.close().await.unwrap();
+
+        let stage = import_staging_root(&root).join(attempt);
+        let staging_floor = stage.join(FEATURE_FLOOR_FILENAME);
+        assert!(read_floor(&staging_floor)
+            .unwrap()
+            .contains(SELECTED_TURN_FEATURE));
+        std::fs::remove_file(&staging_floor).unwrap();
+        assert!(!staging_floor.exists());
+        let floor = root.join(FEATURE_FLOOR_FILENAME);
+        assert!(read_floor(&floor).unwrap().is_empty());
+        let wal_dir = store.join("logs").join(&addr.0);
+        let before = std::fs::read_dir(&wal_dir).unwrap().count();
+        let backend = LocalBackend::for_state_root(&store, &root);
+        let head_before = backend.read_head(&addr).await.unwrap();
+        std::fs::create_dir(&floor).unwrap();
+        let error = staging.publish(attempt, &addr, version).await.unwrap_err();
+        assert!(
+            error.contains("reader feature couldn't be published"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read_dir(&wal_dir).unwrap().count(), before);
+        assert_eq!(backend.read_head(&addr).await.unwrap(), head_before);
+        assert!(!staging_floor.exists());
+        std::fs::remove_dir(&floor).unwrap();
+
+        staging.publish(attempt, &addr, version).await.unwrap();
+        let live = Session::view(
+            LocalBackend::for_state_root(&store, &root),
+            addr,
+            &triple,
+            &key,
+        )
+        .await
+        .unwrap();
+        assert!(read_floor(&floor).unwrap().contains(SELECTED_TURN_FEATURE));
+        assert_eq!(live.head().features, [SELECTED_TURN_FEATURE]);
+        assert_eq!(live.operations().queue[0].selected_turn, Some(true));
+        assert!(!staging_floor.exists());
+    }
+}
+
+#[tokio::test]
+async fn an_import_retry_serves_the_marked_identity_from_the_existing_receipt() {
+    for cipher in CIPHERS {
+        retry_from_marked_receipt(cipher).await;
+    }
+}
+
+async fn retry_from_marked_receipt(cipher: Cipher) {
+    use crate::serve::ServeHandler;
+
+    let source = Source::new("receipt-with-served-identity");
+    let dir = source.dir.join("state");
+    let module = module(&dir, cipher).await;
+    let first = imported(module.import(&source, "imp-1").await);
+    assert!(!source.path().exists());
+    let key = bind();
+    broca_test_support::wait_until("the imported session to close", || async {
+        match module.registry.slot_state(&key) {
+            None => Ok(()),
+            state => Err(format!("actor slot: {state:?}")),
+        }
+    })
+    .await;
+    let view = module.view().await;
+    let stored_version = view.head().history_version;
+    assert_eq!(first.history_version, stored_version + 1);
+    let class = module.runtime.class_of(&key).unwrap().unwrap();
+    let pointer = view.operations.imported_ids.as_ref().unwrap();
+    let hex = broca_session_store::codec::hex;
+    assert_eq!(first.incarnation, hex(&view.head().incarnation.0));
+    let receipt = format!(
+        "{}/a/{}.{}-import-receipt",
+        hex(&pointer.log.0),
+        &hex(&pointer.generation.0)[..16],
+        pointer.seq,
+    );
+    let backend = module.runtime.class_backend(class);
+    let addr = address();
+    let bytes = backend.get_object(&addr, &receipt).await.unwrap().unwrap();
+    drop(view);
+
+    let identity = crate::store_actor::history_identity_tests::mark(&module.registry, &key).await;
+    assert!(!source.path().exists());
+    let retry = imported(module.import(&source, "imp-1").await);
+    let current = module.registry.head(&key).await.unwrap();
+    assert_ne!(first.incarnation, identity);
+    assert_eq!(retry.incarnation, identity);
+    assert_eq!(retry.incarnation, current.incarnation);
+    assert_eq!(retry.history_version, stored_version + 1);
+    let mut expected = json!(first);
+    expected["incarnation"] = json!(identity);
+    assert_eq!(json!(retry), expected);
+    assert_eq!(
+        backend.get_object(&addr, &receipt).await.unwrap().unwrap(),
+        bytes
+    );
 }
 
 #[tokio::test]

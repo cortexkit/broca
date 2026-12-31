@@ -127,12 +127,14 @@ async fn vault_wait_reader_samples() {
     let waiting = answers(&mut rig).await;
     let head = result(&waiting[2]);
     for reply in &waiting[..2] {
-        let reply: SendReply = serde_json::from_value(result(reply)).unwrap();
+        let body = result(reply);
+        let reply: SendReply = serde_json::from_value(body.clone()).unwrap();
         assert_eq!(reply.state, "pending");
         assert_eq!(
             reply.send_awaits,
             Some(RunAwaits::credential_vault_unavailable(START))
         );
+        assert_eq!(serde_json::to_value(reply).unwrap(), body);
     }
     assert_eq!(head["last_run_state"]["run_id"], earlier_run);
     assert_eq!(head["last_run_state"]["state"], "completed");
@@ -145,13 +147,15 @@ async fn vault_wait_reader_samples() {
     .await;
     let ended = answers(&mut rig).await;
     for reply in &ended[..2] {
-        let reply: SendReply = serde_json::from_value(result(reply)).unwrap();
+        let body = result(reply);
+        let reply: SendReply = serde_json::from_value(body.clone()).unwrap();
         assert_eq!(reply.state, "not_delivered");
         assert_eq!(
             reply.reason.as_deref(),
             Some("credential_vault_unavailable")
         );
         assert!(reply.send_awaits.is_none());
+        assert_eq!(serde_json::to_value(reply).unwrap(), body);
     }
     let run = result(&ended[1])["run_id"].as_str().unwrap().to_owned();
     let status = rig

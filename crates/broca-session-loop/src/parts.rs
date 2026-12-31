@@ -103,6 +103,14 @@ impl PartReadError {
             | SessionError::Poisoned
             | SessionError::ChangeOpen
             | SessionError::RestoreBoundaryRefused(_)
+            | SessionError::SessionHoldRefused(_)
+            | SessionError::AccountWaitRefused(_)
+            | SessionError::SpendCheckWaitRefused { .. }
+            | SessionError::QueuedAdmissionRefused(_)
+            | SessionError::QueuedSpendRetryRefused(_)
+            | SessionError::BillingBindingRefused(_)
+            | SessionError::SpendResumeRefused(_)
+            | SessionError::StepSpendQuestionRefused(_)
             | SessionError::NeedsRecovery => Self::Transient(format!("{error:?}")),
             SessionError::Missing
             | SessionError::Damaged(_)
@@ -110,6 +118,8 @@ impl PartReadError {
             | SessionError::CheckpointLost
             | SessionError::Checkpoint(_)
             | SessionError::Fold(_)
+            | SessionError::QueuedSpendRetryFold(_)
+            | SessionError::StepSpendQuestionFold(_)
             | SessionError::ImportedIdsDamaged(_)
             | SessionError::EnrollmentDamaged(_)
             | SessionError::Backend(BackendError::NoSuchLog | BackendError::Corrupt(_))
@@ -142,7 +152,10 @@ impl PartReadError {
             | SessionError::Log(LogError::BatchTooLarge(_))
             | SessionError::TripleMismatch
             | SessionError::InvalidToolRemovalFacts(_)
+            | SessionError::InvalidModelChoice(_)
             | SessionError::InvalidRoutingAdmission(_)
+            | SessionError::InvalidPrepaidRefusal(_)
+            | SessionError::InvalidAnswerCheckAppend(_)
             | SessionError::UnsupportedImportedDisplay
             | SessionError::BadCut(_)
             | SessionError::ViewNotCarried

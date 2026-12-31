@@ -94,6 +94,7 @@ fn started(seq: u64, run: &str, auth_selection: Option<AuthSelection>) -> Billin
         seq,
         event: BillingEvent::RunStarted {
             run_id: RunId(run.into()),
+            queued_placement_id: None,
             session: session(),
             config: Box::new(run_config(auth_selection)),
             ts_ms: Some(1_790_000_000_000 + seq),

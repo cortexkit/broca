@@ -3444,20 +3444,20 @@ async fn routing_hold_forms_preserve_end_times_without_writing() {
         assert_eq!(refused["routing_code"], "account_hold");
         assert_eq!(refused["provider_code"], "account_limit_exhausted");
         assert_eq!(refused["routing_detail"], detail);
+        assert!(refused.get("resets_at_ms").is_none(), "{refused}");
         if let Some(end) = absolute_end {
-            assert_eq!(refused["resets_at_ms"], end);
+            assert_eq!(refused["routing_detail"]["until_ms"], end);
             let wait = refused["retry_after_s"].as_u64().unwrap();
             assert!((end.saturating_sub(after).div_ceil(1000)
                 ..=end.saturating_sub(before).div_ceil(1000))
                 .contains(&wait));
             assert_eq!(refused["retry_after_secs"], wait as f64);
         } else if let Some(seconds) = relative_seconds {
-            let end = refused["resets_at_ms"].as_u64().unwrap();
-            assert!((before + seconds * 1000..=after + seconds * 1000).contains(&end));
+            assert_eq!(refused["routing_detail"]["retry_after_s"], seconds);
+            assert!(refused["routing_detail"].get("until_ms").is_none());
             assert_eq!(refused["retry_after_s"], seconds);
             assert_eq!(refused["retry_after_secs"], seconds as f64);
         } else {
-            assert!(refused.get("resets_at_ms").is_none());
             assert!(refused.get("retry_after_s").is_none());
             assert!(refused.get("retry_after_secs").is_none());
         }

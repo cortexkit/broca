@@ -11,11 +11,21 @@ use std::io;
 /// digest and size, and refuses with the same [`MediaReadError`] codes, so the render rules in
 /// `media_request` stay one set. A source is unwind safe: a read leaves nothing half changed.
 pub trait MediaBytes: std::fmt::Debug + Send + Sync + std::panic::RefUnwindSafe {
+    /// Whether a complete index proves no record stored these bytes. A missing or unreadable
+    /// object, or an incomplete index, must not give this answer.
+    fn never_stored(&self, _reference: &MediaRef) -> bool {
+        false
+    }
+
     /// The medium's bytes, read afresh and checked against `reference`.
     fn read_verified(&self, reference: &MediaRef) -> Result<Vec<u8>, MediaReadError>;
 }
 
 impl<T: MediaBytes + ?Sized> MediaBytes for std::sync::Arc<T> {
+    fn never_stored(&self, reference: &MediaRef) -> bool {
+        (**self).never_stored(reference)
+    }
+
     fn read_verified(&self, reference: &MediaRef) -> Result<Vec<u8>, MediaReadError> {
         (**self).read_verified(reference)
     }

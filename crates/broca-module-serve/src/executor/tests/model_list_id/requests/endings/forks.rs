@@ -49,6 +49,7 @@ async fn serve_head(broca: &Broca, model: &mut Model, run: &str, output: u64) {
         .route_submission(
             &session(),
             broca_module::session_cmd::ActorSend {
+                opening_agent_id: None,
                 list_wait: Default::default(),
                 session_class: None,
                 retention: None,

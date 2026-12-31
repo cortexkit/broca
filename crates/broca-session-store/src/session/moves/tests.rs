@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
     record::{Input, PartKind, Placement, Record, RunEnd, RunStart},
+    session::tests::billing_binding::{assert_binding, named_link},
     session::{Session, SessionError},
     setup::SetupStore,
 };
@@ -8,15 +9,23 @@ use broca_protocol::{
     caller::RunFinishReason,
     content::{ContentBlock, Message, Role},
 };
+use broca_records::floor::{
+    read_floor, BILLING_BINDING_FEATURE, FEATURE_FLOOR_FILENAME, FORMAT_FLOOR_FILENAME,
+};
 use futures::executor::block_on;
 
 mod catalog_trust;
+mod history_identity;
 mod left;
 mod logical_service_tier;
 mod promotions;
 mod reply_cleaning;
 mod routing_admission;
+mod session_hold;
+mod spend_resume;
 mod tool_removals;
+
+cipher_tests!(billing_binding_move_propagates_only_the_needed_feature);
 
 struct Root(std::path::PathBuf);
 impl Root {
@@ -41,6 +50,82 @@ fn triple() -> SessionTriple {
         harness: "test".into(),
         session: "s".into(),
     }
+}
+
+fn billing_binding_move_propagates_only_the_needed_feature(cipher: Cipher) {
+    block_on(async {
+        let key = DeploymentKey::new(7, &[4; 32]).creating(cipher);
+        for bound in [false, true] {
+            let source = Root::new();
+            let store = LocalBackend::new(&source.0);
+            let mut session = Session::create(&store, addr(), triple(), &key, false)
+                .await
+                .unwrap();
+            let features = |root: &Root| read_floor(&root.0.join(FEATURE_FLOOR_FILENAME)).unwrap();
+            assert!(!session.head().names(BILLING_BINDING_FEATURE));
+            assert!(features(&source).is_empty());
+            if bound {
+                session.append(&[named_link(false)], true).await.unwrap();
+            }
+            session
+                .append(
+                    &[Record::RunStart(Box::new(fixture_run_start(Vec::new())))],
+                    true,
+                )
+                .await
+                .unwrap();
+            let latch = named_link(true);
+            if bound {
+                session
+                    .append(std::slice::from_ref(&latch), true)
+                    .await
+                    .unwrap();
+            }
+            session.seal(None, 100).await.unwrap();
+            assert_eq!(session.head().names(BILLING_BINDING_FEATURE), bound);
+            assert_eq!(features(&source).contains(BILLING_BINDING_FEATURE), bound);
+            if !bound {
+                assert!(features(&source).is_empty());
+                assert!(!source.0.join(FORMAT_FLOOR_FILENAME).exists());
+            }
+            session.close().await.unwrap();
+
+            let (_, version) = store.read_head(&addr()).await.unwrap().unwrap();
+            let export = Export::pinned(&store, &addr(), version, "durable", &key)
+                .await
+                .unwrap();
+            let staging = Root::new();
+            let destination = Root::new();
+            export.stage(&staging.0, &addr(), &key).await.unwrap();
+            assert!(features(&destination).is_empty());
+            export
+                .activate(&staging.0, &destination.0, &addr(), &key, &destination.0)
+                .unwrap();
+            assert_eq!(
+                features(&destination).contains(BILLING_BINDING_FEATURE),
+                bound
+            );
+            let floor = std::fs::read(destination.0.join(FORMAT_FLOOR_FILENAME)).unwrap();
+            let expected: &[u8] = if bound {
+                b"{\"floors\":{\"sessions\":38}}\n"
+            } else {
+                b"{\"floors\":{\"sessions\":8}}\n"
+            };
+            assert_eq!(floor, expected);
+
+            let moved = LocalBackend::new(&destination.0);
+            let reopened = Session::load(&moved, addr(), &triple(), &key)
+                .await
+                .unwrap();
+            assert_eq!(reopened.head().names(BILLING_BINDING_FEATURE), bound);
+            if bound {
+                assert_binding(&reopened.operations.owner, &latch);
+            } else {
+                assert!(reopened.operations.owner.billing_binding().is_none());
+            }
+            reopened.close().await.unwrap();
+        }
+    });
 }
 
 async fn history<'a>(
@@ -149,6 +234,8 @@ fn fixture_run_start(setup: Vec<crate::record::PartRef>) -> RunStart {
         kept_notice: None,
         imported_ids: None,
         render_identity: None,
+        model_follow: None,
+        refuse_spend_limit: None,
         message_marks: None,
         submission_id: None,
         send_id: None,
@@ -247,6 +334,9 @@ fn tool_routes_queued_first_plan_fences_its_receipt_before_a_crash_and_drain() {
             br#""{\"tool_items\":[{\"provider\":\"aft\",\"routes\":{\"argument\":\"machine\",\"description\":\"Paired computer\",\"values\":[{\"value\":\"here\",\"provider\":\"aft\"}]}}]}""#,
         ).await.unwrap();
         let queued = Record::QueuedSend(crate::record::QueuedSend {
+            wait_for_account: None,
+            replaces_send_id: None,
+            refuse_spend_limit: None,
             submission_id: "queued-first-plan".into(),
             send_id: Some("first-plan".into()),
             input: vec![Message::new(
@@ -415,6 +505,8 @@ fn record_fields_floor_fences_a_move_without_declared_features() {
 
 #[test]
 fn ciphertext_and_plain_exports_roundtrip_with_setup_deduplication() {
+    use broca_records::floor::{self, FEATURE_FLOOR_FILENAME, FORMAT_FLOOR_FILENAME};
+
     block_on(async {
         for cipher in [Cipher::XChaCha20Poly1305, Cipher::None] {
             let source = Root::new();
@@ -422,7 +514,17 @@ fn ciphertext_and_plain_exports_roundtrip_with_setup_deduplication() {
             let destination = Root::new();
             let deployment = DeploymentKey::new(7, &[4; 32]).creating(cipher);
             let store = LocalBackend::new(&source.0);
+            let source_feature_floor = source.0.join(FEATURE_FLOOR_FILENAME);
+            let source_format_floor = source.0.join(FORMAT_FLOOR_FILENAME);
+            floor::raise_floor(&source_feature_floor, &[floor::SESSION_STORAGE_FEATURE]).unwrap();
+            let source_features = std::fs::read(&source_feature_floor).unwrap();
+            let source_format = std::fs::read(&source_format_floor).unwrap();
             let session = history(&store, &deployment).await;
+            assert!(!session
+                .head()
+                .features
+                .iter()
+                .any(|name| name == floor::ANSWER_CHECK_FEATURE));
             let before = (
                 session.conversation.encode(),
                 session.operations.encode(),
@@ -495,6 +597,26 @@ fn ciphertext_and_plain_exports_roundtrip_with_setup_deduplication() {
             let view = Session::view(&receiver, addr(), &triple(), &deployment)
                 .await
                 .unwrap();
+            assert!(!view
+                .head()
+                .features
+                .iter()
+                .any(|name| name == floor::ANSWER_CHECK_FEATURE));
+            let features =
+                std::fs::read_to_string(destination.0.join(FEATURE_FLOOR_FILENAME)).unwrap();
+            assert!(!features
+                .lines()
+                .any(|name| name == floor::ANSWER_CHECK_FEATURE));
+            let format: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(destination.0.join(FORMAT_FLOOR_FILENAME)).unwrap(),
+            )
+            .unwrap();
+            assert!(format["floors"]["sessions"].as_u64().unwrap() < 27);
+            assert_eq!(
+                std::fs::read(source_feature_floor).unwrap(),
+                source_features
+            );
+            assert_eq!(std::fs::read(source_format_floor).unwrap(), source_format);
             assert_eq!(
                 (
                     view.conversation.encode(),
@@ -792,6 +914,69 @@ fn frame_fault_names_the_first_bad_or_unfinished_frame() {
         header[0] ^= 1;
         std::fs::write(&path, &header).unwrap();
         assert_eq!(frame_fault(&path, end).unwrap(), Some(0));
+    });
+}
+
+#[test]
+fn a_new_local_setup_is_a_difference_not_a_missing_part() {
+    block_on(async {
+        for cipher in [Cipher::None, Cipher::XChaCha20Poly1305] {
+            let root = Root::new();
+            let store = LocalBackend::new(&root.0);
+            let key = DeploymentKey::new(1, &[7; 32]).creating(cipher);
+            let mut session = history(&store, &key).await;
+            let version = session.position().version;
+            let cut = Export::pinned(&store, &addr(), version, "durable", &key)
+                .await
+                .unwrap();
+            assert!(cut
+                .matches_pinned(&store, &addr(), version, &key)
+                .await
+                .unwrap());
+
+            let setup = key.setup_key_for(cipher).unwrap();
+            let (part, _) = SetupStore::new(&store, &setup)
+                .put(PartKind::SystemText, b"local setup after restore")
+                .await
+                .unwrap();
+            let mut start = fixture_run_start(vec![part]);
+            start.run_id = "new-local-run".into();
+            session
+                .append(&[Record::RunStart(Box::new(start))], true)
+                .await
+                .unwrap();
+            let current = session.position().version;
+            let local = Export::pinned(&store, &addr(), current, "durable", &key)
+                .await
+                .unwrap();
+            let added = local
+                .files
+                .keys()
+                .find(|name| {
+                    (name.starts_with("setup/") || name.starts_with("setup-plain/"))
+                        && !cut.files.contains_key(*name)
+                })
+                .unwrap();
+            assert!(local
+                .matches_pinned(&store, &addr(), current, &key)
+                .await
+                .unwrap());
+            assert!(!cut
+                .matches_pinned(&store, &addr(), current, &key)
+                .await
+                .unwrap());
+
+            // A genuinely missing local part still prevents a comparison.
+            std::fs::remove_file(root.0.join(added)).unwrap();
+            assert!(cut
+                .matches_pinned(&store, &addr(), current, &key)
+                .await
+                .is_err());
+            assert!(local
+                .matches_pinned(&store, &addr(), current, &key)
+                .await
+                .is_err());
+        }
     });
 }
 

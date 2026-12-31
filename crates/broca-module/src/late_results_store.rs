@@ -18,6 +18,7 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
 mod shared_commit;
+pub mod spending;
 use shared_commit::{Change, SharedCommits};
 
 pub(crate) const REGISTRATION_MARKER: &str = "late-results-registered";
@@ -183,6 +184,7 @@ pub struct LateResultsStore {
     connection: Arc<Mutex<Connection>>,
     /// The writes of running turns. Everything else locks the connection itself.
     shared: Arc<SharedCommits>,
+    spending: Mutex<spending::Bookkeeping>,
     path: PathBuf,
     held_history: std::sync::atomic::AtomicBool,
     /// The providers with a registered call that ended since their feed was last read for such
@@ -313,6 +315,7 @@ impl LateResultsStore {
         let store = Self {
             shared: SharedCommits::new(Arc::clone(&connection), root.to_path_buf(), copy_number),
             connection,
+            spending: Mutex::default(),
             path,
             held_history: std::sync::atomic::AtomicBool::new(false),
             ended_calls: Mutex::default(),

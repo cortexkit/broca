@@ -618,6 +618,7 @@ impl Module {
         Box::pin(self.registry.route_submission(
             &self.key,
             crate::session_cmd::ActorSend {
+                opening_agent_id: None,
                 list_wait: Default::default(),
                 session_class: None,
                 retention: None,
@@ -651,6 +652,7 @@ impl Module {
             .route_submission(
                 &self.key,
                 crate::session_cmd::ActorSend {
+                    opening_agent_id: None,
                     list_wait: Default::default(),
                     session_class: None,
                     retention: None,
@@ -677,6 +679,7 @@ impl Module {
             .route_submission(
                 &self.key,
                 crate::session_cmd::ActorSend {
+                    opening_agent_id: None,
                     list_wait: Default::default(),
                     session_class: None,
                     retention: None,
@@ -1027,6 +1030,7 @@ fn shape(reply: StoreReadReply) -> String {
             Ok(reply) => serde_json::to_value(reply).unwrap().to_string(),
             Err(error) => format!("{error:?}"),
         },
+        StoreReadReply::SendStatusMiss { .. } => panic!("a live-only read requested miss evidence"),
     }
 }
 
@@ -1294,6 +1298,8 @@ async fn compare_reads_at_every_step_at() {
             assigned: None,
             send_id: "never-sent".into(),
             principal: Some(super::differential::core()),
+            include_replaced: false,
+            recheck_access: false,
         },
     ] {
         assert!(
@@ -2168,6 +2174,8 @@ async fn a_queued_sends_status_is_answered_from_memory() {
         assigned: Some(RunId("r2".into())),
         send_id: "k2".into(),
         principal: None,
+        include_replaced: false,
+        recheck_access: false,
     };
     let answered = |when: &'static str, requests: Vec<StoreReadRequest>| {
         let m = &m;
@@ -2283,6 +2291,8 @@ async fn in_memory_reads_refuse_only_where_they_did_before() {
             assigned: Some(run(id)),
             send_id: key.into(),
             principal: None,
+            include_replaced: false,
+            recheck_access: false,
         });
     }
     requests.extend(reads(&[]));
@@ -2393,6 +2403,8 @@ async fn a_running_sessions_stored_read_keeps_no_view_and_projects_no_stream_hea
             assigned: Some(RunId(run.into())),
             send_id: key.into(),
             principal: None,
+            include_replaced: false,
+            recheck_access: false,
         };
         assert_eq!(shape(m.served(&poll).await), shape(m.fresh(&poll).await));
         crate::serve::ServeHandler::authorize_session_read(

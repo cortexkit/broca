@@ -143,6 +143,7 @@ impl Side {
             .route_submission(
                 &self.key,
                 crate::session_cmd::ActorSend {
+                    opening_agent_id: None,
                     list_wait: Default::default(),
                     session_class: None,
                     retention: None,
@@ -673,6 +674,59 @@ async fn a_cursor_changed_after_issue_is_refused() {
         Err(ServeError::InvalidParams { field, .. }) => assert_eq!(field, "after"),
         other => panic!("a changed cursor was served: {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn a_displaced_tool_calls_cursor_is_refused_without_changing_the_calls() {
+    let steps = vec![reads("a1", &["c1", "c2"]), text_step("a2", "done")];
+    let store = side(steps, None, Cipher::None).await;
+    store.send("r1", "first").await;
+    store.idle().await;
+    store.closed().await;
+    let old = store.calls("r1", None, Some(1)).await.unwrap();
+    let old_next = old.next.unwrap();
+    let second = store
+        .calls("r1", Some(old_next.clone()), Some(1))
+        .await
+        .unwrap();
+    assert!(second.next.is_none());
+    let rows = [&old.calls[0], &second.calls[0]];
+    assert_ne!(rows[0].call_key, rows[1].call_key);
+    for row in rows {
+        assert!(row.call_key.is_some());
+        assert!(row.result_bytes.is_some_and(|size| size > 0));
+    }
+    let before = store.registry.head(&store.key).await.unwrap();
+    let physical = before.incarnation;
+    let namespace = store
+        .registry
+        .output_ref_namespace(&store.key, &physical)
+        .await
+        .unwrap();
+    assert_eq!(namespace, physical);
+
+    let served = super::history_identity_tests::mark(&store.registry, &store.key).await;
+    let after = store.registry.head(&store.key).await.unwrap();
+    assert_eq!(after.incarnation, served);
+    assert_ne!(physical, served);
+    assert_eq!(after.history_version, before.history_version);
+    let refused = store.calls("r1", Some(old_next.clone()), Some(1)).await;
+    assert!(matches!(refused, Err(ServeError::InvalidParams { field, .. }) if field == "after"));
+    let first = store.calls("r1", None, Some(1)).await.unwrap();
+    let fresh = first.next.expect("the marked run has a second page");
+    assert_ne!(fresh, old_next);
+    let next = store.calls("r1", Some(fresh), Some(1)).await.unwrap();
+    assert!(next.next.is_none());
+    assert_eq!(json!(first.calls), json!(old.calls));
+    assert_eq!(json!(next.calls), json!(second.calls));
+    assert_eq!(
+        store
+            .registry
+            .output_ref_namespace(&store.key, &served)
+            .await
+            .unwrap(),
+        namespace
+    );
 }
 
 /// A page names each call's result by its size only: the result's content never appears.

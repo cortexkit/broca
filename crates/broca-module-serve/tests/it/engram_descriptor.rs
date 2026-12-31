@@ -61,6 +61,9 @@ fn the_tracked_descriptor_declares_brocas_entries_with_their_classes() {
         ("broca/media-uploads", "excluded", "filetree"),
         ("broca/leases", "device-local", "filetree"),
         ("broca/request-dumps", "device-local", "filetree"),
+        ("broca/restore-kept", "device-local", "filetree"),
+        ("broca/restore-sends", "device-local", "filetree"),
+        ("broca/restore-sends-pointer", "device-local", "filetree"),
         ("broca/run-index", "rebuild", "whole-db"),
         // System One's batch store keeps caller text for seven days by ruling; a backup
         // generation would keep it longer.
@@ -95,18 +98,26 @@ fn the_tracked_descriptor_declares_brocas_entries_with_their_classes() {
         ("broca/session-store-moves", "session-store-moves"),
         ("broca/part-names", "part-names"),
         ("broca/media-uploads", "media-uploads"),
+        ("broca/restore-kept", "restore-kept"),
+        ("broca/restore-sends", "restore-sends"),
+        ("broca/restore-sends-pointer", "restore-sends.json"),
     ] {
         let entry = entries.iter().find(|e| e["entry_id"] == id).unwrap();
         assert_eq!(entry["path"], path, "{id} must describe `{path}/`");
     }
     // Engram refuses an `excluded` entry without a non-empty reason, and shows the reason in
     // `backup.status`, so every deliberate omission must say why.
-    for entry in entries.iter().filter(|e| e["class"] == "excluded") {
+    for entry in entries.iter().filter(|e| {
+        e["class"] == "excluded"
+            || e["entry_id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("broca/restore-"))
+    }) {
         assert!(
             entry["reason"]
                 .as_str()
                 .is_some_and(|reason| !reason.trim().is_empty()),
-            "{} is excluded without a reason",
+            "{} is omitted from backups without a reason",
             entry["entry_id"]
         );
     }

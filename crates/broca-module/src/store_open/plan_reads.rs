@@ -246,11 +246,7 @@ impl PlanReads {
 fn can_keep<B: SessionBackend>(session: &Session<B>) -> bool {
     matches!(session.head().residence, Residence::Local(()))
         && !crate::store_actor::recovery_changes_reads(&session.operations)
-        && !session
-            .operations
-            .queue
-            .iter()
-            .any(|pending| super::recovery::opening_drains(pending, None))
+        && !super::recovery::opening_drains(&session.operations, None)
 }
 
 /// Store exact-length buffers so the size cap counts the payload, not a JSON estimate of

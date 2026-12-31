@@ -16,6 +16,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     fn run_closing(&self, run: &Run) -> bool {
         run.finished.is_some()
             || run.cancel.is_some()
+            || self.pending_terminal(&run.run_id)
             || self
                 .run
                 .as_ref()
@@ -71,6 +72,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let Some(reason) = self.held_release_pending.take() else {
             return;
         };
+        if self.inert_run() {
+            return;
+        }
         if let Err(error) = self.release_open_holds(reason).await {
             warn_refusal(&self.key, None, "read open tool holds for a steer", error);
         }
@@ -129,11 +133,85 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     }
 
     pub(super) async fn rearm_held_release(&mut self) {
-        if !self.freeze_keeps_run() && self.pending_person_steer().await {
+        if !self.inert_run() && !self.freeze_keeps_run() && self.pending_person_steer().await {
             self.held_release_pending
                 .get_or_insert(SteerYield::PersonMessage);
             self.release_held_after_steer().await;
         }
+    }
+
+    pub(super) async fn takes_queued_steer(&self, id: &str) -> bool {
+        if self.inert_run() || self.inert_send(id) {
+            return false;
+        }
+        if self.session.operations().has_spend_retries() {
+            return self.guarded_step_steers().await.contains(id);
+        }
+        match self
+            .session
+            .operations()
+            .queue
+            .iter()
+            .find(|send| send.submission_id == id)
+        {
+            Some(send) => self.pending_original(send).await.allows_action(),
+            None => !self.checks_queued_originals(),
+        }
+    }
+
+    async fn guarded_step_steers(&self) -> std::collections::HashSet<String> {
+        let config = self.latest_run_config().ok().flatten();
+        let frozen = if let Some(config) = &config {
+            let value = &config.frozen_render_config;
+            if value["refusal_fallback"].is_null()
+                && value[broca_provider::wire::FrozenRenderConfig::REFUSAL_FALLBACK_PLAN_MEMBER]
+                    .is_null()
+            {
+                super::plan_prefix::render_config(value, None).ok()
+            } else if let Some((run, batch)) = self
+                .unfinished_run()
+                .and_then(|run| Some((run, run.open_batch.as_ref()?)))
+                .filter(|_| self.run.is_some())
+            {
+                // The live tool batch follows the request on its recorded route. A parked
+                // run or an attempt that did not record its route cannot establish that route.
+                match self.last_send().await.ok().flatten() {
+                    Some(sent)
+                        if sent.attempt.run_id == run.run_id
+                            && sent.attempt.step_id == batch.step_id =>
+                    {
+                        match super::plan_prefix::routed_model(&sent.attempt) {
+                            Ok(Some(model)) => {
+                                super::plan_prefix::render_config(value, Some(&model)).ok()
+                            }
+                            Ok(None)
+                                if sent.attempt.telemetry.as_ref().is_some_and(|telemetry| {
+                                    telemetry.parse()["sent_on_primary"] == true
+                                }) =>
+                            {
+                                super::plan_prefix::render_config(value, None).ok()
+                            }
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let tier = config
+            .as_ref()
+            .map(|config| broca_protocol::frozen_service_tier(&config.frozen_render_config));
+        broca_session_loop::run::guarded_step_steers(
+            &self.session,
+            frozen.as_ref(),
+            tier,
+            (self.now_ms)(),
+        )
+        .await
     }
 
     pub(super) async fn pending_person_steer(&self) -> bool {
@@ -168,12 +246,22 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             return true;
         }
         let queue = &self.session.operations().queue;
+        let guarded = if self.session.operations().has_spend_retries() {
+            Some(self.guarded_step_steers().await)
+        } else {
+            None
+        };
+        let boundary_takes = |id| guarded.as_ref().is_none_or(|steers| steers.contains(id));
         // A send promoted into this run joins it whatever its own order, expiry and service tier
         // say. One promoted into an earlier run waits for a turn of its own.
-        if queue.iter().any(|send| {
-            send.joins_run(&run.run_id) && from_person(&send.sender, &send.message_marks)
+        for send in queue.iter().filter(|send| {
+            send.joins_run(&run.run_id)
+                && boundary_takes(&send.submission_id)
+                && from_person(&send.sender, &send.message_marks)
         }) {
-            return true;
+            if self.pending_original(send).await.allows_action() {
+                return true;
+            }
         }
         let now = broca_core::clock::epoch_millis().unwrap_or(0);
         // Only a steer that can join this run may release its held call. Read the
@@ -183,11 +271,18 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 broca_protocol::frozen_service_tier(&config.frozen_render_config).to_owned()
             })
         });
-        for send in queue
-            .iter()
-            .filter(|send| send.ordered && !send.was_promoted())
-        {
-            if let Ok(Some(queued)) = self.queued_order(&send.submission_id).await {
+        for send in queue.iter().filter(|send| {
+            send.ordered && !send.was_promoted() && boundary_takes(&send.submission_id)
+        }) {
+            let id = &send.submission_id;
+            let order = match self.pending_original(send).await {
+                super::selected_turn::PendingOriginal::Legacy => self.queued_order(id).await,
+                super::selected_turn::PendingOriginal::Ordinary(records) => {
+                    Self::queued_order_from(id, &records)
+                }
+                _ => continue,
+            };
+            if let Ok(Some(queued)) = order {
                 if queued.order.modes.first() == Some(&DeliveryMode::Steer)
                     && !queued.order.expired_at(now)
                     && is_person(queued.principal.as_ref(), queued.message_marks.as_ref())

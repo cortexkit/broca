@@ -442,6 +442,9 @@ pub(super) fn file_identity(file: &File) -> io::Result<(u32, u64)> {
         (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
     ))
 }
+pub(super) fn file_link_count(file: &File) -> io::Result<u32> {
+    Ok(file_information(file.as_raw_handle())?.nNumberOfLinks)
+}
 pub(super) fn drive_keeps_access_lists(path: &Path) -> io::Result<bool> {
     const FILE_PERSISTENT_ACLS: u32 = 0x8;
     // Followed, unlike in `open_inspection`: a folder another drive is mounted in is on that drive.

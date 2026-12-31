@@ -25,13 +25,34 @@ pub(crate) fn fresh_keyed_run_id(
     generation: u64,
     forgotten: Option<u64>,
 ) -> RunId {
-    match (send_id.is_empty(), generation, forgotten) {
-        (true, 0, Some(_)) => lineage_keyed_run_id(head, send_id),
-        (true, _, _) => generation_keyed_run_id(head, send_id, generation),
-        (false, _, _) => {
-            generation_keyed_run_id(head, send_id, generation.max(forgotten.unwrap_or(0)))
-        }
-    }
+    use broca_protocol::render_hash::{base62, fnv1a128};
+    use broca_session_store::idindex::REPLACEMENT_RUN_PREFIX;
+
+    let Some(history) = head.replacement_history() else {
+        return match (send_id.is_empty(), generation, forgotten) {
+            (true, 0, Some(_)) => lineage_keyed_run_id(head, send_id),
+            (true, _, _) => generation_keyed_run_id(head, send_id, generation),
+            (false, _, _) => {
+                generation_keyed_run_id(head, send_id, generation.max(forgotten.unwrap_or(0)))
+            }
+        };
+    };
+    // The first sender to use a key gets the unqualified ID. A different sender can
+    // be first after a restore. Only a new send takes that copy's identity; replays
+    // use the recorded ID even when a later restore has changed the history again.
+    let generation = generation.max(forgotten.unwrap_or(0));
+    let history = u128::from_be_bytes(history.0);
+    let triple = &head.triple;
+    let (root, harness, session) = (&triple.project_root, &triple.harness, &triple.session);
+    let seed =
+        format!(
+        "keyed-send/v3:{history:032x}:{generation}:{}:{root}{}:{harness}{}:{session}{}:{send_id}",
+        root.len(), harness.len(), session.len(), send_id.len()
+    );
+    RunId(format!(
+        "{REPLACEMENT_RUN_PREFIX}{}",
+        base62(fnv1a128(&seed))
+    ))
 }
 
 /// A deletion marker separates reused addresses without depending on a provisional head's ID.
@@ -120,6 +141,51 @@ pub(crate) fn delivered_call_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn only_new_work_on_a_replaced_history_gets_the_new_namespace() {
+        use broca_records::floor::REPLACED_HISTORY_FEATURE;
+        use broca_session_store::{
+            backend::{MemoryBackend, SessionAddr},
+            codec::Id128,
+            head::SessionTriple,
+            keys::DeploymentKey,
+            session::Session,
+        };
+        let session = Session::create(
+            MemoryBackend::default(),
+            SessionAddr("replaced".into()),
+            SessionTriple {
+                project_root: "/project".into(),
+                harness: "runner".into(),
+                session: "chat".into(),
+            },
+            &DeploymentKey::new(1, &[8; 32]),
+            false,
+        )
+        .await
+        .unwrap();
+        let mut head = session.head().clone();
+        for generation in [0, 7] {
+            assert_eq!(
+                fresh_keyed_run_id(&head, "", generation, None),
+                generation_keyed_run_id(&head, "", generation)
+            );
+        }
+        head.features.push(REPLACED_HISTORY_FEATURE.into());
+        head.features.sort_unstable();
+        head.history_identity = Some(Id128([35; 16]));
+        let id = fresh_keyed_run_id(&head, "", 0, None);
+        assert_ne!(id, generation_keyed_run_id(&head, "", 0));
+        assert_ne!(id, fresh_keyed_run_id(&head, "", 7, None));
+        let mut moved = head.clone();
+        moved.triple.harness = "different".into();
+        assert_ne!(id, fresh_keyed_run_id(&moved, "", 0, None));
+        head.history_identity = None;
+        let repaired = fresh_keyed_run_id(&head, "", 0, None);
+        assert_ne!(repaired, id);
+        assert_ne!(repaired, generation_keyed_run_id(&head, "", 0));
+    }
 
     #[tokio::test]
     async fn keyed_run_ids_distinguish_lineage_and_bind_but_not_incarnation() {

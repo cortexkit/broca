@@ -45,13 +45,3 @@ impl SignInWaits {
         self.changed.subscribe()
     }
 }
-
-/// Returns once the usable sign-ins changed, and never without a registry to say so.
-pub(crate) async fn changed(changes: &mut Option<watch::Receiver<()>>) {
-    if let Some(changes) = changes {
-        if changes.changed().await.is_ok() {
-            return;
-        }
-    }
-    std::future::pending().await
-}

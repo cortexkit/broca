@@ -512,6 +512,7 @@ async fn ridden_session() -> (&'static MemoryBackend, u64, Session<&'static Memo
             notice: Some(Notice {
                 sender: "ordered-by".into(),
                 template: None,
+                answer_check: None,
             }),
             written_at_ms: Some(1),
             send_id: send_id.map(str::to_owned),

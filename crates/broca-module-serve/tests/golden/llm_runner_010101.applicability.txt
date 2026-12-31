@@ -1,0 +1,17 @@
+N/A mid_run_model_answers_on_the_next_step: runner does not declare mid_run_model
+N/A mid_run_model_answers_after_the_turn: runner does not declare mid_run_model
+N/A mid_run_model_old_costs_defer_until_after_the_turn: runner does not declare mid_run_model
+N/A mid_run_model_missing_basis_defers_until_after_the_turn: runner does not declare mid_run_model
+N/A mid_run_model_changes_mind_without_changing_the_plan: runner does not declare mid_run_model
+N/A mid_run_model_another_refresh_keeps_the_waiting_moment: runner does not declare mid_run_model
+N/A mid_run_model_taking_back_a_choice_keeps_the_old_model: runner does not declare mid_run_model
+N/A mid_run_model_old_model_never_sees_the_waiting_plan: runner does not declare mid_run_model
+N/A mid_run_model_refusal_explains_why_and_the_turn_continues: runner does not declare mid_run_model
+N/A mid_run_model_waiting_run_starts_with_the_new_model: runner does not declare mid_run_model
+N/A mid_run_model_waiting_run_stays_waiting_if_the_change_fails: runner does not declare mid_run_model
+N/A mid_run_model_unknown_outcome_never_retries_on_the_old_model: runner does not declare mid_run_model
+N/A mid_run_model_restart_keeps_the_durable_choice: runner does not declare mid_run_model
+N/A mid_run_model_a_newer_choice_overtakes_the_account_question: runner does not declare mid_run_model
+N/A mid_run_model_no_cost_means_no_question: runner does not declare mid_run_model
+N/A mid_run_model_a_send_that_named_its_model_keeps_it: runner does not declare mid_run_model
+N/A mid_run_model_each_assistant_row_names_its_own_model: runner does not declare mid_run_model

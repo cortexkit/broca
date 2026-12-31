@@ -6,7 +6,7 @@
 //! turn until it is answered, so whatever was sent after it finds it done (a subscriber gets the
 //! events of a message sent right after it). A read of the session as it stands keeps the turn
 //! only until it has taken its place (`broca_module::store_reads::turn`), so nothing sent after it
-//! waits for its answer.
+//! waits for its answer. So does a request that stops everything the session runs.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -61,6 +61,9 @@ pub(super) async fn run_in_turn<F: std::future::Future>(
     // would keep room for it again.
     let request = Box::pin(request);
     match turn {
+        Some(turn) if super::stops_everything(method) => {
+            broca_module::store_reads::turn::giving_back(turn, request).await
+        }
         Some(turn) if reads_as_it_stands(method) => {
             let lane = Arc::clone(&turn.lane);
             let _beside = lane.beside.acquire().await;

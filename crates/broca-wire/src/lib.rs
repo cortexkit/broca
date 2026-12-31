@@ -3712,7 +3712,7 @@ pub struct AccountSelectionRefusedDetail {
     /// wait-or-reroute policy. A pool refusal names no individual exhausted account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_code: Option<String>,
-    /// Routing's reset time in Unix epoch milliseconds, when supplied.
+    /// An absolute wait time for capacity. A quota recheck is not a provider reset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resets_at_ms: Option<u64>,
     /// Routing's original detail, retained even when it contains fields broca does not know.
@@ -3768,10 +3768,20 @@ impl AccountSelectionRefused {
     pub fn with_routing_detail(
         mut self,
         detail: Option<Box<serde_json::Value>>,
-        resets_at_ms: Option<u64>,
+        routing_deadline_ms: Option<u64>,
     ) -> Self {
+        // Direct refusals and queued errors use this same body. Routing's quota
+        // deadline already informs retry_after_secs. Only the provider knows
+        // when a particular account refills. Capacity waits keep their deadline.
+        let reason = detail.as_deref().and_then(|d| d.get("reason")?.as_str());
+        self.detail.resets_at_ms = match (self.detail.routing_code.as_str(), reason) {
+            (_, Some("concurrency_full")) => routing_deadline_ms,
+            ("no_route", Some("quota_or_cooldown" | "accounts_blocked"))
+            | ("pin_unavailable", Some("quota_exhausted")) => None,
+            _ if self.code == broca_protocol::error::ACCOUNT_LIMIT_EXHAUSTED => None,
+            _ => routing_deadline_ms,
+        };
         self.detail.routing_detail = detail;
-        self.detail.resets_at_ms = resets_at_ms;
         self
     }
 }

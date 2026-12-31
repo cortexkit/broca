@@ -502,6 +502,7 @@ async fn a_graceful_stop_records_the_streaming_attempt_ahead_of_the_restart_paus
         stopped_usage: None,
         estimated: Vec::new(),
         stopped_after_start: None,
+        prepaid_refusal: None,
     };
     assert_eq!(attempt.encode(), unchanged.encode(), "{attempt:?}");
 }

@@ -85,7 +85,6 @@ pub enum Verdict {
 }
 
 /// A damaged log recovery can repair.
-#[derive(Debug)]
 pub struct Debris {
     pub durable_bound: u64,
     /// The checkpoint's body, or `None` when the checkpoint itself is damaged.
@@ -97,6 +96,18 @@ pub struct Debris {
     /// Where a torn tail after the last region starts. Its frames aren't harvested, and it never
     /// counts as a loss.
     pub torn_tail: Option<u64>,
+}
+
+impl std::fmt::Debug for Debris {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Debris")
+            .field("durable_bound", &self.durable_bound)
+            .field("checkpoint_len", &self.checkpoint.as_ref().map(Vec::len))
+            .field("harvested", &self.harvested)
+            .field("regions", &self.regions)
+            .field("torn_tail", &self.torn_tail)
+            .finish()
+    }
 }
 
 impl Debris {

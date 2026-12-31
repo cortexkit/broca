@@ -41,6 +41,7 @@ impl LineageOpener for FullDisk {
         Ok(ActorHandle {
             tx,
             gen,
+            session_id: None,
             run_in_flight: Arc::default(),
             first_episode: Arc::default(),
         })

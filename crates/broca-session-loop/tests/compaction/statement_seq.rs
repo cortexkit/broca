@@ -157,6 +157,7 @@ async fn compaction_statement_seq_after_a_torn_unsynced_tail_starts_with_setup()
                     .map(|_| {
                         Record::WriterOpened(broca_session_store::record::WriterOpened {
                             generation,
+                            opening_agent_id: None,
                         })
                     })
                     .collect();

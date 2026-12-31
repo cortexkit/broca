@@ -201,7 +201,7 @@ impl Rig {
         std::fs::create_dir_all(&runtime_dir).unwrap();
         broca_test_support::save_verified_model_list(
             &runtime_dir.join("data-home"),
-            &runtime_dir.join("broca-state"),
+            &runtime_dir.join("data-home/cortexkit/broca"),
         );
         let events = dir.join("aft-events.jsonl");
         let config = serde_json::json!({
@@ -214,7 +214,7 @@ impl Rig {
                     ),
                     "args": [],
                     "env": {
-                        "BROCA_STATE_ROOT": runtime_dir.join("broca-state"),
+                        "BROCA_STATE_ROOT": runtime_dir.join("data-home/cortexkit/broca"),
                         "BROCA_PROVIDER_BASE_URL": model_url,
                         "BROCA_TOOL_MODULE": "aft"
                     },
@@ -301,7 +301,10 @@ impl Rig {
     }
 
     fn state_root(&self) -> PathBuf {
-        self.connection_file.parent().unwrap().join("broca-state")
+        self.connection_file
+            .parent()
+            .unwrap()
+            .join("data-home/cortexkit/broca")
     }
 
     /// The records of session `session` under `harness`, read from broca's session store;
@@ -656,6 +659,138 @@ fn broca_children(daemon_pid: u32) -> Vec<u32> {
         .collect()
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unfinished_restore_keeps_the_control_connection_without_opening_chats() {
+    blocked_restore_start_keeps_the_control_connection(
+        "state-format",
+        b"broca-restore-pending/v1:rr_synthetic",
+    )
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unreadable_restore_send_pointer_keeps_real_startup_diagnostic_only() {
+    blocked_restore_start_keeps_the_control_connection("restore-sends.json", b"broken pointer")
+        .await;
+}
+
+#[cfg(unix)]
+async fn blocked_restore_start_keeps_the_control_connection(name: &str, evidence: &[u8]) {
+    use broca_subc::SubcConnection;
+    use subc_protocol::session::HealthStatus;
+    let requests = Arc::new(AtomicUsize::new(0));
+    let url = serve_model(requests.clone()).await;
+    let Some(rig) = Rig::start_with_health(
+        &url,
+        serde_json::json!({
+            "cadence_ms": 1000, "deadline_ms": 3000, "failure_threshold": 3
+        }),
+    )
+    .await
+    else {
+        return;
+    };
+    let run = start_keyed_run(&rig, None).await;
+    // A terminal precedes its billing acknowledgment. Wait for both before
+    // comparing the entire log across a restart that must not write to it.
+    let rows = wait_records(&rig, "the first turn to finish and settle", |rows| {
+        rows.iter().any(|r| matches!(r, Record::RunEnd(end) if end.run_id == run && end.reason == RunFinishReason::Completed))
+            && rows.iter().any(|r| matches!(r, Record::Billed(bill) if bill.run_id == run))
+    }).await;
+    let before = requests.load(Ordering::SeqCst);
+    assert_eq!(before, 2);
+    let child = || {
+        let pids = broca_children(rig.daemon.id().unwrap());
+        (pids.len() == 1).then(|| pids[0])
+    };
+    let old = child().unwrap();
+    let marker = rig.state_root().join(name);
+    assert!(!marker.try_exists().unwrap());
+    std::fs::write(&marker, evidence).unwrap();
+    rig.restart().await;
+    let stopped = broca_test_support::wait_until("a blocked, registered replacement", || async {
+        let pid = child()
+            .filter(|p| *p != old)
+            .ok_or_else(|| "waiting for the next process".to_string())?;
+        let conn = SubcConnection::connect(&rig.connection_file)
+            .await
+            .map_err(|e| format!("{e:?}"))?;
+        let health = conn
+            .supervisor_health_probe("broca")
+            .await
+            .map_err(|e| format!("{e:?}"))?;
+        if health.status == HealthStatus::Degraded
+            && health.detail.as_deref().is_some_and(|s| {
+                s.starts_with("starting:") || s == "waiting for the daemon's settings"
+            })
+        {
+            return Err(format!("still starting: {health:?}"));
+        }
+        assert_eq!(
+            health.status,
+            HealthStatus::Failing,
+            "the first answer must not authorize the restore: {health:?}"
+        );
+        assert_eq!(health.detail.as_deref(), Some("restore_unfinished"));
+        Ok(pid)
+    })
+    .await;
+    let conn = SubcConnection::connect(&rig.connection_file).await.unwrap();
+    let bind = broca_protocol::BindIdentity::new(rig.dir.join("project"), "runner", "restart-run");
+    for _ in 0..8 {
+        sleep(Duration::from_millis(1050)).await;
+        let health = conn.supervisor_health_probe("broca").await.unwrap();
+        assert_eq!(health.status, HealthStatus::Failing);
+        assert_eq!(health.detail.as_deref(), Some("restore_unfinished"));
+        assert_eq!(child(), Some(stopped), "{}", rig.restart_diagnostics());
+        let refusal = conn
+            .route_open_management("broca", &bind)
+            .await
+            .expect_err("a blocked restore accepted a chat");
+        assert_eq!(refusal.code(), Some("restore_unfinished"));
+    }
+    assert_eq!(std::fs::read(&marker).unwrap(), evidence);
+    let opts = cortexkit_doctor::runner::Options::new()
+        .with_data_home(rig.dir.join("runtime/data-home"))
+        .with_config_home(rig.dir.join("config"));
+    let program = broca_test_support::ckdev_binary(
+        env!("CARGO_BIN_EXE_ck-broca"),
+        broca_test_support::scratch_root(),
+    );
+    for mode in [cortexkit_doctor::Mode::Quick, cortexkit_doctor::Mode::Full] {
+        let report = cortexkit_doctor::runner::check(&program, mode, &opts).unwrap();
+        let state: Vec<_> = report
+            .findings()
+            .iter()
+            .filter(|f| f.id().as_str().starts_with("state."))
+            .collect();
+        assert_eq!(state.len(), 1, "{state:?}");
+        assert_eq!(state[0].id().as_str(), "state.restore_unfinished");
+        assert!(state[0].summary().contains("ck restore"));
+        assert!(!state[0].summary().contains("rr_synthetic"));
+        assert_eq!(std::fs::read(&marker).unwrap(), evidence);
+    }
+    assert_eq!(requests.load(Ordering::SeqCst), before);
+    assert_eq!(
+        rig.session_records("runner", "restart-run").await.unwrap(),
+        rows
+    );
+    // The test added only this marker. No chat folders were swapped and no journal was created.
+    std::fs::remove_file(&marker).unwrap();
+    rig.restart().await;
+    broca_test_support::wait_until("the next process", || async {
+        child()
+            .filter(|p| *p != stopped)
+            .ok_or_else(|| "still blocked".to_string())
+    })
+    .await;
+    let _client = rig.client().await;
+    assert_eq!(start_keyed_run(&rig, None).await, run);
+    assert_eq!(requests.load(Ordering::SeqCst), before);
+}
+
 fn client_deadline_diagnostics(rig: &mut Rig, client: &mut Child, session: &str) -> String {
     let mut output = String::new();
     super::session_client::append_process_status(&mut output, "broca-session", client);
@@ -888,6 +1023,49 @@ async fn signal_during_tool(rig: &Rig, signal: &str) {
         .status()
         .unwrap()
         .success());
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn spend_check_switched_off_does_not_consume_or_save_a_snapshot() {
+    async fn control(rig: &Rig, args: &[&str]) {
+        let output = broca_test_support::wait_for(
+            "spending restart control",
+            Command::new(&rig.ck_cli)
+                .env_remove("BROCA_STATE_ROOT")
+                .env("XDG_CONFIG_HOME", rig.dir.join("config"))
+                .env("XDG_RUNTIME_DIR", rig.connection_file.parent().unwrap())
+                .env("XDG_DATA_HOME", rig.dir.join("runtime/data-home"))
+                .args(args)
+                .kill_on_drop(true)
+                .output(),
+            || rig.restart_diagnostics(),
+        )
+        .await
+        .unwrap();
+        assert!(output.status.success(), "{args:?} failed: {output:?}");
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let url = serve_model(calls.clone()).await;
+    let Some(rig) = Rig::start(&url).await else {
+        return;
+    };
+    let snapshot = rig.state_root().join("model-spending-v1.json");
+    assert!(!snapshot.try_exists().unwrap());
+    let stop = ["module", "stop", "broca", "--wait"];
+    let start = ["module", "start", "broca"];
+    control(&rig, &stop).await;
+    assert!(!snapshot.try_exists().unwrap());
+    // A snapshot left by another version is not consumed or overwritten by this reader.
+    let previous = b"an existing snapshot";
+    std::fs::write(&snapshot, previous).unwrap();
+    control(&rig, &start).await;
+    assert!(rig.wait_for_module_live().await);
+    assert_eq!(std::fs::read(&snapshot).unwrap(), previous);
+    control(&rig, &stop).await;
+    assert_eq!(std::fs::read(&snapshot).unwrap(), previous);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

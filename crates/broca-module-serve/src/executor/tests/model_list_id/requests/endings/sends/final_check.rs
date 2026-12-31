@@ -7,6 +7,7 @@ use std::collections::VecDeque;
 use std::time::Instant;
 use tokio::sync::oneshot;
 
+mod cancelled_card;
 mod old_list;
 mod queued;
 mod recorded;
@@ -72,8 +73,9 @@ struct Accounts {
     /// What routing was asked and told, in order.
     log: Vec<String>,
     refusals: VecDeque<Value>,
-    /// Routing takes the reports of a run's end without answering them.
-    answers_no_finish: bool,
+    cards: std::collections::BTreeSet<String>,
+    /// Routing takes releases without answering them.
+    answers_no_release: bool,
     /// What runs that started are answered when they ask for another account, oldest first. With
     /// none, routing says that it doesn't answer such questions.
     move_refusals: Option<VecDeque<Value>>,
@@ -84,6 +86,7 @@ struct Granted {
     id: String,
     request: Value,
     account: String,
+    started: bool,
     finished: bool,
 }
 
@@ -95,6 +98,9 @@ impl RoutingTransport for Router {
     ) -> broca_module_serve::routing_capabilities::CapabilitySupport {
         use broca_module_serve::routing_capabilities::CapabilitySupport;
         match self.0.lock().unwrap().move_refusals {
+            _ if name == cortexkit_role_routing::capabilities::ACCOUNT_RELEASE => {
+                CapabilitySupport::Declared
+            }
             Some(_) if name.starts_with("account_continue") => CapabilitySupport::Declared,
             _ => CapabilitySupport::Unknown,
         }
@@ -112,17 +118,48 @@ impl RoutingTransport for Router {
         let request: Value = serde_json::from_slice(&body).unwrap();
         let params = &request["params"];
         let id = params["admission_id"].as_str().unwrap_or_default();
-        if params["kind"] == "run_finished" {
-            let silent = {
+        if request["method"] == cortexkit_role_routing::ops::ROUTE_ACCOUNT_RELEASE {
+            use cortexkit_role_routing::account_release::AccountReleaseAnswer;
+            let (answer, silent) = {
                 let mut accounts = self.0.lock().unwrap();
-                accounts.log.push(format!("finished {id}"));
-                for granted in &mut accounts.granted {
-                    granted.finished |= granted.id == id;
+                accounts.log.push(format!("released {id}"));
+                let mut answer = AccountReleaseAnswer::new(id);
+                if accounts.cards.remove(id) {
+                    answer = answer.with_released();
                 }
-                accounts.answers_no_finish
+                if let Some(grant) = accounts.granted.iter_mut().find(|grant| grant.id == id) {
+                    assert!(!grant.started, "a started run must not be released: {id}");
+                    answer = if grant.finished {
+                        answer.with_state("released")
+                    } else {
+                        grant.finished = true;
+                        answer.with_state("released").with_lease_ended()
+                    };
+                }
+                (answer, accounts.answers_no_release)
             };
             if silent {
                 std::future::pending::<()>().await;
+            }
+            return Ok(Ok(serde_json::to_vec(&json!({"result": answer})).unwrap()));
+        }
+        if params["kind"] == "admission_started" {
+            if let Some(grant) = self
+                .0
+                .lock()
+                .unwrap()
+                .granted
+                .iter_mut()
+                .find(|grant| grant.id == id)
+            {
+                grant.started = true;
+            }
+        }
+        if params["kind"] == "run_finished" {
+            let mut accounts = self.0.lock().unwrap();
+            accounts.log.push(format!("finished {id}"));
+            for granted in &mut accounts.granted {
+                granted.finished |= granted.id == id;
             }
         }
         if params["kind"] == "transient_backoff" {
@@ -140,13 +177,16 @@ impl RoutingTransport for Router {
             let refusal = refusals.pop_front().expect("a refusal is scripted");
             return Ok(Err(serde_json::to_vec(&refusal).unwrap()));
         }
-        let held = self.0.lock().unwrap().held.take();
+        let held = {
+            let mut accounts = self.0.lock().unwrap();
+            accounts.log.push(format!("asked {id}"));
+            accounts.held.take()
+        };
         if let Some((arrived, resume)) = held {
             arrived.send(()).unwrap();
             let _ = resume.await;
         }
         let mut accounts = self.0.lock().unwrap();
-        accounts.log.push(format!("asked {id}"));
         let refuse = |error: Value| Ok(Err(serde_json::to_vec(&error).unwrap()));
         let known = accounts.granted.iter().find(|granted| granted.id == id);
         let account = match known {
@@ -154,6 +194,9 @@ impl RoutingTransport for Router {
             Some(_) => return refuse(json!({"code": "admission_conflict", "detail": {}})),
             None => {
                 if let Some(refusal) = accounts.refusals.pop_front() {
+                    if refusal["code"] == "spend_limit_reached" {
+                        accounts.cards.insert(id.to_owned());
+                    }
                     return refuse(refusal);
                 }
                 let offered = &params["candidates"]["accounts"][accounts.pick]["account_id"];
@@ -164,6 +207,7 @@ impl RoutingTransport for Router {
                     id: id.into(),
                     request: params.clone(),
                     account: account.clone(),
+                    started: false,
                     finished: false,
                 });
                 account
@@ -265,12 +309,12 @@ pub(super) async fn start(
     start_with(computer, url, record, router, |executor| executor).await
 }
 
-pub(super) async fn start_with(
+pub(super) async fn start_with<E: RunExecutor>(
     computer: &Computer,
     url: &str,
     record: CatalogTrust,
     router: &Arc<Router>,
-    configure: impl FnOnce(LiveLoopExecutor) -> LiveLoopExecutor,
+    configure: impl FnOnce(LiveLoopExecutor) -> E,
 ) -> (Arc<Broca>, Arc<Lists>) {
     let lists = Lists::new();
     let source = Source(lists.clone());
@@ -470,7 +514,7 @@ async fn a_list_replaced_during_the_sign_in_admits_the_send_wholly_under_the_new
             router.log()[logged..],
             [
                 format!("asked {id}"),
-                format!("finished {id}"),
+                format!("released {id}"),
                 format!("asked {new}")
             ]
         );
@@ -666,8 +710,8 @@ async fn a_send_repeated_after_a_restart_asks_under_a_new_id_when_routing_knows_
     // The earlier admission is given back beside the new ask, which doesn't wait for that.
     broca_test_support::wait_until("the earlier admission is given back again", || async {
         let log = router.log();
-        let finished = log.iter().filter(|line| *line == "finished again");
-        (finished.count() == 2)
+        let released = log.iter().filter(|line| *line == "released again");
+        (released.count() == 2)
             .then_some(())
             .ok_or(format!("{log:?}"))
     })
@@ -721,17 +765,18 @@ async fn a_spending_limit_under_the_run_id_pauses_the_run() {
     let status = broca.status_in("paid", &["paused", "error"]).await;
     assert_eq!(status["pause_reason"], "spend_limit", "{status}");
     assert_eq!(router.log(), ["asked paid"]);
+    assert!(router.0.lock().unwrap().cards.contains("paid"));
     model.assert_no_request();
     stop(broca).await;
 }
 
 /// A send that asks under a new admission id is refused at a spending limit. Its run can't be
 /// started paused, because a pause only keeps a request made under the run id. So the sender hears
-/// routing's refusal, and the same send starts its one run once the person approved the spending.
+/// routing's refusal, its card is withdrawn, and another attempt asks with a fresh id.
 #[tokio::test]
-async fn a_spending_limit_under_a_new_id_refuses_the_send_until_it_is_approved() {
+async fn a_spending_limit_under_a_new_id_withdraws_the_card_and_the_next_send_asks_afresh() {
     if !run_catalog_drift_child(
-        "model_list_id::requests::endings::sends::final_check::a_spending_limit_under_a_new_id_refuses_the_send_until_it_is_approved",
+        "model_list_id::requests::endings::sends::final_check::a_spending_limit_under_a_new_id_withdraws_the_card_and_the_next_send_asks_afresh",
     ) {
         return;
     }
@@ -757,19 +802,20 @@ async fn a_spending_limit_under_a_new_id_refuses_the_send_until_it_is_approved()
     router.assert_none_live().await;
     model.assert_no_request();
 
-    // The approval: routing now grants what it was asked under that id.
+    assert!(router.0.lock().unwrap().cards.is_empty());
     let again = ask(&broca, "paid", "again", QUEUE).await;
     assert!(is_active(&again, "paid"), "{again:?}");
     let log = router.log();
-    let [plain, finished, new, repeated] = &log[..] else {
+    let [plain, released, new, card, repeated] = &log[..] else {
         panic!("{log:?}");
     };
     assert_eq!(
-        (plain.as_str(), finished.as_str()),
-        ("asked paid", "finished paid")
+        (plain.as_str(), released.as_str()),
+        ("asked paid", "released paid")
     );
     assert_ne!(new, plain);
-    assert_eq!(repeated, new);
+    assert_eq!(card.strip_prefix("released "), new.strip_prefix("asked "));
+    assert_ne!(repeated, new);
     router
         .assert_only_live(&broca, "paid", "apikey:deepseek")
         .await;

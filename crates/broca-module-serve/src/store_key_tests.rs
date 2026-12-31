@@ -98,6 +98,7 @@ impl KeyRig {
             source: Some(key_source(&self.root, daemon).await),
             slot: Arc::clone(&self.slot),
             setup: broca_module::store_open::StoreRuntimeSetup {
+                outgoing_receipts: None,
                 state_root: self.root.clone(),
                 executor: Arc::new(NeverRuns),
                 idle_ttl: Duration::from_secs(600),

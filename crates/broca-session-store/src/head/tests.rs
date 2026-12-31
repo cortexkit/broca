@@ -6,8 +6,12 @@ use super::{
 use crate::codec::{ByteBuf, DecodeErrorKind, Message as _};
 use crate::keys::{random_id, wrap, Cipher, DataKey, DeploymentKey};
 
+mod history_identity;
+mod stopped_preview;
+
 cipher_tests!(
     a_sealed_head_opens_with_its_deployment_key,
+    billing_repair_requires_its_feature_and_cannot_clear_the_lock,
     a_flipped_byte_anywhere_refuses_the_head,
     sealed_import_head_refuses_start_without_the_feature,
     sealed_import_head_refuses_the_feature_without_start,
@@ -59,8 +63,42 @@ fn head(deployment: &DeploymentKey, cipher: Cipher) -> (Head, DataKey) {
         cipher: field,
         start: None,
         earlier: None,
+        billing_uncertain: None,
+        history_identity: None,
     };
     (head, key)
+}
+
+fn billing_repair_requires_its_feature_and_cannot_clear_the_lock(cipher: Cipher) {
+    let deployment = DeploymentKey::new(1, &[9; 32]);
+    let (mut head, key) = head(&deployment, cipher);
+    for (flag, feature) in [(true, false), (false, true), (true, true)] {
+        if feature && head.features.is_empty() {
+            head.features
+                .push(broca_records::floor::BILLING_BINDING_FEATURE.into());
+        }
+        head.billing_uncertain = Some(flag);
+        let read = open(&seal(&head, &key), &deployment);
+        if flag && feature {
+            assert_eq!(read.unwrap().0.billing_uncertain, Some(true));
+        } else {
+            assert!(matches!(read, Err(HeadError::Decode(error))
+                if error.kind == DecodeErrorKind::BadValue("invalid billing recovery marker")));
+        }
+    }
+}
+
+fn seal_body(body: &[u8], key: &DataKey) -> Vec<u8> {
+    let mut stored = match key.cipher() {
+        Cipher::XChaCha20Poly1305 => crate::keys::authenticate(key, HEAD_CONTEXT, body),
+        Cipher::None => {
+            let mut prefix = vec![0; PLAIN_PAD];
+            prefix.extend_from_slice(&crate::frame::plain_check(HEAD_CONTEXT, body));
+            prefix
+        }
+    };
+    stored.extend_from_slice(body);
+    stored
 }
 
 /// A head with only one of the archive's start and feature wasn't written by a session store.
@@ -70,15 +108,7 @@ fn sealed_import_head_refuses_start_without_the_feature(cipher: Cipher) {
     let mut body = head.encode();
     // Field 20, must-understand, length 5: first_ordinal = 901, tag_before = 40.
     body.extend_from_slice(&[0xca, 0x02, 0x05, 0x10, 0x85, 0x07, 0x20, 0x28]);
-    let mut stored = match cipher {
-        Cipher::XChaCha20Poly1305 => crate::keys::authenticate(&key, HEAD_CONTEXT, &body),
-        Cipher::None => {
-            let mut prefix = vec![0; PLAIN_PAD];
-            prefix.extend_from_slice(&crate::frame::plain_check(HEAD_CONTEXT, &body));
-            prefix
-        }
-    };
-    stored.extend(body);
+    let stored = seal_body(&body, &key);
     assert!(matches!(
         open(&stored, &deployment),
         Err(HeadError::Decode(error))

@@ -38,6 +38,7 @@ use crate::store_import_stage::MemoryImportStaging;
 
 mod changed_by;
 mod costs;
+mod gone_media;
 mod list;
 mod pages;
 mod refusals;
@@ -109,7 +110,7 @@ enum Fault {
     Changed { at: u64, times: usize },
     /// A page says that nothing follows.
     Short,
-    /// The media are gone.
+    /// A media page is refused with `invalid_params` rather than a missing-media refusal.
     NoMedia,
 }
 
@@ -397,12 +398,16 @@ type Actor = StoreActor<&'static MemoryBackend>;
 
 /// The actor of an empty session.
 async fn empty(form: Option<SignatureForm>) -> Actor {
+    empty_with_deployment(form, deployment()).await
+}
+
+async fn empty_with_deployment(form: Option<SignatureForm>, deployment: DeploymentKey) -> Actor {
     let backend: &'static MemoryBackend = Box::leak(Box::default());
     let session = Session::create(
         backend,
         SessionAddr(ADDR.into()),
         triple(),
-        &deployment(),
+        &deployment,
         false,
     )
     .await
@@ -413,7 +418,7 @@ async fn empty(form: Option<SignatureForm>) -> Actor {
         Arc::new(Knows(form)),
         Box::new(SharedParts::new(Box::new(MemoryParts::default()))),
     )
-    .with_import_staging(Arc::new(MemoryImportStaging::new(backend, deployment())))
+    .with_import_staging(Arc::new(MemoryImportStaging::new(backend, deployment)))
 }
 
 /// A send that says `text`, on the model the packages go on with.

@@ -82,6 +82,7 @@ fn recorded_attempt(account: &str, http_status: u32, sent: u64) -> Record {
         stopped_usage: None,
         estimated: Vec::new(),
         stopped_after_start: None,
+        prepaid_refusal: None,
     }))
 }
 

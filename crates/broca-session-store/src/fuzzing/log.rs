@@ -80,13 +80,25 @@ pub struct WrittenBatch {
 
 /// A log as written: its bytes, each frame and batch in it, the length synced at creation, and
 /// the mode its frames are sealed in.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct WrittenLog {
     pub bytes: Vec<u8>,
     pub created_len: u64,
     pub frames: Vec<WrittenFrame>,
     pub batches: Vec<WrittenBatch>,
     pub cipher: Cipher,
+}
+
+impl std::fmt::Debug for WrittenLog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WrittenLog")
+            .field("bytes_len", &self.bytes.len())
+            .field("created_len", &self.created_len)
+            .field("frames", &self.frames)
+            .field("batches", &self.batches)
+            .field("cipher", &self.cipher)
+            .finish()
+    }
 }
 
 impl WrittenLog {

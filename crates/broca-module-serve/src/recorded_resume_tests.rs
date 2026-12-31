@@ -243,6 +243,12 @@ impl broca_module_serve::account_routing::RoutingTransport for OpenAiPlatformRou
             json!({"provider":params["provider"], "account_id":key, "credential_id":key, "method":"apikey"})
         };
         let mut result = json!({"account":account});
+        if let Some(decision) = params["decision_id"].as_str() {
+            let admission = params["admission_id"].as_str().expect("a decision needs an admission");
+            assert!(!admission.is_empty() && !decision.is_empty());
+            result["admission"] = json!({"id":admission});
+            result["reason"] = json!({"decision_id":decision});
+        }
         if let Some(output) = *self.output_limit.lock().unwrap() {
             result["limits"] = json!({"output_tokens":output,"source":{"output_tokens":{"from":"rule"}}});
         }

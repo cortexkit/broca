@@ -72,6 +72,8 @@ impl Previous {
             refusal_schedule: None,
             imported_ids: None,
             render_identity: None,
+            model_follow: None,
+            refuse_spend_limit: None,
             message_marks: None,
             named_speaker: None,
             kept_notice: None,

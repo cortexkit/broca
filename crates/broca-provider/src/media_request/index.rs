@@ -248,5 +248,6 @@ fn refusal(code: &str, message: String) -> Box<ProviderError> {
         affordable_max_tokens: None,
         account_continue: None,
         media_failure: None,
+        pool_reset: None,
     })
 }

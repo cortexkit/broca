@@ -11,10 +11,30 @@ const TOOLS: &[u8] = br#"[{"name":"read","input_schema":{"type":"object"}}]"#;
 
 cipher_tests!(
     a_part_round_trips_and_is_stored_once,
+    verified_name_checks_storage_even_after_a_cache_hit,
     missing_and_corrupt_parts_refuse,
     local_files_store_each_part_once,
     load_all_returns_every_part_and_refuses_a_damaged_one,
 );
+
+fn verified_name_checks_storage_even_after_a_cache_hit(cipher: Cipher) {
+    let backend = MemoryBackend::default();
+    let deployment = DeploymentKey::new(1, &[3; 32]);
+    let reader = super::SetupReader::new(&backend, &deployment, cipher);
+    let key = setup_key(cipher);
+    let writer = SetupStore::new(&backend, &key);
+    let (part, _) = block_on(writer.put(PartKind::Tools, TOOLS)).unwrap();
+    let name = key.name(&part.digest);
+    assert_eq!(&*block_on(reader.get(&part)).unwrap(), TOOLS);
+    assert_eq!(
+        block_on(reader.verified_name(&part.digest)).unwrap(),
+        Some(name.clone())
+    );
+    backend.set_setup(&name, b"damaged".to_vec());
+    assert_eq!(&*block_on(reader.get(&part)).unwrap(), TOOLS);
+    assert!(matches!(block_on(reader.verified_name(&part.digest)),
+        Err(super::LookupError::Store(SetupError::CorruptStored(path))) if path == name));
+}
 
 /// The test deployment's setup-store keys for sessions in mode `cipher`.
 fn setup_key(cipher: Cipher) -> SetupKey {

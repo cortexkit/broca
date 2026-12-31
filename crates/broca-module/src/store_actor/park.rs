@@ -13,7 +13,8 @@ const CATCH_UP: Duration = Duration::from_millis(500);
 impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// Work that keeps this session open past its idle deadline: a run, a saved late result
     /// that can resume its run, an owed sign-in probe, a warm, a view whose check reads sealed history, an account-limit timer, a queued
-    /// send waiting for a saved reset or its model list, or a subscriber.
+    /// send waiting for a saved reset or its model list, a request that stops everything the session
+    /// runs, or a subscriber.
     /// A subscriber holds the actor until the stream can be parked without losing any controls.
     pub(super) fn idle_holds(&mut self) -> Vec<&'static str> {
         let mut holds = Vec::new();
@@ -38,13 +39,20 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         if self.restart_retry.at().is_some() {
             holds.push("restart_retry");
         }
+        if self.current_pending_terminal() {
+            holds.push("terminal_retry");
+        }
         // A send that waits for the credential vault ends when its sender was told, also while it
         // stands behind a paused run and nothing asks for its own.
-        if self.queued_send_wait.is_some()
+        if self.queued_send_alarm_holds_open()
             || self.due_list_awaited()
             || self.vault_wait_deadline().is_some()
         {
             holds.push("queued_send_wait");
+        }
+        // The actor that opens the session next wouldn't know that no run may start yet.
+        if self.stop_alls.hold_runs() {
+            holds.push("stop_all");
         }
         if self.summary_build.is_some() {
             holds.push("compaction_view");
@@ -117,10 +125,22 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         Exit::WriteFailed(parked)
     }
 
+    /// [`Self::write_failed_exit`], or `None` while everything the session runs is being stopped: the
+    /// next actor would know nothing of the stop and start the messages that wait. A stop that waits
+    /// here for a run's end is refused first. It ends only with an answer, and this actor closes only
+    /// once the stop has ended.
+    pub(super) async fn after_failed_write(&mut self) -> Option<Exit> {
+        self.answer_stop_alls().await;
+        if self.stop_alls.hold_runs() {
+            return None;
+        }
+        Some(self.write_failed_exit().await)
+    }
+
     pub(super) async fn at_idle_deadline(&mut self, idle_for: Duration) -> Option<Exit> {
         // A timer or a subscriber that would hold the session open gets nothing more from it.
         if self.run.is_none() && self.session.poisoned() {
-            return Some(self.write_failed_exit().await);
+            return self.after_failed_write().await;
         }
         match self.idle_holds().as_slice() {
             [] => Some(Exit::Idle),

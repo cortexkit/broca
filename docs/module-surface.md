@@ -474,6 +474,12 @@ session.promote { send_id, request_id }
     Declared as `send_promote`. Another member, or a malformed one, refuses invalid_params naming it.
 
 run.cancel { run_id, at?: "now" | "step_boundary" } → "ack" | "not_active" (§13)
+
+session.stop_all { request_id, run_id? }
+    → { providers: [{ provider, outcome: "answered" | "no_answer" | "not_declared" | "unreachable",
+                      items?, more? }], runner: { items } } (§13.1)
+    Declared as `stop_all`. Another member, or a malformed one, refuses invalid_params naming it.
+
 run.status { run_id | session }
     auth_selection?: credential id exactly as frozen at admission (also on run.result); omitted, never empty, when none was frozen or its config is not cheaply readable; never re-derived from current routing.
 send.status { send_id }
@@ -2208,13 +2214,93 @@ calls and their results.
 Outside these rules are `at: "step_boundary"` (which finishes the current step and its whole
 tool batch and keeps that reply and its results before ending `cancelled`), a step cut by a
 restart or lost connection (sent again), a reply cut at an output limit (§14.7), and a runner
-shutdown or drain (pauses `restart` or ends `interrupted`, never a person's cancel). Broca
-does not declare `stop_all` and refuses `session.stop_all` as `unknown_method`, cancelling
-nothing, so no run ends `cancelled` through `session.stop_all`.
+shutdown or drain (pauses `restart` or ends `interrupted`, never a person's cancel). A run that
+`session.stop_all` ended (§13.1) is under these rules as one that `run.cancel` ended at `now`.
 
 The provider-call watchdog is separate from caller cancellation. A timed-out provider attempt
 ends `Interrupted`, not `Cancelled`. A writer whose sync never returns remains a process-level
 failure for the supervisor, not a bounded close-out; ownership is not released early.
+
+### 13.1 Stopping everything a session runs
+
+`run.cancel` ends the turn and nothing else: a command that was put into the background, a remote
+build or a worker goes on. `session.stop_all {request_id, run_id?}` (llm-runner `stop_all`) ends the
+turn and then stops those as well. It never withdraws a message.
+
+**Who may ask.** Whoever may cancel the turn at once: the session's owners, and a module that the
+plan's `senders` give `interrupt: true`. The right is checked on every request, also on a repeat.
+Without it the answer is `scope_owner_mismatch`, and nothing is stopped or written.
+
+**What happens, in this order:**
+
+1. The active or paused turn is cancelled as by `run.cancel` at `now`. With `run_id` only that run is;
+   one that has ended already needs no cancel. A `run_id` that isn't a run of this session refuses
+   `invalid_params {field: "run_id"}`.
+2. Once the turn's end is stored, the session's tool modules are asked, all at the same time, to stop
+   what they run for it (`tool.stop_session` with the same `request_id`). Those are the modules of the
+   tools that the run was started with (the given run, else the one just ended, else the latest) and of
+   the tools in the plan in force. A module is also asked on each other computer that a tool route of
+   the plan in force names, or that a call of that run went to. Each is asked over the session's own
+   tool route: a module finds the work by the identity of that route.
+3. Side questions (`session.fork_ask`) that are being answered are cut. Whoever asked gets
+   `finish: "model_error"` with the usage so far, and the fork takes the next question.
+4. The answer is stored in `run-index.db`, then sent.
+
+**The answer.** `providers` has one entry for each module and computer. An entry for another computer has
+`peer`, the name that the plan's tool routes give that computer; without it the module runs here.
+
+| `outcome` | Meaning |
+| --- | --- |
+| `answered` | `items` and `more` are what the module said, unchanged. Expect kinds, outcomes and members that you don't know. |
+| `no_answer` | It was asked and didn't answer in time, refused, or answered something that can't be read. |
+| `not_declared` | It doesn't offer `stop-session/v1`, so it wasn't asked. |
+| `unreachable` | There is no route to it: it isn't running, or its computer isn't connected. |
+
+One module's trouble changes no other entry. `runner.items` lists the side questions that were cut,
+as `{kind: "side_question", id: <fork_id>, label: "Side question", outcome: "stopped"}`.
+
+**Time.** All steps together have 15 seconds, not each module; a repeat that waits for the first request
+has them from then on. When the turn hasn't ended by then, the request is refused as
+`stop_all_turn_not_ended` with `detail.class: "transient"`: no module was asked and no answer is stored. The cancel stays recorded, so send the same `request_id` again (see Repeats).
+
+**No turn starts meanwhile.** A module stops everything that belongs to the session when it is asked,
+so a turn that a waiting message started in between would lose its first commands. From the cancel
+until the answer is stored, or until the request is refused or dropped, waiting messages keep waiting
+and a new one is queued behind them (`pending`). They then start in their order.
+
+A run that is paused, and that the request wasn't about, doesn't go on meanwhile either. It isn't
+cancelled, and `run.cancel` still ends it. When it was due to go on in that time, because a limit
+ended, a late result came or the runner restarted, it goes on by itself afterwards. So does one that
+waits for a sign-in and whose own send is repeated: that repeat is answered `paused`, and needs no
+other one. A run that is going is left alone, also when it asks again at that moment whether a sign-in or
+a spending limit lets it go on.
+
+**Repeats.** A request with the same `request_id` gets the stored answer: nothing is asked again, and
+nothing that began later is stopped. The caller must still have the right to ask. A repeat that comes
+while the first is going on waits for it, and runs itself if the first was refused.
+
+A request that got no answer, because it was refused or cut, may only go on for the turn it was sent
+in. Before Model Runner cancels or asks anything it records which turn is the session's latest, or that
+there is none, also when `run_id` names an older one. A repeat goes on while the recorded turn is still
+the latest. Otherwise it is refused as `stop_all_superseded` with `detail.class: "permanent"`, and stops
+and asks nothing: "A later turn has begun. Stop it with a new request."
+
+Model Runner invites a repeat only once that turn is on record. If it can't be recorded, because the 15
+seconds are over, the vault is locked, a write fails or the runner is restarting, the request is refused
+as `stop_all_superseded`, too, and stops nothing. The sentence is another one then, since nothing is known
+about a later turn: "Model Runner could not confirm which turn to stop. Choose Stop everything again to
+make a new request." What is certain about a request keeps its own refusal: `invalid_params`,
+`scope_owner_mismatch`, `session_moving`, `session_held_elsewhere`, `expired`.
+
+A request is kept for 30 days, or until the session is deleted. A session whose modules are being asked
+is deleted only afterwards; `session.release` answers `pending` meanwhile. Another session that gets the
+name of a deleted one never gets the deleted one's answers. This holds for one installation and
+its `run-index.db` only. After a move to another computer, or when that database was lost, the same
+request counts as a new one and can end work that began later. So don't repeat it by yourself then:
+show what you know and leave a new press to the person.
+
+A chat that is moving or lives elsewhere is refused as `run.cancel` refuses it. Recorded
+examples are in `crates/broca-module-serve/tests/samples/broca-stop-all-v1/`.
 
 ## 14. run.status states and busy-vs-stale
 
@@ -2266,10 +2352,14 @@ keep their existing behavior and omit this diagnostic.
   move it. A second refusal cannot renew the wait in that step, even after a restart. An
   ordered send refused at admission does not pause: its run-shaped error retains the original
   routing detail at `error.detail.routing_detail`. A `concurrency_full` admission refusal still
-  reports the routing wait time as `error.resets_at_ms`. On usage-limit refusals (an exhausted
-  pool, an account hold, or a quota-related `no_route` or `pin_unavailable`), the run error
-  reports routing's wait as `error.retry_after_secs` when available, not as `error.resets_at_ms`.
-  Routing's recheck time does not tell callers when the provider's usage window refills.
+  reports the routing wait time as `error.resets_at_ms`. On a usage-limit refusal, the time
+  to ask routing again is not the time the provider refills an account. A direct refusal
+  reports that wait in `detail.retry_after_s` and `detail.retry_after_secs` when known.
+  A queued send reports it in `error.retry_after_secs`. When routing gives both a time and
+  a delay, the time wins. The runner rounds the remaining wait up to whole seconds when
+  it receives the refusal. With only a delay, the runner uses that delay. Neither path
+  uses a quota recheck as `resets_at_ms`. A run that reached the provider can still report
+  its account's own reset.
 - **Waiting while a saved reset is used:** when every account a request may use has reached the
   provider's limit, routing can have one of the person's saved resets used, and meanwhile
   answers with `detail.waiting_for: saved_reset` and a time to ask again. Broca waits for it in
@@ -3003,6 +3093,24 @@ are off. If the resolved credential method is not OAuth, restoring an episode th
 either fallback produces a permanent configuration refusal naming
 `frozen_fallback_auth_mismatch`, before any provider request or render-config refreeze.
 Resume with OAuth credentials rather than silently dropping the frozen opt-in for an API key.
+
+## 17a. A run paused at a spending limit
+
+A side question, a classifier batch or a one-off completion cannot wait for approval. When
+Routing declares `account_for_card`, Model Runner asks for an account with `card: "never"`
+for these calls. The same applies to a batch renewal. A completion also asks the spending
+service directly for no card, whether or not a price is available. If Routing refuses the
+completion at a spending limit, no turn starts. Ordinary chat and worker turns can still
+pause for approval. This choice never skips the spending check.
+
+If the run ends while it is still paused at a spending limit, Broca asks whoever posed the latest
+question—the spending-limit owner or the routing module that selects accounts—to take back its
+approval card. This includes a stop, an interrupting message, and deletion of the paused session.
+The request goes out after the end or deletion is durable, without delaying the next message or the
+close. A spending-limit owner must
+declare `budget-card-wait/v1` to receive the withdrawal. A run that already continued does not
+withdraw its old card. If the service cannot be reached, or Broca restarts before asking, the card
+expires on its own; Broca does not save a withdrawal to send later.
 
 ## 17b. The metering lane: direct read-only storage
 

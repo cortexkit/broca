@@ -70,6 +70,8 @@ async fn send_status(serving: &Serving, run: &str) -> Value {
         assigned: Some(RunId(run.into())),
         send_id: format!("key-{run}"),
         principal: None,
+        include_replaced: false,
+        recheck_access: false,
     };
     match read(serving, request).await {
         StoreReadReply::SendStatus(Ok(reply)) => serde_json::to_value(reply).unwrap(),
@@ -934,6 +936,9 @@ async fn a_start_whose_sync_comes_back_late_has_happened() {
     let mut index = crate::store_media::SessionIndex::new(&session, Some(backend));
     index.open(&mut session, &parts).await;
     let queued = Record::QueuedSend(QueuedSend {
+        wait_for_account: None,
+        replaces_send_id: None,
+        refuse_spend_limit: None,
         named_speaker: None,
         kept_notice: None,
         media: Vec::new(),
@@ -956,10 +961,15 @@ async fn a_start_whose_sync_comes_back_late_has_happened() {
         index: &mut index,
         parts: &parts,
         restart_continued: None,
+        ended_spend_pause: None,
+        terminal: None,
         start_by: Some(crate::store_media::StartBy {
+            bind: &BindIdentity::new("fixture-project", "fixture-harness", "fixture-session"),
+            queued_start: None,
             submission: "sub-m1",
             latest_ms: DEADLINE,
             now_ms: &now,
+            account_allows: None,
         }),
     };
     fixture.time(DEADLINE + 1);

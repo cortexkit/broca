@@ -235,11 +235,15 @@ fn a_picture_is_found_in_every_part() {
         for bytes in [chat::PHOTO, LAMP, DRAWING] {
             assert_eq!(picture(side, key, bytes).await.unwrap(), bytes);
         }
-        let unknown = picture(side, key, b"nobody sent this").await.unwrap_err();
-        assert!(
-            matches!(&unknown, ServeError::Upload(error) if error.code == "unknown_media"),
-            "{unknown:?}"
-        );
+        // The message of a picture that is gone reads as usual, but asking for the picture again
+        // can't help.
+        for bytes in [b"nobody sent this".as_slice(), chat::GONE] {
+            let unknown = picture(side, key, bytes).await.unwrap_err();
+            assert!(
+                matches!(&unknown, ServeError::Upload(error) if error.code == "unknown_media"),
+                "{unknown:?}"
+            );
+        }
         // Each part was read through once, not once for each question.
         let store = chat.store();
         let before = store

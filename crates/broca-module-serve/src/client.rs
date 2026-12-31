@@ -97,8 +97,9 @@ pub enum SendOutcome {
     Pending {
         submission_id: String,
     },
-    /// The session's storage was damaged while the message waited, so nobody can tell whether it
-    /// was delivered. It may have run, so it isn't sent again.
+    /// The session's storage was damaged while the message waited, or the session came from a
+    /// backup made while it waited, so nobody can tell whether it was delivered. It may have run,
+    /// so it isn't sent again.
     DeliveryUnknown {
         submission_id: Option<String>,
     },

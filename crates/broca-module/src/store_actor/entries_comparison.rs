@@ -378,6 +378,7 @@ impl Side {
             .route_submission(
                 &self.key,
                 crate::session_cmd::ActorSend {
+                    opening_agent_id: None,
                     list_wait: Default::default(),
                     session_class: class.map(str::to_owned),
                     retention: None,
@@ -426,6 +427,7 @@ impl Side {
             .route_submission(
                 &self.key,
                 crate::session_cmd::ActorSend {
+                    opening_agent_id: None,
                     list_wait: Default::default(),
                     session_class: None,
                     retention: None,
@@ -2592,6 +2594,7 @@ async fn send_keyed(
         .route_submission(
             &side.key,
             crate::session_cmd::ActorSend {
+                opening_agent_id: None,
                 list_wait: Default::default(),
                 session_class: class.map(str::to_owned),
                 retention: None,

@@ -78,6 +78,7 @@ pub mod metrics;
 pub mod placement;
 pub mod prune;
 pub mod record;
+pub use record::OpeningAgentId;
 pub mod segment;
 pub mod session;
 pub mod setup;

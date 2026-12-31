@@ -40,20 +40,30 @@ pub(super) fn before_attempt<P, T>(
 fn spending<'a, P, T>(
     seams: &'a Seams<'_, P, T>,
     admission: &'a Admission,
+    budget: Option<&'a crate::spend_limit::RunBudget>,
 ) -> Option<(
     &'a crate::spend_limit::RunBudget,
     &'a broca_records::record::AuthSelection,
 )> {
-    let budget = seams.account_continue?.spend_budget()?;
+    let budget = budget?;
     let selection = run_selection(seams, admission)?;
     budget.needs_check(selection).then_some((budget, selection))
 }
 
 /// The frozen fallbacks that can't be sent now at the level they were frozen at.
-pub(super) async fn blocked<P, T>(
+pub(super) async fn blocked<W: Writer, P, T>(
+    writer: &W,
     seams: &Seams<'_, P, T>,
     admission: &Admission,
 ) -> Vec<ModelHandle> {
+    let budget = seams
+        .account_continue
+        .and_then(|accounts| accounts.spend_budget());
+    if !spend_limit::usable_placement(writer, budget) {
+        return crate::refusal::frozen_fallbacks(&admission.render_config)
+            .map(|(model, _)| model)
+            .collect();
+    }
     let checks: Vec<_> = crate::refusal::frozen_fallbacks(&admission.render_config)
         .filter_map(|(model, _)| {
             let selection = run_selection(seams, admission);
@@ -62,7 +72,7 @@ pub(super) async fn blocked<P, T>(
         })
         .collect();
     let mut blocked = Vec::new();
-    if let Some((budget, _)) = spending(seams, admission) {
+    if let Some((budget, _)) = spending(seams, admission, budget) {
         let unpriced = crate::refusal::frozen_fallbacks(&admission.render_config)
             .filter(|(_, render)| broca_protocol::frozen_applied_service_tier(render).is_some())
             .filter(|(model, render)| {
@@ -109,6 +119,12 @@ impl FallbackSend<'_> {
         admission: &Admission,
         opts: &CallOptions,
     ) -> bool {
+        let budget = seams
+            .account_continue
+            .and_then(|accounts| accounts.spend_budget());
+        if !spend_limit::usable_placement(writer, budget) {
+            return false;
+        }
         let Some(render) = fallback_render(admission, self.model)
             .filter(|render| broca_protocol::frozen_applied_service_tier(render).is_some())
         else {
@@ -126,7 +142,7 @@ impl FallbackSend<'_> {
                 return refuse(&error.message);
             }
         }
-        let Some((budget, selection)) = spending(seams, admission) else {
+        let Some((budget, selection)) = spending(seams, admission, budget) else {
             return true;
         };
         let last = run_state(writer).last_step_usage;

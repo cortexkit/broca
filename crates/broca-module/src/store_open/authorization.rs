@@ -8,8 +8,14 @@ use broca_session_store::session::{Position, Session, StoredLedger};
 
 use super::{stored_view_reason, triple, ClosedProjection, StoreRuntime};
 use crate::reader_admission::{self, ReadAccess, ReadPolicy};
+use crate::store_authorization::PayerFacts;
 use crate::store_reads::{StoreReadReply, StoreReadRequest};
 use crate::store_status::{self, StatusSource};
+
+mod probe;
+#[cfg(all(test, feature = "test-clock"))]
+pub(crate) use probe::closed_position_test_hook;
+pub(crate) use probe::OwnershipProbe;
 
 impl StoreRuntime {
     /// Serve authorization at the same cut the caller probed (and, for ephemeral chats,
@@ -21,12 +27,17 @@ impl StoreRuntime {
         class: StorageClass,
         at: Position,
         request: &StoreReadRequest,
-        deletion_generation: u64,
+        (deletion_generation, mut proof): (u64, Option<&mut OwnershipProbe>),
     ) -> Option<StoreReadReply> {
         let addr = SessionAddr(broca_core::session_addr(key));
         if let Some(facts) = self.authorization.get(key, class, at) {
             if let Some(reply) = facts.reply(&addr.0, request) {
-                return registry.slot_state(key).is_none().then_some(reply);
+                if proof.is_none() || facts.payer().is_some() {
+                    if let Some(proof) = proof {
+                        proof.projected(class, at, facts.payer()?);
+                    }
+                    return registry.slot_state(key).is_none().then_some(reply);
+                }
             }
             if let StoreReadRequest::AuthorizationRead(access) = request {
                 if let Some(policy) = facts.read_policy() {
@@ -45,6 +56,9 @@ impl StoreRuntime {
 
         let _slot =
             crate::closed_view_load::acquire(&addr.0, stored_view_reason(request, false)).await;
+        #[cfg(all(test, feature = "test-clock"))]
+        self.closed_payer_test
+            .probe(super::closed_payer::Probe::ProjectionSlot);
         if registry.slot_state(key).is_some() {
             return None;
         }
@@ -64,19 +78,35 @@ impl StoreRuntime {
             project,
             &[IdKind::RunId, IdKind::SendId, IdKind::SubmissionId],
         ))
-        .await
-        .ok()??;
+        .await;
+        let ledger = match ledger {
+            Ok(Some(ledger)) => ledger,
+            Ok(None)
+            | Err(
+                broca_session_store::session::SessionError::Moved
+                | broca_session_store::session::SessionError::Missing,
+            ) => {
+                if let Some(proof) = &mut proof {
+                    proof.raced = true;
+                }
+                return None;
+            }
+            Err(_) => return None,
+        };
         let ledger = ClosedProjection::new(ledger);
         if !matches!(ledger.head().residence, Residence::Local(())) || ledger.position() != at {
+            if let Some(proof) = &mut proof {
+                proof.raced |= ledger.position() != at;
+            }
             return None;
         }
         let facts = self.authorization.learn_fold(
             key,
-            class,
-            at,
+            (class, at),
             ledger.operations(),
             self.parts_for(class, ledger.head().cipher()),
             None,
+            Some(PayerFacts::new(ledger.head(), ledger.operations())),
         );
         let mut memo = None;
         let reply = if let Some(reply) = facts.reply(&addr.0, request) {
@@ -101,13 +131,22 @@ impl StoreRuntime {
         } else {
             return None;
         };
-        if Session::stored_position(&backend, &addr, self.deployment())
-            .await
-            .ok()?
-            != Some(at)
+        let current = Session::stored_position(&backend, &addr, self.deployment()).await;
+        #[cfg(all(test, feature = "test-clock"))]
+        if matches!(current, Ok(Some(_))) {
+            self.closed_payer_test
+                .probe(super::closed_payer::Probe::AuthorizationLogEnd);
+        }
+        if !matches!(current, Ok(Some(current)) if current == at)
             || registry.slot_state(key).is_some()
         {
+            if let Some(proof) = &mut proof {
+                proof.raced = true;
+            }
             return None;
+        }
+        if let Some(proof) = proof {
+            proof.projected(class, at, facts.payer()?);
         }
         if let Some(memo) = memo {
             self.keep_projected_status_memo(key, class, &ledger, request, Some(memo));

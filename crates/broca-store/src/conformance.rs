@@ -111,6 +111,7 @@ pub(crate) fn run_started(
         BillingEvent::RunStarted {
             ts_ms: None,
             run_id: RunId(run_id.into()),
+            queued_placement_id: None,
             session: session.clone(),
             config: Box::new(RunConfig {
                 global_system: None,

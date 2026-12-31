@@ -142,13 +142,13 @@ fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-/// Reads `size` bytes with the digest `sha256`: the package, or the medium `media_ref` of it.
+/// Reads `size` bytes with the digest `sha256`. Only a medium can be refused as gone.
 async fn read_whole(
     source: &dyn PackageSource,
     package_id: &str,
     media_ref: Option<&str>,
     (size, sha256): (u64, &str),
-) -> Result<Vec<u8>, MoveInError> {
+) -> Result<Option<Vec<u8>>, MoveInError> {
     let mut bytes = Vec::new();
     let mut tries = 0;
     loop {
@@ -159,7 +159,14 @@ async fn read_whole(
             offset,
             limit: PAGE_BYTES,
         };
-        let page = source.page(read).await?;
+        let page = match source.page(read).await {
+            Err(PageError::Refused { code, .. })
+                if media_ref.is_some() && code == errors::HARNESS_MOVE_MEDIA_GONE =>
+            {
+                return Ok(None);
+            }
+            answer => answer?,
+        };
         if digest(&page.bytes) != page.sha256 {
             tries += 1;
             if tries < PAGE_TRIES {
@@ -183,7 +190,7 @@ async fn read_whole(
     if digest(&bytes) != sha256 {
         return Err(invalid_package("digest_mismatch").into());
     }
-    Ok(bytes)
+    Ok(Some(bytes))
 }
 
 /// A checked package.
@@ -205,7 +212,9 @@ pub(crate) async fn read(
 ) -> Result<Package, MoveInError> {
     let named = &request.package;
     let size = (named.bytes, named.sha256.as_str());
-    let bytes = read_whole(source, &named.package_id, None, size).await?;
+    let bytes = read_whole(source, &named.package_id, None, size)
+        .await?
+        .ok_or_else(|| invalid_package("read_failed"))?;
     let request = request.clone();
     let decoded = tokio::task::spawn_blocking(move || decode(&bytes, &request)).await;
     Ok(decoded.map_err(|error| MoveInError::Transient(error.to_string()))??)
@@ -292,11 +301,14 @@ fn media_of(entries: &[DecodedEntry]) -> BTreeMap<&str, (&str, u64)> {
     media
 }
 
+/// Media by digest. An entry without bytes is a medium the source explicitly refused as gone.
+pub(crate) type Media = BTreeMap<String, Option<Vec<u8>>>;
+
 /// Reads every medium the entries name, each content once, by its digest.
 pub(crate) async fn read_media(
     source: &dyn PackageSource,
     package: &Package,
-) -> Result<BTreeMap<String, Vec<u8>>, MoveInError> {
+) -> Result<Media, MoveInError> {
     let mut media = BTreeMap::new();
     for (sha256, (media_ref, size)) in media_of(&package.entries) {
         let id = &package.header.package_id;

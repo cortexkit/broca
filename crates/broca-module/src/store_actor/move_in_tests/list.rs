@@ -210,6 +210,10 @@ async fn what_has_no_place_here_is_left_out_and_named() {
         first_ordinal: BORDER + 1,
         tag_before: BORDER_TAG,
     };
+    let media = media
+        .into_iter()
+        .map(|(sha, bytes)| (sha, Some(bytes)))
+        .collect();
     let rows = crate::move_in::seed::rows(&package, &request, start, media, None).unwrap();
     let counts = json!(crate::move_in::seed::left_out(&rows));
     assert_eq!(counts["opaque"], 3);

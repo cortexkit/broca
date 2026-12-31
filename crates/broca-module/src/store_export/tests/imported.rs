@@ -11,6 +11,7 @@ use broca_session_store::fold::conversation::Delivered as StoredRide;
 use broca_session_store::head::SessionTriple;
 use broca_session_store::keys::DeploymentKey;
 use broca_session_store::record::{ImportReceipt, Record, RideEnvelope, RideForm, RunEnd};
+use broca_session_store::session::ImportMedia;
 use broca_session_store::synthetic::{Runs, Shape};
 use cortexkit_role_compaction::part::{
     Attachment, AttachmentItem, FileMedia, OutputFormat, Part, ToolPart,
@@ -188,7 +189,7 @@ async fn goes_on(page: &Converted) -> Session<MemoryBackend> {
         start.compaction_plan_version = Some(5);
     }
     let mut records = vec![start];
-    let mut media = Vec::new();
+    let mut media = ImportMedia::default();
     for row in &page.rows {
         row.clone()
             .into_records("their-import", &mut records, &mut media)

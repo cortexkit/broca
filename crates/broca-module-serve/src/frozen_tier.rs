@@ -89,6 +89,7 @@ fn refusal(class: ErrorClass, message: String) -> Box<ProviderError> {
         provider_details: None,
         account_continue: None,
         media_failure: None,
+        pool_reset: None,
     })
 }
 

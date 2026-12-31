@@ -1248,6 +1248,7 @@ impl Module {
             .route_submission(
                 &self.key,
                 crate::session_cmd::ActorSend {
+                    opening_agent_id: None,
                     list_wait: Default::default(),
                     session_class: None,
                     retention: None,
@@ -1605,6 +1606,7 @@ async fn an_ordered_send_queued_behind_a_run_keeps_its_submission_id_on_both_sto
             .route_submission(
                 &module.key,
                 crate::session_cmd::ActorSend {
+                    opening_agent_id: None,
                     list_wait: Default::default(),
                     session_class: None,
                     retention: None,
@@ -1696,6 +1698,7 @@ async fn unkeyed_direct_start_omits_send_id_on_both_storages() {
             .route_submission(
                 &module.key,
                 crate::session_cmd::ActorSend {
+                    opening_agent_id: None,
                     list_wait: Default::default(),
                     session_class: None,
                     retention: None,

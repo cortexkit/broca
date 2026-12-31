@@ -28,7 +28,7 @@
 //! is when the session has no way to read its media objects. It is never sent without its media.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use broca_core::media_request::SessionMedia;
 use broca_core::media_store::{MediaBytes, MediaReadError};
@@ -36,6 +36,7 @@ use broca_protocol::media_event::{MediaEvent, MediaLimits};
 use broca_protocol::{BindIdentity, MediaRef};
 use broca_provider::media_request::{media_profile, MediaAging, MediaIndex};
 use broca_session_loop::parts::Parts;
+use broca_session_loop::shared::{QueuedStartCheck, QueuedStartDecision};
 use broca_session_store::backend::SessionBackend;
 use broca_session_store::fold::media::{limits_in, LimitsSource, MediaFeed, MediaItem, MediaStart};
 use broca_session_store::record::{MediaObject, PartRef, Record};
@@ -218,6 +219,7 @@ impl SessionIndex {
         session: &Session<B>,
         reader: Option<R>,
     ) -> Self {
+        let slot = Arc::new(Mutex::new(Slot::default()));
         let objects = Objects::default();
         let reader = reader.map(|reader| {
             let backend = ReadBackend::new(reader);
@@ -231,7 +233,7 @@ impl SessionIndex {
         let (bytes, unreadable): (Arc<dyn MediaBytes>, _) = match &reader {
             Some(reader) => (
                 Arc::new(StoreMediaBytes {
-                    objects: ObjectLookup::Live(Arc::clone(&objects)),
+                    objects: ObjectLookup::Live(Arc::clone(&objects), Arc::downgrade(&slot)),
                     reader: Arc::clone(&reader.objects),
                     fallback: None,
                 }),
@@ -243,7 +245,7 @@ impl SessionIndex {
             ),
         };
         Self {
-            slot: Arc::default(),
+            slot,
             objects,
             bytes,
             reader,
@@ -798,6 +800,7 @@ pub(crate) struct MediaSnapshot {
 
 struct Projection {
     through: u64,
+    complete: bool,
     index: Arc<MediaIndex>,
     objects: Arc<ObjectMap>,
     location: Arc<RecordLocation>,
@@ -810,6 +813,7 @@ impl Projection {
     fn pin(slot: &Slot, objects: &Objects) -> Option<Self> {
         Some(Self {
             through: slot.through,
+            complete: slot.current && slot.broken.is_none(),
             index: slot.index.as_ref()?.clone(),
             objects: locked(objects).clone(),
             location: slot.location.as_ref()?.clone(),
@@ -826,7 +830,10 @@ impl Projection {
         provenance: Option<&mut broca_protocol::render_provenance::RenderProvenance>,
     ) -> Result<Vec<u8>, Box<broca_protocol::ProviderError>> {
         let source = StoreMediaBytes {
-            objects: ObjectLookup::Pinned(self.objects.clone()),
+            objects: ObjectLookup::Pinned {
+                objects: Arc::clone(&self.objects),
+                complete: self.complete,
+            },
             reader: reader.objects.clone(),
             fallback: Some(std::panic::AssertUnwindSafe(Fallback::new(self))),
         };
@@ -978,6 +985,7 @@ pub fn refusal(reason: String) -> broca_protocol::ProviderError {
         affordable_max_tokens: None,
         account_continue: None,
         media_failure: None,
+        pool_reset: None,
     }
 }
 
@@ -1051,8 +1059,11 @@ struct StoreMediaBytes<'a> {
 }
 
 enum ObjectLookup {
-    Live(Objects),
-    Pinned(Arc<ObjectMap>),
+    Live(Objects, Weak<Mutex<Slot>>),
+    Pinned {
+        objects: Arc<ObjectMap>,
+        complete: bool,
+    },
 }
 
 impl std::fmt::Debug for StoreMediaBytes<'_> {
@@ -1062,13 +1073,24 @@ impl std::fmt::Debug for StoreMediaBytes<'_> {
 }
 
 impl MediaBytes for StoreMediaBytes<'_> {
+    fn never_stored(&self, reference: &MediaRef) -> bool {
+        let key = Digest::of(&reference.sha256);
+        match &self.objects {
+            ObjectLookup::Live(objects, slot) => slot.upgrade().is_some_and(|slot| {
+                let slot = locked(&slot);
+                slot.current && slot.broken.is_none() && !locked(objects).contains_key(&key)
+            }),
+            ObjectLookup::Pinned { objects, complete } => *complete && !objects.contains_key(&key),
+        }
+    }
+
     fn read_verified(&self, reference: &MediaRef) -> Result<Vec<u8>, MediaReadError> {
         use futures::FutureExt as _;
         let digest = || reference.sha256.clone();
         let key = Digest::of(&reference.sha256);
         let object = match &self.objects {
-            ObjectLookup::Live(objects) => locked(objects).get(&key).cloned(),
-            ObjectLookup::Pinned(objects) => objects.get(&key).cloned(),
+            ObjectLookup::Live(objects, _) => locked(objects).get(&key).cloned(),
+            ObjectLookup::Pinned { objects, .. } => objects.get(&key).cloned(),
         }
         .ok_or_else(|| MediaReadError::Missing(digest()))?;
         // A render runs inside a provider call and can't wait. The storage backends answer an
@@ -1136,18 +1158,83 @@ pub struct RunAppends<'a, B: SessionBackend> {
     /// The setup parts a run start's media limits are read from.
     pub parts: &'a dyn Parts,
     pub(crate) restart_continued: Option<&'a mut bool>,
+    pub(crate) ended_spend_pause: Option<&'a mut Option<crate::spend_card::Abandoned>>,
+    pub(crate) terminal: Option<crate::spend_card::terminal::Writer<'a>>,
     pub(crate) start_by: Option<StartBy<'a>>,
 }
 
-/// The latest time at which the run of a queued send that waited for the credential vault may
-/// start. Its sender may send the words again after that.
+/// A queued run must still be allowed to start when its batch reaches the writer. A held
+/// batch need not have been built yet when the actor first receives the write request.
 pub(crate) struct StartBy<'a> {
     pub submission: &'a str,
     pub latest_ms: u64,
     pub now_ms: &'a (dyn Fn() -> u64 + Send + Sync),
+    pub account_allows: Option<&'a mut (dyn FnMut(u64) -> bool + Send + Sync)>,
+    pub bind: &'a BindIdentity,
+    pub queued_start: Option<Arc<dyn QueuedStartCheck>>,
 }
 
 impl<B: SessionBackend> RunAppends<'_, B> {
+    async fn spend_pause_ending(&self, records: &[Record]) -> Option<crate::spend_card::Abandoned> {
+        if self.terminal.is_some() {
+            return None;
+        }
+        self.ended_spend_pause.as_ref()?;
+        crate::spend_card::before_append(self.session, records).await
+    }
+
+    async fn terminal_plan(
+        &mut self,
+        records: &[Record],
+        barrier: bool,
+    ) -> Result<Option<crate::spend_card::terminal::Plan>, SessionError> {
+        match &mut self.terminal {
+            Some(writer) => writer.decide(self.session, records, barrier).await,
+            None => Ok(None),
+        }
+    }
+
+    async fn prepare_terminal(
+        &mut self,
+        records: &[Record],
+        barrier: bool,
+    ) -> Result<Option<crate::spend_card::terminal::Pending>, SessionError> {
+        let plan = self.terminal_plan(records, barrier).await?;
+        if let Err(error) = self.refuse_late_start(records) {
+            if let Some(writer) = &mut self.terminal {
+                writer.failed_before_append(plan, &error);
+            }
+            return Err(error);
+        }
+        match (&mut self.terminal, plan) {
+            (Some(writer), Some(plan)) => writer.prepare(self.session, plan).await.map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    fn verify_terminal(
+        &mut self,
+        records: &[Record],
+        result: &Result<(u64, Vec<Record>), SessionError>,
+        pending: Option<crate::spend_card::terminal::Pending>,
+    ) {
+        if let Some(writer) = &mut self.terminal {
+            writer.after_append(self.session, records, result, pending);
+        }
+    }
+
+    fn note_ended_spend_pause<T>(
+        &mut self,
+        appended: &Result<T, SessionError>,
+        pause: Option<crate::spend_card::Abandoned>,
+    ) {
+        if let (Ok(_), Some(pause), Some(saved)) = (appended, pause, &mut self.ended_spend_pause) {
+            if !self.session.unsynced() {
+                **saved = Some(pause);
+            }
+        }
+    }
+
     /// After a write: the index applies what it handed over, a seal's carried records included.
     fn took<T>(&mut self, result: Result<T, SessionError>) -> Result<T, SessionError> {
         self.index.absorb(&mut *self.session, self.parts);
@@ -1157,17 +1244,63 @@ impl<B: SessionBackend> RunAppends<'_, B> {
     /// Refuses `records` when they start a run whose time is over, or whose send has ended since the
     /// run was asked for. Asked directly before the session takes them: what is let through here
     /// has started, however long its sync takes.
-    fn refuse_late_start(&self, records: &[Record]) -> Result<(), SessionError> {
-        let Some(by) = &self.start_by else {
+    fn refuse_late_start(&mut self, records: &[Record]) -> Result<(), SessionError> {
+        let Some(by) = &mut self.start_by else {
             return Ok(());
         };
-        let starts = records.iter().any(|record| {
-            matches!(record, Record::RunStart(start)
-                if start.submission_id.as_deref() == Some(by.submission))
+        let mut starts = records.iter().filter_map(|record| match record {
+            Record::RunStart(start) => Some(start.as_ref()),
+            _ => None,
         });
-        let mut queue = self.session.operations.queue.iter();
-        let queued = queue.any(|pending| pending.submission_id == by.submission);
-        if starts && (!queued || (by.now_ms)() > by.latest_ms) {
+        let Some(start) = starts.next() else {
+            return Ok(());
+        };
+        if start.submission_id.as_deref() != Some(by.submission) || starts.next().is_some() {
+            return Err(SessionError::StartedTooLate);
+        }
+        let ops = &self.session.operations;
+        let mut queue = ops
+            .queue
+            .iter()
+            .filter(|p| p.submission_id == by.submission);
+        let pending = queue.next().ok_or(SessionError::StartedTooLate)?;
+        let needs_account_check =
+            pending.wait_for_account == Some(true) || by.queued_start.is_some();
+        let grant_end = if needs_account_check {
+            let check = by
+                .queued_start
+                .as_ref()
+                .ok_or(SessionError::StartedTooLate)?;
+            if queue.next().is_some()
+                || ops.released_at_ms.is_some()
+                || ops.harness_freeze.is_some()
+                || ops.session_hold().is_some_and(|hold| hold.on)
+                || pending.wait_for_account != Some(true)
+                || pending.account_question.is_none()
+                || (!pending.was_promoted() && pending.waits_for_run == Some(true))
+            {
+                return Err(SessionError::StartedTooLate);
+            }
+            match check.check_batch(by.bind, pending, start, records, self.parts) {
+                QueuedStartDecision::Granted { valid_until_ms } => Some(valid_until_ms),
+                // Without an account attempt, the original queue occurrence and the
+                // shutdown gate have not been checked for this blocked start.
+                QueuedStartDecision::Blocked if by.account_allows.is_some() => None,
+                _ => return Err(SessionError::StartedTooLate),
+            }
+        } else {
+            None
+        };
+        // A vault wait includes its last millisecond. A grant and a delivery order do not.
+        // Check the shutdown gate even if a deadline just passed: the actor needs to
+        // know whether to leave the message queued for the next process.
+        let now = (by.now_ms)();
+        let allowed = by.account_allows.as_mut().is_none_or(|allows| allows(now));
+        if now > by.latest_ms
+            || !allowed
+            || grant_end.is_some_and(|end| now >= end)
+            || (needs_account_check && !pending.was_promoted() && pending.expired_at(now))
+        {
             return Err(SessionError::StartedTooLate);
         }
         Ok(())
@@ -1175,8 +1308,30 @@ impl<B: SessionBackend> RunAppends<'_, B> {
 }
 
 impl<B: SessionBackend> broca_session_loop::Writer for RunAppends<'_, B> {
+    fn marks_spend_resumes(&self) -> bool {
+        self.terminal.is_some()
+    }
+
     fn record_tool_outcome_watermarks(&self, records: &mut [Record]) -> Result<(), SessionError> {
         self.session.record_tool_outcome_watermarks(records)
+    }
+
+    async fn rejected_before_append(
+        &mut self,
+        records: &[Record],
+        barrier: bool,
+        error: SessionError,
+    ) -> SessionError {
+        // The log writer never ran, so the turn has not ended. Keep the spending
+        // question for the next attempt to end the turn. Do not close its card yet.
+        if let Some(writer) = &mut self.terminal {
+            let plan = match writer.decide(self.session, records, barrier).await {
+                Ok(plan) => plan,
+                Err(refusal) => return refusal,
+            };
+            writer.failed_before_append(plan, &error);
+        }
+        error
     }
 
     async fn require_cycle_guidance(&mut self) -> Result<(), SessionError> {
@@ -1246,11 +1401,14 @@ impl<B: SessionBackend> broca_session_loop::Writer for RunAppends<'_, B> {
     }
 
     async fn append(&mut self, records: &[Record], barrier: bool) -> Result<u64, SessionError> {
-        self.refuse_late_start(records)?;
+        let pause = self.spend_pause_ending(records).await;
+        let pending = self.prepare_terminal(records, barrier).await?;
         let appended = self
             .tool_media
             .append_records(&mut *self.session, records, barrier)
             .await;
+        self.verify_terminal(records, &appended, pending);
+        self.note_ended_spend_pause(&appended, pause);
         if let Some(continued) = &mut self.restart_continued {
             // Restart refusal can also record Resumed, but that is the actor's own close-out,
             // not a resume accepted by the live run through this writer.
@@ -1268,12 +1426,13 @@ impl<B: SessionBackend> broca_session_loop::Writer for RunAppends<'_, B> {
         media: Vec<broca_session_store::session::NewInputMedia>,
         barrier: bool,
     ) -> Result<(u64, Vec<Record>), SessionError> {
-        self.refuse_late_start(records)?;
-        let appended = self
-            .session
-            .append_input_media(records, media, barrier)
-            .await;
-        self.took(appended)
+        self.append_input_media_with_verified(
+            records,
+            media,
+            &std::collections::HashMap::new(),
+            barrier,
+        )
+        .await
     }
 
     async fn append_input_media_with_verified(
@@ -1283,11 +1442,14 @@ impl<B: SessionBackend> broca_session_loop::Writer for RunAppends<'_, B> {
         verified: &std::collections::HashMap<String, MediaObject>,
         barrier: bool,
     ) -> Result<(u64, Vec<Record>), SessionError> {
-        self.refuse_late_start(records)?;
+        let pause = self.spend_pause_ending(records).await;
+        let pending = self.prepare_terminal(records, barrier).await?;
         let appended = self
             .session
             .append_input_media_with_verified(records, media, verified, barrier)
             .await;
+        self.verify_terminal(records, &appended, pending);
+        self.note_ended_spend_pause(&appended, pause);
         self.took(appended)
     }
 
@@ -1295,7 +1457,43 @@ impl<B: SessionBackend> broca_session_loop::Writer for RunAppends<'_, B> {
         broca_session_loop::Writer::caught_up(&mut *self.session).await
     }
 
-    async fn send_records(&mut self, submission_id: &str) -> Result<Vec<Record>, SessionError> {
+    async fn writer_snapshot(
+        &self,
+    ) -> Result<broca_session_loop::payer_confirmation::WriterSnapshot, SessionError> {
+        broca_session_loop::Writer::writer_snapshot(&*self.session).await
+    }
+
+    fn issue_payer_validity_token(
+        &mut self,
+    ) -> Option<broca_session_store::session::PayerValidityToken> {
+        self.session.issue_payer_validity_token()
+    }
+
+    fn payer_confirmation(
+        &self,
+    ) -> Option<&dyn broca_session_loop::payer_confirmation::PayerConfirmation> {
+        broca_session_loop::Writer::payer_confirmation(&*self.session)
+    }
+
+    fn names_selected_turn(&self) -> bool {
+        broca_session_loop::Writer::names_selected_turn(&*self.session)
+    }
+
+    fn names_refusal_mode(&self) -> bool {
+        broca_session_loop::Writer::names_refusal_mode(&*self.session)
+    }
+
+    fn watch_queue_boundary(
+        &self,
+        submission_ids: &[&str],
+    ) -> broca_session_loop::writer::QueueBoundary {
+        broca_session_loop::Writer::watch_queue_boundary(&*self.session, submission_ids)
+    }
+
+    async fn send_records(
+        &mut self,
+        submission_id: &str,
+    ) -> Result<broca_session_loop::writer::SendRecords, SessionError> {
         broca_session_loop::Writer::send_records(&mut *self.session, submission_id).await
     }
 
@@ -1316,7 +1514,9 @@ impl<B: SessionBackend> broca_session_loop::Writer for RunAppends<'_, B> {
         );
         if !records.is_empty() {
             let barrier = barrier || broca_session_loop::writer::must_be_durable(&records);
-            self.session.record_tool_outcome_watermarks(&mut records)?;
+            if let Err(error) = self.session.record_tool_outcome_watermarks(&mut records) {
+                return Err(self.rejected_before_append(&records, barrier, error).await);
+            }
             broca_session_loop::Writer::append(self, &records, barrier).await?;
         }
         Ok(records)
@@ -1332,6 +1532,10 @@ impl<B: SessionBackend> broca_session_loop::Writer for RunAppends<'_, B> {
 
     fn session_id(&self) -> String {
         broca_session_loop::Writer::session_id(&*self.session)
+    }
+
+    fn account_history(&self) -> broca_session_store::codec::Id128 {
+        broca_session_loop::Writer::account_history(&*self.session)
     }
 
     fn next_seq(&self) -> u64 {

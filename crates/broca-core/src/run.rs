@@ -752,6 +752,7 @@ fn attempt_hook_error(detail: impl std::fmt::Display) -> ProviderError {
         affordable_max_tokens: None,
         account_continue: None,
         media_failure: None,
+        pool_reset: None,
     }
 }
 

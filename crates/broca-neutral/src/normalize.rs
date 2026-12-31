@@ -503,7 +503,9 @@ fn normalize_file(ordinal: u64, file: &mut FileMedia, medium: &Medium) -> Result
     // How the harness holds the bytes says nothing about the file: the store has them.
     file.transport = Transport::Reference;
     file.size = Some(size);
-    if file.is_image() && (file.width.is_none() || file.height.is_none()) {
+    // Of a picture that is gone nobody can say how large it was, unless the harness did.
+    let unmeasured = file.is_image() && (file.width.is_none() || file.height.is_none());
+    if unmeasured && !medium.bytes.is_gone() {
         let read = medium.bytes.read();
         let bytes = read.map_err(|error| ConvertError::Media { ordinal, error })?;
         if let Ok(size) = imagesize::blob_size(&bytes) {

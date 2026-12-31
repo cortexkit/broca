@@ -13,9 +13,12 @@ use crate::codec::{hex, Message as _};
 use crate::fold::conversation::Conversation;
 use crate::placement::lifetime_tag_high;
 use crate::record::{Placement, QueuedSend, Record};
+use crate::session::tests::billing_binding::{assert_binding, named_link};
+use crate::session::tests::session_hold::Root as BillingRoot;
 use crate::session::{
     collect_stored, restore, Appended, CutRefusal, Recovery, StoredEntry, GRACE_MS,
 };
+use broca_records::floor::BILLING_BINDING_FEATURE;
 
 cipher_tests!(
     a_cut_keeps_whole_imports_and_their_references,
@@ -29,6 +32,9 @@ cipher_tests!(
     a_medium_a_kept_message_shares_with_a_dropped_one_stays,
     a_damaged_log_after_a_cut_is_rebuilt,
     a_message_of_the_sessions_own_after_a_cut_repeats_no_number,
+    selected_turn_cut_keeps_its_ended_send_and_reader_floor,
+    billing_binding_survives_archive_cut_import,
+    payer_validity_archive_cut_preserves_binding_but_revokes,
 );
 
 type Archive<'a> = Session<&'a MemoryBackend>;
@@ -43,6 +49,40 @@ const LAYOUTS: [&[u64]; 4] = [&[0, 1, 2, 3], &[3], &[], &[1, 2]];
 /// The last message of import `n`.
 fn end_of(n: u64) -> u64 {
     FIRST + (n + 1) * ROUND - 1
+}
+
+fn selected_turn_cut_keeps_its_ended_send_and_reader_floor(cipher: Cipher) {
+    use crate::idindex::IdKind;
+    use crate::session::tests::selected_turn_append::{retract, selected};
+    use broca_records::floor::{read_floor, FEATURE_FLOOR_FILENAME, SELECTED_TURN_FEATURE};
+
+    block_on(async {
+        let folder = broca_test_support::scratch_root()
+            .join(format!("archive-cut-{}", hex(&crate::keys::random_id().0)));
+        let backend = LocalBackend::new(&folder);
+        let mut session = build(&backend, cipher, &[]).await;
+        let id = "guard-before-cut";
+        let records = [selected(id), retract(id, false)];
+        let seq = session.append(&records, true).await.unwrap();
+        session.cut_import(end_of(0), 0, 2).await.unwrap();
+        session.close().await.unwrap();
+        let session = Session::load(&backend, addr(), &triple(), &deployment(cipher))
+            .await
+            .unwrap();
+        assert!(session.head().names(SELECTED_TURN_FEATURE));
+        assert!(read_floor(&folder.join(FEATURE_FLOOR_FILENAME))
+            .unwrap()
+            .contains(SELECTED_TURN_FEATURE));
+        assert_eq!(session.conversation.placed, end_of(0));
+        assert!(session.operations.queue.is_empty());
+        assert_eq!(
+            session.find_id(IdKind::SubmissionId, id).await.unwrap(),
+            [(seq, records[0].clone()), (seq + 1, records[1].clone())]
+        );
+        drop(session);
+        drop(backend);
+        broca_test_support::remove_rig_dir(&folder);
+    });
 }
 
 fn all_ids(imports: u64) -> Vec<(String, u64)> {
@@ -165,6 +205,64 @@ async fn part_holds(
 /// The conversation an open log starts from, without what is folded only for reading.
 fn state(session: &Archive<'_>) -> Vec<u8> {
     Conversation::encode(&session.conversation)
+}
+
+fn billing_binding_survives_archive_cut_import(cipher: Cipher) {
+    block_on(async {
+        let root = BillingRoot::new();
+        let store = LocalBackend::new(&root.0);
+        let mut session = archive(&store, cipher).await;
+        session.append(&[named_link(false)], true).await.unwrap();
+        for n in 0..2 {
+            import(&mut session, n, &[(&call_key(n), Some(CARRIER))]).await;
+            session.seal_import_end(1).await.unwrap();
+        }
+        let latch = named_link(true);
+        session
+            .append(std::slice::from_ref(&latch), true)
+            .await
+            .unwrap();
+        session.cut_import(end_of(0), end_of(0), 2).await.unwrap();
+        assert_eq!(entries(&session).await.len(), ROUND as usize);
+        assert_binding(&session.operations.owner, &latch);
+        assert!(root
+            .features()
+            .iter()
+            .any(|name| name == BILLING_BINDING_FEATURE));
+        assert!(session.head().names(BILLING_BINDING_FEATURE));
+        session.close().await.unwrap();
+        let reopened = load(&store, cipher).await;
+        assert_binding(&reopened.operations.owner, &latch);
+        assert!(reopened.head().names(BILLING_BINDING_FEATURE));
+        reopened.close().await.unwrap();
+    });
+}
+
+fn payer_validity_archive_cut_preserves_binding_but_revokes(cipher: Cipher) {
+    block_on(async {
+        let store = MemoryBackend::default();
+        let mut session = archive(&store, cipher).await;
+        let binding = named_link(false);
+        session
+            .append(std::slice::from_ref(&binding), false)
+            .await
+            .unwrap();
+        for n in 0..2 {
+            import(&mut session, n, &[(&call_key(n), Some(CARRIER))]).await;
+            session.seal_import_end(1).await.unwrap();
+        }
+        let token = session.issue_payer_validity_token().unwrap();
+        session.cut_import(end_of(1), end_of(0), 2).await.unwrap();
+        assert!(
+            token.is_valid(),
+            "keeping every message does not replace the history"
+        );
+        session.cut_import(end_of(0), end_of(0), 2).await.unwrap();
+        assert_eq!(session.head().history_version, 1);
+        assert_binding(&session.operations.owner, &binding);
+        assert!(session.issue_payer_validity_token().unwrap().is_valid());
+        assert!(!token.is_valid());
+    });
 }
 
 /// Every layout cut after every import but the last: the kept messages and every reference to
@@ -389,6 +487,9 @@ fn a_cut_is_refused_with_nothing_written(cipher: Cipher) {
             session.head.residence = residence;
 
             let queued = Record::QueuedSend(QueuedSend {
+                wait_for_account: None,
+                replaces_send_id: None,
+                refuse_spend_limit: None,
                 named_speaker: None,
                 kept_notice: None,
                 media: Vec::new(),

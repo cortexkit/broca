@@ -8,6 +8,7 @@ use std::sync::Arc;
 use broca_core::run::RunControl;
 use broca_core::RunRequest;
 use broca_module::executor::{StoreRunError, StoreRunMode};
+use broca_module_serve::account_routing::RunReporter;
 use broca_protocol::error::ProviderError;
 use broca_session_loop::parts::Parts;
 use broca_session_loop::shared::ActorWriter;
@@ -82,38 +83,36 @@ impl LiveLoopExecutor {
             self.max_same_account_wait,
         );
         seams.model_call_ready = refused.map(list_check::refused);
-        // Routing holds a lease for a run it admitted until it hears the run end, so a
-        // seal or cancellation reports the end under the run's frozen account decision.
-        let reporter = {
-            let selection = writer
+        // RunEnd clears prepaid evidence. Capture the refused admission before closing the run;
+        // a later account selection that leaves the refusal pending doesn't change the obligation.
+        let reporter = self.routing.as_ref().and_then(|routing| {
+            let run = writer
                 .operations()
                 .run
                 .as_ref()
-                .filter(|run| run.finished.is_none())
-                .and_then(|run| {
-                    broca_session_loop::account_move::current_auth_selection(run, parts)
-                        .ok()
-                        .flatten()
-                });
-            match (
-                self.routing.as_ref(),
-                selection
-                    .as_ref()
-                    .and_then(|selection| selection.account_decision.as_ref()),
-            ) {
-                (Some(routing), Some(decision)) => {
-                    broca_module_serve::account_routing::RunReporter::start_for_decision(
-                        Arc::clone(routing),
-                        decision,
-                        req.run_id.0.clone(),
-                        None,
-                        writer.durable_head(),
-                        Some(writer.session_id()),
-                    )
-                }
-                _ => None,
+                .filter(|run| run.finished.is_none())?;
+            if let Some(admission_id) = run.pending_prepaid_admission_id() {
+                return Some(RunReporter::start(
+                    Arc::clone(routing),
+                    admission_id.to_owned(),
+                    req.run_id.0.clone(),
+                    None,
+                    writer.durable_head(),
+                    writer.account_report_prefix(),
+                ));
             }
-        };
+            let selection = broca_session_loop::account_move::current_auth_selection(run, parts)
+                .ok()
+                .flatten()?;
+            RunReporter::start_for_decision(
+                Arc::clone(routing),
+                selection.account_decision.as_ref()?,
+                req.run_id.0.clone(),
+                None,
+                writer.durable_head(),
+                Some(writer.account_report_prefix()),
+            )
+        });
         let durable_head = writer.durable_head();
         let finished = match mode {
             StoreRunMode::Seal(cause) => {

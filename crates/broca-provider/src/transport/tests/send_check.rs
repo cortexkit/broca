@@ -185,7 +185,7 @@ pub(in crate::transport) fn assert_never_sent(close: &AttemptEnvelope) {
     );
 }
 
-fn answer(status: u16, body: &'static [u8]) -> ScriptResponse {
+pub(super) fn answer(status: u16, body: &'static [u8]) -> ScriptResponse {
     ScriptResponse::Http {
         status,
         headers: vec![],
@@ -465,13 +465,13 @@ async fn a_cancel_during_the_last_check_closes_the_reservation_as_never_sent() {
     assert_eq!((close.sent_at_ms, close.http_status), (None, None));
 }
 
-const NOT_ACCEPTED: ScriptResponse = ScriptResponse::Http {
+pub(super) const NOT_ACCEPTED: ScriptResponse = ScriptResponse::Http {
     status: 415,
     headers: vec![],
     body: br#"{"usage":{"input_tokens":7,"output_tokens":0}}"#,
 };
 
-fn long_prompt() -> CallOptions {
+pub(super) fn long_prompt() -> CallOptions {
     CallOptions::new(vec![Message::new(
         Role::User,
         vec![ContentBlock::Text {
@@ -481,7 +481,7 @@ fn long_prompt() -> CallOptions {
 }
 
 /// A provider for `api.anthropic.com`, which `server` answers, with compression on.
-fn compressing_provider(
+pub(super) fn compressing_provider(
     server: &ScriptedServer,
     check: Arc<dyn BeforeAttempt>,
 ) -> LiveProvider<AnthropicMessages> {

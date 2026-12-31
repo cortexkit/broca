@@ -132,6 +132,8 @@ pub enum LookupError {
     Store(SetupError),
 }
 
+pub(crate) type ReadKeys = (Vec<Arc<SetupKey>>, bool);
+
 /// A reader for setup references, which store the content digest but not the deployment id.
 /// Writers still use a single `SetupStore` with the configured key.
 pub struct SetupReader<'a, B: SessionBackend> {
@@ -147,7 +149,10 @@ impl<'a, B: SessionBackend> SetupReader<'a, B> {
         deployment: &crate::keys::DeploymentKey,
         cipher: crate::keys::Cipher,
     ) -> Self {
-        let (keys, pending) = deployment.setup_keys(cipher);
+        Self::with_keys(backend, deployment.setup_keys(cipher))
+    }
+
+    pub(crate) fn with_keys(backend: &'a B, (keys, pending): ReadKeys) -> Self {
         Self {
             backend,
             keys,
@@ -157,17 +162,67 @@ impl<'a, B: SessionBackend> SetupReader<'a, B> {
     }
 
     pub async fn get(&self, part: &PartRef) -> Result<Arc<[u8]>, LookupError> {
-        match self.read(&part.digest).await? {
+        self.get_preferring(part, None).await
+    }
+
+    /// Prefer the export's stored name when several keys can name the same part.
+    /// A part added to the local chat after export still needs its own check.
+    pub(crate) async fn get_preferring(
+        &self,
+        part: &PartRef,
+        preferred: Option<&(dyn Fn(&str) -> bool + Sync)>,
+    ) -> Result<Arc<[u8]>, LookupError> {
+        match self.read_preferring(&part.digest, preferred).await? {
             Some(bytes) => Ok(bytes),
             None => Err(LookupError::Store(SetupError::Missing(part.clone()))),
         }
     }
 
     pub async fn read(&self, digest: &Digest) -> Result<Option<Arc<[u8]>>, LookupError> {
+        self.read_preferring(digest, None).await
+    }
+
+    async fn read_preferring(
+        &self,
+        digest: &Digest,
+        preferred: Option<&(dyn Fn(&str) -> bool + Sync)>,
+    ) -> Result<Option<Arc<[u8]>>, LookupError> {
         if let Some(bytes) = self.cache.lock().unwrap().get(digest).cloned() {
             return Ok(Some(bytes));
         }
-        for key in &self.keys {
+        let keys = match preferred {
+            Some(pick) if self.keys.len() > 1 => self
+                .keys
+                .iter()
+                .find(|key| pick(&key.name(digest)))
+                .map(std::slice::from_ref)
+                .unwrap_or(&self.keys),
+            _ => &self.keys,
+        };
+        let Some((_, bytes)) = self.load(digest, keys).await? else {
+            return Ok(None);
+        };
+        let bytes: Arc<[u8]> = bytes.into();
+        let mut cache = self.cache.lock().unwrap();
+        if cache.len() >= CACHE_CAP {
+            cache.clear();
+        }
+        cache.insert(*digest, bytes.clone());
+        Ok(Some(bytes))
+    }
+
+    /// Return the storage name that supplied the verified part. Restore needs the actual
+    /// file, not a cached payload or a name derived from today's default deployment key.
+    pub async fn verified_name(&self, digest: &Digest) -> Result<Option<String>, LookupError> {
+        Ok(self.load(digest, &self.keys).await?.map(|(name, _)| name))
+    }
+
+    async fn load(
+        &self,
+        digest: &Digest,
+        keys: &[Arc<SetupKey>],
+    ) -> Result<Option<(String, Vec<u8>)>, LookupError> {
+        for key in keys {
             let name = key.name(digest);
             let Some(sealed) = self
                 .backend
@@ -177,15 +232,10 @@ impl<'a, B: SessionBackend> SetupReader<'a, B> {
             else {
                 continue;
             };
-            let bytes: Arc<[u8]> = open_part(key, &name, &sealed, digest)
-                .ok_or(LookupError::Store(SetupError::CorruptStored(name)))?
-                .into();
-            let mut cache = self.cache.lock().unwrap();
-            if cache.len() >= CACHE_CAP {
-                cache.clear();
-            }
-            cache.insert(*digest, bytes.clone());
-            return Ok(Some(bytes));
+            let Some(bytes) = open_part(key, &name, &sealed, digest) else {
+                return Err(LookupError::Store(SetupError::CorruptStored(name)));
+            };
+            return Ok(Some((name, bytes)));
         }
         if self.pending {
             Err(LookupError::KeyUnavailable)
@@ -210,6 +260,59 @@ fn open_part(key: &SetupKey, name: &str, sealed: &[u8], expected: &Digest) -> Op
     key.cipher
         .open_unit(&aad(name), sealed)
         .filter(|bytes| digest(bytes) == *expected)
+}
+
+fn open_named_part(key: &SetupKey, name: &str, sealed: &[u8]) -> Option<(Digest, Vec<u8>)> {
+    let bytes = key.cipher.open_unit(&aad(name), sealed)?;
+    let part_digest = digest(&bytes);
+    (key.name(&part_digest) == name).then_some((part_digest, bytes))
+}
+
+/// Whether two stored setup payloads prove they hold the same part.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetupComparison {
+    Equal,
+    NotEqual,
+    /// Neither payload could be verified, and a granted key is not loaded.
+    KeyUnavailable,
+}
+
+/// Compare two sealed payloads for one stored name, without using a reader cache.
+/// The name is 64 lowercase hex digits, prefixed with `plain/` for plain setup.
+/// Both payloads must open under the same key and their content must derive that name.
+pub fn compare_payloads(
+    deployment: &crate::keys::DeploymentKey,
+    name: &str,
+    left: &[u8],
+    right: &[u8],
+) -> SetupComparison {
+    use crate::keys::Cipher;
+
+    let (cipher, file) = match name.strip_prefix(PLAIN_PREFIX) {
+        Some(file) => (Cipher::None, file),
+        None => (Cipher::XChaCha20Poly1305, name),
+    };
+    if file.len() != 64 || !file.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return SetupComparison::NotEqual;
+    }
+
+    let (keys, pending) = deployment.setup_keys(cipher);
+    let mut verified = false;
+    for key in keys {
+        match (
+            open_named_part(&key, name, left),
+            open_named_part(&key, name, right),
+        ) {
+            (Some(left), Some(right)) if left == right => return SetupComparison::Equal,
+            (Some(_), _) | (_, Some(_)) => verified = true,
+            (None, None) => {}
+        }
+    }
+    if pending && !verified {
+        SetupComparison::KeyUnavailable
+    } else {
+        SetupComparison::NotEqual
+    }
 }
 
 /// Reads and writes the deployment's setup parts, caching them only for this instance.
@@ -302,15 +405,8 @@ impl<'a, B: SessionBackend> SetupStore<'a, B> {
             }
             let corrupt = || SetupError::CorruptStored(name.clone());
             let sealed = self.backend.get_setup(&name).await?.ok_or_else(corrupt)?;
-            let bytes = self
-                .key
-                .cipher
-                .open_unit(&aad(&name), &sealed)
-                .ok_or_else(corrupt)?;
-            let part_digest = digest(&bytes);
-            if self.key.name(&part_digest) != name {
-                return Err(corrupt());
-            }
+            let (part_digest, bytes) =
+                open_named_part(self.key, &name, &sealed).ok_or_else(corrupt)?;
             let bytes: Arc<[u8]> = bytes.into();
             self.remember(part_digest, bytes.clone());
             parts.push((part_digest, bytes));
@@ -331,5 +427,7 @@ impl<'a, B: SessionBackend> SetupStore<'a, B> {
     }
 }
 
+#[cfg(test)]
+mod comparison_tests;
 #[cfg(test)]
 mod tests;

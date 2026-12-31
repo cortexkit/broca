@@ -209,6 +209,29 @@ async fn every_pool_takes_the_proxy() {
     }
 }
 
+async fn the_gzip_fixture_uses_only_its_local_server() {
+    let proxy = TestProxy::start(0, |_| FORBIDDEN).await;
+    set_proxy(proxy.port);
+    let local = ScriptedServer::start(vec![success(), success()]).await;
+    let address: std::net::SocketAddr = local.url.strip_prefix("http://").unwrap().parse().unwrap();
+    let url = format!("http://api.anthropic.com:{}", address.port());
+    assert!(crate::proxy::for_url(&reqwest::Url::parse(&url).unwrap()).is_some());
+
+    let client = ProviderHttpClient::resolving_anthropic_api_to(address, true);
+    for pool in [
+        client.for_host(true),
+        client.http1_escape().for_model_host(true, true),
+    ] {
+        let reply = pool.post(&url).body("fixture").send().await.unwrap();
+        assert!(
+            proxy.requests().is_empty(),
+            "the mock request reached the proxy"
+        );
+        assert_eq!(reply.status(), 200);
+    }
+    assert_eq!(local.request_bodies().len(), 2);
+}
+
 async fn a_step_takes_the_proxy_and_a_private_address_does_not() {
     let (server, connections) = https_server();
     let proxy = TestProxy::start(server, |_| Answer::Forward).await;
@@ -659,6 +682,7 @@ async fn proxy_child() {
     };
     match case.to_str().unwrap() {
         "pools" => every_pool_takes_the_proxy().await,
+        "gzip" => the_gzip_fixture_uses_only_its_local_server().await,
         "step" => a_step_takes_the_proxy_and_a_private_address_does_not().await,
         "change" => a_change_of_the_settings_counts_for_the_next_connection().await,
         "unreachable" => a_proxy_that_does_not_answer_is_an_outage().await,
@@ -695,6 +719,11 @@ fn run(case: &str) {
 #[test]
 fn every_connection_pool_takes_the_computers_proxy() {
     run("pools");
+}
+
+#[test]
+fn the_gzip_client_stays_local_with_a_proxy_configured() {
+    run("gzip");
 }
 
 #[test]

@@ -255,6 +255,7 @@ async fn ask_routing(live: &LiveLoopExecutor, req: &broca_core::RunRequest) {
                 reuse: None,
                 warm_credential: None,
                 admission_id: None,
+                moved: false,
             },
             &AdmissionList::default(),
             (None, None),

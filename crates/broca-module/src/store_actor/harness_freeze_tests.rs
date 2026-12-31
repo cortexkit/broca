@@ -256,6 +256,7 @@ async fn harness_freeze_answers_strangers_to_an_imported_chat_as_before() {
             commands
                 .send(LineageCmd::Send {
                     send: crate::session_cmd::ActorSend {
+                        opening_agent_id: None,
                         list_wait: Default::default(),
                         session_class: None,
                         retention: None,

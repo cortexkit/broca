@@ -600,7 +600,7 @@ impl SessionMedia {
         } else {
             crate::compaction::view::rendered_history(&self.compaction, &prompt)
         };
-        self.bindings(&selected)
+        self.captured_bindings(&selected)
     }
 
     /// Every fact this engine holds, for comparing it with another engine fed the same
@@ -949,6 +949,23 @@ impl SessionMedia {
     /// Replacement messages have no ordinal; their references inherit the oldest matching
     /// capture's age, never a new input's protection merely because the digest is shared.
     pub fn bindings(&self, prompt: &[Message]) -> Vec<MediaBinding> {
+        self.bindings_with_source(prompt, None)
+    }
+
+    /// Bind with the same byte source the request reads, so availability is from the same view.
+    pub fn bindings_with_source(
+        &self,
+        prompt: &[Message],
+        source: Option<&dyn MediaBytes>,
+    ) -> Vec<MediaBinding> {
+        let mut bindings = self.captured_bindings(prompt);
+        if let Some(source) = source.or(self.store.as_deref()) {
+            bindings.retain(|binding| !source.never_stored(&binding.reference));
+        }
+        bindings
+    }
+
+    fn captured_bindings(&self, prompt: &[Message]) -> Vec<MediaBinding> {
         let mut out = Vec::new();
         let mut cursors = HashMap::<Position, usize>::new();
         let mut replacement_cursor = 0;

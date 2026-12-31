@@ -40,7 +40,7 @@ where
     Some(end_cancelled(writer, parts, seams, &admission).await)
 }
 
-async fn end_cancelled<W, P, T>(
+pub(super) async fn end_cancelled<W, P, T>(
     writer: &mut W,
     parts: &dyn Parts,
     seams: &Seams<'_, P, T>,

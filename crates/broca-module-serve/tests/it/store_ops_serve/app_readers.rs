@@ -1,6 +1,142 @@
 use super::*;
 use broca_module::ServeHandler;
 
+#[cfg(feature = "test-clock")]
+async fn sealed_outgoing_batch(
+    tag: &str,
+    address: &str,
+    name: Option<&str>,
+) -> broca_module::store_status::outgoing::Fingerprints {
+    use broca_session_store::{
+        backend::{LocalBackend, SessionAddr},
+        head::SessionTriple,
+        keys::DeploymentKey,
+        session::Session,
+        OpeningAgentId,
+    };
+
+    let mut old = Rig::start(tag, vec![text_step("a1", "served before replacement")]).await;
+    old.key.session = address.into();
+    let deployment = DeploymentKey::new(1, &[7; 32]);
+    let backend =
+        LocalBackend::for_state_root(old.dir.join(broca_records::SESSION_STORAGE_DIR), &old.dir);
+    let addr = SessionAddr(broca_core::session_addr(&old.key));
+    let triple = SessionTriple {
+        project_root: old.key.project_root.to_string_lossy().into_owned(),
+        harness: old.key.harness.clone(),
+        session: old.key.session.clone(),
+    };
+    Session::create_with_opening_agent_id(
+        &backend,
+        addr.clone(),
+        triple.clone(),
+        &deployment,
+        false,
+        name.map(|name| OpeningAgentId::new(name).unwrap()),
+    )
+    .await
+    .unwrap()
+    .close()
+    .await
+    .unwrap();
+    let mut input = request("before replacement");
+    input.principal = Some(broca_protocol::BindPrincipal::Reserved {
+        module_id: "prefrontal-core".into(),
+    });
+    old.send_request("old-run", input, SendKey::SendId(tag.into()), None)
+        .await;
+    assert!(old.registry.stop_and_seal().await);
+    let view = Session::view(&backend, addr, &triple, &deployment)
+        .await
+        .unwrap();
+    broca_module::store_status::outgoing::Fingerprints::collect(&view)
+        .await
+        .unwrap()
+}
+
+#[cfg(feature = "test-clock")]
+#[tokio::test]
+async fn replacement_status_aliases_use_only_attested_names_at_an_absent_address() {
+    use broca_module::store_status::outgoing::Snapshot;
+    use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeStamp};
+
+    let snapshot = Snapshot::for_exchange(
+        std::num::NonZeroU128::MIN,
+        [
+            sealed_outgoing_batch("legacy-reference", "head", None).await,
+            sealed_outgoing_batch("named-reference", "head", Some("agent_named_reference")).await,
+            sealed_outgoing_batch("incoming-name", "different-head", Some("agent_attested")).await,
+        ],
+    );
+    let mut rig = Rig::start_with_fixtures(
+        "absent-with-receipts",
+        Vec::new(),
+        ReadyProvider::default(),
+        None,
+        None,
+        false,
+        StoreFixtures {
+            outgoing: Some(snapshot),
+            ..Default::default()
+        },
+    )
+    .await;
+    let stamp = |agent: Option<&str>| {
+        ScopeStamp::new(core(), "head", 1, ScopeKind::Head)
+            .with_attributes(ScopeAttributes::new().with_agent_id(agent.map(str::to_owned)))
+            .with_owner_authorized(true)
+    };
+    rig.bind_session(1, core()).await;
+    for (channel, agent) in [(2, Some("agent_attested")), (3, Some("")), (4, None)] {
+        let reply = rig
+            .bind_with_stamp(channel, core(), None, Some(stamp(agent)))
+            .await;
+        assert_eq!(
+            reply.header.ty,
+            FrameType::Response,
+            "{}",
+            String::from_utf8_lossy(&reply.body)
+        );
+    }
+    rig.bind_session(5, principal(STRANGER)).await;
+    for op in ["send.status", "session.send_status"] {
+        for (channel, key, expected) in [
+            (1, "legacy-reference", "outcome_unknown"),
+            (1, "named-reference", "outcome_unknown"),
+            (2, "incoming-name", "outcome_unknown"),
+            (3, "named-reference", "outcome_unknown"),
+            (3, "incoming-name", "unknown_send"),
+            (4, "incoming-name", "unknown_send"),
+            (5, "named-reference", "unknown_send"),
+            (2, "missing-send", "unknown_send"),
+        ] {
+            assert_eq!(
+                rig.refused(channel, op, json!({"send_id": key})).await,
+                expected,
+                "{op}, {channel}, {key}"
+            );
+        }
+        let forged = rig
+            .refused(
+                1,
+                op,
+                json!({"send_id": "incoming-name", "agent_id": "agent_attested"}),
+            )
+            .await;
+        assert_ne!(
+            forged, "outcome_unknown",
+            "public request data is not stamp evidence"
+        );
+    }
+    assert!(broca_records::session_storage::session_storage_class(
+        &rig.dir,
+        &broca_core::session_addr(&rig.key)
+    )
+    .unwrap()
+    .is_none());
+    assert!(rig.requests.lock().unwrap().is_empty());
+}
+
 const READER: &str = "synthetic-reader";
 const STRANGER: &str = "synthetic-stranger";
 
@@ -193,6 +329,7 @@ async fn seed_scoped(rig: &Rig, plan: &Value, run: &str, scope: broca_protocol::
         .route_submission(
             &rig.key,
             broca_module::session_cmd::ActorSend {
+                opening_agent_id: None,
                 list_wait: Default::default(),
                 session_class: None,
                 retention: None,

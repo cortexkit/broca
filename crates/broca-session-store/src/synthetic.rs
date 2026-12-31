@@ -380,6 +380,7 @@ impl Writer {
             stopped_usage: None,
             estimated: Vec::new(),
             stopped_after_start: None,
+            prepaid_refusal: None,
         }))
     }
 
@@ -476,6 +477,7 @@ impl Writer {
         }));
         let step_start = Record::StepStart(StepStart {
             run_id: run_id.to_owned(),
+            answer_check: None,
             step_id,
             mid: Some(Self::mid(assistant_ordinal)),
             started_at_ms: None,
@@ -592,6 +594,7 @@ impl Writer {
         let ordinal = self.ordinal + 1;
         let step_start = Record::StepStart(StepStart {
             run_id: run_id.to_owned(),
+            answer_check: None,
             step_id,
             mid: Some(Self::mid(ordinal)),
             started_at_ms: None,
@@ -636,6 +639,8 @@ fn run_start(run_id: &str) -> Record {
         kept_notice: None,
         imported_ids: None,
         render_identity: None,
+        model_follow: None,
+        refuse_spend_limit: None,
         message_marks: None,
         run_id: run_id.to_owned(),
         model: model(),

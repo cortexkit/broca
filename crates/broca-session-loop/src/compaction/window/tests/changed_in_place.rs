@@ -67,6 +67,7 @@ fn change(
             notice: Some(Notice {
                 sender: "reminders".into(),
                 template: None,
+                answer_check: None,
             }),
             written_at_ms: None,
             send_id: None,

@@ -217,7 +217,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
 
     pub(super) async fn arm_account_limit(&mut self) {
         self.account_limit_timer = None;
-        if self.freeze_keeps_run() || self.run.is_some() {
+        if self.inert_run() || self.terminal_held() || self.freeze_keeps_run() || self.run.is_some()
+        {
             return;
         }
         match self.current_account_limit().await {
@@ -300,12 +301,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     }
 
     pub(super) async fn wake_account_limit(&mut self, expected: TimedPause) -> Result<(), String> {
-        if self.freeze_keeps_run() {
+        if self.inert_run() || self.terminal_held() || self.freeze_keeps_run() {
             self.account_limit_timer = None;
             return Ok(());
         }
         if self.run.is_some()
             || self.stopping
+            || self.stop_alls.hold_runs()
             || self
                 .registry
                 .as_ref()
@@ -417,6 +419,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// Ends the session's run that has waited for a sign-in longer than one is waited for, as the
     /// run loop ends it at a resume. `false` when it waits for none or may still wait.
     pub(super) async fn end_stale_sign_in(&mut self) -> Result<bool, String> {
+        if self.inert_run() {
+            return Ok(false);
+        }
         let Some(run) = self.session.operations().run.as_ref().filter(|run| {
             run.finished.is_none()
                 && run.cancel.is_none()
@@ -548,6 +553,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// Only here can a pause from before this process started be reported: its record was written
     /// before this process began observing the session's records.
     pub(super) async fn report_open_pause(&self) {
+        if self.inert_run() {
+            return;
+        }
         match crate::run_outcomes::paused_at_open(&self.session).await {
             Ok(Some(paused)) => crate::diagnostics::RUN_OUTCOMES.record(paused),
             Ok(None) => {}
@@ -560,7 +568,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// Whether the session's run waits for a sign-in and goes on by itself when that is back.
     pub(super) fn waits_for_sign_in(&self) -> bool {
         self.is_kept_chat()
+            && !self.inert_run()
             && !self.harness_frozen()
+            && !self.terminal_held()
             && self.session.operations().run.as_ref().is_some_and(|run| {
                 run.finished.is_none()
                     && run.cancel.is_none()
@@ -580,6 +590,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// Routing is asked again too, unless it named a time: it may have another account by now.
     pub(super) fn owe_sign_in_look(&mut self) {
         use broca_session_loop::account_move::SignInOutcome;
+        if self.inert_run() {
+            return;
+        }
         self.sign_in_check
             .take_if(|check| !matches!(check.outcome, SignInOutcome::Hold { .. }));
         self.sign_in_open_owed = true;
@@ -592,10 +605,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// kept chat on its own sign-in when that works again. Otherwise it stays paused, with nothing
     /// written.
     pub(super) async fn probe_sign_in(&mut self) {
-        if !self.sign_in_open_owed {
+        // It stays owed while no run may go on, however long that takes.
+        if !self.sign_in_open_owed || self.stop_alls.hold_runs() {
             return;
         }
-        if self.harness_frozen()
+        if self.inert_run()
+            || self.terminal_held()
+            || self.harness_frozen()
             || self
                 .sign_in_open_deadline
                 .is_none_or(|deadline| tokio::time::Instant::now() >= deadline)
@@ -695,24 +711,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             provider_details: None,
             account_continue: None,
             media_failure: None,
+            pool_reset: None,
         };
-        let now = (self.now_ms)();
-        let held = self.executor.provider_held_lifecycle();
-        let facts = broca_session_loop::run::open_run_facts(&self.session, &self.parts)
-            .await
-            .inspect_err(|error| {
-                tracing::warn!(run_id = %run_id.0, ?error, "read the refused run's facts");
-            })
-            .ok();
-        broca_session_loop::run::end_run_with_error_and_interrupt_reason(
-            &mut self.durable(),
-            facts,
-            &run_id.0,
-            RunFinishReason::Interrupted,
+        self.write_direct_end(
+            run_id,
+            crate::spend_card::terminal::Origin::AccountLimit,
             &error,
-            now,
-            Some("runner_crash".into()),
-            held.as_deref(),
         )
         .await
         .map_err(|error| format!("{error:?}"))?;

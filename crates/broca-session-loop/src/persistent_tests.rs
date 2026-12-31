@@ -28,6 +28,7 @@ use crate::run::Seams;
 use crate::writer::Writer;
 
 mod held;
+mod inert_resume;
 mod keep_warm;
 mod killed;
 
@@ -866,6 +867,9 @@ async fn sequential_sleeps_each_sleep_their_full_length() {
 
 fn queued_send(delivery: Option<&str>) -> Record {
     Record::QueuedSend(broca_session_store::record::QueuedSend {
+        wait_for_account: None,
+        replaces_send_id: None,
+        refuse_spend_limit: None,
         submission_id: "sub-1".into(),
         send_id: None,
         input: vec![broca_protocol::content::Message::new(

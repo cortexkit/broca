@@ -971,6 +971,49 @@ fn stored_media_profiles_and_session_scope_fail_closed_without_reading_foreign_b
 }
 
 #[test]
+fn pinned_source_decides_bindings_even_when_live_availability_differs() {
+    #[derive(Debug)]
+    struct Gone;
+
+    impl MediaBytes for Gone {
+        fn never_stored(&self, _: &MediaRef) -> bool {
+            true
+        }
+
+        fn read_verified(&self, _: &MediaRef) -> Result<Vec<u8>, MediaReadError> {
+            panic!("a gone medium must not be read")
+        }
+    }
+
+    let fixture = Fixture::new();
+    let prompt = [fixture.person()];
+    let mut session = fixture.session(History::default().start(&prompt));
+    let prepare_from = |session: &SessionMedia, source: Option<&dyn MediaBytes>| {
+        prepare_with_fit(
+            session,
+            Some(&profile()),
+            &prompt,
+            &MediaAging::default(),
+            &Default::default(),
+            &Fit::Legacy,
+            source,
+        )
+        .unwrap()
+    };
+    assert_eq!(prepare_from(&session, None).media.len(), 1);
+    assert_eq!(
+        reasons(&prepare_from(&session, Some(&Gone)), "provenance"),
+        1
+    );
+
+    session.set_store(Arc::new(Gone));
+    assert_eq!(reasons(&prepare_from(&session, None), "provenance"), 1);
+    let pinned = prepare_from(&session, Some(&fixture.store));
+    assert_eq!(pinned.media.len(), 1);
+    assert_eq!(pinned.media[0].base64, STANDARD.encode(&fixture.bytes));
+}
+
+#[test]
 fn forty_screenshots_stay_in_payload_cap_with_bounded_aging_prefix_changes() {
     let fixture = Fixture::new();
     let mut profile = profile();

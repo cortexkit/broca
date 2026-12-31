@@ -5,6 +5,9 @@ use serde_json::json;
 mod mid_run;
 #[path = "store_head_tests/plan_reply.rs"]
 mod plan_reply;
+#[cfg(feature = "test-clock")]
+#[path = "store_head_tests/waiting_send.rs"]
+mod waiting_send;
 
 fn facts(selection: Option<PlanModel>, run_model: Option<HeadModel>) -> HeadFacts {
     HeadFacts {

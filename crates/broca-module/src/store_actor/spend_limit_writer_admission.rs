@@ -22,8 +22,7 @@ fn assert_released(fixture: &Fixture) {
 }
 
 /// The run pauses at its first step with its hold open, and its process ends. The next one finds
-/// the hold again to go on with the run, or to give it back when the run is stopped or its pause
-/// lapsed.
+/// the hold again to go on with the run, but does not ask about it if the spending pause ends.
 #[tokio::test]
 async fn a_restarted_process_finds_the_hold_by_the_second_admission() {
     let refused = || BudgetReply::answer(Verdict::Refuse { limit: limit(20) });
@@ -56,8 +55,9 @@ async fn a_restarted_process_finds_the_hold_by_the_second_admission() {
     stopped.actor.end_paused().await;
     stopped.actor.run_current_to_end().await;
     assert_eq!(stopped.count_sends(), 0);
-    assert_eq!(asked(&stopped), [SECOND]);
-    assert_released(&stopped);
+    assert!(asked(&stopped).is_empty());
+    assert_eq!(lookups.lock().unwrap().len(), 1);
+    assert!(stopped.executor.budget.released.lock().unwrap().is_empty());
 }
 
 /// The actor ends a run whose restart came too late by itself, without the run loop.

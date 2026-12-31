@@ -538,6 +538,11 @@ pub(super) async fn stored_messages<W: Writer>(
         .map(|sealed| {
             let mut message = Message::clone(&sealed.message);
             message.ordinal = Some(sealed.ordinal - 1);
+            crate::entries::project_answer_check(
+                &mut message,
+                sealed.ordinal,
+                sealed.state.facts.as_deref(),
+            );
             message
         })
         .collect();

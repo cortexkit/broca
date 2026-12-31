@@ -181,7 +181,12 @@ impl RetentionService {
         .await?;
         match why {
             Unserved::Left => {
-                left::remove_left(state_root, &addr.0).map_err(|error| error.to_string())?;
+                left::remove_history(
+                    state_root,
+                    &addr.0,
+                    mark.as_ref().and_then(left::Left::history),
+                )
+                .map_err(|error| error.to_string())?;
                 tracing::info!(target: "retention", session = %addr.0,
                     "deleted a session that was left; nobody needs its messages any more");
             }
@@ -252,15 +257,50 @@ impl RetentionService {
         incarnation: Option<&str>,
     ) -> Result<bool, String> {
         let state_root = runtime.state_root();
-        let Some(mark) = left::read_left(state_root, &addr.0).map_err(|error| error.to_string())?
+        if runtime.stored_incarnation(addr)?.is_some() {
+            return Ok(false);
+        }
+        let mut deleting = None;
+        for class in StorageClass::ALL {
+            let backend = LocalBackend::for_state_root(class.store_root(state_root), state_root);
+            if let Some(bytes) = backend.deleted_head(addr).map_err(described)? {
+                if deleting.is_some() {
+                    return Err("more than one class is deleting this session".into());
+                }
+                let (incarnation, history) =
+                    broca_session_store::head::stored_history(&bytes).map_err(described)?;
+                if history.is_some() {
+                    // The history identity selects a filename, so authenticate it before unlinking.
+                    broca_session_store::head::open(&bytes, runtime.deployment())
+                        .map_err(described)?;
+                }
+                deleting = Some((incarnation, history));
+            }
+        }
+        let read_error = |error: std::io::Error| error.to_string();
+        let mark = if let Some((incarnation, history)) = deleting {
+            left::matching(
+                state_root,
+                &addr.0,
+                &hex(&incarnation.0),
+                history.map(|id| hex(&id.0)).as_deref(),
+            )
+            .map_err(read_error)?
+        } else {
+            let Some(legacy) = left::read_left(state_root, &addr.0).map_err(read_error)? else {
+                return Ok(false);
+            };
+            // Only the legacy single-name layout can finish without a deleting head, and
+            // only when an Undo cannot bring back the head that this mark belongs to.
+            if return_can_need_legacy_mark(state_root).map_err(read_error)? {
+                return Ok(false);
+            }
+            Some(legacy)
+        };
+        let Some(mark) = mark.filter(|mark| incarnation.is_none_or(|id| mark.incarnation == id))
         else {
             return Ok(false);
         };
-        if incarnation.is_some_and(|incarnation| mark.incarnation != incarnation)
-            || runtime.stored_incarnation(addr)?.is_some()
-        {
-            return Ok(false);
-        }
         let triple = SessionTriple {
             project_root: mark.triple.project_root.clone(),
             harness: mark.triple.harness.clone(),
@@ -273,6 +313,7 @@ impl RetentionService {
             return Ok(false);
         }
         // Under the lease of whoever could create a session here and leave it again.
+        let history = mark.history().map(str::to_owned);
         let key = BindIdentity::new(
             mark.triple.project_root,
             mark.triple.harness,
@@ -281,7 +322,12 @@ impl RetentionService {
         let Some(_lease) = self.finish_files(runtime, addr, &key)? else {
             return Ok(false);
         };
-        left::remove_left(state_root, &addr.0).map_err(|error| error.to_string())?;
+        if read(runtime.part_arrives_with(addr, &triple))?.is_some()
+            || read(runtime.part_held_by(addr))?.is_some()
+        {
+            return Ok(false);
+        }
+        left::remove_history(state_root, &addr.0, history.as_deref()).map_err(read_error)?;
         Ok(true)
     }
 
@@ -332,5 +378,33 @@ impl RetentionService {
                     "the mark of a deleted session is left to a later pass");
             }
         }
+    }
+}
+
+/// With an Undo still available, a headless version 1 mark can be an original history's,
+/// not an interrupted legacy release. A completed release still has its deleting head until
+/// the files are gone, so there is no need to guess in that case.
+fn return_can_need_legacy_mark(root: &std::path::Path) -> std::io::Result<bool> {
+    use broca_records::{fs_ops as fs, move_fence::read_json};
+    use std::io::ErrorKind;
+
+    if let Some(pointer) = read_json::<serde_json::Value>(&root.join("restore-sends.json"))? {
+        if pointer.get("expired").and_then(serde_json::Value::as_bool) != Some(true)
+            || pointer.get("seal").is_some()
+        {
+            return Ok(true);
+        }
+    }
+    match fs::read_dir(root.join("restore-kept")) {
+        Ok(entries) => {
+            for entry in entries {
+                if entry?.file_name() != ".DS_Store" {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
     }
 }

@@ -1,15 +1,19 @@
-//! A run's check on its Responses websocket: asked before the socket connects, before the
-//! attempt starts, and by the socket pump right before it writes the request. A request the pump
-//! never began to write is closed as never sent; one it began to write stays possibly sent.
+//! Catalog and handoff checks on Responses websockets. A request the pump never began to write
+//! is closed as never sent; one it began to write stays possibly sent.
 
 use super::super::tests::{
     attempt_records,
+    handoff_check::{claim_refused, preparation_refused, Counts, TestGate},
     send_check::{assert_blocked, assert_never_sent, step, withdrawn, Journal, Order, YesFor},
     terminal_error_if_any, use_virtual_retry_waits,
 };
 use super::*;
 use crate::families::OpenAiResponsesChatgpt;
-use broca_core::provider::BeforeAttempt;
+use broca_core::{
+    provider::{BeforeAttempt, StepRuntime},
+    run::{AttemptHook, PhysicalSend},
+    WarmSent,
+};
 use broca_protocol::content::{ContentBlock, Message as ChatMessage, Role};
 use broca_records::record::AttemptSent;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -179,12 +183,17 @@ fn chatgpt(
     server: &Server,
     check: Arc<dyn BeforeAttempt>,
 ) -> (LiveProvider<OpenAiResponsesChatgpt>, Waits) {
+    let (mut provider, waits) = chatgpt_without_check(server);
+    provider.client = provider.client.clone().with_send_check(check);
+    (provider, waits)
+}
+
+fn chatgpt_without_check(server: &Server) -> (LiveProvider<OpenAiResponsesChatgpt>, Waits) {
     let mut provider = super::super::websocket_tests::provider_at_url(server.url.clone());
     let mut frozen = (*provider.frozen).clone();
     let identity = include_str!("../../../tests/fixtures/chatgpt_codex_0_163_identity.json");
     frozen.chatgpt_wire = Some(serde_json::from_str(identity).unwrap());
     provider.frozen = Arc::new(frozen);
-    provider.client = provider.client.clone().with_send_check(check);
     let waits = use_virtual_retry_waits(&mut provider);
     (provider, waits)
 }
@@ -238,10 +247,391 @@ fn assert_stopped(
 ) {
     assert_blocked(events, 0);
     assert!(attempt_records(events).is_empty(), "{events:?}");
+    assert_no_socket_fallback(provider, waits, server);
+}
+
+fn assert_no_socket_fallback(
+    provider: &LiveProvider<OpenAiResponsesChatgpt>,
+    waits: &Waits,
+    server: &Server,
+) {
     assert!(waits.lock().unwrap().is_empty());
     assert_eq!(server.count("https"), 0);
     assert_eq!(provider.websocket.state.lock().unwrap().failures, 0);
     assert!(!provider.websocket.forced_https());
+}
+
+fn assert_withheld(
+    provider: &LiveProvider<OpenAiResponsesChatgpt>,
+    waits: &Waits,
+    server: &Server,
+    events: &[NormalizedEvent],
+    expected: &ProviderError,
+) {
+    let errors: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            NormalizedEvent::Control(ProviderControl::Error {
+                error,
+                retries_used,
+            }) => Some((error, *retries_used)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(errors, [(expected, 0)]);
+    assert!(attempt_records(events).is_empty(), "{events:?}");
+    assert!(!events.iter().any(|event| matches!(
+        event,
+        NormalizedEvent::Control(
+            ProviderControl::StepFinished { .. } | ProviderControl::Finished { .. }
+        )
+    )));
+    assert_no_socket_fallback(provider, waits, server);
+}
+
+fn assert_gate(gate: &TestGate, expected: (usize, usize, usize, usize)) {
+    let (preparations, claims, successful_claims, dropped_unused) = expected;
+    assert_eq!(
+        gate.counts(),
+        Counts {
+            preparations,
+            claims,
+            successful_claims,
+            dropped_unused,
+        }
+    );
+}
+
+fn install_gate(provider: &mut LiveProvider<OpenAiResponsesChatgpt>, gate: &Arc<TestGate>) {
+    provider.client = provider.client.clone().with_handoff_check(gate.clone());
+}
+
+#[tokio::test]
+async fn handoff_order_on_new_and_reused_sockets() {
+    for journaled in [false, true] {
+        let server = Server::start(false).await;
+        let (mut provider, waits) = chatgpt(&server, YesFor::new(usize::MAX, &server.order));
+        let gate = Arc::new(TestGate::new(&server.order));
+        install_gate(&mut provider, &gate);
+        let journal = Journal::new(&server.order);
+        let hook = journaled.then_some(&journal);
+
+        answered(&provider, hook).await;
+        assert_gate(&gate, (1, 1, 1, 0));
+        server.ping.notify_one();
+        until("the idle pong", || server.count("pong") == 1).await;
+        assert_gate(&gate, (1, 1, 1, 0));
+        answered(&provider, hook).await;
+
+        let request: &[_] = if journaled {
+            &[
+                "check", "reserved", "prepare", "check", "claim", "write", "closed",
+            ]
+        } else {
+            &["check", "prepare", "check", "claim", "write"]
+        };
+        assert_eq!(
+            server.order(),
+            [&["check", "handshake"], request, &["pong"], request].concat()
+        );
+        assert_gate(&gate, (2, 2, 2, 0));
+        let closes = journal.closes();
+        assert_eq!(closes.len(), if journaled { 2 } else { 0 });
+        assert!(closes.iter().all(|close| close.sent == AttemptSent::Yes));
+        assert_no_socket_fallback(&provider, &waits, &server);
+    }
+}
+
+#[tokio::test]
+async fn handoff_refusals_do_not_send_or_retry() {
+    enum Refusal {
+        Prepare,
+        Catalog,
+        Claim,
+    }
+    for journaled in [false, true] {
+        for refusal in [Refusal::Prepare, Refusal::Catalog, Refusal::Claim] {
+            let server = Server::start(false).await;
+            let trust = Trust::held_at(3, &server.order);
+            let (mut provider, waits) = chatgpt(&server, trust.clone());
+            let gate = TestGate::new(&server.order);
+            let gate = Arc::new(if matches!(refusal, Refusal::Prepare) {
+                gate.refuse_at(1)
+            } else {
+                gate
+            });
+            install_gate(&mut provider, &gate);
+            let journal = Journal::new(&server.order);
+            let hook = journaled.then_some(&journal);
+            let cancel = CancellationToken::new();
+            let (events, ()) = tokio::join!(send(&provider, hook, &cancel), async {
+                match refusal {
+                    Refusal::Prepare => return,
+                    Refusal::Catalog | Refusal::Claim => trust.held.notified().await,
+                }
+                assert_gate(&gate, (1, 0, 0, 0));
+                match refusal {
+                    Refusal::Prepare => unreachable!(),
+                    Refusal::Catalog => trust.withdrawn.store(true, Ordering::SeqCst),
+                    Refusal::Claim => gate.revoke(),
+                }
+                trust.release.notify_one();
+            });
+
+            let mut expected = vec!["check", "handshake", "check"];
+            expected.extend(journaled.then_some("reserved"));
+            expected.push("prepare");
+            let error = match refusal {
+                Refusal::Prepare => {
+                    assert_gate(&gate, (1, 0, 0, 0));
+                    preparation_refused()
+                }
+                Refusal::Catalog => {
+                    expected.push("check");
+                    assert_gate(&gate, (1, 0, 0, 1));
+                    withdrawn()
+                }
+                Refusal::Claim => {
+                    expected.extend(["check", "claim"]);
+                    assert_gate(&gate, (1, 1, 0, 0));
+                    claim_refused()
+                }
+            };
+            expected.extend(journaled.then_some("closed"));
+            assert_withheld(&provider, &waits, &server, &events, &error);
+            until("the denied socket to retire", || server.count("ended") == 1).await;
+            assert_eq!(
+                server
+                    .order()
+                    .into_iter()
+                    .filter(|event| *event != "ended")
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            let closes = journal.closes();
+            assert_eq!(closes.len(), usize::from(journaled));
+            closes.iter().for_each(assert_never_sent);
+        }
+    }
+}
+
+/// A journal that can pause after writing the reservation or report a failed close.
+struct SocketJournal {
+    journal: Arc<Journal>,
+    held: Notify,
+    release: Notify,
+    hold_reservation: bool,
+    close_error: Option<ProviderError>,
+}
+
+#[async_trait::async_trait]
+impl AttemptHook for SocketJournal {
+    async fn before_send(
+        &self,
+        send: PhysicalSend,
+        cancel: CancellationToken,
+    ) -> Result<AttemptId, ProviderError> {
+        let id = self.journal.before_send(send, cancel).await?;
+        if self.hold_reservation {
+            self.held.notify_one();
+            self.release.notified().await;
+        }
+        Ok(id)
+    }
+
+    async fn finished(
+        &self,
+        id: AttemptId,
+        attempt: ModelAttempt,
+        outcome: BillingAttemptOutcome,
+        response: Option<AttemptEnvelope>,
+    ) -> Result<(), ProviderError> {
+        self.journal
+            .finished(id, attempt, outcome, response)
+            .await?;
+        self.close_error.clone().map_or(Ok(()), Err)
+    }
+
+    async fn warm_finished(
+        &self,
+        _id: AttemptId,
+        _envelope: AttemptEnvelope,
+        _sent: Option<WarmSent>,
+        _warm_body_sha256: String,
+    ) -> Result<(), ProviderError> {
+        unreachable!("socket steps do not warm the cache")
+    }
+}
+
+async fn send_with_socket_journal(
+    provider: &LiveProvider<OpenAiResponsesChatgpt>,
+    journal: Arc<SocketJournal>,
+) -> Vec<NormalizedEvent> {
+    let mut stream = broca_core::Provider::step_with_runtime(
+        provider,
+        StepId(1),
+        Arc::new(prompt("hi".into())),
+        StepRuntime {
+            cancel: CancellationToken::new(),
+            deadline: None,
+            seal: None,
+            progress: None,
+            first_attempt: 0,
+            before_attempt: None,
+            attempt_hook: Some(journal),
+        },
+    )
+    .await;
+    let mut events = Vec::new();
+    while let Some(event) = stream.recv().await {
+        events.push(event);
+    }
+    events
+}
+
+#[tokio::test]
+async fn handoff_waits_for_reservation_and_a_failed_close_replaces_refusal() {
+    for fail_close in [false, true] {
+        let server = Server::start(false).await;
+        let (mut provider, waits) = chatgpt(&server, YesFor::new(usize::MAX, &server.order));
+        let gate = Arc::new(TestGate::new(&server.order));
+        install_gate(&mut provider, &gate);
+        let close_error = transport_error("Socket reservation could not be closed.");
+        let journal = Arc::new(SocketJournal {
+            journal: Journal::new(&server.order),
+            held: Notify::new(),
+            release: Notify::new(),
+            hold_reservation: true,
+            close_error: fail_close.then(|| close_error.clone()),
+        });
+        let (events, ()) = tokio::join!(
+            send_with_socket_journal(&provider, journal.clone()),
+            async {
+                journal.held.notified().await;
+                assert_gate(&gate, (0, 0, 0, 0));
+                assert_eq!(server.order(), ["check", "handshake", "check", "reserved"]);
+                gate.revoke();
+                journal.release.notify_one();
+            }
+        );
+        let expected = if fail_close {
+            close_error
+        } else {
+            preparation_refused()
+        };
+        assert_withheld(&provider, &waits, &server, &events, &expected);
+        assert_gate(&gate, (1, 0, 0, 0));
+        until("the denied socket to retire", || server.count("ended") == 1).await;
+        assert_eq!(server.count("closed"), 1);
+        assert_eq!(server.count("write"), 0);
+        assert_eq!(server.count("check"), 2);
+        let closes = journal.journal.closes();
+        assert_eq!(closes.len(), 1);
+        assert_never_sent(&closes[0]);
+    }
+}
+
+#[tokio::test]
+async fn handoff_cancellation_during_preparation_or_catalog_check_never_writes() {
+    for journaled in [false, true] {
+        for preparing in [true, false] {
+            let server = Server::start(false).await;
+            let trust = Trust::held_at(if preparing { usize::MAX } else { 3 }, &server.order);
+            let (mut provider, waits) = chatgpt(&server, trust.clone());
+            let gate = Arc::new(TestGate::new(&server.order).hold_at(if preparing {
+                1
+            } else {
+                usize::MAX
+            }));
+            install_gate(&mut provider, &gate);
+            let journal = Journal::new(&server.order);
+            let cancel = CancellationToken::new();
+            let (events, ()) = tokio::join!(
+                send(&provider, journaled.then_some(&journal), &cancel),
+                async {
+                    if preparing {
+                        gate.held.notified().await;
+                        assert_eq!(socket(&provider).send.capacity(), 1);
+                        // Incoming control frames are served even while preparation is waiting.
+                        server.ping.notify_one();
+                        until("a pong during preparation", || server.count("pong") == 1).await;
+                    } else {
+                        trust.held.notified().await;
+                    }
+                    assert_gate(&gate, (1, 0, 0, 0));
+                    cancel.cancel();
+                }
+            );
+            until("the cancelled socket to retire", || {
+                server.count("ended") == 1
+            })
+            .await;
+            assert_gate(&gate, (1, 0, 0, usize::from(!preparing)));
+            assert_eq!(server.count("check"), if preparing { 2 } else { 3 });
+            assert_eq!(server.count("write"), 0);
+            assert_no_socket_fallback(&provider, &waits, &server);
+            let records = attempt_records(&events);
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].outcome, AttemptOutcome::Cancelled);
+            assert_eq!(
+                (records[0].sent_at_ms, records[0].http_status),
+                (None, None)
+            );
+            let closes = journal.closes();
+            assert_eq!(closes.len(), usize::from(journaled));
+            closes.iter().for_each(assert_never_sent);
+        }
+    }
+}
+
+#[tokio::test]
+async fn handoff_gate_only_stops_a_queued_write_without_retaining_the_gate() {
+    let server = Server::start(false).await;
+    let (mut provider, waits) = chatgpt_without_check(&server);
+    let gate = Arc::new(TestGate::new(&server.order));
+    install_gate(&mut provider, &gate);
+    answered(&provider, None).await;
+    assert_eq!(server.order(), ["handshake", "prepare", "claim", "write"]);
+    assert_gate(&gate, (1, 1, 1, 0));
+    assert_eq!(
+        Arc::strong_count(&gate),
+        2,
+        "only the test and the provider own the idle gate"
+    );
+
+    let socket = socket(&provider);
+    let received = || socket.frames.text_received.load(Ordering::Relaxed);
+    let before = received();
+    server.flood.notify_one();
+    until("the pump to stall", || received() - before == STALLED_AFTER).await;
+    let cancel = CancellationToken::new();
+    let (events, ()) = tokio::join!(send(&provider, None, &cancel), async {
+        until("the request to be queued", || socket.send.capacity() == 0).await;
+        assert_gate(&gate, (2, 1, 1, 0));
+        assert_eq!(
+            Arc::strong_count(&gate),
+            3,
+            "the step owns a client clone; the command does not own the gate"
+        );
+        gate.revoke();
+        socket.recv.lock().await.recv().await.unwrap().unwrap();
+    });
+    assert_withheld(&provider, &waits, &server, &events, &claim_refused());
+    assert_gate(&gate, (2, 2, 1, 0));
+    assert!(socket.closed.load(Ordering::Acquire));
+    assert_eq!(server.count("handshake"), 1);
+    assert_eq!(server.count("write"), 1);
+    assert_eq!(server.count("check"), 0);
+
+    let next = Arc::new(TestGate::new(&server.order));
+    install_gate(&mut provider, &next);
+    answered(&provider, None).await;
+    assert_gate(&gate, (2, 2, 1, 0));
+    assert_gate(&next, (1, 1, 1, 0));
+    assert_eq!(server.count("handshake"), 2);
+    assert_eq!(server.count("write"), 2);
+    assert_eq!(server.count("check"), 0);
+    assert_no_socket_fallback(&provider, &waits, &server);
 }
 
 /// Only what connects or carries a model request is asked about: the pong between the two steps
@@ -522,6 +912,7 @@ async fn the_claim_is_settled_before_the_write_and_a_revoked_command_is_skipped(
             text: text.into(),
             response_create: true,
             check: Default::default(),
+            handoff_claim: None,
             claim: claim.clone(),
             result,
         };
@@ -548,4 +939,104 @@ async fn the_claim_is_settled_before_the_write_and_a_revoked_command_is_skipped(
     // One masked frame of six bytes, then the close frame.
     assert_eq!(wire[..2], [0x81, 0x80 | 6]);
     assert_eq!(wire[2 + 4 + 6], 0x88);
+}
+
+async fn queue_handoff(
+    socket: &Socket,
+    frame: &Arc<FrameClaim>,
+    handoff_claim: Box<dyn HandoffClaim>,
+    check: send_check::SendCheck,
+    text: &str,
+) -> oneshot::Receiver<Result<Instant, SendFailure>> {
+    let (result, answer) = oneshot::channel();
+    socket
+        .send
+        .send(SendCommand {
+            quota_observer: None,
+            text: text.into(),
+            response_create: true,
+            check,
+            handoff_claim: Some(handoff_claim),
+            claim: frame.clone(),
+            result,
+        })
+        .await
+        .ok()
+        .unwrap();
+    answer
+}
+
+#[tokio::test]
+async fn handoff_frame_claim_can_still_lose_and_the_pump_serves_the_next_command() {
+    let server = Server::start(false).await;
+    let (provider, _) = chatgpt_without_check(&server);
+    answered(&provider, None).await;
+    let (socket, peer) = small_socket(&socket(&provider), 4096).await;
+    let mut peer = tokio_tungstenite::WebSocketStream::from_raw_socket(
+        peer,
+        tungstenite::protocol::Role::Server,
+        None,
+    )
+    .await;
+
+    let frame = Arc::new(FrameClaim::default());
+    let lost = Arc::new(TestGate::new(&server.order).on_claim({
+        let frame = frame.clone();
+        move || assert!(frame.revoke(), "the pump must not have begun the write")
+    }));
+    let client = build_provider_http_client().with_handoff_check(lost.clone());
+    let mut trace = AttemptTrace {
+        http_status: Some(101),
+        sent_at_ms: Some(42),
+        transport: Some("websocket".into()),
+        ..Default::default()
+    };
+    let queued = QueuedRequest::new(&mut trace, &client, &frame);
+    let claim = lost.prepare().await.unwrap();
+    let answer = queue_handoff(&socket, &frame, claim, Default::default(), "lost").await;
+    assert!(answer.await.is_err());
+    drop(queued);
+    assert_gate(&lost, (1, 1, 1, 0));
+    assert!(trace.never_sent());
+    assert_eq!((trace.sent_at_ms, trace.http_status), (None, None));
+
+    // Keep the receiver live, so only the frame claim tells the pump not to call the gate.
+    let frame = Arc::new(FrameClaim::default());
+    let trust = Trust::held_at(1, &server.order);
+    let check = build_provider_http_client().with_send_check(trust.clone());
+    let claim = lost.prepare().await.unwrap();
+    let answer = queue_handoff(&socket, &frame, claim, check.send_check, "given up").await;
+    trust.held.notified().await;
+    assert!(frame.revoke());
+    trust.release.notify_one();
+    assert!(answer.await.is_err());
+    assert_gate(&lost, (2, 1, 1, 1));
+
+    let denied = TestGate::new(&server.order);
+    let frame = Arc::new(FrameClaim::default());
+    let claim = denied.prepare().await.unwrap();
+    denied.revoke();
+    let answer = queue_handoff(&socket, &frame, claim, Default::default(), "denied").await;
+    assert!(
+        matches!(answer.await.unwrap(), Err(SendFailure::NotAllowed(error)) if *error == claim_refused())
+    );
+    assert!(frame.revoke());
+    assert_gate(&denied, (1, 1, 0, 0));
+
+    let allowed = TestGate::new(&server.order);
+    let frame = Arc::new(FrameClaim::default());
+    let claim = allowed.prepare().await.unwrap();
+    let answer = queue_handoff(&socket, &frame, claim, Default::default(), "allowed").await;
+    answer.await.unwrap().unwrap();
+    assert!(
+        !frame.revoke(),
+        "a frame with a write begun stays possibly sent"
+    );
+    assert_gate(&allowed, (1, 1, 1, 0));
+    assert_gate(&denied, (1, 1, 0, 0));
+    assert_eq!(socket.frames.snapshot()[0], 1);
+    assert_eq!(
+        peer.next().await.unwrap().unwrap(),
+        Message::Text("allowed".into())
+    );
 }

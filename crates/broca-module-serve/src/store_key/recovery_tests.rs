@@ -47,6 +47,7 @@ impl RunExecutor for Continuing {
                         tool_results: 0,
                         redone: vec![],
                         indeterminate: vec![],
+                        terminal_batch: None,
                     }),
                     Record::RunEnd(RunEnd {
                         run_id,
@@ -156,6 +157,7 @@ impl Rig {
             source,
             slot: self.slot.clone(),
             setup: StoreRuntimeSetup {
+                outgoing_receipts: None,
                 state_root: self.root.clone(),
                 executor: self.executor.clone(),
                 idle_ttl: Duration::from_secs(600),
@@ -238,6 +240,8 @@ impl Rig {
                         refusal_schedule: None,
                         imported_ids: None,
                         render_identity: None,
+                        model_follow: None,
+                        refuse_spend_limit: None,
                         message_marks: None,
                         named_speaker: None,
                         kept_notice: None,

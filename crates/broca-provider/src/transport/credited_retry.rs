@@ -257,6 +257,7 @@ pub(super) fn redact_event(event: NormalizedEvent, secret: &str) -> NormalizedEv
                 affordable_max_tokens: None,
                 account_continue: None,
                 media_failure: None,
+                pool_reset: None,
             },
             retries_used: 0,
         }),

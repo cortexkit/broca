@@ -187,6 +187,37 @@ impl broca_module::held_slots::HeldReleaseTransport for FeedRoutes {
     }
 }
 
+#[async_trait::async_trait]
+impl broca_module::stop_all::SessionStopper for FeedRoutes {
+    async fn stop_session(
+        &self,
+        session: &BindIdentity,
+        scope: Option<&broca_protocol::SessionScope>,
+        target: &broca_module::stop_all::StopTarget,
+        request_id: &str,
+        deadline: tokio::time::Instant,
+    ) -> broca_module::stop_all::ModuleStop {
+        use broca_module::stop_all::ModuleStop;
+        use broca_subc::stop_session::{stop_session, StopSessionAnswer};
+        let answer = stop_session(
+            &self.conn,
+            self.scope_describer.as_ref(),
+            &target.module,
+            session,
+            scope,
+            target.session_identity,
+            request_id,
+            deadline,
+        );
+        match answer.await {
+            StopSessionAnswer::Answered { items, more } => ModuleStop::Answered { items, more },
+            StopSessionAnswer::NoAnswer => ModuleStop::NoAnswer,
+            StopSessionAnswer::NotDeclared => ModuleStop::NotDeclared,
+            StopSessionAnswer::Unreachable => ModuleStop::Unreachable,
+        }
+    }
+}
+
 /// Each session the registrations name, once, in the order they first name it. A session with
 /// many registered calls appears once per call, so the dedup is a set lookup per call.
 fn distinct_sessions(binds: impl IntoIterator<Item = BindIdentity>) -> Vec<BindIdentity> {

@@ -156,6 +156,7 @@ pub fn render_identity_error<P: Provider + ?Sized>(
         affordable_max_tokens: None,
         account_continue: None,
         media_failure: None,
+        pool_reset: None,
     })
 }
 
@@ -217,6 +218,7 @@ mod tests {
             affordable_max_tokens: None,
             account_continue: None,
             media_failure: None,
+            pool_reset: None,
         };
         use broca_protocol::error::{ACCOUNT_LIMIT_EXHAUSTED, BILLING_EXHAUSTED, RATE_LIMITED};
         use ErrorClass::*;

@@ -1,0 +1,1 @@
+{"code":"invalid_params","message":"session.stop_all takes a request_id of 1 to 128 printable ASCII characters and an optional run_id; session is missing or wrong","detail":{"field":"session"}}

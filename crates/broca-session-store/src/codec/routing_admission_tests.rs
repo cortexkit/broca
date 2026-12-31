@@ -255,14 +255,15 @@ fn routing_admission_schema_errors_remain_readable_with_no_fallback() {
 }
 
 #[test]
-fn saved_exact_levels_reopen_but_are_not_written_yet() {
+fn exact_levels_are_written_and_reopen() {
     let (legacy, mut saved) = golden_fields();
     for level in ["priority", "flex", "spot"] {
         saved["params"]["service_tier"] = json!(level);
         let mut bytes = legacy.clone();
         put_one(&mut bytes, 7, true, &saved);
         let read = pause(&bytes);
-        assert!(RoutingAdmission::from_json(saved.clone(), &read.run_id, true).is_err());
+        let written = RoutingAdmission::from_json(saved.clone(), &read.run_id, true).unwrap();
+        assert_eq!(read.routing_admission.as_deref(), Some(&written));
         let admission = read.validated_routing_admission(true).unwrap().unwrap();
         assert_eq!(admission.params_json(), saved["params"]);
         assert_eq!(Record::Pause(read).encode_body(), bytes);
@@ -353,5 +354,246 @@ fn routing_admission_wrong_pause_remains_readable_but_is_never_legacy() {
         let decoded = pause(&body);
         assert!(decoded.validated_routing_admission(true).is_err());
         assert_eq!(Record::Pause(decoded).encode_body(), body);
+    }
+}
+
+fn assert_pause_accepts(legacy: &[u8], saved: &Value, accepts: bool) {
+    let mut bytes = legacy.to_vec();
+    put_one(&mut bytes, 7, true, saved);
+    let decoded = pause(&bytes);
+
+    let constructed = RoutingAdmission::from_json(saved.clone(), "run", true);
+    let checked = decoded.validated_routing_admission(true);
+    if accepts {
+        assert_eq!(
+            constructed.unwrap(),
+            **decoded.routing_admission.as_ref().unwrap()
+        );
+        assert_eq!(checked.unwrap().unwrap().params_json(), saved["params"]);
+    } else {
+        assert!(constructed.is_err());
+        assert!(checked.is_err());
+    }
+    assert_eq!(Record::Pause(decoded).encode_body(), bytes);
+}
+
+#[test]
+fn routing_admission_queued_tiers_keep_the_six_tokens_and_omission() {
+    let (legacy, mut saved) = golden_fields();
+    for tier in [
+        None,
+        Some("standard"),
+        Some("fast"),
+        Some("ultrafast"),
+        Some("priority"),
+        Some("flex"),
+        Some("spot"),
+    ] {
+        if let Some(tier) = tier {
+            saved["params"]["service_tier"] = json!(tier);
+        } else {
+            saved["params"]
+                .as_object_mut()
+                .unwrap()
+                .remove("service_tier");
+        }
+        let queued = RoutingAdmission::validate_queued(&saved, "sub-run", true).unwrap();
+        assert_eq!(queued.params.service_tier.as_deref(), tier);
+        assert_eq!(queued.params_json(), saved["params"]);
+        assert_pause_accepts(&legacy, &saved, true);
+    }
+    for bad in [json!("turbo"), Value::Null] {
+        saved["params"]["service_tier"] = bad;
+        assert!(RoutingAdmission::validate_queued_shape(&saved, "sub-run").is_err());
+        assert_pause_accepts(&legacy, &saved, false);
+    }
+}
+
+#[test]
+fn routing_admission_card_is_queued_only_and_must_be_exactly_never() {
+    let (legacy, mut saved) = golden_fields();
+    let omitted = RoutingAdmission::validate_queued(&saved, "sub-run", true)
+        .unwrap()
+        .params_json();
+    assert_eq!(omitted, saved["params"]);
+    assert!(omitted.get("card").is_none());
+    assert_pause_accepts(&legacy, &saved, true);
+
+    saved["params"]["card"] = json!("never");
+    let explicit = RoutingAdmission::validate_queued(&saved, "sub-run", true)
+        .unwrap()
+        .params_json();
+    assert_eq!(explicit, saved["params"]);
+    assert_ne!(explicit, omitted);
+    assert_pause_accepts(&legacy, &saved, false);
+
+    for bad in [
+        Value::Null,
+        json!("always"),
+        json!(false),
+        json!({"never": null}),
+        json!(["never"]),
+    ] {
+        saved["params"]["card"] = bad;
+        assert!(RoutingAdmission::validate_queued_shape(&saved, "sub-run").is_err());
+        assert_pause_accepts(&legacy, &saved, false);
+    }
+}
+
+#[test]
+fn routing_admission_queued_id_must_name_the_submission_run() {
+    let (legacy, mut saved) = golden_fields();
+    for (submission, id, valid) in [
+        ("sub-run", "run", true),
+        ("sub-run", "run:0123456789abcdef", true),
+        ("sub-run", "run:0123456789abcdeF", false),
+        ("sub-run", "run:123456789abcdef", false),
+        ("sub-run", "other:0123456789abcdef", false),
+        ("sub-run", "other", false),
+        ("sub-", "", false),
+        ("sub-", ":0123456789abcdef", false),
+        ("", "run", false),
+        ("run", "run", false),
+    ] {
+        saved["params"]["admission_id"] = json!(id);
+        let checked = RoutingAdmission::validate_queued(&saved, submission, true);
+        if valid {
+            assert_eq!(checked.unwrap().params.admission_id, id);
+            assert_pause_accepts(&legacy, &saved, id == "run");
+        } else {
+            assert!(
+                checked.is_err(),
+                "accepted invalid queued id {id:?} for {submission:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn routing_admission_both_forms_require_amounts_and_preserve_negotiated_values() {
+    let (legacy, mut saved) = golden_fields();
+    saved["params"]["initial_input_bytes"] = json!(0);
+    saved["params"]["hold_wait_max_s"] = json!(0);
+    let queued = RoutingAdmission::validate_queued(&saved, "sub-run", true).unwrap();
+    assert_eq!(queued.params.initial_input_bytes, 0);
+    assert_eq!(queued.params.hold_wait_max_s, 0);
+    assert_eq!(queued.params_json(), saved["params"]);
+    assert_eq!(queued.params.candidates.accounts[0].account_id, "account-z");
+    assert_eq!(queued.params.candidates.accounts[1].account_id, "account-a");
+    assert_pause_accepts(&legacy, &saved, true);
+
+    for key in ["initial_input_bytes", "hold_wait_max_s"] {
+        let mut missing = saved.clone();
+        missing["params"]
+            .as_object_mut()
+            .unwrap()
+            .remove(key)
+            .unwrap();
+        assert!(RoutingAdmission::validate_queued_shape(&missing, "sub-run").is_err());
+        assert_pause_accepts(&legacy, &missing, false);
+    }
+    for key in [
+        "decision_id",
+        "head_turn",
+        "requested_account",
+        "pool",
+        "warm_credential",
+    ] {
+        saved["params"]
+            .as_object_mut()
+            .unwrap()
+            .remove(key)
+            .unwrap();
+    }
+    let omitted = RoutingAdmission::validate_queued(&saved, "sub-run", true).unwrap();
+    assert_eq!(omitted.params_json(), saved["params"]);
+    assert_pause_accepts(&legacy, &saved, true);
+}
+
+#[test]
+fn routing_admission_queued_evidence_keeps_pin_and_wire_mode_checks() {
+    let (legacy, mut saved) = golden_fields();
+    saved["pinned_credential_id"] = json!("credit-a");
+    assert!(RoutingAdmission::validate_queued_shape(&saved, "sub-run").is_err());
+    assert_pause_accepts(&legacy, &saved, false);
+
+    saved["params"]["candidates"]["accounts"][1]["credential_id"] = json!("credit-a");
+    saved["params"]["requested_account"]["credential_id"] = json!("credit-a");
+    assert!(RoutingAdmission::validate_queued_shape(&saved, "sub-run").is_ok());
+    assert!(RoutingAdmission::validate_queued(&saved, "sub-run", false).is_err());
+    let checked = RoutingAdmission::validate_queued(&saved, "sub-run", true).unwrap();
+    assert_eq!(checked.pinned_credential_id.as_deref(), Some("credit-a"));
+    assert_eq!(
+        checked.base_wire_model_id.as_deref(),
+        Some("synthetic-wire-base")
+    );
+    assert_eq!(checked.params_json(), saved["params"]);
+    assert_pause_accepts(&legacy, &saved, true);
+
+    saved["base_wire_model_id"] = json!("");
+    assert!(RoutingAdmission::validate_queued_shape(&saved, "sub-run").is_err());
+    saved.as_object_mut().unwrap().remove("base_wire_model_id");
+    let checked = RoutingAdmission::validate_queued(&saved, "sub-run", false).unwrap();
+    assert!(checked.base_wire_model_id.is_none());
+}
+
+/// The version after this one sends these members. A run it left waiting for an approval has to
+/// repeat its question here with the same numbers.
+#[test]
+fn routing_admission_keeps_the_first_requests_size_and_the_run() {
+    let (_, golden) = golden_fields();
+    let with = |members: &[(&str, Value)]| {
+        let mut saved = golden.clone();
+        for (key, value) in members {
+            saved["params"][*key] = value.clone();
+        }
+        saved
+    };
+    let accepted = |saved: &Value| RoutingAdmission::from_json(saved.clone(), "run", true).is_ok();
+    let size = ("request_input_tokens", json!(300_000));
+    let cached = ("expected_cache_read_tokens", json!(290_000));
+    let run = ("run_id", json!("run"));
+    for members in [
+        vec![size.clone()],
+        vec![size.clone(), cached.clone()],
+        vec![size.clone(), ("expected_cache_read_tokens", json!(0))],
+        vec![size.clone(), cached.clone(), run.clone()],
+    ] {
+        let saved = with(&members);
+        let held = RoutingAdmission::from_json(saved.clone(), "run", true).unwrap();
+        let mut waiting = pause(&golden_bytes());
+        waiting.routing_admission = Some(Box::new(held));
+        let read = pause(&Record::Pause(waiting).encode_body());
+        let read = read.validated_routing_admission(true).unwrap().unwrap();
+        assert_eq!(read.params_json(), saved["params"]);
+    }
+    for members in [
+        vec![("request_input_tokens", json!(0))],
+        vec![("request_input_tokens", json!(null))],
+        vec![cached.clone()],
+        vec![run.clone()],
+        vec![size.clone(), ("expected_cache_read_tokens", json!(300_001))],
+        vec![size.clone(), ("run_id", json!(""))],
+        vec![size.clone(), ("run_id", json!("another-run"))],
+        vec![size.clone(), ("run_id", json!("run\n"))],
+    ] {
+        assert!(!accepted(&with(&members)), "{members:?}");
+    }
+}
+
+#[test]
+fn routing_admission_queued_requests_do_not_drop_unsupported_members() {
+    let (legacy, saved) = golden_fields();
+    for (key, value) in [
+        ("fork_of", json!({"admission_id": "parent"})),
+        ("parent_conversation_key", json!("parent")),
+        ("completion", json!(true)),
+        ("mode", json!("renew")),
+        ("mode", json!("reassign")),
+    ] {
+        let mut unsupported = saved.clone();
+        unsupported["params"][key] = value;
+        assert!(RoutingAdmission::validate_queued_shape(&unsupported, "sub-run").is_err());
+        assert_pause_accepts(&legacy, &unsupported, false);
     }
 }

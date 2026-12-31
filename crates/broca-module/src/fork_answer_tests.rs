@@ -328,3 +328,97 @@ fn transient_logs_fixed_sentence_with_operation_and_error_fields() {
         .get("error")
         .is_some_and(|e| e.contains("store read failed")));
 }
+
+async fn cut_test_forks(name: &str) -> (std::path::PathBuf, ForkManager, BindIdentity) {
+    struct NoRuns;
+    #[async_trait::async_trait]
+    impl crate::executor::RunExecutor for NoRuns {}
+
+    let root =
+        broca_test_support::scratch_root().join(format!("fork-cut-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let runtime = StoreRuntime::open(
+        &root,
+        broca_session_store::keys::DeploymentKey::new(1, &[7; 32]),
+        Arc::new(NoRuns),
+        std::time::Duration::from_secs(600),
+    )
+    .await
+    .unwrap();
+    let forks = ForkManager::new(Arc::new(runtime), broca_core::Clock::default());
+    let head = BindIdentity::new(root.join("project"), "runner", "head");
+    (root, forks, head)
+}
+
+fn cut_test_slot(forks: &ForkManager, head: &BindIdentity, fork_id: &str) -> Arc<ForkSlot> {
+    let key = fork_session(head, fork_id);
+    let addr = broca_core::session_addr(&key);
+    let slot = Arc::new(ForkSlot {
+        addr: addr.clone(),
+        key,
+        open: Arc::clone(&forks.open),
+        loaded: tokio::sync::Mutex::new(None),
+        question: watch::channel(SlotQuestion::Idle).0,
+    });
+    forks
+        .open
+        .lock()
+        .unwrap()
+        .insert(addr, Arc::downgrade(&slot));
+    slot
+}
+
+/// A stop waits up to its deadline for a question to finish preparing.
+#[tokio::test]
+async fn a_question_still_being_prepared_is_reported_as_not_stopped() {
+    let (root, forks, head) = cut_test_forks("preparing").await;
+    let other = BindIdentity::new(root.join("project"), "runner", "other");
+    let fork_id = "fork-0123456789abcdef0123456789abcdef";
+    let slot = cut_test_slot(&forks, &head, fork_id);
+    let other_slot = cut_test_slot(&forks, &other, fork_id);
+    let loaded = slot.loaded.lock().await;
+    let mut preparing = Question::preparing(&slot.question);
+    let other_question = Question::preparing(&other_slot.question);
+    let began = tokio::time::Instant::now();
+    let deadline = began + std::time::Duration::from_millis(200);
+    let items = forks.cut_asks(&head, deadline).await;
+    assert!(began.elapsed() >= std::time::Duration::from_millis(200));
+    assert_eq!(
+        serde_json::to_value(&items).unwrap(),
+        json!([{"kind": "side_question", "id": fork_id, "label": "Side question",
+            "outcome": "could_not_stop",
+            "reason": "it was still being prepared when the time was up"}])
+    );
+    let soon = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut cutting = Box::pin(forks.cut_asks(&head, soon));
+    assert!(futures::poll!(&mut cutting).is_pending());
+    let active = preparing.admit();
+    assert_eq!(
+        serde_json::to_value(cutting.await).unwrap(),
+        json!([{"kind": "side_question", "id": fork_id, "label": "Side question",
+            "outcome": "stopped"}])
+    );
+    assert!(active.cancel.is_cancelled());
+    drop(preparing);
+    assert!(forks.cut_asks(&head, soon).await.is_empty());
+    drop(other_question);
+    drop(loaded);
+    drop(slot);
+    drop(other_slot);
+    drop(forks);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[tokio::test]
+async fn stop_all_omits_an_idle_fork_even_when_its_slot_is_locked() {
+    let (root, forks, head) = cut_test_forks("idle").await;
+    let slot = cut_test_slot(&forks, &head, "fork-0123456789abcdef0123456789abcdef");
+    let loading = slot.loaded.lock().await;
+    let items = forks.cut_asks(&head, tokio::time::Instant::now()).await;
+    assert!(items.is_empty(), "a load is not a question: {items:?}");
+    drop(loading);
+    drop(slot);
+    drop(forks);
+    std::fs::remove_dir_all(&root).unwrap();
+}

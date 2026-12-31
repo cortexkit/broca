@@ -3,6 +3,7 @@
 use super::*;
 
 pub(super) struct Services<H> {
+    pub startup_block: Option<StartupBlock>,
     pub module_id: String,
     pub handler: Arc<H>,
     pub health_registry: Arc<LineageRegistry>,
@@ -44,6 +45,7 @@ where
     H: ServeHandler + 'static,
 {
     let services = Services {
+        startup_block: None,
         module_id: module_id.to_owned(),
         handler,
         health_registry,
@@ -113,6 +115,8 @@ where
             registered,
             drain,
             upgrade,
+            #[cfg(test)]
+            None,
         ),
     );
     let mut writer_finished = false;
@@ -208,6 +212,7 @@ pub(super) async fn run_frame_loop<R, H>(
     registered: Option<GatedRegistration>,
     drain: &accepting_drain::Drain,
     upgrade: Option<&live_upgrade::Generation>,
+    #[cfg(test)] bind_payer: Option<(bind_payer::Declarations, bind_payer::TestTiming)>,
 ) -> Result<ServeEnd, ServeIoError>
 where
     R: AsyncRead + Unpin,
@@ -234,6 +239,11 @@ where
         .any(|capability| capability == subc_protocol::scope::CAP_SCOPES_V1);
 
     let mut routes = Routes::new(daemon_scopes);
+    #[cfg(test)]
+    if let Some((declarations, timing)) = bind_payer {
+        bind_payer::install_for_test(&mut routes, declarations, timing);
+    }
+    routes.startup_block = services.startup_block;
     routes.drain = drain.negotiated(&ack);
     routes.gate = gate;
     routes.agent_data = services.agent_data.clone();
@@ -283,7 +293,15 @@ where
             }
             joined = routes.bind_tasks.join_next(), if !routes.bind_tasks.is_empty() => {
                 match joined.expect("guarded by !routes.bind_tasks.is_empty()") {
-                    Ok(completed) => finish_bind(completed, &writer, &mut routes).await?,
+                    Ok(completed) => {
+                        #[cfg(test)]
+                        let paused = completed.payer.result_pause.clone();
+                        finish_bind(completed, &writer, &mut routes, health_registry).await?;
+                        #[cfg(test)]
+                        if let Some(pause) = paused {
+                            pause.handled.notify_one();
+                        }
+                    }
                     // A panic inside the adoption check is caught in `authorize_bind` and
                     // answered as a transient refusal. Reaching here means the task failed
                     // outside it; that is still this bind's failure, not the connection's. Its

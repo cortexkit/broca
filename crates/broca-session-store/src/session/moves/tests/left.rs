@@ -210,8 +210,9 @@ fn the_mark_travels_with_a_session_that_was_left_and_names_only_that_one() {
             .unwrap();
         assert_eq!(left.files, files);
         let read = Export::decode(&left.encode(), &addr(), &deployment()).unwrap();
+        let (head, _) = read.head(&addr(), &deployment()).unwrap();
         let carried = read.header.left.unwrap();
-        assert_eq!(carried.mark(&read.header.triple), mark(&incarnation));
+        assert_eq!(carried.mark(&head), mark(&incarnation));
 
         let other = export(&store)
             .await

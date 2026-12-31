@@ -64,6 +64,46 @@ fn names_answer_only_once_they_are_complete() {
     assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
 }
 
+#[test]
+fn exchange_makes_missing_part_names_inconclusive_until_the_rebuild() {
+    let root = root("exchange");
+    finish(&root).unwrap();
+    add(&root, PART, ONE).unwrap();
+    assert_eq!(list(&root, PART).unwrap(), Some(vec![ONE.into()]));
+    invalidate(&root).unwrap();
+    invalidate(&root).unwrap();
+    assert_eq!(list(&root, PART).unwrap(), None);
+    add(&root, PART, TWO).unwrap();
+    finish(&root).unwrap();
+    assert_eq!(
+        list(&root, PART).unwrap(),
+        Some(vec![ONE.into(), TWO.into()])
+    );
+}
+
+#[test]
+#[cfg(any(unix, windows))]
+fn a_cut_after_invalidating_the_names_leaves_them_incomplete_and_repeats_the_sync() {
+    use crate::move_fence::io_trace::{self, Event};
+    let root = root("exchange-cut");
+    finish(&root).unwrap();
+    let trace = io_trace::install(|event| {
+        if matches!(event, Event::DirectorySync(_)) {
+            return Err(io::Error::other("cut before the directory sync"));
+        }
+        Ok(())
+    });
+    assert!(invalidate(&root).is_err());
+    assert_eq!(list(&root, PART).unwrap(), None);
+    assert!(
+        invalidate(&root).is_err(),
+        "the retry must still sync the root"
+    );
+    drop(trace);
+    invalidate(&root).unwrap();
+    assert_eq!(list(&root, PART).unwrap(), None);
+}
+
 /// The name has reached the disk when `add` answers: its own entry, and every folder above it.
 #[test]
 #[cfg(any(unix, windows))]

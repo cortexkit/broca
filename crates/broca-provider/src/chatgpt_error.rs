@@ -26,5 +26,6 @@ pub(crate) fn strong_session_error(status: Option<u16>, message: Option<&str>) -
         provider_details: None,
         account_continue: None,
         media_failure: None,
+        pool_reset: None,
     }
 }

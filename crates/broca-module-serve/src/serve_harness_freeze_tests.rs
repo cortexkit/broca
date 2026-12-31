@@ -60,6 +60,7 @@ async fn closed_chat_refuses_a_send() {
     let executor = Arc::new(NoModel);
     let slot = Arc::new(StoreSlot::awaiting_key(&root, None).creating(Cipher::None));
     slot.open_without_key(&StoreRuntimeSetup {
+        outgoing_receipts: None,
         state_root: root.clone(),
         executor: executor.clone(),
         idle_ttl: Duration::from_secs(600),

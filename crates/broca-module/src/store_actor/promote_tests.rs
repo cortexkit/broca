@@ -14,6 +14,9 @@ pub(super) fn waiting() -> Record {
         {"role": "user", "content": [{"type": "text", "text": "words that wait"}]}
     ]);
     Record::QueuedSend(QueuedSend {
+        wait_for_account: None,
+        replaces_send_id: None,
+        refuse_spend_limit: None,
         submission_id: "sub-r2".into(),
         send_id: Some("k2".into()),
         input: serde_json::from_value(words).unwrap(),

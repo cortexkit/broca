@@ -11,11 +11,22 @@
 //!   view the step rendered with.
 //! - **Time:** the message's own time, else the nearest earlier entry's.
 
+mod answer_check;
+#[cfg(test)]
+mod answer_check_prompt_tests;
+#[cfg(test)]
+mod answer_check_tests;
+pub(crate) use answer_check::{durable_system, project_answer_check};
+pub use answer_check::{is_answer_check, ANSWER_CHECK_HOST_CODE};
+
 #[path = "entries/delivered.rs"]
 mod delivered;
 #[cfg(test)]
 #[path = "entries/message_ids_tests.rs"]
 mod message_ids_tests;
+#[path = "entries/queued_start.rs"]
+mod queued_start;
+pub(crate) use queued_start::pending_account_send;
 #[path = "entries/split_turns.rs"]
 mod split_turns;
 pub use split_turns::{join_read_turns, join_split_turns, join_window_turns};
@@ -32,7 +43,7 @@ use broca_protocol::turn_end_stamp::PlanReply;
 use broca_protocol::ToolCallId;
 use broca_session_store::fold::conversation::{Conversation, Delivered};
 use broca_session_store::fold::operations::{CallState, OpenBatch, Operations};
-use broca_session_store::placement::{entry_facts, runner_notice};
+use broca_session_store::placement::entry_facts;
 pub use broca_session_store::placement::{lifetime_tag_high, native};
 use broca_session_store::record::{
     CallDisplayFact, CallFacts, CallOutcome, EntryFacts, Notice, OutcomeDisplayFact, Placement,
@@ -42,7 +53,7 @@ use broca_session_store::record::{
 use broca_session_store::session::{SessionError, StoredEntry};
 use cortexkit_role_compaction::read::Entry;
 
-use crate::writer::Writer;
+use crate::writer::{SendRecords, Writer};
 
 /// A writer that adds entry facts to every batch it appends, so no place in the loop that
 /// writes a message can forget them. Every session records them: `session.read` serves each
@@ -234,12 +245,6 @@ fn terminals_in<'r>(
     terminals
 }
 
-/// The seq a call key the run loop minted names (`format!("{session}:{seq}")`), if `key` is one
-/// of this session's.
-fn key_seq(key: &str, session: &str) -> Option<u64> {
-    key.strip_prefix(session)?.strip_prefix(':')?.parse().ok()
-}
-
 impl OpenCalls {
     /// Notes what `records`, the first at `first_seq`, record about the open batch's calls.
     /// Intents are kept only for the batch still open: a batch's start or end forgets those
@@ -315,7 +320,7 @@ impl<W: Writer> Placed<'_, W> {
             let intent = self.inner.tool_intent(&key).await?.ok_or_else(|| {
                 SessionError::Fold(format!("no dispatch intent records the call key {key}"))
             })?;
-            let seq = key_seq(&key, &session);
+            let seq = crate::call_key::intent_seq(&key, &session);
             self.calls.intents.insert(key, (intent, seq));
         }
         if self.calls.terminals_of(&batch_id).len() < answered
@@ -416,8 +421,30 @@ fn written_under(operations: &Operations) -> Option<ViewRef> {
 }
 
 impl<W: Writer> Writer for Placed<'_, W> {
+    fn marks_spend_resumes(&self) -> bool {
+        self.inner.marks_spend_resumes()
+    }
+
+    async fn answer_evidence(
+        &self,
+        query: crate::answer_evidence::Query,
+    ) -> Result<crate::answer_evidence::Row, SessionError> {
+        self.inner.answer_evidence(query).await
+    }
+
     fn record_tool_outcome_watermarks(&self, records: &mut [Record]) -> Result<(), SessionError> {
         self.inner.record_tool_outcome_watermarks(records)
+    }
+
+    async fn rejected_before_append(
+        &mut self,
+        records: &[Record],
+        barrier: bool,
+        error: SessionError,
+    ) -> SessionError {
+        self.inner
+            .rejected_before_append(records, barrier, error)
+            .await
     }
 
     async fn require_cycle_guidance(&mut self) -> Result<(), SessionError> {
@@ -515,7 +542,29 @@ impl<W: Writer> Writer for Placed<'_, W> {
         self.inner.caught_up().await
     }
 
-    async fn send_records(&mut self, submission_id: &str) -> Result<Vec<Record>, SessionError> {
+    async fn writer_snapshot(
+        &self,
+    ) -> Result<crate::payer_confirmation::WriterSnapshot, SessionError> {
+        self.inner.writer_snapshot().await
+    }
+
+    fn payer_confirmation(&self) -> Option<&dyn crate::payer_confirmation::PayerConfirmation> {
+        self.inner.payer_confirmation()
+    }
+
+    fn names_selected_turn(&self) -> bool {
+        self.inner.names_selected_turn()
+    }
+
+    fn names_refusal_mode(&self) -> bool {
+        self.inner.names_refusal_mode()
+    }
+
+    fn watch_queue_boundary(&self, submission_ids: &[&str]) -> crate::writer::QueueBoundary {
+        self.inner.watch_queue_boundary(submission_ids)
+    }
+
+    async fn send_records(&mut self, submission_id: &str) -> Result<SendRecords, SessionError> {
         self.inner.send_records(submission_id).await
     }
 
@@ -594,6 +643,10 @@ impl<W: Writer> Writer for Placed<'_, W> {
 
     fn session_id(&self) -> String {
         self.inner.session_id()
+    }
+
+    fn account_history(&self) -> broca_session_store::codec::Id128 {
+        self.inner.account_history()
     }
 
     fn next_seq(&self) -> u64 {
@@ -1014,6 +1067,7 @@ pub fn with_facts_and_messages(
     batch: Vec<Record>,
     at: &Placing<'_>,
 ) -> Result<(Vec<Record>, Vec<PlacedMessage>), String> {
+    let cancelled_queued_start = queued_start::cancelled_before_work(&batch, at.operations);
     let mut counts = at.conversation.without_window();
     let mut known = known_of(&counts);
     let mut inserted = false;
@@ -1203,7 +1257,11 @@ pub fn with_facts_and_messages(
                 // now: a delivery placed at the retried step's boundary moves the message on.
                 let retried = step_mid
                     .take()
-                    .filter(|mid| !step_placed && !newest_assistant_is(at.conversation, mid))
+                    .filter(|mid| {
+                        start.answer_check != Some(true)
+                            && !step_placed
+                            && !newest_assistant_is(at.conversation, mid)
+                    })
                     .map(|mid| positioned(&mid, known_of(&counts)).unwrap_or(mid));
                 step_mid = Some(
                     start
@@ -1263,7 +1321,10 @@ pub fn with_facts_and_messages(
                     )));
                 }
             }
-            Record::RunEnd(end) if end.reason == broca_protocol::RunFinishReason::Cancelled => {
+            Record::RunEnd(end)
+                if end.reason == broca_protocol::RunFinishReason::Cancelled
+                    && !cancelled_queued_start =>
+            {
                 let latest = latest_turn.clone().or_else(|| newest_turn(at.conversation));
                 if let Some(turn) = latest.and_then(cancelled) {
                     // Ahead of the messages the run's end places, so the facts share a sealed
@@ -1315,9 +1376,11 @@ pub fn with_facts_and_messages(
                 let announced = match &record {
                     Record::Assistant(_) => step_mid.clone(),
                     Record::ToolReply(_) if ordinal == now_known => results_mid.clone(),
-                    Record::Input(_) => step_mid.clone().filter(|mid| {
-                        !step_placed && positioned(mid, ordinal - 1).as_deref() == Some(mid)
-                    }),
+                    Record::Input(input) if input.placement != Placement::AnswerCheck => {
+                        step_mid.clone().filter(|mid| {
+                            !step_placed && positioned(mid, ordinal - 1).as_deref() == Some(mid)
+                        })
+                    }
                     _ => None,
                 };
                 // All messages of one send are placed in one batch, in their order.
@@ -1386,7 +1449,10 @@ pub fn with_facts_and_messages(
                         .and_then(|plan| plan.turn_end_word.as_ref())
                         .map(|stamp| broca_protocol::turn_end_stamp::stored(stamp).into()),
                     runner_tag_base: runner_high,
-                    notice: facts.notice.filter(|_| entries).map(Into::into),
+                    notice: facts
+                        .notice
+                        .filter(|notice| entries || is_answer_check(notice))
+                        .map(Into::into),
                     usage: facts.usage.filter(|_| entries),
                     generated_under: facts.generated_under.filter(|_| entries).map(Into::into),
                     clean_reply: facts.clean_reply,
@@ -1428,14 +1494,13 @@ pub fn with_facts_and_messages(
         // A budget reminder's firing placed it, just before, so its facts follow it at once.
         let reminder =
             matches!(&record, Record::Input(input) if input.placement == Placement::BudgetNudge);
-        // A run refused before it started ends in the batch of its start. Its input isn't placed by
-        // that end, so the facts go before it: whoever follows the session hears of the messages
-        // while their run is still open, as when the end was a write of its own.
+        // A refusal before work, or cancellation of a blocked start, closes in the start batch.
+        // The end doesn't place its input: publish the input facts before the end.
         let refused_input = matches!(
             (&record, records.peek()),
             (Record::Input(input), Some(Record::RunEnd(end)))
                 if input.placement == Placement::RunInput
-                    && end.reason == broca_protocol::RunFinishReason::Error
+                    && (end.reason == broca_protocol::RunFinishReason::Error || cancelled_queued_start)
         );
         let continues = !reminder
             && !refused_input
@@ -1963,11 +2028,14 @@ fn held_send_facts(input: &broca_session_store::record::Input, at: &Placing<'_>)
 }
 
 /// When an input message was accepted: a steer's or delivered send's acceptance, kept across
-/// its wait for a boundary, else the message's own time. A budget reminder or imported message
+/// its wait for a boundary, else the message's own time. A runner notice or imported message
 /// has none, as `broca_core::creation_times` rules.
 fn accepted_at(input: &broca_session_store::record::Input, at: &Placing<'_>) -> Option<u64> {
     match input.placement {
-        Placement::BudgetNudge | Placement::Imported | Placement::DamageNotice => None,
+        Placement::BudgetNudge
+        | Placement::Imported
+        | Placement::DamageNotice
+        | Placement::AnswerCheck => None,
         Placement::RunInput => input.written_at_ms,
         Placement::Steer | Placement::Delivered | Placement::DeliveredTurnSystem => at
             .operations
@@ -2141,6 +2209,7 @@ pub(crate) fn input_sender(start: &broca_session_store::record::RunStart) -> Opt
     Some(Notice {
         sender,
         template: None,
+        answer_check: None,
     })
 }
 
@@ -2210,7 +2279,7 @@ fn describe<'r>(
         Record::Input(input)
             if matches!(
                 input.placement,
-                Placement::BudgetNudge | Placement::DamageNotice
+                Placement::BudgetNudge | Placement::DamageNotice | Placement::AnswerCheck
             ) =>
         {
             (
@@ -2220,7 +2289,7 @@ fn describe<'r>(
                     run_id: Some(input.run_id.clone()),
                     created_at_ms: None,
                     delivery_mode: None,
-                    notice: Some(runner_notice()),
+                    notice: Some(answer_check::runner_notice_for(input.placement)),
                     usage: None,
                     generated_under: None,
                     clean_reply: false,
@@ -2234,9 +2303,10 @@ fn describe<'r>(
                 Placement::Steer | Placement::Delivered | Placement::DeliveredTurnSystem => {
                     held_send_facts(input, at)
                 }
-                Placement::BudgetNudge | Placement::Imported | Placement::DamageNotice => {
-                    SendFacts::default()
-                }
+                Placement::BudgetNudge
+                | Placement::Imported
+                | Placement::DamageNotice
+                | Placement::AnswerCheck => SendFacts::default(),
             };
             let legacy_notice = match input.placement {
                 Placement::RunInput => run_sender.cloned(),
@@ -2250,6 +2320,7 @@ fn describe<'r>(
             .map(|origin| Notice {
                 sender: origin.sender,
                 template: origin.template,
+                answer_check: None,
             });
             (
                 Some(&input.message),
@@ -2535,10 +2606,14 @@ pub fn project(stored: &StoredEntry) -> Result<Entry, String> {
             .or_default()
             .push(out);
     }
-    project(messages, &all, &deliveries, true)
+    let mut entry = project(messages, &all, &deliveries, true)
         .into_iter()
         .next()
-        .ok_or_else(|| "empty projection".into())
+        .ok_or("empty projection")?;
+    if facts.notice.as_deref().is_some_and(is_answer_check) {
+        answer_check::mark_compaction_part(&mut entry);
+    }
+    Ok(entry)
 }
 
 /// The envelope in the `SendDelivered` record for a ride, or `None` for text delivered before
@@ -2854,6 +2929,14 @@ mod send_id_tests {
                     promoted_into: None,
                     first_refused_ms: None,
                     waits_for_vault: None,
+                    first_spend_check_ms: None,
+                    waits_for_spend_check: None,
+                    spend_retry: None,
+                    selected_turn: None,
+                    refuse_spend_limit: None,
+                    wait_for_account: None,
+                    account_wait: None,
+                    account_question: None,
                     changed_by: None,
                     expires_at_ms: None,
                 });

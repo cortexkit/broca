@@ -142,6 +142,91 @@ async fn completion_of_unknown_delivery_says_so_and_is_not_made_again() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn completion_reports_replaced_chat_outcome_unknown_without_recording_no_spend() {
+    for from_status in [false, true] {
+        let error = ServeError::ReplacedChatOutcomeUnknown;
+        let sessions = Arc::new(if from_status {
+            FakeSessions {
+                queue_retraction: Some(RetractResponse::NotPending),
+                status_refusal: Mutex::new(Some(error)),
+                ..Default::default()
+            }
+        } else {
+            let sessions = FakeSessions::default();
+            sessions.refuse_next(error);
+            sessions
+        });
+        let rig = rig_with_sessions(sessions.clone());
+        let err = rig.call(text_call(), Some("displaced")).await.unwrap_err();
+        let answer = refusal(&err);
+
+        assert_eq!(answer["detail"]["class"], "permanent", "{answer}");
+        assert_eq!(answer["detail"]["cost_unknown"], true, "{answer}");
+        assert!(answer["detail"].get("no_spend").is_none(), "{answer}");
+        assert_eq!(
+            answer["message"],
+            "This chat was replaced. The message may already have run."
+        );
+        let row = rig
+            .store
+            .lookup(STORE_ROLE, &key_of("displaced"))
+            .unwrap()
+            .unwrap();
+        assert!(row.outcomes.is_empty());
+        assert_eq!(sessions.sent().len(), usize::from(from_status));
+        assert!(sessions.reads.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn completion_on_a_replaced_chat_leaves_delivery_and_spend_unknown() {
+    let call_key = "replaced-completion";
+    let key = key_of(call_key);
+    let now = 1_000_000;
+    let session = session_of(&key, now, 0);
+    let rig = crate::serve::ReplacedChatRig::new(&session, SEND_ID, &principal()).await;
+    let store = Arc::new(SystemOneStore::open_in_memory().unwrap());
+    let complete = Arc::new(
+        Complete::new(
+            store.clone(),
+            "test-owner",
+            FakeSelect::answering(Ok(route("anthropic", "claude-sonnet", Some(metered())))),
+            rig.registry.clone(),
+            "broca",
+        )
+        .with_clock(Arc::new(move || now)),
+    );
+
+    // Even a completion key the billing store has just admitted can name a send from a
+    // replaced chat. A repeat must neither replay a zero-spend result nor start a new run.
+    for _ in 0..2 {
+        let err = complete
+            .answer(
+                Some(&principal()),
+                &flow_scope(),
+                &arguments(text_call()),
+                Some(call_key),
+                &Allow,
+                None,
+            )
+            .await
+            .unwrap_err();
+        let answer = refusal(&err);
+        assert_eq!(answer["detail"]["class"], "permanent", "{answer}");
+        assert_eq!(answer["detail"]["cost_unknown"], true, "{answer}");
+        assert!(answer["detail"].get("no_spend").is_none(), "{answer}");
+        assert_eq!(
+            answer["message"],
+            "This chat was replaced. The message may already have run."
+        );
+        let row = store.lookup(STORE_ROLE, &key).unwrap().unwrap();
+        assert!(row.outcomes.is_empty());
+    }
+    drop(complete);
+    rig.close().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn completion_run_ending_without_a_model_list_is_not_billed() {
     let error = broca_module::serve::admission_refusal::no_catalog_error();
     let sessions = FakeSessions::ending(vec![json!({"state": "error", "error": error})]);

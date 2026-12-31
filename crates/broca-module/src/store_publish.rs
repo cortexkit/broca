@@ -194,22 +194,46 @@ pub async fn publish_head_at<E: From<MoveRefusal>>(
         .await
         .map_err(|error| unavailable("the staged head couldn't be read", format!("{error:?}")))?
         .ok_or_else(|| unavailable("the staged head", "absent"))?;
+    write_live_head_at(store, &addr, expected, bytes, staged_version).await
+}
+
+/// Installs the exact staged head already checked before the import's data was published.
+pub(crate) async fn publish_import_head_at<E: From<MoveRefusal>>(
+    store: &Path,
+    addr: &SessionAddr,
+    expected: Version,
+    bytes: Vec<u8>,
+    staged_version: Version,
+) -> Result<Version, E> {
+    crate::store_open::recovery::register_candidate(store, addr).map_err(io_failed(
+        "the installed session's recovery couldn't be registered",
+    ))?;
+    write_live_head_at(store, addr, Some(expected), bytes, staged_version).await
+}
+
+async fn write_live_head_at<E: From<MoveRefusal>>(
+    store: &Path,
+    addr: &SessionAddr,
+    expected: Option<Version>,
+    bytes: Vec<u8>,
+    staged_version: Version,
+) -> Result<Version, E> {
     let live = LocalBackend::new(store);
     let existing = live
-        .read_head(&addr)
+        .read_head(addr)
         .await
         .map_err(|error| unavailable("the live head couldn't be read", format!("{error:?}")))?;
     let version = expected.map_or(staged_version, |at| at + 1);
     match (existing, expected) {
         (None, None) => {
-            live.write_head(&addr, &bytes, None, version)
+            live.write_head(addr, &bytes, None, version)
                 .await
                 .map_err(|error| {
                     unavailable("the head couldn't be written", format!("{error:?}"))
                 })?;
         }
         (Some((_, at)), Some(expected)) if at == expected => {
-            live.write_head(&addr, &bytes, Some(expected), version)
+            live.write_head(addr, &bytes, Some(expected), version)
                 .await
                 .map_err(|error| {
                     unavailable("the head couldn't be written", format!("{error:?}"))
@@ -232,7 +256,7 @@ pub async fn publish_head_at<E: From<MoveRefusal>>(
     move_fence::sync_dir(&store.join("heads"))
         .map_err(io_failed("the new storage's heads couldn't be synced"))?;
     let read = live
-        .read_head(&addr)
+        .read_head(addr)
         .await
         .map_err(|error| unavailable("the head couldn't be read back", format!("{error:?}")))?;
     if read != Some((bytes, version)) {

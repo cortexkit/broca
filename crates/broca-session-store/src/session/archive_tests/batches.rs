@@ -16,6 +16,7 @@ use crate::record::{
     Unanswered,
 };
 use crate::session::import::id_map_name;
+use crate::session::tests::billing_binding::binding;
 use crate::session::{AppendSource, Carry, NewInputMedia, PreparedImport, Session, SessionError};
 
 cipher_tests!(
@@ -33,6 +34,7 @@ cipher_tests!(
     a_first_import_stopped_between_batches_is_never_sealed,
     a_second_import_stopped_between_batches_leaves_the_sealed_one_readable,
     the_seal_checks_the_open_log_again,
+    billing_binding_is_not_a_seeded_archive_import_record,
 );
 
 type Archive<'a> = Session<&'a MemoryBackend>;
@@ -137,6 +139,29 @@ fn a_last_call_without_an_outcome_is_refused_and_one_with_a_reason_accepted(ciph
         reads(&session, cipher, &[&one]).await;
         let last = session.entries(904, 1).await.unwrap().remove(0);
         assert_eq!(last.state.turn.as_deref(), Some(&turn));
+    });
+}
+
+fn billing_binding_is_not_a_seeded_archive_import_record(cipher: Cipher) {
+    block_on(async {
+        let store = MemoryBackend::default();
+        let mut session = archive(&store, cipher).await;
+        let mut one = import("one", 901);
+        one.records.insert(1, binding(false, None, None, false));
+        refused(&mut session, &one, ids(&[&one]), "isn't imported history").await;
+        let billing = one.records.remove(1);
+        one.records.push(billing);
+        refused(
+            &mut session,
+            &one,
+            ids(&[&one]),
+            "it isn't one imported group",
+        )
+        .await;
+        one.records.pop();
+        write(&mut session, &one, ids(&[&one])).await.unwrap();
+        session.seal_import_end(1).await.unwrap();
+        reads(&session, cipher, &[&one]).await;
     });
 }
 

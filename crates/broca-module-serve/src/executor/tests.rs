@@ -43,6 +43,7 @@ mod move_models;
 mod recorded_tier_reader;
 mod route_limits_rollback;
 mod scope_end;
+mod settlement_identity;
 mod warm_budget_tests;
 
 /// A pre-selection recording has no credential of its own. Leave just one choice for Anthropic.
@@ -577,6 +578,7 @@ fn chatgpt_pause_only_construction_is_gated_and_repaired_resume_is_strict() {
             affordable_max_tokens: None,
             account_continue: None,
             media_failure: None,
+            pool_reset: None,
         }),
         selection: Some(broca_core::AuthSelection {
             billing_vault_facts: None,
@@ -1282,6 +1284,7 @@ fn err_with_status(status: Option<u16>) -> ProviderError {
         affordable_max_tokens: None,
         account_continue: None,
         media_failure: None,
+        pool_reset: None,
     }
 }
 
@@ -1342,6 +1345,7 @@ fn an_account_limit_refusal_is_never_reported_to_the_vault() {
         affordable_max_tokens: None,
         account_continue: None,
         media_failure: None,
+        pool_reset: None,
     };
     assert_eq!(wire_auth_status(&exhausted), None);
 }
@@ -1837,6 +1841,7 @@ fn only_auth_class_401_403_are_reportable_wire_auth_failures() {
     assert_eq!(
         wire_auth_status(&ProviderError {
             media_failure: None,
+            pool_reset: None,
             provider_details: None,
             cause: None,
             provider_subcode: None,

@@ -44,6 +44,7 @@ async fn plans(current: Value, next: Value) -> (Session<&'static MemoryBackend>,
                 refetch: vec![],
                 system_note: None,
                 accepted_at_ms: None,
+                model_timing: None,
             })],
             true,
         )

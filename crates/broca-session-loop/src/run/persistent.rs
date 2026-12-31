@@ -368,7 +368,7 @@ async fn start_sleep<W: Writer, P, T>(
         return Ok(None);
     }
     let digest = canonical(&call.input.parse()).map_err(LoopError::Parts)?.1;
-    let session = writer.session_id();
+    let keys = crate::call_key::CallKeys::for_writer(writer);
     let started_ms = (seams.now_ms)();
     let wake_ms = started_ms.saturating_add(duration_ms);
     writer
@@ -379,7 +379,7 @@ async fn start_sleep<W: Writer, P, T>(
                     call,
                     (started_ms, wake_ms),
                     &digest,
-                    format!("{session}:{first_seq}"),
+                    keys.at(first_seq),
                 )]
             },
             true,
@@ -394,7 +394,7 @@ async fn start_sleep<W: Writer, P, T>(
 /// for its full length. Each answer is durable as soon as it is known. Returns `true` when the
 /// runner's shutdown cut a sleep short, or came before one started: that sleep and every call
 /// after it are left unanswered, for the run to pause and its resume to finish.
-pub(super) async fn sleeps<W: Writer, P, T>(
+pub(super) async fn sleeps<W: Writer, P: broca_core::provider::Provider, T>(
     writer: &mut W,
     seams: &Seams<'_, P, T>,
     (run_id, batch_id): (&str, &str),
@@ -486,27 +486,58 @@ async fn input_joins_run<W: Writer>(
     writer: &mut W,
     read: &mut super::OrderedSendsRead,
     now_ms: u64,
+    system_possible: impl Fn(Option<&broca_protocol::Message>, bool) -> bool,
 ) -> Result<bool, LoopError> {
     let operations = writer.operations();
     if operations
         .run
         .as_ref()
         .is_some_and(|run| !run.pending_steers.is_empty())
-        || operations.queue.iter().any(|send| send.interrupts())
     {
         return Ok(true);
     }
+    if operations.has_spend_retries() {
+        let ordered = super::ordered_sends::signal_ordered_sends(writer, read).await?;
+        let operations = writer.operations();
+        let run_id = operations
+            .run
+            .as_ref()
+            .map_or("", |run| run.run_id.as_str());
+        let (cut, actions) = super::step_deliveries(
+            operations,
+            writer.conversation(),
+            &ordered,
+            run_id,
+            now_ms,
+            system_possible,
+        );
+        let steers = actions.into_iter().any(|action| match action {
+            // STEP on its own does not allow system-only templates to wake a sleep.
+            super::StepSend::Deliver(delivery) => delivery
+                .send
+                .order
+                .modes
+                .contains(&broca_protocol::DeliveryMode::Steer),
+            super::StepSend::End(_) => false,
+        });
+        // Interrupts keep their existing wake signal unless the boundary holds them back.
+        return Ok(steers || interrupt_wakes(writer, Some((cut, now_ms))).await);
+    }
+    if interrupt_wakes(writer, None).await {
+        return Ok(true);
+    }
+    let operations = writer.operations();
     let run = operations.run.as_ref();
     let run_id = run.map_or("", |run| run.run_id.as_str());
     if !operations
         .queue
         .iter()
-        .any(|send| send.meets_boundaries_of(run_id) && !send.expired_at(now_ms))
+        .any(|send| crate::inert::meets_boundary(send, run_id) && !send.expired_at(now_ms))
     {
         return Ok(false);
     }
-    let ordered = super::ordered_sends::ordered_sends(writer, read).await?;
-    Ok(ordered.values().any(|send| {
+    let ordered = super::ordered_sends::signal_ordered_sends(writer, read).await?;
+    Ok(ordered.any(|send| {
         send.tier_matches
             && !send.order.expired_at(now_ms)
             && broca_core::delivery_order::choose_mode(
@@ -518,11 +549,49 @@ async fn input_joins_run<W: Writer>(
     }))
 }
 
+async fn interrupt_wakes<W: Writer>(writer: &mut W, prefix: Option<(usize, u64)>) -> bool {
+    use crate::inert::{guarded_or_missing, guarded_send};
+    let queue = &writer.operations().queue;
+    let mut candidates = queue
+        .iter()
+        .take(prefix.map_or(queue.len(), |(cut, _)| cut))
+        .filter(|send| {
+            send.interrupts()
+                && !guarded_send(send)
+                && prefix.is_none_or(|(_, now)| !send.expired_at(now) && send.spend_retry.is_none())
+        });
+    if !writer.names_refusal_mode() && !writer.names_selected_turn() {
+        return candidates.next().is_some();
+    }
+    let ids: Vec<_> = candidates.map(|send| send.submission_id.clone()).collect();
+    let watch = writer.watch_queue_boundary(&ids.iter().map(String::as_str).collect::<Vec<_>>());
+    for id in ids {
+        let Ok(answer) = writer.send_records(&id).await else {
+            continue;
+        };
+        let Ok(records) = answer.records else {
+            continue;
+        };
+        let current = Record::current_queued_offset(records.iter(), &id);
+        if !guarded_or_missing(&records[current..])
+            && watch.state().live.contains(&id)
+            && writer
+                .operations()
+                .queue
+                .iter()
+                .any(|send| send.submission_id == id && send.interrupts() && !guarded_send(send))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Runs a `clock.sleep` that started at `started_ms` until `wake_ms`, or until input joins the
 /// run or the run stops, and gives its answer with the wall time it slept. A sleep resumed after
 /// a restart waits only for what is left, and one already past its wake time answers at once,
 /// whatever input waits.
-async fn sleep<W: Writer, P, T>(
+async fn sleep<W: Writer, P: broca_core::provider::Provider, T>(
     writer: &mut W,
     seams: &Seams<'_, P, T>,
     call: &ToolCall,
@@ -539,7 +608,11 @@ async fn sleep<W: Writer, P, T>(
         if seams.cancel.is_cancelled() {
             break SleepEnd::Stopped;
         }
-        if input_joins_run(writer, read, now).await? {
+        if input_joins_run(writer, read, now, |preceding, followed| {
+            seams.provider.turn_system_possible(preceding, followed)
+        })
+        .await?
+        {
             break SleepEnd::NewInput;
         }
         if seams.stop.is_cancelled() {
@@ -615,6 +688,64 @@ pub(crate) fn project<W: Writer>(
 
 #[cfg(test)]
 mod tests {
+    mod refusal_signals;
+
+    #[tokio::test]
+    async fn spend_retry_keeps_only_unbound_interrupt_wakes_in_the_surviving_prefix() {
+        use crate::persistent_tests::{api_frozen, promoted_send, run_frozen, sleep_then_done};
+        use broca_session_store::codec::{Raw, Value as _};
+        use broca_session_store::record::{
+            AccountQuestion, DeliveryOrdered, QueuedSpendRetry, Record,
+        };
+
+        for ordered in [false, true] {
+            let mut ran = run_frozen(api_frozen(), sleep_then_done(1), Vec::new()).await;
+            let id = "sub-fixture-run";
+            let question = include_str!("../../../broca-session-store/src/record/account_question/account_question.golden.json");
+            let question = AccountQuestion::read(Raw::Len(question.trim_end().as_bytes())).unwrap();
+            let Record::QueuedSend(mut bound) = promoted_send(None, None).remove(0) else {
+                unreachable!()
+            };
+            bound.request = None;
+            bound.submission_id = id.into();
+            bound.delivery = Some("interrupt".into());
+            let mut records = Vec::new();
+            if ordered {
+                records.push(Record::DeliveryOrdered(DeliveryOrdered {
+                    submission_id: id.into(),
+                    order: serde_json::json!({"modes":["steer"]}),
+                    sent_by: None,
+                }));
+            }
+            records.extend([
+                Record::QueuedSend(bound.clone()),
+                Record::QueuedSpendRetry(
+                    QueuedSpendRetry::new(id.into(), question, "saved choice".into(), 1, 10, 5)
+                        .unwrap(),
+                ),
+            ]);
+            ran.session.append(&records, true).await.unwrap();
+            let mut read = super::super::OrderedSendsRead::for_run(&ran.admission);
+            assert!(
+                !super::input_joins_run(&mut ran.session, &mut read, 2, |_, _| false)
+                    .await
+                    .unwrap()
+            );
+
+            bound.submission_id = "sub-follower".into();
+            ran.session
+                .append(&[Record::QueuedSend(bound)], true)
+                .await
+                .unwrap();
+            assert_eq!(
+                super::input_joins_run(&mut ran.session, &mut read, 2, |_, _| false)
+                    .await
+                    .unwrap(),
+                !ordered
+            );
+        }
+    }
+
     /// A send that is promoted while the run sleeps ends the sleep. One promoted into an earlier
     /// run, or not at all, leaves it alone.
     #[tokio::test]
@@ -632,7 +763,7 @@ mod tests {
             let sent = promoted_send(modes, into);
             ran.session.append(&sent, true).await.unwrap();
             let mut read = super::super::OrderedSendsRead::for_run(&ran.admission);
-            let joins = super::input_joins_run(&mut ran.session, &mut read, 1).await;
+            let joins = super::input_joins_run(&mut ran.session, &mut read, 1, |_, _| false).await;
             assert_eq!(joins.unwrap(), wakes, "{into:?} {modes:?}");
         }
     }

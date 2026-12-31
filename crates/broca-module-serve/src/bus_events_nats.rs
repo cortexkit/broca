@@ -21,11 +21,17 @@ use cortexkit_bus_nats::{
 use cortexkit_bus_trait::{DurableOwner, PublishReceipt, Stream, StreamCursor};
 use futures::StreamExt;
 use serde::Deserialize;
-use std::{collections::HashMap, sync::Arc, time::Duration};
-use tokio::sync::Mutex;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Weak},
+    time::Duration,
+};
+use tokio::sync::{watch, Mutex};
 
 mod reconnect_log;
+mod routing_hints;
 use reconnect_log::ReconnectLog;
+use routing_hints::LiveMessages;
 
 /// ck-bus's answer when the named key is no longer the module's current one.
 pub const CODE_SUPERSEDED: &str = "ckbus_credential_superseded";
@@ -633,6 +639,7 @@ impl NatsPublisher {
         let account =
             AccountNames::derive(&credential.acct).map_err(|_| "invalid ckbus account")?;
         let observe = holder.reconnect_log.observe_dial();
+        let hint_subject = routing_hints::subject(&account).ok();
         let options = async_nats::ConnectOptions::with_auth_callback(move |nonce| {
             let holder = holder.clone();
             // async-nats requires a Sync future; a JoinHandle wraps the Send-only subc RPC future.
@@ -654,7 +661,14 @@ impl NatsPublisher {
             options,
             config,
             None,
-            observe,
+            move |event| {
+                if !hint_subject
+                    .as_deref()
+                    .is_some_and(|subject| routing_hints::subscription_denied(&event, subject))
+                {
+                    observe(event);
+                }
+            },
         )
         .await
         .map_err(|_| "ckbus connect failed")?;
@@ -673,6 +687,7 @@ trait Link: Send + Sync {
     fn closed(&self) -> bool;
     async fn publish(&self, event: &Publication) -> Result<PublishReceipt, String>;
     async fn publish_live(&self, subject: &str, body: Vec<u8>) -> Result<(), String>;
+    async fn attach_live(&self, subject: &str) -> Result<LiveMessages, String>;
     async fn attach_compaction(&self) -> Result<Box<dyn StreamCursor>, String>;
     async fn attach_revokes(&self) -> Result<PullConsumer, String>;
     async fn close(&self, deadline: Duration) -> Result<CloseOutcome, String>;
@@ -710,6 +725,16 @@ impl Link for NatsLink {
             .publish(subject.to_owned(), body.into())
             .await
             .map_err(|_| "ckbus live publish failed".into())
+    }
+    async fn attach_live(&self, subject: &str) -> Result<LiveMessages, String> {
+        let subscription = self
+            .publisher
+            .connection
+            .client()
+            .subscribe(subject.to_owned())
+            .await
+            .map_err(|_| "ckbus live subscription unavailable")?;
+        Ok(Box::pin(subscription))
     }
     async fn attach_compaction(&self) -> Result<Box<dyn StreamCursor>, String> {
         attach_compaction(&self.publisher.connection, &self.publisher.account).await
@@ -751,6 +776,7 @@ pub struct NatsConnector {
     holder: Arc<CredentialHolder>,
     dialer: Arc<dyn Dialer>,
     publisher: Mutex<Option<Arc<LazyPublisher>>>,
+    publisher_changed: watch::Sender<()>,
     try_again: Arc<tokio::sync::Notify>,
 }
 impl NatsConnector {
@@ -760,6 +786,7 @@ impl NatsConnector {
             holder,
             dialer: Arc::new(NatsDialer),
             publisher: Mutex::new(None),
+            publisher_changed: watch::Sender::default(),
             try_again: Arc::default(),
         }
     }
@@ -1011,17 +1038,22 @@ impl BusConnector for NatsConnector {
         let mut shared = self.publisher.lock().await;
         let publisher = match shared.as_ref().filter(|p| p.account == account) {
             Some(publisher) => publisher.clone(),
-            None => Arc::new(LazyPublisher {
-                holder: self.holder.clone(),
-                dialer: self.dialer.clone(),
-                account: account.clone(),
-                state: Mutex::new(LazyState {
-                    link: None,
-                    needs_redial: false,
-                }),
-            }),
+            None => {
+                let publisher = Arc::new(LazyPublisher {
+                    holder: self.holder.clone(),
+                    dialer: self.dialer.clone(),
+                    account: account.clone(),
+                    state: Mutex::new(LazyState {
+                        link: None,
+                        needs_redial: false,
+                    }),
+                    live_link: watch::Sender::default(),
+                });
+                *shared = Some(publisher.clone());
+                self.publisher_changed.send_modify(|_| {});
+                publisher
+            }
         };
-        *shared = Some(publisher.clone());
         Ok(BusConnection {
             publisher,
             account,
@@ -1094,6 +1126,7 @@ struct LazyPublisher {
     dialer: Arc<dyn Dialer>,
     account: AccountNames,
     state: Mutex<LazyState>,
+    live_link: watch::Sender<Option<Weak<dyn Link>>>,
 }
 struct LazyState {
     /// Shared so a publish can use the link after releasing this state's lock: only opening
@@ -1118,11 +1151,21 @@ impl LazyPublisher {
             if credential.acct != self.account.account() {
                 return Err("ckbus account changed during this process".into());
             }
-            if state.link.as_ref().is_some_and(|link| {
+            if let Some(link) = state.link.as_ref().filter(|link| {
                 link.credential_public() == credential.credential_public && !state.needs_redial
             }) {
+                let link = Arc::downgrade(link);
+                self.live_link.send_if_modified(|current| {
+                    if current.as_ref().is_some_and(|old| old.ptr_eq(&link)) {
+                        return false;
+                    }
+                    *current = Some(link);
+                    true
+                });
                 return Ok(());
             }
+            self.live_link
+                .send_if_modified(|link| link.take().is_some());
             if dials == MAX_DIALS {
                 return Err("ck-bus credential kept changing while connecting".into());
             }
@@ -1196,6 +1239,8 @@ impl BusPublisher for LazyPublisher {
 
 #[cfg(test)]
 mod tests {
+    mod routing_hints;
+
     use super::*;
     use crate::serve::{bus_health_tests::probe, VaultGauge};
     use async_nats::{ClientError, ConnectError, ConnectErrorKind, Event};
@@ -1579,6 +1624,7 @@ mod tests {
     /// key was revoked, and refuses subscriptions outside a user's own inbox.
     struct Broker {
         live: StdMutex<Vec<(String, Vec<u8>)>>,
+        routing: routing_hints::LiveSubscriptions,
         ckbus: Arc<CkBus>,
         published: StdMutex<Vec<String>>,
         /// The key each handshake authenticated with, in order.
@@ -1597,6 +1643,7 @@ mod tests {
         fn new(ckbus: Arc<CkBus>) -> Arc<Self> {
             Arc::new(Self {
                 live: StdMutex::new(vec![]),
+                routing: Default::default(),
                 ckbus,
                 published: StdMutex::new(vec![]),
                 auths: StdMutex::new(vec![]),
@@ -1653,6 +1700,9 @@ mod tests {
         }
         async fn attach_compaction(&self) -> Result<Box<dyn StreamCursor>, String> {
             Err("the fake broker has no compaction stream".into())
+        }
+        async fn attach_live(&self, subject: &str) -> Result<LiveMessages, String> {
+            self.broker.routing.attach(subject).await
         }
         async fn attach_revokes(&self) -> Result<PullConsumer, String> {
             Err("the fake broker has no grant revoke consumer".into())
@@ -1771,6 +1821,7 @@ mod tests {
             holder: CredentialHolder::with_route(ckbus.clone()),
             dialer: Arc::new(broker.clone()),
             publisher: Mutex::new(None),
+            publisher_changed: watch::Sender::default(),
             try_again: Arc::default(),
         };
         let bus = connector.connect().await.unwrap();
@@ -1811,6 +1862,7 @@ mod tests {
             holder: CredentialHolder::with_route(ckbus.clone()),
             dialer: Arc::new(broker.clone()),
             publisher: Mutex::new(None),
+            publisher_changed: watch::Sender::default(),
             try_again: Arc::default(),
         };
         let store = SqliteStore::open_in_memory().unwrap();
@@ -1899,6 +1951,7 @@ mod tests {
             holder: CredentialHolder::with_route(ckbus),
             dialer: Arc::new(broker.clone()),
             publisher: Mutex::new(None),
+            publisher_changed: watch::Sender::default(),
             try_again: Arc::default(),
         };
         let publisher = connector.connect().await.unwrap().publisher;
@@ -1991,6 +2044,7 @@ mod tests {
             holder: CredentialHolder::with_route(ckbus.clone()),
             dialer: Arc::new(broker.clone()),
             publisher: Mutex::new(None),
+            publisher_changed: watch::Sender::default(),
             try_again: Arc::default(),
         };
         let publisher = connector.connect().await.unwrap().publisher;
@@ -2224,6 +2278,7 @@ mod tests {
             holder: CredentialHolder::with_route(route.clone()),
             dialer: Arc::new(NatsDialer),
             publisher: Mutex::new(None),
+            publisher_changed: watch::Sender::default(),
             try_again: Arc::default(),
         };
         let connection = connector.connect().await.unwrap();
@@ -2398,7 +2453,9 @@ mod tests {
             current: StdMutex::new(None),
             issued: Default::default(),
         });
-        let connector = NatsConnector::new(CredentialHolder::with_route(ckbus.clone()));
+        let connector = Arc::new(NatsConnector::new(CredentialHolder::with_route(
+            ckbus.clone(),
+        )));
         let connection = connector.connect().await.unwrap();
         let first = connector.holder.current().await.unwrap().credential_public;
         // Another issue retires the key the holder has, before any connection is open.
@@ -2438,6 +2495,8 @@ mod tests {
             .state
             .messages;
         assert_eq!(info, 2);
+        routing_hints::check_live_link(&connector, &admin_conn, &names).await;
+        assert_eq!(ckbus.issued.load(Ordering::Relaxed), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -24,10 +24,34 @@ use crate::actor::{ImportOutcome, LineageCmd, LineageStatus, SendOutcome};
 
 /// Fails one object read without poisoning the writes of the run sharing the actor.
 #[derive(Default)]
-struct ReadFault {
+pub(in crate::store_actor) struct ReadFault {
     inner: MemoryBackend,
     fail_next: AtomicBool,
     failures: AtomicUsize,
+    append_gate: std::sync::Mutex<Option<AppendGate>>,
+}
+
+type AppendGate = (Arc<Notify>, Arc<Notify>);
+
+impl ReadFault {
+    pub(in crate::store_actor) fn arm(&self) {
+        self.fail_next.store(true, Ordering::SeqCst);
+    }
+
+    pub(in crate::store_actor) fn failures(&self) -> usize {
+        self.failures.load(Ordering::SeqCst)
+    }
+
+    pub(in crate::store_actor) fn refuse_next_write(&self) {
+        self.inner.fail_once(0);
+    }
+
+    pub(in crate::store_actor) fn hold_next_append(&self) -> AppendGate {
+        let reached = Arc::new(Notify::new());
+        let proceed = Arc::new(Notify::new());
+        *self.append_gate.lock().unwrap() = Some((reached.clone(), proceed.clone()));
+        (reached, proceed)
+    }
 }
 
 impl SessionBackend for ReadFault {
@@ -80,6 +104,11 @@ impl SessionBackend for ReadFault {
         at: Version,
         barrier: bool,
     ) -> Result<u64, BackendError> {
+        let gate = self.append_gate.lock().unwrap().take();
+        if let Some((reached, proceed)) = gate {
+            reached.notify_one();
+            proceed.notified().await;
+        }
         self.inner
             .append_log(s, log, bytes, expected_end, at, barrier)
             .await

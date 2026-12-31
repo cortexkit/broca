@@ -33,6 +33,9 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 mod media_generation;
+pub mod outgoing;
+#[cfg(test)]
+pub(crate) mod replacement;
 mod source;
 mod walks;
 pub use media_generation::MediaReadGeneration;
@@ -48,6 +51,7 @@ use broca_session_store::fold::operations::{CallState, Resolution, Run};
 use broca_session_store::idindex::IdKind;
 use broca_session_store::record::{CallOutcome, Placement, Record, RunStart};
 use broca_session_store::session::{Position, Session, SessionError};
+use cortexkit_role_llm_runner::delivery_order::PlanSender;
 use serde_json::Value;
 
 /// Why a run or send fact of a session kept in the session store wasn't served.
@@ -1566,12 +1570,16 @@ async fn run_facts_from<B: SessionBackend>(
     } = walked;
     // A resumed run goes on before its next step clears the pause, for as long as the tool calls
     // it still has to send take.
-    let going = live && broca_session_loop::freeze::run_goes_on(source.operations());
+    let going = live
+        && !latest.is_some_and(Run::is_marked)
+        && broca_session_loop::freeze::run_goes_on(source.operations());
     let unfinished = latest.filter(|run| run.finished.is_none() && (run.paused.is_none() || going));
     let mut predicted = false;
-    if let Some(run) = unfinished.filter(|_| !live) {
+    if let Some(run) = latest
+        .filter(|run| !live && run.finished.is_none() && (unfinished.is_some() || run.is_marked()))
+    {
         if let Some(end) = match source.full() {
-            Some(session) => predicted_end(session, run, &mut walk)?,
+            Some(session) => predicted_end(session, run, &mut walk).await?,
             // The closed reader has already checked that recovery wouldn't change this read.
             None => None,
         } {
@@ -1690,7 +1698,7 @@ async fn run_records<B: SessionBackend>(
 /// when the open leaves the run as it is. An end that depends on anything else (a resume that
 /// would call the provider or dispatch a call first, or a crash orphan that the open pauses for
 /// the restart and continues) is refused `run_end_unrecorded`.
-fn predicted_end<B: SessionBackend>(
+async fn predicted_end<B: SessionBackend>(
     session: &Session<B>,
     run: &Run,
     walk: &mut Walk,
@@ -1707,10 +1715,28 @@ fn predicted_end<B: SessionBackend>(
         interrupt_reason,
         error,
     };
-    // A run a freeze keeps never gets here with anything left to recover: the reader has its actor
-    // open the session first. The freeze is passed so that both decide by the same rule.
-    let kept = broca_session_loop::freeze::keeps_run(&session.operations);
-    match crate::store_actor::recovery_mode(run, kept) {
+    if run.is_marked()
+        && run.cancel.is_none()
+        && broca_session_loop::inert::interruptible(&session.operations)
+    {
+        use broca_session_loop::inert::{guarded_or_missing, guarded_send};
+        for pending in session
+            .operations
+            .queue
+            .iter()
+            .filter(|p| p.interrupt && !guarded_send(p))
+        {
+            let id = &pending.submission_id;
+            if let Ok(records) = session.find_id(IdKind::SubmissionId, id).await {
+                let current = Record::current_queued_records(&records, id);
+                if !guarded_or_missing(current.iter().map(|(_, record)| record)) {
+                    close_open_batch(session, run, walk);
+                    return Ok(Some(end(RunFinishReason::Cancelled, None, None)));
+                }
+            }
+        }
+    }
+    match crate::store_actor::recovery_mode(&session.operations) {
         None => Ok(None),
         // The writer must close out a recorded submit or decide whether to resume the cut run.
         // Don't expose the predicted interruption while it can still complete or continue.
@@ -1739,6 +1765,10 @@ fn predicted_end<B: SessionBackend>(
                 Some("runner_crash".into()),
                 Some(broca_core::seal::crash_orphan_error()),
             )))
+        }
+        Some(StoreRunMode::Resume) if run.is_marked() => {
+            close_open_batch(session, run, walk);
+            Ok(Some(end(RunFinishReason::Cancelled, None, None)))
         }
         Some(StoreRunMode::Resume) => match run.resolution() {
             // The run's last step ended it; the resume writes only its end.
@@ -1999,10 +2029,67 @@ impl StoreRead<'_> {
                     assigned,
                     send_id: send_id.to_owned(),
                     principal: principal.cloned(),
+                    include_replaced: false,
+                    recheck_access: false,
                 },
             )
             .await?
             .unwrap_or(Err(crate::serve::ServeError::UnknownSend))
+    }
+
+    pub(crate) async fn read_send_status(
+        &self,
+        assigned: Option<RunId>,
+        send_id: &str,
+        principal: Option<&broca_protocol::BindPrincipal>,
+        opening_agent_id: Option<&broca_session_store::OpeningAgentId>,
+        caller_status: bool,
+        recheck_access: bool,
+    ) -> Result<Option<broca_wire::SendReplyWire>, crate::serve::ServeError> {
+        use crate::serve::ServeError;
+        use crate::store_reads::{StoreReadReply, StoreReadRequest};
+        let request = StoreReadRequest::SendStatus {
+            assigned,
+            send_id: send_id.to_owned(),
+            principal: principal.cloned(),
+            include_replaced: caller_status && self.store.has_outgoing_receipts(),
+            recheck_access,
+        };
+        match self
+            .store
+            .read_raw(self.registry, self.key, request)
+            .await?
+        {
+            None => Ok(None),
+            Some(StoreReadReply::SendStatus(reply)) => reply.map(Some),
+            Some(StoreReadReply::SendStatusMiss {
+                chat,
+                stored_name,
+                senders,
+            }) => {
+                // Incomplete projections and actor reads that need storage are discarded
+                // before a miss reaches this point.
+                let matched = self.store.outgoing_receipts().is_some_and(|snapshot| {
+                    snapshot
+                        .select_names(&chat, stored_name.known(), opening_agent_id)
+                        .matches_send(
+                            &crate::session_cmd::SendKey::SendId(send_id.into()),
+                            principal,
+                            outgoing::SenderList::Accepted(&senders),
+                        )
+                        == Ok(true)
+                });
+                Err(if matched {
+                    ServeError::ReplacedChatOutcomeUnknown
+                } else if matches!(stored_name, outgoing::StoredName::MissingRequired) {
+                    damaged("the session head requires an opening agent ID that could not be read")
+                        .serve(&chat, None)
+                } else {
+                    ServeError::UnknownSend
+                })
+            }
+            Some(_) => Err(crate::store_reads::mismatched()),
+        }
     }
 
     /// `session.baseline`, answered only to the session's owner: `not_yet` before the session's
@@ -2235,6 +2322,7 @@ impl Reader<'_> {
                     | broca_records::record::SendEndReason::StartRefused
                     | broca_records::record::SendEndReason::SpendLimitReached
                     | broca_records::record::SendEndReason::CredentialVaultUnavailable
+                    | broca_records::record::SendEndReason::SelectionChanged
                     // Nothing says whether a send in a damaged log was delivered.
                     | broca_records::record::SendEndReason::DeliveryUnknown => {
                         QueuedSendState::Unknown
@@ -2442,13 +2530,44 @@ pub async fn queued_send_fate<B: SessionBackend>(
     queued_send_fate_from(&StatusSource::session(session), run_id).await
 }
 
+impl<B: SessionBackend> StatusSource<'_, B> {
+    fn pending_queued_records<'r>(
+        &self,
+        records: &'r [(u64, Record)],
+        submission_id: &str,
+    ) -> Option<&'r [(u64, Record)]> {
+        self.operations().pending_queued_records(
+            records,
+            submission_id,
+            self.head()
+                .features
+                .iter()
+                .any(|name| name == broca_records::floor::SELECTED_TURN_FEATURE),
+        )
+    }
+}
+
 async fn queued_send_fate_from<B: SessionBackend>(
     source: &StatusSource<'_, B>,
     run_id: &str,
 ) -> Result<Option<broca_core::delivery_order::QueuedSendFate>, StatusError> {
     use broca_core::delivery_order::QueuedSendFate;
     let submission = format!("sub-{run_id}");
+    if source.operations().bound_send(&submission).is_some() {
+        return Ok(Some(QueuedSendFate::Pending));
+    }
     let mut records = source.find_id(IdKind::SubmissionId, &submission).await?;
+    if let Some(current) = source.pending_queued_records(&records, &submission) {
+        if !current
+            .iter()
+            .any(|(_, record)| matches!(record, Record::QueuedSend(_)))
+        {
+            return Err(damaged(format!(
+                "the queued send {submission} has no request record"
+            )));
+        }
+        return Ok(Some(QueuedSendFate::Pending));
+    }
     // A send that started its own run directly is named by that run's start.
     records.extend(
         source
@@ -2624,6 +2743,8 @@ fn plan_unreadable(
 /// holds it, else one qualified by the sender's module, so two senders reusing a `send_id` never
 /// answer each other's sends. A successor the plan names answers for its predecessor's send. The
 /// same rule `send.status` reads a receipt by.
+/// A malformed sender declaration still looks up the ordinary receipt using an empty list, but
+/// returns `None` for the list so the displaced-send check cannot infer there is no predecessor.
 pub(crate) async fn sender_send_run_id<B: SessionBackend>(
     session: &Session<B>,
     parts: &dyn Parts,
@@ -2632,17 +2753,27 @@ pub(crate) async fn sender_send_run_id<B: SessionBackend>(
     sender: &broca_protocol::BindPrincipal,
     deletion_generation: u64,
     forgotten: Option<u64>,
-) -> Result<(RunId, broca_protocol::BindPrincipal), PartReadError> {
+) -> Result<(RunId, Option<Vec<PlanSender>>), PartReadError> {
     let senders = read_checked(parts, |parts| {
-        broca_session_loop::plan::senders(&session.operations, parts)
+        let manifest = broca_session_loop::plan::sender_manifest(&session.operations, parts)?;
+        Ok::<_, String>(match manifest.as_deref() {
+            Some(manifest) => outgoing::declared_senders(manifest).ok(),
+            None => Some(Vec::new()),
+        })
     })?;
     let source = StatusSource::session(session)
         .with_deletion_generation(deletion_generation)
         .with_forgotten_generation(forgotten);
-    SendLookup { source: &source }
-        .retry_run_id(assigned, send_id, sender, &senders)
+    let (run_id, _) = SendLookup { source: &source }
+        .retry_run_id(
+            assigned,
+            send_id,
+            sender,
+            senders.as_deref().unwrap_or_default(),
+        )
         .await?
-        .map_err(PartReadError::Damaged)
+        .map_err(PartReadError::Damaged)?;
+    Ok((run_id, senders))
 }
 
 pub(crate) async fn base_send_run_id<B: SessionBackend>(
@@ -2686,7 +2817,11 @@ pub(crate) async fn authorization_submission_sender<B: SessionBackend>(
     submission_id: &str,
 ) -> Result<Option<broca_protocol::BindPrincipal>, StatusError> {
     let records = session.find_id(IdKind::SubmissionId, submission_id).await?;
-    SendLookup::<B>::submission_sender(&records, submission_id)
+    let records = session
+        .operations
+        .mode_queued_records(&records, submission_id)
+        .unwrap_or(&records);
+    SendLookup::<B>::submission_sender(records, submission_id)
 }
 
 impl<B: SessionBackend> SendLookup<'_, '_, B> {
@@ -2697,12 +2832,11 @@ impl<B: SessionBackend> SendLookup<'_, '_, B> {
         send_id: &str,
         sender: Option<&broca_protocol::BindPrincipal>,
     ) -> Result<Vec<RunId>, StatusError> {
+        let mut candidates = Vec::new();
         if send_id.is_empty() {
-            // Empty keys are not filed under SendId. Probe each encoding and its
-            // sender-qualified variants so a writer can replay an empty-key send recorded
-            // under a different encoding.
+            // Older indexes did not file empty keys. Keep the probes for their original
+            // receipts even when a later sender has a new indexed receipt.
             let head = self.source.head();
-            let mut candidates = Vec::new();
             let generation = self.source.deletion_generation;
             for base in [
                 Some(crate::send_fate::legacy_keyed_run_id(head, send_id)),
@@ -2724,9 +2858,11 @@ impl<B: SessionBackend> SendLookup<'_, '_, B> {
                     candidates.push(base);
                 }
             }
-            return Ok(candidates);
+            if head.replacement_history().is_none() {
+                return Ok(candidates);
+            }
         }
-        Ok(self
+        let indexed = self
             .source
             .find_id(IdKind::SendId, send_id)
             .await?
@@ -2739,8 +2875,9 @@ impl<B: SessionBackend> SendLookup<'_, '_, B> {
                     &broca_protocol::SubmissionId(send.submission_id),
                 )),
                 _ => None,
-            })
-            .collect())
+            });
+        candidates.extend(indexed);
+        Ok(candidates)
     }
 
     async fn base_run_id(&self, send_id: &str) -> Result<RunId, StatusError> {
@@ -2986,6 +3123,17 @@ impl<B: SessionBackend> SendLookup<'_, '_, B> {
     ) -> Result<Option<Option<broca_protocol::BindPrincipal>>, StatusError> {
         let submission = format!("sub-{}", run.0);
         let records = self.submission(run).await?;
+        if let Some(current) = self.source.pending_queued_records(&records, &submission) {
+            if !current
+                .iter()
+                .any(|(_, record)| matches!(record, Record::QueuedSend(_)))
+            {
+                return Err(damaged(format!(
+                    "the queued send {submission} has no request record"
+                )));
+            }
+            return Ok(Some(Self::submission_sender(current, &submission)?));
+        }
         if records.iter().any(
             |(_, record)| matches!(record, Record::QueuedSend(send) if send.submission_id == submission),
         ) {
@@ -3065,7 +3213,18 @@ impl<B: SessionBackend> SendLookup<'_, '_, B> {
     /// submission, so its key is the owner's, as `send_fate::legacy_steers_allowed` decides.
     async fn legacy_steers_allowed(&self, own_run: &RunId) -> Result<bool, StatusError> {
         let submission = format!("sub-{}", own_run.0);
-        Ok(!self.submission(own_run).await?.iter().any(
+        if self.source.operations().bound_send(&submission).is_some() {
+            return Ok(false);
+        }
+        let records = self.submission(own_run).await?;
+        if self
+            .source
+            .pending_queued_records(&records, &submission)
+            .is_some()
+        {
+            return Ok(false);
+        }
+        Ok(!records.iter().any(
             |(_, record)| matches!(record, Record::DeliveryOrdered(order) if order.submission_id == submission),
         ))
     }
@@ -3091,6 +3250,9 @@ impl<B: SessionBackend> SendLookup<'_, '_, B> {
     ) -> Result<Option<broca_protocol::BindPrincipal>, StatusError> {
         let submission = format!("sub-{}", own_run.0);
         let mut records = self.submission(own_run).await?;
+        if let Some(current) = self.source.pending_queued_records(&records, &submission) {
+            return Self::submission_sender(current, &submission);
+        }
         if let Some((seq, start)) = self.run_start(own_run).await? {
             records.push((seq, Record::RunStart(Box::new(start))));
         }
@@ -3159,6 +3321,30 @@ fn principal_of(
         .transpose()
 }
 
+fn pending_send_awaits(
+    operations: &broca_session_store::fold::operations::Operations,
+    submission_id: &str,
+    queued: Option<&broca_session_store::record::QueuedSend>,
+    records: &[(u64, Record)],
+) -> Result<Option<Box<cortexkit_role_llm_runner::awaits::RunAwaits>>, StatusError> {
+    use crate::store_send_waits::{recorded_order_can_join, PendingWaits, WaitContext};
+    let Some(pending) = operations
+        .queue
+        .iter()
+        .find(|pending| pending.submission_id == submission_id)
+    else {
+        return Ok(None);
+    };
+    let context = WaitContext::from(operations);
+    let facts = PendingWaits::from(pending);
+    let joins = context.needs_order(&facts)
+        && recorded_order_can_join(records, submission_id).map_err(damaged)?;
+    let restart = queued.and_then(broca_session_loop::queue::send_awaits);
+    Ok(context
+        .active_wait(&facts, joins, restart.as_ref())
+        .map(|wait| Box::new(wait.into_awaits(crate::store_awaits::now_ms()))))
+}
+
 impl Reader<'_> {
     /// What became of `send_id` in this session. A send recorded under another sender reads as
     /// unknown.
@@ -3176,24 +3362,61 @@ impl Reader<'_> {
             send_id,
             principal,
             false,
+            None,
         )
         .await
     }
 
-    pub(crate) async fn send_status_from<B: SessionBackend>(
+    pub(crate) async fn read_send_status_from<B: SessionBackend>(
         &self,
         source: &StatusSource<'_, B>,
         assigned: Option<&RunId>,
         send_id: &str,
         principal: Option<&broca_protocol::BindPrincipal>,
         status_only: bool,
+        include_replaced: bool,
+    ) -> crate::store_reads::StoreReadReply {
+        use crate::store_reads::StoreReadReply;
+        let mut senders = Vec::new();
+        let reply = self
+            .send_status_from(
+                source,
+                assigned,
+                send_id,
+                principal,
+                status_only,
+                include_replaced.then_some(&mut senders),
+            )
+            .await;
+        if include_replaced && matches!(&reply, Err(crate::serve::ServeError::UnknownSend)) {
+            StoreReadReply::SendStatusMiss {
+                chat: source.head().triple.clone(),
+                stored_name: outgoing::StoredName::at(
+                    source.head(),
+                    source.operations().owner.opening_agent_id.as_ref(),
+                ),
+                senders,
+            }
+        } else {
+            StoreReadReply::SendStatus(reply)
+        }
+    }
+
+    async fn send_status_from<B: SessionBackend>(
+        &self,
+        source: &StatusSource<'_, B>,
+        assigned: Option<&RunId>,
+        send_id: &str,
+        principal: Option<&broca_protocol::BindPrincipal>,
+        status_only: bool,
+        read_senders: Option<&mut Vec<PlanSender>>,
     ) -> Result<broca_wire::SendReplyWire, crate::serve::ServeError> {
         use crate::serve::ServeError;
         let lookup = SendLookup { source };
         let first_start = source.operations().owner.first_start.as_ref();
         let triple = &source.head().triple;
         let own_run = self
-            .own_run_of(&lookup, assigned, send_id, principal)
+            .own_run_of(&lookup, assigned, send_id, principal, read_senders)
             .await?;
         let refused = |error: StatusError| error.serve(triple, Some(&own_run.0));
         let legacy_steers = lookup
@@ -3254,6 +3477,7 @@ impl Reader<'_> {
         assigned: Option<&RunId>,
         send_id: &str,
         principal: Option<&broca_protocol::BindPrincipal>,
+        read_senders: Option<&mut Vec<PlanSender>>,
     ) -> Result<RunId, crate::serve::ServeError> {
         use crate::serve::ServeError;
         let source = lookup.source;
@@ -3283,11 +3507,14 @@ impl Reader<'_> {
                         None => Vec::new(),
                     }
                 };
-                let (id, sender) = lookup
+                let resolved = lookup
                     .retry_run_id(assigned, send_id, sender, &senders)
                     .await
-                    .map_err(|error| error.serve(triple, None))?
-                    .map_err(|_| ServeError::UnknownSend)?;
+                    .map_err(|error| error.serve(triple, None))?;
+                if let Some(read_senders) = read_senders {
+                    *read_senders = senders;
+                }
+                let (id, sender) = resolved.map_err(|_| ServeError::UnknownSend)?;
                 (id, Some(sender))
             } else {
                 let id = match assigned {
@@ -3341,7 +3568,40 @@ impl Reader<'_> {
     ) -> Result<Option<crate::actor::SendOutcome>, StatusError> {
         use crate::actor::SendOutcome;
         use broca_core::delivery_order::QueuedSendFate;
-        if legacy_steers {
+        let submission_id = broca_protocol::SubmissionId(format!("sub-{}", own_run.0));
+        let bound = lookup
+            .source
+            .operations()
+            .bound_send(&submission_id.0)
+            .is_some();
+        let current_or_later = if legacy_steers
+            && !bound
+            && lookup
+                .source
+                .operations()
+                .queue
+                .iter()
+                .any(|pending| pending.submission_id == submission_id.0)
+            && lookup.source.head().features.iter().any(|name| {
+                matches!(
+                    name.as_str(),
+                    broca_records::floor::SELECTED_TURN_FEATURE
+                        | broca_records::floor::PREPAID_REFUSAL_FEATURE
+                )
+            }) {
+            Some(lookup.submission(own_run).await?)
+        } else {
+            None
+        };
+        if legacy_steers
+            && !bound
+            && current_or_later.as_ref().is_none_or(|records| {
+                lookup
+                    .source
+                    .pending_queued_records(records, &submission_id.0)
+                    .is_none()
+            })
+        {
             if let Some(seq) = lookup.steer(send_id).await? {
                 let Some(target) = lookup.joined_run(seq).await? else {
                     return Ok(None);
@@ -3353,12 +3613,23 @@ impl Reader<'_> {
                 ));
             }
         }
-        let submission_id = broca_protocol::SubmissionId(format!("sub-{}", own_run.0));
         let mut queued = None;
-        for (_, record) in lookup.submission(own_run).await? {
+        let records = match current_or_later {
+            Some(records) => records,
+            None => lookup.submission(own_run).await?,
+        };
+        let current = lookup
+            .source
+            .pending_queued_records(&records, &submission_id.0);
+        let records = current.unwrap_or(&records);
+        for (_, record) in records {
             match record {
                 Record::QueuedSend(send) if send.submission_id == submission_id.0 => {
-                    queued = Some(send);
+                    // For a reused id with the spending refusal mode, use the same request
+                    // as the actor's queue reader. Bound retries keep their own lookup.
+                    if bound || current.is_none() || queued.is_none() {
+                        queued = Some(send);
+                    }
                 }
                 // One that names how the send ended is answered from the send's fate below: its
                 // sender hears that the send was never delivered, and the run's own status holds
@@ -3384,14 +3655,12 @@ impl Reader<'_> {
         };
         Ok(Some(match fate {
             QueuedSendFate::Pending => SendOutcome::Pending {
-                send_awaits: crate::store_actor::vault_wait::send_awaits(
+                send_awaits: pending_send_awaits(
                     lookup.source.operations(),
                     &submission_id.0,
-                    queued
-                        .as_ref()
-                        .and_then(broca_session_loop::queue::send_awaits),
-                )
-                .map(Box::new),
+                    queued,
+                    records,
+                )?,
                 submission_id,
             },
             QueuedSendFate::Ended(reason) => SendOutcome::SendEnded {

@@ -53,6 +53,7 @@ fn attempt(sent_at_ms: Option<u64>) -> Record {
         stopped_usage: None,
         estimated: Vec::new(),
         stopped_after_start: None,
+        prepaid_refusal: None,
     }))
 }
 
@@ -84,6 +85,7 @@ fn the_cut_after_an_over_limit_view_may_ask_once_more_until_a_request_is_sent() 
 
 fn step_start(step_id: u64) -> Record {
     Record::StepStart(StepStart {
+        answer_check: None,
         run_id: "run".into(),
         step_id,
         mid: None,
@@ -102,6 +104,7 @@ fn resumed() -> Record {
         tool_results: 0,
         redone: Vec::new(),
         indeterminate: Vec::new(),
+        terminal_batch: None,
     })
 }
 

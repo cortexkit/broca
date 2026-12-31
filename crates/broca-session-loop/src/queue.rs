@@ -9,15 +9,14 @@
 
 use broca_protocol::request::SubmissionRequest;
 use broca_session_store::fold::operations::ManifestRef;
-use broca_session_store::record::{PartKind, QueuedSend, Steer};
+use broca_session_store::record::{
+    PartKind, QueuedSend, Steer, IDLE_SERVICE_TIER_LEVEL, SERVICE_TIER_LEVEL,
+};
 use cortexkit_role_llm_runner::awaits::RunAwaits;
 use serde::Serialize;
 use serde_json::Value;
 
 use crate::parts::{read_checked, PartReadError, Parts};
-
-const SERVICE_TIER_LEVEL: &str = "service_tier_level";
-const IDLE_SERVICE_TIER_LEVEL: &str = "idle_service_tier_level";
 
 /// The `Queued` record's fields that have no typed home in [`QueuedSend`], under the same
 /// names. Each is left out when absent.
@@ -118,6 +117,9 @@ pub fn queued_send(
         .transpose()
         .map_err(json)?;
     Ok(QueuedSend {
+        wait_for_account: None,
+        replaces_send_id: None,
+        refuse_spend_limit: None,
         // Filled as the record is appended, by the append that stores the media's bytes
         // (`Session::append_input_media`).
         media: Vec::new(),

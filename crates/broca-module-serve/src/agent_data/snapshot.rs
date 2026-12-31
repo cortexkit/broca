@@ -239,6 +239,7 @@ pub async fn store_snapshot(
                 }),
                 Record::StepStart(StepStart {
                     run_id: NEXT_RUN.into(),
+                    answer_check: None,
                     step_id: 1,
                     mid: None,
                     started_at_ms: None,

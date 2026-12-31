@@ -305,6 +305,7 @@ async fn send_unpinned(module: &Module, run_id: &str, request: SubmissionRequest
         .route_submission(
             &module.key,
             crate::session_cmd::ActorSend {
+                opening_agent_id: None,
                 list_wait: Default::default(),
                 session_class: None,
                 retention: None,
@@ -388,6 +389,7 @@ async fn sends_alike(
                 .route_submission(
                     &module.key,
                     crate::session_cmd::ActorSend {
+                        opening_agent_id: None,
                         list_wait: Default::default(),
                         session_class: None,
                         retention: None,

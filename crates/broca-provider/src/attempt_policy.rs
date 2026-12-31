@@ -9,7 +9,7 @@ use broca_protocol::{
 };
 
 use crate::transport::{
-    codex_retry::{CodexDecision, CodexFailure, CodexRetryState},
+    codex_retry::{self, CodexDecision, CodexFailure, CodexRetryState},
     AttemptCause,
 };
 
@@ -19,6 +19,40 @@ pub(crate) const BASE_RETRY_DELAY: Duration = Duration::from_secs(2);
 const MAX_BACKOFF_DELAY: Duration = Duration::from_secs(30);
 pub(crate) const BACKOFF_JITTER: f64 = 0.2;
 pub(crate) const MAX_RETRY_AFTER_DELAY: Duration = Duration::from_secs(120);
+
+/// Optional requests can use short retries, but must not wait out a provider's longer
+/// Retry-After, even on routes whose ordinary policy never caps provider-specified delays.
+pub(crate) fn skip_wait(
+    request: &crate::transport::PreparedHttpRequest,
+    error: &ProviderError,
+) -> bool {
+    request
+        .before_attempt
+        .as_ref()
+        .is_some_and(|gate| !gate.allows_long_retry_wait())
+        && error
+            .retry_after_secs
+            .is_some_and(|seconds| named_wait_too_long(request.family, seconds))
+}
+
+fn named_wait_too_long(family: Option<crate::spec::WireFamilyId>, seconds: f64) -> bool {
+    let longest = if codex_retry::applies(family) {
+        codex_retry::longest_short_backoff().as_secs_f64()
+    } else {
+        MAX_BACKOFF_DELAY.as_secs_f64() * (1.0 + BACKOFF_JITTER)
+    };
+    seconds > longest
+}
+
+#[cfg(test)]
+#[test]
+fn answer_check_caps_named_waits_at_the_routes_ordinary_short_backoff() {
+    use crate::spec::WireFamilyId::OpenAiResponsesChatgpt;
+    assert!(!named_wait_too_long(None, 36.0));
+    assert!(named_wait_too_long(None, 36.001));
+    assert!(!named_wait_too_long(Some(OpenAiResponsesChatgpt), 3.52));
+    assert!(named_wait_too_long(Some(OpenAiResponsesChatgpt), 3.521));
+}
 
 pub(crate) struct AttemptFacts<'a> {
     pub error: &'a ProviderError,

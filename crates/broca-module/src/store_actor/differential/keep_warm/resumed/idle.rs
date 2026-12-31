@@ -11,6 +11,7 @@ mod held;
 mod manual;
 mod overtaken;
 mod restore_boundary;
+mod terminal_quarantine;
 
 cipher_tests!(
     idle_head_uses_hour_lifetime_and_stops_at_durable_cap,
@@ -61,7 +62,7 @@ async fn tool_waits_stops_at_run_end(cipher: Cipher) {
     let executor = Arc::new(Warming::default());
     let mut actor = reopened(&side, finished_tool_waits(), cipher, executor.clone()).await;
     assert_eq!(actor.idle_warm_due().await.unwrap_err(), "run_ended");
-    assert!(!crate::store_open::recovery::needs_recovery(
+    assert!(!crate::store_open::recovery::keeps_recovery_registration(
         actor.session.operations(),
         false,
         Some((actor.storage_class(), &actor.parts))

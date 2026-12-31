@@ -951,6 +951,69 @@ async fn account_selection_refusals_say_by_their_code_whether_to_wait() {
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
+/// The time to ask routing again is not the time the provider refills an account.
+/// A capacity wait, by contrast, must keep its absolute deadline.
+#[tokio::test]
+async fn direct_quota_refusals_do_not_report_a_routing_probe_as_a_provider_reset() {
+    let mut rig = Rig::start("direct-recheck").await;
+    let mut mismatches = Vec::new();
+    for (name, code, reason, timed_capacity) in [
+        ("capacity", "no_route", Some("concurrency_full"), true),
+        ("pool", "account_pool_exhausted", None, false),
+        ("hold", "account_hold", None, false),
+        ("quota", "no_route", Some("quota_or_cooldown"), false),
+        ("blocked", "no_route", Some("accounts_blocked"), false),
+        ("pinned", "pin_unavailable", Some("quota_exhausted"), false),
+    ] {
+        for (plan, delay) in [(false, false), (true, false), (false, true), (true, true)] {
+            let session = format!("{name}-{plan}-{delay}");
+            let mut routing_detail = json!({});
+            if delay {
+                routing_detail["retry_after_s"] = json!(180);
+            }
+            let ends = if code == "account_hold" {
+                "until_ms"
+            } else {
+                "reset_at_ms"
+            };
+            let deadline = 4_102_444_800_000u64;
+            routing_detail[ends] = json!(deadline);
+            if let Some(reason) = reason {
+                routing_detail["reason"] = json!(reason);
+            }
+            let now_ms = || {
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis() as u64
+            };
+            let before = now_ms();
+            let refusal =
+                routing_refusal(json!({"code":code,"message":"wait","detail":routing_detail}));
+            let after = now_ms();
+            let RunError::AccountSelectionRefused(source) = &refusal else {
+                unreachable!()
+            };
+            let seconds = source.retry_after_s.unwrap();
+            assert!(seconds > 0);
+            assert!((deadline.saturating_sub(after).div_ceil(1000)
+                ..=deadline.saturating_sub(before).div_ceil(1000))
+                .contains(&seconds));
+            let bytes = rig.refused_body(&session, refusal, plan).await;
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            let detail = &body["detail"];
+            assert_eq!(detail["routing_code"], code);
+            assert_eq!(detail["retry_after_s"], seconds);
+            assert_eq!(detail["retry_after_secs"], seconds as f64);
+            assert_eq!(detail["routing_detail"], routing_detail);
+            if detail.get("resets_at_ms") != timed_capacity.then(|| json!(deadline)).as_ref() {
+                mismatches.push((session, detail.clone()));
+            }
+        }
+    }
+    assert!(mismatches.is_empty(), "{mismatches:?}");
+}
+
 /// A send queued behind a running run and refused at its own admission ends with its run's
 /// `error.provider_code` from the same mapping as a direct send's refusal code, with its class and
 /// retry hint: `account_limit_exhausted` for an exhausted pool, `account_selection_refused` for
@@ -967,7 +1030,7 @@ async fn a_queued_send_refused_by_routing_ends_with_the_refusal_code() {
         (
             json!({"code": "account_pool_exhausted", "message": "exhausted",
                 "detail": {"reset_at_ms": 4_102_444_800_000u64,
-                    "accounts": ["acct1", "acct2"]}}),
+                    "retry_after_s": 180, "accounts": ["acct1", "acct2"]}}),
             "account_limit_exhausted",
             "transient",
         ),

@@ -34,6 +34,7 @@
 //! durably, so listing it again revives nothing.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use broca_core::LeaseStore as _;
@@ -50,7 +51,10 @@ use cortexkit_role_llm_runner::fork_answer::{
     ForkPrepareReply,
 };
 use cortexkit_role_llm_runner::usage::RunUsage;
+use cortexkit_role_tool_provider::stop_session::{outcomes as stop_outcomes, StopItem};
 use serde_json::{json, Value};
+use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 
 use crate::executor::{
     fork_admission_id, fork_conversation_key, ForkCallJob, ForkCallOutcome, ForkCallRefusal,
@@ -344,8 +348,8 @@ struct OpenFork {
     session: Session<LocalBackend>,
     records: Vec<Record>,
     state: ForkState,
-    /// Only the ask future owns the strong reference. When it is dropped, its durable
-    /// in-flight attempt is interrupted, not a running call.
+    /// Only the ask owns this marker, through the point where it takes the lock to store its end.
+    /// Without it, an attempt still in flight in the records can be recovered as interrupted.
     running: Weak<()>,
 }
 
@@ -407,13 +411,85 @@ struct LoadedFork {
 
 type OpenForks = Mutex<HashMap<String, Weak<ForkSlot>>>;
 
+enum SlotQuestion {
+    Idle,
+    Preparing,
+    Active(Weak<ActiveQuestion>),
+}
+
+/// Decides which side owns the outcome, independently of the lock that stores it.
+#[derive(Default)]
+struct ActiveQuestion {
+    decision: AtomicU8,
+    cancel: CancellationToken,
+}
+
+impl ActiveQuestion {
+    const OPEN: u8 = 0;
+    const CANCEL_WON: u8 = 1;
+    const ANSWER_WON: u8 = 2;
+
+    fn decide(&self, winner: u8) -> bool {
+        // The atomic arbitrates the outcome; it does not publish any associated data.
+        self.decision
+            .compare_exchange(Self::OPEN, winner, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    }
+
+    fn cut(&self) -> bool {
+        if !self.decide(Self::CANCEL_WON) {
+            return false;
+        }
+        self.cancel.cancel();
+        true
+    }
+}
+
+/// Publishes preparation and admission without waiting on the fork's file lock.
+struct Question<'a> {
+    slot: &'a watch::Sender<SlotQuestion>,
+    active: Option<Arc<ActiveQuestion>>,
+    // Neither stop nor the usage writer can extend the ask's ownership of its records.
+    live: Arc<()>,
+}
+
+impl<'a> Question<'a> {
+    fn preparing(slot: &'a watch::Sender<SlotQuestion>) -> Self {
+        slot.send_replace(SlotQuestion::Preparing);
+        Self {
+            slot,
+            active: None,
+            live: Arc::new(()),
+        }
+    }
+
+    fn admit(&mut self) -> &ActiveQuestion {
+        let active = self.active.insert(Arc::new(ActiveQuestion::default()));
+        self.slot
+            .send_replace(SlotQuestion::Active(Arc::downgrade(active)));
+        active
+    }
+}
+
+impl Drop for Question<'_> {
+    fn drop(&mut self) {
+        // A stop that already looked up this question cannot claim it once the ask is gone.
+        if let Some(active) = &self.active {
+            active.decide(ActiveQuestion::ANSWER_WON);
+        }
+        self.slot.send_replace(SlotQuestion::Idle);
+    }
+}
+
 /// The map only indexes slots. Operations own them while they need the fork, and a usage
 /// writer owns one only while handling a report. The last owner releases the file lease
 /// before another operation can install a slot for the same address.
 struct ForkSlot {
     addr: String,
+    key: BindIdentity,
     open: Arc<OpenForks>,
     loaded: tokio::sync::Mutex<Option<LoadedFork>>,
+    question: watch::Sender<SlotQuestion>,
 }
 
 struct Entry(Option<Arc<ForkSlot>>);
@@ -756,8 +832,10 @@ impl ForkManager {
             Entry(Some(slot.upgrade().unwrap_or_else(|| {
                 let new = Arc::new(ForkSlot {
                     addr: addr.clone(),
+                    key: key.clone(),
                     open: Arc::clone(&self.open),
                     loaded: tokio::sync::Mutex::new(None),
+                    question: watch::channel(SlotQuestion::Idle).0,
                 });
                 *slot = Arc::downgrade(&new);
                 new
@@ -1249,6 +1327,7 @@ impl ForkManager {
         if fork.state.ended_at_ms.is_some() {
             return Err(ForkError::ForkEnded);
         }
+        let mut question = Question::preparing(&entry.slot().question);
         let base = fork.base(None)?;
         let read = self.head(head).await?.ok_or_else(|| {
             ForkError::BaseUnavailable(
@@ -1290,8 +1369,7 @@ impl ForkManager {
         started.effort.clone_from(&hint);
         started.admission_id = Some(admission_id.clone());
         fork.append(vec![started]).await?;
-        let running = Arc::new(());
-        fork.running = Arc::downgrade(&running);
+        fork.running = Arc::downgrade(&question.live);
         let mut call = fork_request(&rebuilt.opts, &fork.state.branch, &request.question);
         if applied.is_some() {
             Arc::make_mut(&mut call.render_episodes)
@@ -1300,11 +1378,15 @@ impl ForkManager {
         }
         let conversation_key =
             head_conversation_key(&rebuilt.config).map(|key| fork_conversation_key(&fork_id, key));
+        let live = Arc::downgrade(&question.live);
+        let active = question.admit();
         drop(fork);
 
         // Usage the executor reports before the call ends is recorded as it comes, so a restart
         // stores the attempt with what it spent.
         let (usage_tx, mut usage_rx) = tokio::sync::mpsc::unbounded_channel::<RunUsage>();
+        // The latest of those reports, for an ask that is cut: its call returns none.
+        let reported: Arc<std::sync::Mutex<Option<RunUsage>>> = Arc::default();
         // The provider's latest account of the call, which the usage export is written from.
         let spent: Arc<std::sync::Mutex<Option<crate::executor::ForkStepSpend>>> = Arc::default();
         let spend_detail = |spent: &std::sync::Mutex<Option<crate::executor::ForkStepSpend>>| {
@@ -1316,7 +1398,6 @@ impl ForkManager {
         };
         let usage_writer = {
             let slot = Arc::downgrade(entry.slot());
-            let active = Arc::downgrade(&running);
             let spent = Arc::clone(&spent);
             let fork_id = fork_id.clone();
             let ask_id = request.ask_id.clone();
@@ -1328,7 +1409,7 @@ impl ForkManager {
                     let mut fork = entry.lock().await;
                     // Reports that arrive after the attempt ended are dropped: its end records
                     // its whole usage.
-                    if active.strong_count() == 0 {
+                    if live.strong_count() == 0 {
                         break;
                     }
                     let mut fact = record(&fork_id, ForkEvent::AskUsage, clock.now_ms());
@@ -1361,9 +1442,15 @@ impl ForkManager {
             request: call,
             admission_id: admission_id.clone(),
             conversation_key,
-            on_usage: Some(Arc::new(move |usage| {
-                let _ = usage_tx.send(usage);
-            })),
+            on_usage: Some({
+                let reported = Arc::clone(&reported);
+                Arc::new(move |usage: RunUsage| {
+                    if let Ok(mut reported) = reported.lock() {
+                        *reported = Some(usage.clone());
+                    }
+                    let _ = usage_tx.send(usage);
+                })
+            }),
             on_step: Some({
                 let spent = Arc::clone(&spent);
                 Arc::new(move |step| {
@@ -1374,22 +1461,63 @@ impl ForkManager {
             }),
         };
         let executor = Arc::clone(self.runtime.executor());
-        let outcome =
-            futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(executor.fork_call(job)))
-                .await
-                .unwrap_or_else(|_| ForkCallOutcome::ModelFailed {
+        let call =
+            futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(executor.fork_call(job)));
+        let (completed, answer_won) = tokio::select! {
+            biased;
+            // Dropping the call stops its request.
+            () = active.cancel.cancelled() => (None, false),
+            // Stop can win while the call is being polled to completion.
+            answered = call => (Some(answered), active.decide(ActiveQuestion::ANSWER_WON)),
+        };
+        // A call that was cut didn't get to release its admission.
+        let release_owed = match &completed {
+            Some(_) => executor.fork_release_failed(&admission_id),
+            None => {
+                let release = ForkReleaseJob {
+                    head: head.clone(),
+                    config: base.config.clone(),
+                    run_id: admission_id.clone(),
+                    admission_id: admission_id.clone(),
+                };
+                executor.fork_release(release).await.is_err()
+            }
+        };
+        let publish_step = !matches!(
+            &completed,
+            Some(Ok(ForkCallOutcome::ModelBlockedAfterSend { .. }))
+        );
+        let outcome = match completed {
+            Some(answered) if answer_won => {
+                answered.unwrap_or_else(|_| ForkCallOutcome::ModelFailed {
                     usage: RunUsage::default(),
                     error: "the fork's model call panicked".into(),
-                });
+                })
+            }
+            cut => ForkCallOutcome::ModelFailed {
+                usage: match cut {
+                    Some(Ok(
+                        ForkCallOutcome::Answered { usage, .. }
+                        | ForkCallOutcome::ModelFailed { usage, .. }
+                        | ForkCallOutcome::ModelBlockedAfterSend { usage, .. },
+                    )) => usage,
+                    _ => reported
+                        .lock()
+                        .ok()
+                        .and_then(|mut reported| reported.take())
+                        .unwrap_or_default(),
+                },
+                error: "everything the session was running was stopped".into(),
+            },
+        };
         // The usage writer ends when the executor drops its callback or reports after the
         // attempt ends. It does not keep the fork open while waiting for a report.
         drop(usage_writer);
 
         let mut fork = entry.lock().await;
-        drop(running);
+        drop(question);
         let now = self.now_ms();
         let mut facts = Vec::new();
-        let publish_step = !matches!(&outcome, ForkCallOutcome::ModelBlockedAfterSend { .. });
         let reply = match outcome {
             ForkCallOutcome::Answered {
                 answer,
@@ -1481,7 +1609,7 @@ impl ForkManager {
         // The executor released the attempt's admission, if routing granted one, before it
         // returned. A release routing may not have heard of stays owed: with no `Released`
         // record the fork's next opening asks for it again.
-        if !executor.fork_release_failed(&admission_id) {
+        if !release_owed {
             let mut released = record(&fork_id, ForkEvent::Released, now);
             released.admission_id = Some(admission_id);
             facts.push(released);
@@ -1512,6 +1640,55 @@ impl ForkManager {
         // A caller revoked while its ask was in flight gets no answer, though it is stored.
         self.check_caller(&mut fork, head, caller).await?;
         reply
+    }
+
+    /// Cuts every ask of `head`'s forks that is going on. Its caller is told what a failed model
+    /// call gives, with the usage so far, and the fork stays open. Returns what was stopped, by
+    /// `deadline`.
+    pub(crate) async fn cut_asks(
+        &self,
+        head: &BindIdentity,
+        deadline: tokio::time::Instant,
+    ) -> Vec<StopItem> {
+        // Every slot is held as an `Entry`, whose drop takes the map's lock again.
+        let entries: Vec<Entry> = {
+            let open = self
+                .open
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            open.values()
+                .filter_map(Weak::upgrade)
+                .map(|slot| Entry(Some(slot)))
+                .collect()
+        };
+        let cuts = entries.iter().map(|entry| async move {
+            let key = &entry.slot().key;
+            let (_, fork_id) = fork_of(key).filter(|(of, _)| of == head)?;
+            let item = |outcome: &str| {
+                StopItem::new("side_question", "Side question", outcome).with_id(fork_id)
+            };
+            let mut question = entry.slot().question.subscribe();
+            let ready = question.wait_for(|state| !matches!(state, SlotQuestion::Preparing));
+            let active = match tokio::time::timeout_at(deadline, ready).await {
+                Ok(Ok(state)) => match &*state {
+                    SlotQuestion::Active(active) => active.upgrade()?,
+                    _ => return None,
+                },
+                Ok(Err(_)) => return None,
+                Err(_) => {
+                    return Some(
+                        item(stop_outcomes::COULD_NOT_STOP)
+                            .with_reason("it was still being prepared when the time was up"),
+                    )
+                }
+            };
+            active.cut().then(|| item(stop_outcomes::STOPPED))
+        });
+        futures::future::join_all(cuts)
+            .await
+            .into_iter()
+            .flatten()
+            .collect()
     }
 
     /// `session.fork_end` on a fork of `head`.

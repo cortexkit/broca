@@ -226,6 +226,7 @@ pub(super) fn attempt_record(
         stopped_usage: None,
         estimated: Vec::new(),
         stopped_after_start: None,
+        prepaid_refusal: None,
     })))
 }
 

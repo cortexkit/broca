@@ -24,6 +24,7 @@ use crate::serve::ServeHandler;
 mod album;
 pub(super) mod cold_read;
 pub(super) mod links;
+mod outgoing;
 
 cipher_tests!(
     uploads_and_media_reads_answer_alike,
@@ -100,6 +101,10 @@ struct Executor {
 
 #[async_trait]
 impl RunExecutor for Executor {
+    fn send_list_check(&self) -> Option<Arc<dyn crate::executor::SendListCheck>> {
+        self.store.send_list_check()
+    }
+
     async fn media_profile(
         &self,
         _request: &SubmissionRequest,
@@ -234,6 +239,7 @@ impl Side {
             .route_submission(
                 &self.key,
                 crate::session_cmd::ActorSend {
+                    opening_agent_id: None,
                     list_wait: Default::default(),
                     session_class: None,
                     retention: None,

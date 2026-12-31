@@ -40,6 +40,15 @@ fn allowed_opens(path: &str) -> &'static [&'static str] {
         "broca-module/src/late_results_puller/withdrawal_tests.rs" => {
             &["rusqlite::Connection::open(owed.root.join(\"late-results.db\")).unwrap()"]
         }
+        "broca-module/src/late_results_store/spending.rs" => {
+            &["Connection::open_with_flags(path,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)"]
+        }
+        "broca-module/src/store_actor/spend_limit_writer_tests/terminal_close/retry.rs" => {
+            &["rusqlite::Connection::open(&cards.db).unwrap()"]
+        }
+        "broca-module/src/store_actor/spend_limit_writer_tests/withdrawal.rs" => {
+            &["rusqlite::Connection::open(path).unwrap()"]
+        }
         "broca-module/src/store_import/tests.rs" => &["Connection::open(&host).unwrap()"],
         "broca-module/src/store_actor/tests.rs" => &["Connection::open(&self.db)"],
         "broca-module/src/store_actor/differential/restart_cut/cut_attempt.rs" => &[

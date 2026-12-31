@@ -152,6 +152,8 @@ impl StoreRuntime {
                 assigned: assigned.clone(),
                 send_id: send_id.clone(),
                 principal: None,
+                include_replaced: false,
+                recheck_access: false,
             };
             cache.sends.get(key, &status, matches)
         })
@@ -420,6 +422,8 @@ impl StoreRuntime {
                 assigned: None,
                 send_id,
                 principal,
+                include_replaced: false,
+                recheck_access: false,
             };
             let source = StatusSource::session(session)
                 .with_deletion_generation(deletion_generation)
@@ -457,15 +461,35 @@ impl StoreRuntime {
                 assigned,
                 send_id,
                 principal,
-            } => StoreReadReply::SendStatus(
+                include_replaced,
+                recheck_access,
+            } => {
+                if *recheck_access {
+                    // The absent-status recheck needs authorization at the very cut that
+                    // supplies the reply. A full view can run reader admission at that cut.
+                    return None;
+                }
                 reader
-                    .send_status_from(source, assigned.as_ref(), send_id, principal.as_ref(), true)
-                    .await,
-            ),
+                    .read_send_status_from(
+                        source,
+                        assigned.as_ref(),
+                        send_id,
+                        principal.as_ref(),
+                        true,
+                        *include_replaced,
+                    )
+                    .await
+            }
             _ => return None,
         };
         use crate::serve::ServeError;
         let unsupported = match &reply {
+            // A projection that cannot account for the opening name isn't evidence of loss.
+            // Let the full reader distinguish an absent name from incomplete projected facts.
+            StoreReadReply::SendStatusMiss {
+                stored_name: crate::store_status::outgoing::StoredName::MissingRequired,
+                ..
+            } => true,
             StoreReadReply::SendStatus(Err(error)) => !matches!(
                 error,
                 ServeError::UnknownSend

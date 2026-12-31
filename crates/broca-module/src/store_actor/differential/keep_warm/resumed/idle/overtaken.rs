@@ -222,9 +222,15 @@ async fn a_released_session_is_deleted_only_after_its_warm_is_billed(cipher: Cip
         ..Default::default()
     });
     let class = broca_records::session_storage::StorageClass::Ephemeral;
-    let history = converted("finished-head");
-    let root = class.store_root(&side.dir);
     let clock = broca_core::clock::Clock::default();
+    let now = clock.now_ms();
+    let history = converted_at("finished-head", now);
+    assert_eq!(
+        history.records.iter().filter_map(Record::activity_ms).max(),
+        Some(now),
+        "future activity would keep the session open after release"
+    );
+    let root = class.store_root(&side.dir);
     let mut actor = super::super::reopened_in(root, &side, history, cipher, executor)
         .await
         .with_retention_clock(clock.clone());
@@ -254,6 +260,13 @@ async fn a_released_session_is_deleted_only_after_its_warm_is_billed(cipher: Cip
     actor.run_current_to_end().await;
     assert!(actor.run.is_none(), "the run didn't wait for the warm");
     assert!(warmed_runs(&export).is_empty());
+    // The computer may have set its clock back since the release, and the session isn't due then.
+    let due = actor
+        .retention_timer
+        .deadline(&actor.session, false, actor.retention_clock.as_ref())
+        .await;
+    assert!(due.is_some(), "a released session has a deadline");
+    crate::store_actor::expiry::wait(due, &clock).await;
 
     // The session that is due answers nobody any more, also while it waits for the warm: a message
     // that comes now belongs to the next session at its address.

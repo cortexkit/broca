@@ -18,6 +18,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use broca_records::floor::SELECTED_TURN_FEATURE;
 use broca_records::move_fence;
 use broca_session_store::backend::{LocalBackend, SessionAddr, SessionBackend, Version};
 use broca_session_store::head::SessionTriple;
@@ -25,7 +26,7 @@ use broca_session_store::keys::DeploymentKey;
 use broca_session_store::session::{Session, SessionError};
 
 use crate::registry::store_move::MoveRefusal;
-use crate::store_publish::{publish_data_at, publish_head_at, PublicationDirs};
+use crate::store_publish::{publish_data_at, publish_import_head_at, PublicationDirs};
 
 /// The folder every import attempt stages in, one folder per attempt.
 pub fn import_staging_root(state_root: &Path) -> PathBuf {
@@ -97,6 +98,14 @@ impl FsImportStaging {
     fn staging(&self, attempt: &str) -> PathBuf {
         import_staging_root(&self.state_root).join(attempt)
     }
+
+    fn fence_selected_turn(&self) -> Result<(), String> {
+        LocalBackend::for_state_root(&self.store, &self.state_root)
+            .require_features(&[SELECTED_TURN_FEATURE])
+            .map_err(|error| {
+                format!("the import's reader feature couldn't be published: {error:?}")
+            })
+    }
 }
 
 /// Why a publication stopped.
@@ -139,6 +148,16 @@ impl ImportStaging<LocalBackend> for FsImportStaging {
         live: Version,
     ) -> Result<(), String> {
         let staging = self.staging(attempt);
+        let (head, version, selected) = Session::read_staged_import_head(
+            LocalBackend::new(&staging),
+            addr.clone(),
+            &self.deployment,
+        )
+        .await
+        .map_err(|error| format!("the staged session couldn't be checked: {error:?}"))?;
+        if selected {
+            self.fence_selected_turn()?;
+        }
         let data = publish_data_at::<Stop>(
             &self.state_root,
             &staging,
@@ -154,7 +173,7 @@ impl ImportStaging<LocalBackend> for FsImportStaging {
             },
         );
         let published = match data {
-            Ok(()) => publish_head_at::<Stop>(&staging, &self.store, &addr.0, Some(live))
+            Ok(()) => publish_import_head_at::<Stop>(&self.store, addr, live, head, version)
                 .await
                 .map(|_| ()),
             Err(stop) => Err(stop),

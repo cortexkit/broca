@@ -11,10 +11,13 @@ use broca_session_store::idindex::{promote_request_key, IdKind};
 use broca_session_store::record::{PromoteOutcome, SendPromoted};
 use cortexkit_role_llm_runner::promote::{PromoteReason, PromoteReply};
 
+use super::selected_turn::current_send;
 use super::*;
 use crate::promote::{Answer, Ask, PromoteError};
 use crate::serve::ServeError;
-use crate::store_status::SendPlace;
+use crate::store_status::{Reader, SendPlace};
+
+const SELECTED_TURN_REASON: &str = "selected_turn";
 
 /// The answer `record` keeps.
 fn reply_of(record: &SendPromoted) -> PromoteReply {
@@ -58,22 +61,15 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             }
             return Ok(reply_of(earlier));
         }
-        let place = self.send_place(&ask).await?;
         let run_id = self.unfinished_run().map(|run| run.run_id.clone());
-        let (outcome, submission_id) = match place {
-            SendPlace::Queued(id) if self.takes_steers() => (PromoteOutcome::Promoted, Some(id)),
-            SendPlace::Queued(id) => (PromoteOutcome::NotPromoted, Some(id)),
-            SendPlace::Delivered(id) => (PromoteOutcome::Delivered, id),
-            SendPlace::Gone(id) => (PromoteOutcome::NotQueued, id),
-        };
+        let (outcome, submission_id, reason) = self.promotion_decision(&ask).await?;
         let record = SendPromoted {
             request_id: ask.request.request_id,
             caller,
             send_id: ask.request.send_id,
             submission_id,
             outcome,
-            reason: (outcome == PromoteOutcome::NotPromoted)
-                .then(|| PromoteReason::NoActiveRun.into()),
+            reason,
             run_id,
             at_ms: (self.now_ms)(),
         };
@@ -114,6 +110,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         if let Some(pending) =
             promoted.filter(|pending| !run_id.is_some_and(|run_id| pending.joins_run(run_id)))
         {
+            if !self.takes_queued_steer(&pending.submission_id).await {
+                return Ok(());
+            }
             let sender = pending
                 .sender
                 .map(|module_id| BindPrincipal::Reserved { module_id });
@@ -183,8 +182,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         Ok(())
     }
 
-    async fn send_place(&self, ask: &Ask) -> Result<SendPlace, ServeError> {
-        let reader = crate::store_status::Reader {
+    async fn promotion_decision(
+        &self,
+        ask: &Ask,
+    ) -> Result<(PromoteOutcome, Option<String>, Option<String>), PromoteError> {
+        let reader = Reader {
             labels: Default::default(),
             parts: &self.parts,
             live: true,
@@ -192,14 +194,120 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             session_name: &self.key.session,
             live_step: None,
         };
-        reader
-            .send_place(
+        let send_id = &ask.request.send_id;
+        let own_run = reader
+            .own_send_run(
                 &self.session,
-                &ask.request.send_id,
+                send_id,
                 ask.principal.as_ref(),
                 self.deletion_generation,
             )
             .await
+            .map_err(|error| match error {
+                ServeError::Open(..) if self.reads_selected_turns() => {
+                    self.promote_failed("look up the caller's send", &error)
+                }
+                _ => error.into(),
+            })?;
+        let Some(own_run) = own_run else {
+            return Ok((PromoteOutcome::NotQueued, None, None));
+        };
+
+        // A settled use of the same submission ID says nothing about the waiting occurrence.
+        if self.reads_selected_turns() {
+            let submission_id = format!("sub-{}", own_run.0);
+            if self
+                .selected_turn_refuses_promotion(&submission_id, send_id)
+                .await?
+            {
+                return Ok((
+                    PromoteOutcome::NotPromoted,
+                    Some(submission_id),
+                    Some(SELECTED_TURN_REASON.into()),
+                ));
+            }
+        }
+        Ok(
+            match Reader::send_place(&self.session, &own_run, send_id).await? {
+                SendPlace::Queued(id) => {
+                    let pending = self
+                        .session
+                        .operations()
+                        .queue
+                        .iter()
+                        .find(|p| p.submission_id == id);
+                    if self.inert_run()
+                        || match pending {
+                            Some(pending) => !self.pending_original(pending).await.allows_action(),
+                            None => false,
+                        }
+                    {
+                        return Err(
+                            self.promote_failed("move a queued send", &"the run or send is held")
+                        );
+                    }
+                    if self.session.operations().bound_send(&id).is_some() {
+                        return Err(self.promote_failed(
+                            "move a queued send",
+                            &"the send has a pending spending retry",
+                        ));
+                    }
+                    if self.takes_steers() {
+                        (PromoteOutcome::Promoted, Some(id), None)
+                    } else {
+                        (
+                            PromoteOutcome::NotPromoted,
+                            Some(id),
+                            Some(PromoteReason::NoActiveRun.into()),
+                        )
+                    }
+                }
+                SendPlace::Delivered(id) => (PromoteOutcome::Delivered, id, None),
+                SendPlace::Gone(id) => (PromoteOutcome::NotQueued, id, None),
+            },
+        )
+    }
+
+    /// Only agreeing queue and ledger evidence can answer why a selected turn cannot be moved.
+    async fn selected_turn_refuses_promotion(
+        &self,
+        submission_id: &str,
+        send_id: &str,
+    ) -> Result<bool, PromoteError> {
+        let Some(pending) = self
+            .session
+            .operations()
+            .queue
+            .iter()
+            .find(|pending| pending.submission_id == submission_id)
+        else {
+            return Ok(false);
+        };
+        let records = Box::pin(self.current_queued_records(submission_id))
+            .await
+            .map_err(|error| self.promote_failed("read the waiting send", &error))?;
+        let Some((_, original)) = current_send(&records, pending.spend_retry.is_some()) else {
+            return Err(self.promote_failed(
+                "read the waiting send",
+                &"the current queued record is missing",
+            ));
+        };
+        match (
+            pending.selected_turn == Some(true),
+            original.is_selected_turn(),
+        ) {
+            (false, false) => Ok(false),
+            (true, true)
+                if pending.send_id == original.send_id
+                    && pending.send_id.as_deref() == Some(send_id) =>
+            {
+                Ok(true)
+            }
+            _ => Err(self.promote_failed(
+                "read the waiting send",
+                &"the selected-turn marker or send ID disagrees with the current queued record",
+            )),
+        }
     }
 
     fn promote_failed(&self, doing: &str, error: &dyn std::fmt::Debug) -> PromoteError {

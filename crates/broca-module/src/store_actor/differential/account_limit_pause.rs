@@ -21,6 +21,7 @@ fn owner() -> broca_protocol::BindPrincipal {
 }
 
 mod harness_freeze;
+mod stop_all;
 
 #[tokio::test]
 async fn run_awaits_account_pause_keeps_the_future_floor_on_all_surfaces() {
@@ -463,6 +464,7 @@ impl Side {
             .route_submission(
                 &self.key,
                 crate::session_cmd::ActorSend {
+                    opening_agent_id: None,
                     list_wait: Default::default(),
                     session_class: None,
                     retention: None,

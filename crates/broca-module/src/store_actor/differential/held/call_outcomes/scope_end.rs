@@ -192,6 +192,7 @@ async fn a_withdrawal_refused_at_the_scopes_end_goes_out_when_the_chat_runs_agai
     let sent = ended.side.registry.route_submission(
         &ended.side.key,
         crate::session_cmd::ActorSend {
+            opening_agent_id: None,
             list_wait: Default::default(),
             session_class: None,
             retention: None,

@@ -3,6 +3,9 @@
 
 use super::*;
 
+mod restored;
+pub(crate) use restored::restored_end;
+
 /// End a reopened sign-in pause only after a usable offer and a routing hold were ruled out.
 pub(super) async fn missing_sign_in_end<W: Writer, P, T>(
     writer: &mut W,
@@ -261,6 +264,7 @@ fn open_batch_close_out<W: Writer>(
     run_id: &str,
     now: u64,
     reason: RunFinishReason,
+    mut restored: std::collections::BTreeMap<usize, Resolved>,
 ) -> (Vec<Record>, Vec<ProviderHeldReply>) {
     let mut records = Vec::new();
     let mut withdrawn = Vec::new();
@@ -277,6 +281,7 @@ fn open_batch_close_out<W: Writer>(
                 .filter(|&at| batch.state(at) == CallState::HeldSuccessor && batch.calls[at].routed)
                 .and_then(|at| batch.key(at))
                 .map(str::to_owned);
+            let mut hooks = None;
             let (result, outcome, reason) = match position.map(|position| batch.state(position)) {
                 Some(CallState::Dispatched) => (
                     error_result(id, OUTCOME_UNKNOWN),
@@ -301,19 +306,24 @@ fn open_batch_close_out<W: Writer>(
                     )
                 }
                 Some(CallState::ProviderHeld) => {
-                    let (result, _, code) =
-                        broca_core::tool_results::provider_held_close_result(id, reason);
                     let position = position.expect("a held call is planned");
-                    if let Some(held) = batch.held_reply(position) {
-                        withdrawn.push(ProviderHeldReply {
-                            tool_call_id: held.tool_call_id.clone(),
-                            call_key: held.call_key.clone(),
-                            module: held.module.clone(),
-                            reason: held.reason.clone(),
-                            detail_digest: held.detail_digest.clone(),
-                        });
+                    if let Some(answer) = restored.remove(&position) {
+                        hooks = answer.hooks.map(Into::into);
+                        (answer.result, answer.outcome, answer.reason)
+                    } else {
+                        let (result, _, code) =
+                            broca_core::tool_results::provider_held_close_result(id, reason);
+                        if let Some(held) = batch.held_reply(position) {
+                            withdrawn.push(ProviderHeldReply {
+                                tool_call_id: held.tool_call_id.clone(),
+                                call_key: held.call_key.clone(),
+                                module: held.module.clone(),
+                                reason: held.reason.clone(),
+                                detail_digest: held.detail_digest.clone(),
+                            });
+                        }
+                        (result, CallOutcome::Interrupted, Some(code.to_string()))
                     }
-                    (result, CallOutcome::Interrupted, Some(code.to_string()))
                 }
                 Some(CallState::Terminated) | None => continue,
             };
@@ -328,6 +338,7 @@ fn open_batch_close_out<W: Writer>(
             );
             if let Some(Record::ToolOutcome(record)) = records.last_mut() {
                 record.unsent_intent_key = unsent_intent_key;
+                record.hooks = hooks;
             }
         }
         records.push(Record::BatchEnd(BatchEnd {
@@ -579,7 +590,7 @@ pub(super) fn turn_close_out<W: Writer>(
     now: u64,
     reason: RunFinishReason,
 ) -> (Vec<Record>, Vec<ProviderHeldReply>) {
-    let (mut records, held) = open_batch_close_out(writer, run_id, now, reason);
+    let (mut records, held) = open_batch_close_out(writer, run_id, now, reason, Default::default());
     if records.is_empty() {
         records = never_dispatched_close_out(writer, run_id, now);
     }
@@ -597,9 +608,24 @@ pub(super) async fn end_closing_turn<W: Writer>(
     end: Record,
     held: Option<&dyn ProviderHeldLifecycle>,
 ) -> Result<(), LoopError> {
+    end_closing_turn_with_prefix(writer, run_id, reason, now_ms, None, [end], held).await
+}
+
+async fn end_closing_turn_with_prefix<W: Writer>(
+    writer: &mut W,
+    run_id: &str,
+    reason: RunFinishReason,
+    now_ms: u64,
+    prefix: Option<Record>,
+    tail: impl IntoIterator<Item = Record>,
+    held: Option<&dyn ProviderHeldLifecycle>,
+) -> Result<(), LoopError> {
     let (mut records, closed) = turn_close_out(writer, run_id, now_ms, reason);
     let saved = saved_held_call_keys(writer);
-    records.push(end);
+    if let Some(prefix) = prefix {
+        records.insert(0, prefix);
+    }
+    records.extend(tail);
     append_end(writer, run_id, records).await?;
     if let Some(lifecycle) = held {
         for reply in closed
@@ -612,9 +638,69 @@ pub(super) async fn end_closing_turn<W: Writer>(
     Ok(())
 }
 
+/// What the first close-out already decided. An intervening Stop or interrupt
+/// cannot change these values when the actor retries the write.
+pub struct RefusedTerminal {
+    pub reason: RunFinishReason,
+    pub interrupt_reason: Option<String>,
+    pub error: Option<broca_protocol::json::Json>,
+    pub retained_pause: Option<broca_session_store::record::Pause>,
+    pub record_resume: bool,
+}
+
+/// Rebuilds a refused terminal with fresh placement and usage, without resuming the run.
+/// A pause that was never published goes in the same synced batch as the end. A stored pause
+/// is not copied. A restart close-out can prepend its synthetic resume. Loop terminals must
+/// supply placement facts; a direct owner close-out may proceed without them. Held calls are
+/// withdrawn only after the batch is durable.
+pub async fn end_refused_terminal<W: Writer>(
+    writer: &mut W,
+    facts: Option<crate::entries::RunFacts>,
+    run_id: &str,
+    terminal: RefusedTerminal,
+    now_ms: u64,
+    held: Option<&dyn ProviderHeldLifecycle>,
+) -> Result<Finished, LoopError> {
+    let reason = terminal.reason;
+    let prefix = terminal.record_resume.then(|| {
+        let resolution = run_state(writer).resolution();
+        Record::Resumed(resumed_record(writer, &resolution))
+    });
+    let mut record = run_end(writer, run_id, reason, now_ms);
+    if let Record::RunEnd(end) = &mut record {
+        end.interrupt_reason = terminal.interrupt_reason;
+        end.error = terminal.error;
+    }
+    let tail = terminal
+        .retained_pause
+        .map(Record::Pause)
+        .into_iter()
+        .chain([record]);
+    if let Some(facts) = facts {
+        let mut placed = facts.placed(writer);
+        Box::pin(end_closing_turn_with_prefix(
+            &mut placed,
+            run_id,
+            reason,
+            now_ms,
+            prefix,
+            tail,
+            held,
+        ))
+        .await?;
+    } else {
+        Box::pin(end_closing_turn_with_prefix(
+            writer, run_id, reason, now_ms, prefix, tail, held,
+        ))
+        .await?;
+    }
+    Ok(finished(writer, reason))
+}
+
 /// Records a refused restart continuation and its interrupted terminal without dispatching
 /// anything. Set `record_resume` when the attempt failed before recording a resume entry;
 /// owners that already recorded it keep the existing entry instead of appending a duplicate.
+/// A synthetic resume is synced in the same batch as the end, so neither can survive alone.
 /// A tool turn the run left open closes first, as [`end_run_with_error`] closes it, its messages
 /// placed with `facts` ([`open_run_facts`]), or without them, with a warning, given `None`.
 pub async fn end_restart_resume_refused<W: Writer>(
@@ -626,74 +712,23 @@ pub async fn end_restart_resume_refused<W: Writer>(
     record_resume: bool,
     held: Option<&dyn ProviderHeldLifecycle>,
 ) -> Result<Finished, LoopError> {
-    match facts {
-        Some(facts) => {
-            let mut placed = facts.placed(writer);
-            Box::pin(restart_refused(
-                &mut placed,
-                run_id,
-                error,
-                now_ms,
-                record_resume,
-                held,
-            ))
-            .await
-        }
-        None => {
-            without_facts(run_id);
-            Box::pin(restart_refused(
-                writer,
-                run_id,
-                error,
-                now_ms,
-                record_resume,
-                held,
-            ))
-            .await
-        }
+    if facts.is_none() {
+        without_facts(run_id);
     }
-}
-
-/// The records of [`end_restart_resume_refused`], through `writer` as it is.
-async fn restart_refused<W: Writer>(
-    writer: &mut W,
-    run_id: &str,
-    error: &ProviderError,
-    now_ms: u64,
-    record_resume: bool,
-    held: Option<&dyn ProviderHeldLifecycle>,
-) -> Result<Finished, LoopError> {
-    if record_resume {
-        let resolution = run_state(writer).resolution();
-        let mut batch = Some(vec![Record::Resumed(resumed_record(writer, &resolution))]);
-        writer
-            .append_with(
-                &mut |_, _, first_seq| {
-                    let mut batch = batch.take().expect("one refused resume entry");
-                    name_resumed_from(&mut batch, first_seq);
-                    batch
-                },
-                false,
-            )
-            .await?;
-    }
-    let mut record = run_end(writer, run_id, RunFinishReason::Interrupted, now_ms);
-    if let Record::RunEnd(end) = &mut record {
-        end.interrupt_reason = Some("runner_crash".into());
-        end.error = Some(
-            serde_json::to_value(error)
-                .map_err(|e| LoopError::Parts(e.to_string()))?
-                .into(),
-        );
-    }
-    end_closing_turn(
+    let error = serde_json::to_value(error).map_err(|e| LoopError::Parts(e.to_string()))?;
+    end_refused_terminal(
         writer,
+        facts,
         run_id,
-        RunFinishReason::Interrupted,
+        RefusedTerminal {
+            reason: RunFinishReason::Interrupted,
+            interrupt_reason: Some("runner_crash".into()),
+            error: Some(error.into()),
+            retained_pause: None,
+            record_resume,
+        },
         now_ms,
-        record,
         held,
     )
-    .await?;
-    Ok(finished(writer, RunFinishReason::Interrupted))
+    .await
 }

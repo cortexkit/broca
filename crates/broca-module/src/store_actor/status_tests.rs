@@ -114,6 +114,7 @@ impl Side {
             .route_submission(
                 &self.key,
                 crate::session_cmd::ActorSend {
+                    opening_agent_id: None,
                     list_wait: Default::default(),
                     session_class: None,
                     retention: None,
@@ -224,6 +225,7 @@ async fn admission_case(scoped: bool) {
         .route_submission(
             &side.key,
             crate::session_cmd::ActorSend {
+                opening_agent_id: None,
                 list_wait: Default::default(),
                 session_class: Some("sidekick".into()),
                 retention: None,

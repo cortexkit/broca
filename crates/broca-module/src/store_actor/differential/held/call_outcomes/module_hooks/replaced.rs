@@ -118,6 +118,7 @@ impl Chat {
             .route_submission(
                 &self.side().key,
                 crate::session_cmd::ActorSend {
+                    opening_agent_id: None,
                     list_wait: Default::default(),
                     session_class: None,
                     retention: None,
@@ -458,6 +459,7 @@ impl Chat {
         let sent = self.side().registry.route_submission(
             &self.side().key,
             crate::session_cmd::ActorSend {
+                opening_agent_id: None,
                 list_wait: Default::default(),
                 session_class: None,
                 retention: None,

@@ -1,5 +1,6 @@
 //! broca's SQLite stores: `run-index.db` ([`SqliteStore`]: the session-ref index, scope
-//! reservations, bus outboxes and usage export facts), `system-one.db` and `grants.db`.
+//! reservations, bus outboxes, usage export facts and the answers to `session.stop_all`),
+//! `system-one.db` and `grants.db`.
 //!
 //! None of them holds a session's records: those live in `broca-session-store`, and anything
 //! here that is derived from them loses to them. Kept in its own crate so the bundled SQLite
@@ -16,10 +17,12 @@ use rusqlite::{config::DbConfig, Connection, OpenFlags};
 /// `ck` copies the database before an upgrade that changes it.
 pub const STORE_SCHEMA_VERSION: i64 = 1;
 /// The [`schema_digest`] of the schema numbered [`STORE_SCHEMA_VERSION`].
-/// A v2 address index is a query optimization; an older writer can still use the same schema.
+/// Additions that an older version ignores and leaves in place keep the number, because a higher one
+/// makes an undo put the old copy back and lose what came since: the address index of
+/// `agent_data_session_ref_v2`, and `stop_all_reply`.
 #[cfg(test)]
 const STORE_SCHEMA_DIGEST: &str =
-    "1cebd58686af7e1ca3844ab6c828929559e86a8e11804ef135aa228ab5e53b94";
+    "8b40bc46e6029770efeee83d8d91a53e527f0d29d70a923a7284feb8ef658ef0";
 /// The size run-index.db's WAL file is cut back to after a checkpoint resets it.
 const WAL_SIZE_LIMIT_BYTES: i64 = 64 * 1024 * 1024;
 
@@ -32,6 +35,7 @@ pub mod findings_events;
 mod keeper_connection;
 pub mod legacy_inventory;
 pub mod older_copy;
+pub mod replacement_index;
 pub(crate) use export_index::ExportStore;
 pub(crate) use keeper_connection::KeeperOpenError;
 pub mod grants;
@@ -41,6 +45,7 @@ mod state_marker;
 pub use session_inventory::SessionInventory;
 pub mod session_refs;
 mod sqlite_writer;
+pub mod stop_all;
 pub use sqlite_writer::open_sqlite_writer;
 pub mod system_one;
 mod trust_floor;
@@ -170,6 +175,13 @@ fn read_u64(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<u64> {
 
 fn sqlite_integer(value: u64) -> rusqlite::Result<i64> {
     i64::try_from(value).map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.into()))
+}
+
+fn open_sqlite_read_only_uri(uri: &str) -> rusqlite::Result<Connection> {
+    Connection::open_with_flags(
+        uri,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+    )
 }
 
 /// The run index, including the session inventory, bus outboxes and usage-export facts.
@@ -323,11 +335,14 @@ impl SqliteStore {
         let path = path.as_ref();
         refuse_marked_state_root(path.parent().unwrap_or(Path::new(".")))
             .map_err(StoreError::MarkedStateRoot)?;
-        Self::open_read_only_decided(path)
+        Self::open_read_only_decided(path, None)
     }
 
-    fn open_read_only_decided(path: &Path) -> Result<Self, StoreError> {
-        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    fn open_read_only_decided(path: &Path, uri: Option<&str>) -> Result<Self, StoreError> {
+        let conn = match uri {
+            Some(uri) => open_sqlite_read_only_uri(uri)?,
+            None => Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?,
+        };
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let (source_instance_id, source_epoch, high_water) = conn.query_row(
             "SELECT source_instance_id, source_epoch, high_water FROM export_meta WHERE id=1",
@@ -433,6 +448,7 @@ impl SqliteStore {
         session_refs::init_schema(conn)?;
         bus_events::init_schema(conn)?;
         findings_events::init_schema(conn)?;
+        stop_all::init_schema(conn)?;
         #[cfg(test)]
         SCHEMA_UPGRADE_HOOK.with(|hook| match *hook.borrow() {
             Some(hook) => hook(),
@@ -854,11 +870,8 @@ mod tests {
         );
         let committed = || {
             let uri = format!("file:{}?mode=ro", path.display());
-            let reader = rusqlite::Connection::open_with_flags(
-                uri,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
-            )
-            .expect("read-only SQLite reader opens while writer is down");
+            let reader = super::open_sqlite_read_only_uri(&uri)
+                .expect("read-only SQLite reader opens while writer is down");
             reader
                 .query_row(
                     "SELECT count(*) FROM agent_data_session_ref WHERE address = ?1",

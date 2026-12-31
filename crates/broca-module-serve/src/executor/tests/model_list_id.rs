@@ -457,6 +457,7 @@ async fn a_keyed_retry_after_the_list_changed_is_the_same_send() {
             commands
                 .send(LineageCmd::Send {
                     send: broca_module::session_cmd::ActorSend {
+                        opening_agent_id: None,
                         list_wait: Default::default(),
                         session_class: None,
                         retention: None,

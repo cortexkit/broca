@@ -315,6 +315,7 @@ pub(crate) fn vault_unavailable_error(cause: &str) -> ProviderError {
         affordable_max_tokens: None,
         account_continue: None,
         media_failure: None,
+        pool_reset: None,
         provider_details: None,
     }
 }
@@ -429,24 +430,11 @@ pub(crate) fn queued_admission_error(error: RunError) -> (ProviderError, Option<
     let (code, message, retry_after_secs, resets_at_ms, detail) = match refusal {
         AdmissionRefusal::AccountSelection(body) => {
             let detail = body.detail;
-            let reason = detail
-                .routing_detail
-                .as_deref()
-                .and_then(|detail| detail["reason"].as_str());
-            // Routing's quota recheck tells callers when to try again, not when a provider's
-            // usage window refills. A concurrency refusal still carries its capacity deadline.
-            let resets_at_ms = match (detail.routing_code.as_str(), reason) {
-                (_, Some("concurrency_full")) => detail.resets_at_ms,
-                ("account_pool_exhausted" | "account_hold", _)
-                | ("no_route", Some("quota_or_cooldown" | "accounts_blocked"))
-                | ("pin_unavailable", Some("quota_exhausted")) => None,
-                _ => detail.resets_at_ms,
-            };
             (
                 body.code,
                 body.message,
                 detail.retry_after_secs,
-                resets_at_ms,
+                detail.resets_at_ms,
                 detail
                     .routing_detail
                     .map(|detail| json!({"routing_detail": detail})),
@@ -483,6 +471,7 @@ pub(crate) fn queued_admission_error(error: RunError) -> (ProviderError, Option<
             affordable_max_tokens: None,
             account_continue: None,
             media_failure: None,
+            pool_reset: None,
             provider_details: None,
         },
         detail,
@@ -932,6 +921,22 @@ mod tests {
     fn queued_usage_refusals_do_not_serve_routing_recheck_times_as_resets() {
         for (code, routing_detail, expected_reset) in [
             ("account_hold", json!({"until_ms": 123_456}), None),
+            (
+                "account_pool_exhausted",
+                json!({"reset_at_ms": 123_456}),
+                None,
+            ),
+            (
+                "account_pool_reserve_limited",
+                json!({"reset_at_ms": 123_456}),
+                None,
+            ),
+            (
+                "account_quota_unknown",
+                json!({"reset_at_ms": 123_456}),
+                None,
+            ),
+            ("no_eligible_account", json!({"reset_at_ms": 123_456}), None),
             (
                 "no_route",
                 json!({"reason": "quota_or_cooldown", "reset_at_ms": 123_456}),

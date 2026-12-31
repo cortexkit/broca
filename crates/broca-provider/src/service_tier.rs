@@ -359,6 +359,7 @@ impl TierRefusalTarget {
             affordable_max_tokens: None,
             account_continue: None,
             media_failure: None,
+            pool_reset: None,
         }
     }
 }
@@ -653,6 +654,7 @@ mod tests {
             affordable_max_tokens: None,
             account_continue: None,
             media_failure: None,
+            pool_reset: None,
         };
         classify_tier_refusal(
             family,
@@ -770,6 +772,7 @@ mod tests {
             affordable_max_tokens: None,
             account_continue: None,
             media_failure: None,
+            pool_reset: None,
         };
         let refused = classify_tier_refusal(
             WireFamilyId::AnthropicMessages,
@@ -861,6 +864,7 @@ mod tests {
             affordable_max_tokens: None,
             account_continue: None,
             media_failure: None,
+            pool_reset: None,
         };
         assert_eq!(
             classify_tier_refusal(

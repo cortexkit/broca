@@ -441,6 +441,8 @@ pub enum PauseReason {
     ToolHeld,
     /// A spending limit the person set stopped the run before its next model step.
     SpendLimit,
+    /// The spending service has not answered; no limit decision has been made.
+    SpendCheck,
 }
 
 impl PauseReason {
@@ -452,6 +454,7 @@ impl PauseReason {
             PauseReason::AccountLimit => "account_limit",
             PauseReason::ToolHeld => "tool_held",
             PauseReason::SpendLimit => "spend_limit",
+            PauseReason::SpendCheck => "spend_check",
         }
     }
 }
@@ -574,6 +577,7 @@ mod tests {
             affordable_max_tokens: None,
             account_continue: None,
             media_failure: None,
+            pool_reset: None,
         }
     }
 
@@ -674,6 +678,7 @@ mod tests {
                     affordable_max_tokens: None,
                     account_continue: None,
                     media_failure: None,
+                    pool_reset: None,
                 },
                 ProviderError {
                     provider_details: None,
@@ -693,6 +698,7 @@ mod tests {
                     affordable_max_tokens: None,
                     account_continue: None,
                     media_failure: None,
+                    pool_reset: None,
                 },
             ] {
                 let mut expected = raw.clone();

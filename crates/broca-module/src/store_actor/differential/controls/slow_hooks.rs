@@ -151,3 +151,55 @@ async fn a_message_to_a_paused_turn_runs_on_its_own_when_the_turn_is_stopped_mea
         "{texts:?}"
     );
 }
+
+/// Stopping everything doesn't wait for the hook either: the modules can be asked as soon as the end of
+/// the turn is stored.
+#[tokio::test]
+async fn stopping_everything_does_not_wait_for_the_hook_of_a_message() {
+    use crate::stop_all::{Ask, Ended};
+    let noter = Arc::new(SlowNoter::default());
+    let steps = ["one", "two"].map(|text| store::text_step(text, text));
+    let pair = Pair::new(steps.into(), true, planes(&noter)).await;
+    let plan = noting_plan("pass");
+    let first = pair.send("r1", untooled("first"), Some(&plan), Delivery::Queue);
+    assert!(matches!(first.await, SendOutcome::Active { .. }));
+    noter.slow.store(true, Ordering::SeqCst);
+    let mut message = send(&pair, &Default::default(), Delivery::Queue, None);
+    noter.asked.notified().await;
+
+    let (held, hold) = oneshot::channel();
+    let (reply, answer) = oneshot::channel();
+    let ask = Ask {
+        request_id: "stop".into(),
+        requests: Arc::new(broca_store::SqliteStore::open_in_memory().unwrap()),
+        recorded: Arc::default(),
+        run_id: None,
+        sender: None,
+        hold,
+        reply,
+    };
+    assert!(pair
+        .commands
+        .send(LineageCmd::StopAll(Box::new(ask)))
+        .is_ok());
+    let ended = wait_for(
+        "the turn's end while the hook is asked",
+        answer,
+        String::new,
+    )
+    .await;
+    assert!(matches!(ended.unwrap(), Ended::Stopped(_)));
+    let unanswered = Err(oneshot::error::TryRecvError::Empty);
+    assert_eq!(message.try_recv(), unanswered, "the hook still looks at it");
+
+    noter.slow.store(false, Ordering::SeqCst);
+    noter.answer.notify_one();
+    let message = message.await.unwrap();
+    assert!(
+        matches!(message, SendOutcome::Pending { .. }),
+        "{message:?}"
+    );
+    drop(held);
+    let texts = run_out(pair).await;
+    assert!(texts.contains(&"[noted] new words".into()), "{texts:?}");
+}

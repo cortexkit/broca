@@ -44,6 +44,13 @@ next one, and fails as fenced when the stored version is no longer the expected 
 grow, so the version is also the fencing token. Only the process holding the session's lease
 writes, and the compare-and-swap catches a writer that lost its lease without knowing.
 
+Place installs a new logical history for each chat from the backup, even if its contents did not
+change. Local chats copied along by Place keep their history. Undo installs a new logical history
+for each chat it puts back. The head keeps its physical incarnation but takes an identity derived
+from the exchange and the chat address, distinct from any identity assigned when a chat is later
+created at that address. Its history version rises above both copies at that address, so cursors
+and history tokens for an earlier copy no longer apply.
+
 ## Records
 
 A log holds two streams of records. The **transcript** is the conversation: inputs, assistant
@@ -170,6 +177,21 @@ goes with its send, when that starts or ends. An older build would begin a new w
 and could start a message whose sender was already told that it never ran. The store raises the
 name in the state root and the session head before the first such record, and before a checkpoint
 that carries one. Builds from 0.4.285 on read it, and builds from 0.4.286 on write it.
+
+A session restored from a backup can hold `RestoreBoundary` (ledger kind 117) under
+`record-fields/v22`. Its one field `at_ms` is when the restore occurred, not when a person wrote,
+so it is not session activity; it adds no transcript entry and no checkpoint member. A boundary
+requires that the latest run, if any, is finished and that the queue is empty. The operations fold
+refuses a boundary in any other state with a `FoldError`, and an append checks the same rule before
+raising any floor, against the state the batch reaches just before the boundary. A refused append
+changes no log, head, head version or floor bytes, and leaves the writer usable. The boundary
+clears `billing_owed`, `last_cache_send`, `last_cache_attempt_digest` and `last_send_run` without
+writing a `Billed` record or asserting payment, and leaves the stored run, terminal, usage,
+history and every other fold field untouched. Before the record is written the store raises
+`record-fields/v22` in the state root and the session head, so a failure after the floor is raised
+may leave the floor raised with no boundary, which retires nothing. Format number 27 in
+`FORMAT_FEATURES`. This build reads the record and raises the floor for it; no product writer
+emits one yet.
 
 A message that didn't start within those five minutes ends as one whose model list was withdrawn
 does: one `Retraction` holds its run's error and why it ended undelivered (`ended`, with the reason
@@ -357,21 +379,30 @@ A chat can go on in another session, or in another harness, without its older me
 copied. The new session's head lists the chat's earlier parts, each a reference to sealed messages
 in the store that holds them, and its own messages start at the number after them.
 
-- **Left sessions.** The session the chat ran in is then left for good. The mark
-  `session-store-moves/fences/<address>.left` beside the store's roots says so, and not one byte
-  of the session changes afterwards: nothing opens it to write, at start, on a timer or for a
+- **Left sessions.** The history the chat ran in is then left for good. A version 1 mark is
+  `session-store-moves/fences/<address>.left`. A session with a replacement history identity
+  has a version 2 mark, `<address>.<history in lowercase hex>.left`, with a `history` field.
+  The mark counts only for the head's incarnation and history. Nothing opens that history to
+  write, at start, on a timer or for a
   request, and retention gives it no deadline. It still answers what became of its messages and
   runs; everything else is refused `session_left`. A send that was still queued is answered as
   `not_delivered` with the reason `session_moved`. That is computed from the mark, because the log
   still says that the send waits. A frozen session that was released, as after a move by a whole
-  copy, answers the same. A mark this build can't read refuses the session as well. Marks aren't backed up: a session restored without one is still frozen by its
-  move, so it runs nothing, and leaving it again marks it again.
+  copy, answers the same. An unreadable mark for this history refuses the session as well;
+  marks named for other histories are not read. Marks aren't backed up. Place gives chats from
+  the backup new identities, so they are usable unless the backup already held a freeze.
+  A leave mark alone does not reserve an address for Place; local session files and move fences still do.
+  Agent Coordination can settle that freeze or confirm a leave again. A local chat only copied
+  along keeps its mark. Undo carries the marks of the histories it brings back to their new
+  identities before installing them, including unreadable marks that must still keep a chat
+  closed. A leave of a history installed from the backup belongs to that copy, not the original.
 - **Who needs a part.** `part-names/<address of the part's session>/<address of the session that
   needs it>` is an empty file, written before the session that needs the part exists. A part is
   deleted only when none of these sessions has a head any more, or their heads say that they
   moved to another computer or into an archive. The folder is only an index of the
-  heads, and its existence says that it is complete. When it is missing, as after a restore from a
-  backup, broca reads the durable sessions' heads once after it starts and creates it. While a head
+  heads, and its existence says that it is complete. Place and Undo rename it to
+  `part-names.partial` before exchanging the heads. While the complete name is missing, broca
+  reads the durable sessions' heads after it starts and finishes the index. While a head
   can't be read the folder isn't created, and no part is released. Sessions whose files came back
   into a root that has the folder are added to it by `session.restore_from_backup`, before it
   repairs anything.

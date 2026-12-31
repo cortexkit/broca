@@ -27,6 +27,7 @@ use crate::cache::{CacheDeclaration, CacheDeclarer};
 use crate::executor::{RunExecutor, RunKind, StoreRunEnd, StoreRunJob, WarmError, WarmJob};
 use crate::registry::LineageRegistry;
 
+mod marked;
 mod restart_shapes;
 mod startup_shapes;
 
@@ -320,6 +321,7 @@ async fn side(
         .route_submission(
             &side.key,
             crate::session_cmd::ActorSend {
+                opening_agent_id: None,
                 list_wait: Default::default(),
                 session_class: None,
                 retention: None,
@@ -433,6 +435,7 @@ async fn an_automatic_session(
             .route_submission(
                 &key,
                 crate::session_cmd::ActorSend {
+                    opening_agent_id: None,
                     list_wait: Default::default(),
                     session_class: class.map(str::to_owned),
                     retention: None,

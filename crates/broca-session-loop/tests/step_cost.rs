@@ -15,7 +15,7 @@ use broca_protocol::{
 };
 use broca_session_loop::parts::MemoryParts;
 use broca_session_loop::run::Seams;
-use broca_session_loop::writer::Writer;
+use broca_session_loop::writer::{SendRecords, Writer};
 use broca_session_store::backend::{MemoryBackend, SessionAddr};
 use broca_session_store::fold::conversation::Conversation;
 use broca_session_store::fold::operations::Operations;
@@ -141,10 +141,29 @@ impl Writer for Counting<'_, '_> {
         Writer::caught_up(&mut *self.session).await
     }
 
-    async fn send_records(&mut self, submission_id: &str) -> Result<Vec<Record>, SessionError> {
+    fn names_selected_turn(&self) -> bool {
+        Writer::names_selected_turn(&*self.session)
+    }
+
+    fn names_refusal_mode(&self) -> bool {
+        Writer::names_refusal_mode(&*self.session)
+    }
+
+    fn watch_queue_boundary(
+        &self,
+        submission_ids: &[&str],
+    ) -> broca_session_loop::writer::QueueBoundary {
+        Writer::watch_queue_boundary(&*self.session, submission_ids)
+    }
+
+    async fn send_records(&mut self, submission_id: &str) -> Result<SendRecords, SessionError> {
         self.reads.send_records.fetch_add(1, Ordering::SeqCst);
         if self.hide_sends {
-            return Ok(Vec::new());
+            return Ok(SendRecords {
+                names_selected_turn: self.names_selected_turn(),
+                names_refusal_mode: self.names_refusal_mode(),
+                records: Ok(Vec::new()),
+            });
         }
         Writer::send_records(&mut *self.session, submission_id).await
     }
@@ -168,6 +187,10 @@ impl Writer for Counting<'_, '_> {
 
     fn session_id(&self) -> String {
         Writer::session_id(&*self.session)
+    }
+
+    fn account_history(&self) -> broca_session_store::codec::Id128 {
+        Writer::account_history(&*self.session)
     }
 
     fn next_seq(&self) -> u64 {
@@ -501,6 +524,9 @@ fn waiting_send(id: &str) -> Vec<Record> {
             sent_by: None,
         }),
         Record::QueuedSend(QueuedSend {
+            wait_for_account: None,
+            replaces_send_id: None,
+            refuse_spend_limit: None,
             media: Vec::new(),
             named_speaker: None,
             kept_notice: None,

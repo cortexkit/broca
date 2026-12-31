@@ -144,6 +144,7 @@ pub fn request_changed_error() -> ProviderError {
         affordable_max_tokens: None,
         account_continue: None,
         media_failure: None,
+        pool_reset: None,
         provider_details: None,
     }
 }

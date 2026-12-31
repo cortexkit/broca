@@ -59,6 +59,8 @@ fn start(run: &str) -> Record {
         kept_notice: None,
         imported_ids: None,
         render_identity: None,
+        model_follow: None,
+        refuse_spend_limit: None,
         message_marks: None,
         run_id: run.into(),
         model: model(),
@@ -661,6 +663,9 @@ fn sent_start(run: &str, submission: Option<&str>) -> Record {
 /// A send queued while a run runs, which the next run starts from.
 fn queued(submission: &str) -> Record {
     Record::QueuedSend(QueuedSend {
+        wait_for_account: None,
+        replaces_send_id: None,
+        refuse_spend_limit: None,
         submission_id: submission.into(),
         send_id: Some(format!("send-{submission}")),
         input: vec![Message::new(
@@ -738,6 +743,7 @@ fn assistant(run: &str, step: u64, content: Vec<ContentBlock>) -> Record {
 fn step_start(run: &str, step: u64) -> Record {
     Record::StepStart(StepStart {
         run_id: run.into(),
+        answer_check: None,
         step_id: step,
         mid: None,
         started_at_ms: None,

@@ -5,15 +5,21 @@ use broca_protocol::request::ModelHandle;
 use futures::executor::block_on;
 
 use super::{RevertRefusal, Reverted};
-use crate::backend::{MemoryBackend, SessionAddr, SessionBackend};
-use crate::codec::Message as _;
+use crate::backend::{LocalBackend, MemoryBackend, SessionAddr, SessionBackend};
+use crate::codec::{hex, Message as _};
 use crate::head::SessionTriple;
 use crate::idindex::IdKind;
 use crate::keys::{Cipher, DeploymentKey};
 use crate::record::{
-    Assistant, EntryFacts, Input, Placement, QueuedSend, Record, RunEnd, RunStart,
+    Assistant, EntryFacts, Input, ModelFollow, Placement, QueuedSend, Record, RunEnd, RunStart,
 };
+use crate::session::tests::billing_binding::{assert_binding, named_link};
+use crate::session::tests::session_hold::Root;
 use crate::session::{Session, SessionError, GRACE_MS};
+use broca_records::floor::{
+    read_floor, BILLING_BINDING_FEATURE, FEATURE_FLOOR_FILENAME, FORMAT_FLOOR_FILENAME,
+    MODEL_CHOICE_FEATURE,
+};
 
 cipher_tests!(
     a_revert_drops_what_the_session_kept_of_its_sealed_history,
@@ -25,6 +31,11 @@ cipher_tests!(
     a_revert_refuses_open_work_and_wrong_targets,
     a_revert_that_fails_before_its_commit_undoes_itself,
     a_crash_at_any_point_of_a_revert_loads_to_before_or_after_it,
+    session_hold_survives_transcript_undo,
+    selected_turn_revert_keeps_its_ended_send_and_reader_floor,
+    mixed_private_revert_checks_the_model_before_fencing_the_mode,
+    billing_binding_is_refused_as_revert_input_but_survives_transcript_undo,
+    payer_validity_revert_preserves_binding_but_revokes,
 );
 
 fn triple() -> SessionTriple {
@@ -54,6 +65,8 @@ fn start(run: &str, send: &str) -> Record {
         kept_notice: None,
         imported_ids: None,
         render_identity: None,
+        model_follow: None,
+        refuse_spend_limit: None,
         message_marks: None,
         run_id: run.into(),
         model: model(),
@@ -175,6 +188,290 @@ fn resend(run: &str, send: &str, text: &str) -> Vec<Record> {
     vec![start(run, send), input(run, text), facts(0, String::new())]
 }
 
+fn following_resend(tier: &str) -> Vec<Record> {
+    let mut records = resend("edited", "edit-send", "edited text");
+    let Record::RunStart(start) = &mut records[0] else {
+        unreachable!()
+    };
+    start.model_follow = Some(Box::new(ModelFollow {
+        tier: Some(tier.into()),
+    }));
+    records
+}
+
+struct RevertRoot(std::path::PathBuf);
+
+impl RevertRoot {
+    fn new() -> Self {
+        let label = hex(&crate::keys::random_id().0);
+        Self(broca_test_support::scratch_root().join(format!("revert-choice-{label}")))
+    }
+}
+
+impl Drop for RevertRoot {
+    fn drop(&mut self) {
+        broca_test_support::remove_rig_dir(&self.0);
+    }
+}
+
+fn selected_turn_revert_keeps_its_ended_send_and_reader_floor(cipher: Cipher) {
+    use crate::session::tests::selected_turn_append::{retract, selected};
+    use broca_records::floor::SELECTED_TURN_FEATURE;
+
+    block_on(async {
+        let root = RevertRoot::new();
+        let store = LocalBackend::new(&root.0);
+        let key = deployment(cipher);
+        let mut session = Session::create(&store, addr(), triple(), &key, false)
+            .await
+            .unwrap();
+        let (mids, _) = runs(&mut session, 0, 2).await;
+        let id = "guard-before-revert";
+        let records = [selected(id), retract(id, false)];
+        let seq = session.append(&records, true).await.unwrap();
+        let result = session
+            .revert(
+                &mids[2],
+                resend("edited", "edits", "edited text"),
+                None,
+                1000,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(result, Reverted::Applied { ordinal: 3, .. }));
+        session.close().await.unwrap();
+
+        let session = Session::load(&store, addr(), &triple(), &key)
+            .await
+            .unwrap();
+        assert_eq!(session.head().features, [SELECTED_TURN_FEATURE]);
+        assert!(read_floor(&root.0.join(FEATURE_FLOOR_FILENAME))
+            .unwrap()
+            .contains(SELECTED_TURN_FEATURE));
+        assert!(session.operations.queue.is_empty());
+        assert_eq!(
+            session.find_id(IdKind::SubmissionId, id).await.unwrap(),
+            [(seq, records[0].clone()), (seq + 1, records[1].clone())]
+        );
+    });
+}
+
+#[test]
+fn following_resend_fences_an_unmarked_chat_and_survives_reopen() {
+    block_on(async {
+        let root = RevertRoot::new();
+        let store = LocalBackend::new(&root.0);
+        let key = deployment(Cipher::None);
+        let mut session = Session::create(&store, addr(), triple(), &key, false)
+            .await
+            .unwrap();
+        let (mids, _) = runs(&mut session, 0, 2).await;
+        let floor = root.0.join(FEATURE_FLOOR_FILENAME);
+        assert!(session.head().features.is_empty());
+        assert!(read_floor(&floor).unwrap().is_empty());
+
+        let result = session
+            .revert(&mids[2], following_resend("standard"), None, 1_000)
+            .await
+            .unwrap();
+        let Reverted::Applied {
+            ordinal: 3, mid, ..
+        } = result
+        else {
+            panic!("expected a revert at the second input, got {result:?}");
+        };
+        assert!(
+            read_floor(&floor).unwrap().contains(MODEL_CHOICE_FEATURE),
+            "revert must raise the root feature floor"
+        );
+        assert_eq!(
+            std::fs::read(root.0.join(FORMAT_FLOOR_FILENAME)).unwrap(),
+            b"{\"floors\":{\"sessions\":35}}\n"
+        );
+        let (bytes, _) = store.read_head(&addr()).await.unwrap().unwrap();
+        assert_eq!(
+            crate::head::open(&bytes, &key).unwrap().0.features,
+            [MODEL_CHOICE_FEATURE]
+        );
+        session.close().await.unwrap();
+        drop(store);
+
+        let store = LocalBackend::new(&root.0);
+        let mut session = Session::load(&store, addr(), &triple(), &key)
+            .await
+            .unwrap();
+        assert_eq!(session.find_message(&mid).await.unwrap(), Some(3));
+        let found = session.find_id(IdKind::SendId, "edit-send").await.unwrap();
+        let [(seq, Record::RunStart(start))] = &found[..] else {
+            panic!("the edit must resolve to its run start");
+        };
+        assert_eq!(
+            start
+                .model_follow
+                .as_ref()
+                .and_then(|follow| follow.tier.as_deref()),
+            Some("standard")
+        );
+        // A retry is acknowledged by its send id even if the resend is no longer eligible.
+        let again = session
+            .revert(&mids[2], following_resend("invalid"), None, 1_001)
+            .await;
+        assert!(
+            matches!(again, Ok(Reverted::Already { seq: used }) if used == *seq),
+            "{again:?}"
+        );
+        session.close().await.unwrap();
+    });
+}
+
+#[test]
+fn invalid_following_resend_never_publishes_intent_or_feature() {
+    block_on(async {
+        let root = RevertRoot::new();
+        let store = LocalBackend::new(&root.0);
+        let key = deployment(Cipher::None);
+        let mut session = Session::create(&store, addr(), triple(), &key, false)
+            .await
+            .unwrap();
+        let (mids, _) = runs(&mut session, 0, 1).await;
+        let before = store.read_head(&addr()).await.unwrap();
+        let (log, _) = session.open_log();
+        let log_bytes = || async {
+            let end = store.log_end(&addr(), &log).await.unwrap();
+            store.read_log(&addr(), &log, 0..end).await.unwrap()
+        };
+        let original_log = log_bytes().await;
+        let at = session.next_seq();
+
+        let wrong_target = session
+            .revert(&mids[1], following_resend("standard"), None, 1_000)
+            .await;
+        assert!(
+            matches!(
+                wrong_target,
+                Err(SessionError::RevertRefused(RevertRefusal::NotRunInput))
+            ),
+            "{wrong_target:?}"
+        );
+        assert_eq!(store.read_head(&addr()).await.unwrap(), before);
+        assert!(read_floor(&root.0.join(FEATURE_FLOOR_FILENAME))
+            .unwrap()
+            .is_empty());
+
+        let invalid = session
+            .revert(&mids[0], following_resend("invalid"), None, 1_000)
+            .await;
+        assert!(
+            log_bytes().await == original_log,
+            "a refused resend must not write a change intent"
+        );
+        assert!(
+            matches!(invalid, Err(SessionError::InvalidModelChoice(_))),
+            "{invalid:?}"
+        );
+        assert_eq!(store.read_head(&addr()).await.unwrap(), before);
+        assert!(session.head().features.is_empty());
+        assert!(read_floor(&root.0.join(FEATURE_FLOOR_FILENAME))
+            .unwrap()
+            .is_empty());
+        assert!(!root.0.join(FORMAT_FLOOR_FILENAME).exists());
+        assert_eq!(session.next_seq(), at);
+        assert!(session.operations.open_change.is_none());
+        assert!(!session.poisoned());
+        session
+            .revert(
+                &mids[0],
+                resend("edited", "edit-send", "unmarked edit"),
+                None,
+                1_001,
+            )
+            .await
+            .unwrap();
+        assert!(session.head().features.is_empty());
+        session.close().await.unwrap();
+    });
+}
+
+fn mixed_private_revert_checks_the_model_before_fencing_the_mode(cipher: Cipher) {
+    use crate::session::tests::publication::Snapshot;
+    use broca_records::floor::PREPAID_REFUSAL_FEATURE;
+
+    block_on(async {
+        let root = RevertRoot::new();
+        let store = LocalBackend::new(&root.0);
+        let key = deployment(cipher);
+        let mut session = Session::create(&store, addr(), triple(), &key, false)
+            .await
+            .unwrap();
+        let (mids, _) = runs(&mut session, 0, 1).await;
+        let before = Snapshot::read(&session, &root.0).await;
+        let resend = |tier| {
+            let mut records = following_resend(tier);
+            let Record::RunStart(start) = &mut records[0] else {
+                unreachable!();
+            };
+            start.refuse_spend_limit = Some(true);
+            records
+        };
+        assert!(matches!(
+            session
+                .revert(&mids[0], resend("invalid"), None, 1_000)
+                .await,
+            Err(SessionError::InvalidModelChoice(_))
+        ));
+        assert_eq!(Snapshot::read(&session, &root.0).await, before);
+        assert!(matches!(
+            session
+                .revert(&mids[0], resend("standard"), None, 1_000)
+                .await
+                .unwrap(),
+            Reverted::Applied { .. }
+        ));
+        assert!(session.head().names(PREPAID_REFUSAL_FEATURE));
+        assert!(session.head().names(MODEL_CHOICE_FEATURE));
+    });
+}
+
+#[test]
+fn spend_mode_revert_validates_and_names_a_marked_resend() {
+    block_on(async {
+        let backend = MemoryBackend::default();
+        let key = deployment(Cipher::None);
+        let mut session = Session::create(&backend, addr(), triple(), &key, false)
+            .await
+            .unwrap();
+        let (mids, _) = runs(&mut session, 0, 1).await;
+        let marked = |mode| {
+            let mut records = resend("edited", "edit-send", "edited text");
+            let Record::RunStart(start) = &mut records[0] else {
+                unreachable!()
+            };
+            start.refuse_spend_limit = Some(mode);
+            records
+        };
+        let first = session.next_seq();
+        let feature = broca_records::floor::PREPAID_REFUSAL_FEATURE;
+        let result = session.revert(&mids[0], marked(false), None, 100).await;
+        assert!(
+            matches!(result, Err(SessionError::Fold(why)) if why.contains("InvalidRefuseSpendLimit"))
+        );
+        assert_eq!(session.next_seq(), first);
+        assert!(!session.head().names(feature));
+
+        session
+            .revert(&mids[0], marked(true), None, 100)
+            .await
+            .unwrap();
+        assert!(session.head().names(feature));
+        session.close().await.unwrap();
+        let opened = Session::load(&backend, addr(), &triple(), &key)
+            .await
+            .unwrap();
+        let run = opened.operations.run.as_ref().unwrap();
+        assert_eq!(run.start.as_ref().unwrap().refuse_spend_limit, Some(true));
+    });
+}
+
 fn texts(messages: &[std::sync::Arc<Message>]) -> Vec<String> {
     messages
         .iter()
@@ -264,6 +561,129 @@ fn a_revert_drops_what_the_session_kept_of_its_sealed_history(cipher: Cipher) {
             2
         );
         assert_eq!(session.kept_sealed_entries(), 1);
+    });
+}
+
+fn session_hold_survives_transcript_undo(cipher: Cipher) {
+    let backend = MemoryBackend::default();
+    block_on(async {
+        let key = deployment(cipher);
+        let mut session = Session::create(&backend, addr(), triple(), &key, false)
+            .await
+            .unwrap();
+        let (mids, _) = runs(&mut session, 0, 3).await;
+        session
+            .append(
+                &[Record::SessionHold(crate::record::SessionHold {
+                    on: true,
+                    rev: 12,
+                    reason: Some("owner_hold".into()),
+                    at_ms: 100,
+                })],
+                true,
+            )
+            .await
+            .unwrap();
+        let expected = session.operations.session_hold().unwrap().clone();
+        session
+            .revert(&mids[2], resend("r9", "s9", "edited"), None, 2_000)
+            .await
+            .unwrap();
+        assert!(session.entry_by_mid(&mids[4]).await.unwrap().is_none());
+        assert_eq!(session.operations.session_hold(), Some(&expected));
+        session.close().await.unwrap();
+        let loaded = Session::load(&backend, addr(), &triple(), &key)
+            .await
+            .unwrap();
+        assert_eq!(loaded.operations.session_hold(), Some(&expected));
+        loaded.close().await.unwrap();
+    });
+}
+
+fn billing_binding_is_refused_as_revert_input_but_survives_transcript_undo(cipher: Cipher) {
+    block_on(async {
+        let root = Root::new();
+        let store = LocalBackend::new(&root.0);
+        let key = deployment(cipher);
+        let mut session = Session::create(&store, addr(), triple(), &key, false)
+            .await
+            .unwrap();
+        let plain_resend = || resend("r9", "s9", "edited");
+        let mut bad_resend = plain_resend();
+        bad_resend.push(named_link(false));
+        let (log, offset) = session.open_log();
+        let head = store.read_head(&addr()).await.unwrap();
+        let bytes = store.read_log(&addr(), &log, 0..offset).await.unwrap();
+        let live = session.operations.encode();
+        let window = session.conversation.encode();
+        let bad = session.revert("unused", bad_resend, None, 100).await;
+        assert!(matches!(
+            bad,
+            Err(SessionError::RevertRefused(RevertRefusal::BadResend(_)))
+        ));
+        let bad = session
+            .revert_carrying("unused", plain_resend(), &[named_link(false)], None, 100)
+            .await;
+        assert!(
+            matches!(bad, Err(SessionError::Fold(why)) if why == "an undo carries only compaction views")
+        );
+        assert_eq!(store.read_head(&addr()).await.unwrap(), head);
+        assert_eq!(store.log_end(&addr(), &log).await.unwrap(), offset);
+        assert_eq!(
+            store.read_log(&addr(), &log, 0..offset).await.unwrap(),
+            bytes
+        );
+        assert_eq!(session.operations.encode(), live);
+        assert_eq!(session.conversation.encode(), window);
+        assert!(root.features().is_empty());
+
+        session.append(&[named_link(false)], true).await.unwrap();
+        let (mids, _) = runs(&mut session, 0, 3).await;
+        let latch = named_link(true);
+        session
+            .append(std::slice::from_ref(&latch), true)
+            .await
+            .unwrap();
+        session
+            .revert(&mids[2], plain_resend(), None, 200)
+            .await
+            .unwrap();
+        assert!(session.entry_by_mid(&mids[4]).await.unwrap().is_none());
+        assert_binding(&session.operations.owner, &latch);
+        assert_eq!(root.features(), [BILLING_BINDING_FEATURE]);
+        assert!(session.head().names(BILLING_BINDING_FEATURE));
+        session.close().await.unwrap();
+        let reopened = Session::load(&store, addr(), &triple(), &key)
+            .await
+            .unwrap();
+        assert_binding(&reopened.operations.owner, &latch);
+        assert!(reopened.head().names(BILLING_BINDING_FEATURE));
+        reopened.close().await.unwrap();
+    });
+}
+
+fn payer_validity_revert_preserves_binding_but_revokes(cipher: Cipher) {
+    block_on(async {
+        let store = MemoryBackend::default();
+        let mut session = Session::create(&store, addr(), triple(), &deployment(cipher), false)
+            .await
+            .unwrap();
+        let binding = named_link(false);
+        session
+            .append(std::slice::from_ref(&binding), false)
+            .await
+            .unwrap();
+        let (mids, _) = runs(&mut session, 0, 3).await;
+        let token = session.issue_payer_validity_token().unwrap();
+        assert!(token.is_valid());
+        session
+            .revert(&mids[2], resend("r9", "s9", "edited"), None, 200)
+            .await
+            .unwrap();
+        assert_eq!(session.head().history_version, 1);
+        assert_binding(&session.operations.owner, &binding);
+        assert!(session.issue_payer_validity_token().unwrap().is_valid());
+        assert!(!token.is_valid());
     });
 }
 
@@ -484,6 +904,9 @@ fn a_revert_refuses_open_work_and_wrong_targets(cipher: Cipher) {
         session
             .append(
                 &[Record::QueuedSend(QueuedSend {
+                    wait_for_account: None,
+                    replaces_send_id: None,
+                    refuse_spend_limit: None,
                     named_speaker: None,
                     kept_notice: None,
                     media: Vec::new(),

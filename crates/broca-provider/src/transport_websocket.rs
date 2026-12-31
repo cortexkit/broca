@@ -759,6 +759,7 @@ struct SendCommand {
     response_create: bool,
     /// Asked by the pump right before the write, however long the command was queued.
     check: super::send_check::SendCheck,
+    handoff_claim: Option<Box<dyn HandoffClaim>>,
     claim: Arc<FrameClaim>,
     result: oneshot::Sender<Result<Instant, SendFailure>>,
 }
@@ -1053,6 +1054,13 @@ where
                             continue;
                         }
                         // Nothing may be awaited between the check's yes and the write.
+                        if let Some(handoff_claim) = command.handoff_claim {
+                            if command.claim.is_revoked() { continue; }
+                            if let Err(error) = handoff_claim.claim() {
+                                let _ = command.result.send(Err(SendFailure::NotAllowed(Box::new(error))));
+                                continue;
+                            }
+                        }
                         if !command.claim.begin_write() { continue; }
                         let result = stream.send(Message::Text(command.text.into())).await
                             .map(|()| Instant::now())
@@ -1470,6 +1478,15 @@ async fn drive_socket(
     if trace.attempt_hook.is_some() {
         trace.reserve_send(request, text.len(), false).await?;
     }
+    let handoff_claim = if client.send_check.has_handoff() {
+        // A cancelled or refused preparation must not record the upgrade as a model response.
+        trace.http_status = None;
+        let claim = trace.prepare_handoff(client).await?;
+        trace.http_status = Some(101);
+        claim
+    } else {
+        None
+    };
     trace.sent_at_ms = Some(if request.codex_wire {
         send_started_at_ms
     } else {
@@ -1493,7 +1510,8 @@ async fn drive_socket(
                 quota_observer: request.quota_observer.clone(),
                 text,
                 response_create: true,
-                check: client.send_check.clone(),
+                check: client.send_check.catalog_only(),
+                handoff_claim,
                 claim,
                 result,
             })
@@ -2152,6 +2170,7 @@ mod pump_tests {
             text: "test-payload".repeat(4),
             response_create: false,
             check: Default::default(),
+            handoff_claim: None,
             claim: Default::default(),
             result,
         })
@@ -2277,6 +2296,7 @@ mod pump_tests {
                 text: "other".into(),
                 response_create: false,
                 check: Default::default(),
+                handoff_claim: None,
                 claim: Default::default(),
                 result,
             })
@@ -2496,6 +2516,7 @@ mod pump_tests {
             text: "next".into(),
             response_create: false,
             check: Default::default(),
+            handoff_claim: None,
             claim: Default::default(),
             result,
         })
@@ -2919,6 +2940,7 @@ async fn quota_websocket_reuse_updates_or_removes_run_attribution() {
                 text: "{}".into(),
                 response_create: true,
                 check: Default::default(),
+                handoff_claim: None,
                 claim: Default::default(),
                 result,
             })

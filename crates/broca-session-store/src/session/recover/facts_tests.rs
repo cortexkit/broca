@@ -189,6 +189,9 @@ fn sent(text: &str, placement: Placement, receipt: u64) -> Record {
 
 fn queued(submission: &str, send_id: Option<&str>) -> Record {
     Record::QueuedSend(QueuedSend {
+        wait_for_account: None,
+        replaces_send_id: None,
+        refuse_spend_limit: None,
         submission_id: submission.into(),
         send_id: send_id.map(Into::into),
         input: Vec::new(),

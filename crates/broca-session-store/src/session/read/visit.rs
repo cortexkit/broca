@@ -3,6 +3,60 @@
 use super::*;
 
 impl<B: SessionBackend> Session<B> {
+    /// Walk a stopped chat's complete ledger batches before replacing it. A torn
+    /// append above the synced length cannot contain an accepted send: sends are
+    /// acknowledged only after syncing. Require the same file length and complete
+    /// end as at open; the caller checks the source bytes under the replacement lock.
+    pub async fn visit_complete_ledger(
+        &self,
+        visit: impl FnMut(&Record),
+    ) -> Result<(), SessionError> {
+        self.visit_ledger(true, visit).await
+    }
+
+    /// A move export must end at a complete batch; it carries transcript as well as sends.
+    pub(in crate::session) async fn visit_intact_ledger(
+        &self,
+        visit: impl FnMut(&Record),
+    ) -> Result<(), SessionError> {
+        self.visit_ledger(false, visit).await
+    }
+
+    async fn visit_ledger(
+        &self,
+        allow_torn_end: bool,
+        mut visit: impl FnMut(&Record),
+    ) -> Result<(), SessionError> {
+        self.storage_read()?;
+        let mut last = 0;
+        self.visit_sealed_with(0, u64::MAX, &[Stream::Ledger], None, true, |seq, record| {
+            visit(&record);
+            last = seq;
+        })
+        .await?;
+        // A seal may leave copies of older records in the open log.
+        let complete_end = self.position().len;
+        let file_len = self.viewed_log_len.unwrap_or(complete_end);
+        let log = self
+            .place()
+            .visit_open_batches_at_len(Some(file_len), |batch| {
+                for (seq, record) in &batch.records {
+                    if *seq > last && record.stream() == Stream::Ledger {
+                        visit(record);
+                    }
+                }
+            })
+            .await?;
+        if log.complete_through != complete_end
+            || (!allow_torn_end && !matches!(log.end, crate::log::LogEnd::Clean))
+        {
+            return Err(SessionError::Fold(
+                "the outgoing chat ledger is incomplete or changed".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Visits the kept records of the ledger segments, transcript segments, then the open log.
     /// Sequence numbers can interleave between these streams. A visitor must not publish its
     /// results until the read succeeds: later blocks can still fail integrity checks.

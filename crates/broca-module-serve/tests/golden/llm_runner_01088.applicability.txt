@@ -1,0 +1,17 @@
+N/A adopt_import_gives_the_plan: missing groups: adopt_import
+N/A adopt_import_admits_the_senders: missing groups: adopt_import
+N/A adopt_import_refusal_writes_nothing: missing groups: adopt_import
+N/A adopt_import_repeat_and_drift: missing groups: adopt_import
+N/A adopt_import_non_owner_refused: missing groups: adopt_import
+N/A wait_for_account_pending_awaits: missing groups: wait_for_account
+N/A wait_for_account_head_waiting_send: missing groups: wait_for_account
+N/A wait_for_account_delivered_once: missing groups: wait_for_account
+N/A wait_for_account_repeat_keeps_first_decision: missing groups: wait_for_account
+N/A wait_for_account_repeat_after_refusal: missing groups: wait_for_account
+N/A wait_for_account_order: missing groups: wait_for_account
+N/A wait_for_account_absent_refuses: missing groups: wait_for_account
+N/A wait_for_account_final_refusals: missing groups: wait_for_account
+N/A wait_for_account_invalid_refused: missing groups: wait_for_account
+N/A wait_for_account_retract: missing groups: wait_for_account
+N/A wait_for_account_expires_at_ms: missing groups: wait_for_account
+N/A wait_for_account_session_hold: missing groups: wait_for_account, session_hold

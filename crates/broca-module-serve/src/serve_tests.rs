@@ -361,6 +361,7 @@ impl ServeHandler for ImportLogHandler {
 
 fn import_log_bind() -> BindObservation {
     BindObservation {
+        opening_agent_id: None,
         principal: Some(broca_protocol::BindPrincipal::Reserved {
             module_id: "prefrontal-core".into(),
         }),
@@ -580,6 +581,7 @@ async fn refused_inline_import_logs_code_and_field() {
 async fn an_unscoped_file_import_logs_scope_required() {
     let session = BrocaBindIdentity::new("/private/project", "runner", "import-log");
     let bind = BindObservation {
+        opening_agent_id: None,
         principal: Some(broca_protocol::BindPrincipal::Reserved {
             module_id: "prefrontal-core".into(),
         }),
@@ -1473,6 +1475,214 @@ async fn a_source_less_run_result_uses_the_generic_frame_limit_error() {
 }
 
 #[tokio::test]
+async fn replaced_chat_outcome_unknown_is_a_terminal_refusal_on_all_send_routes() {
+    use cortexkit_role_llm_runner::errors::{is_retryable, is_retryable_with_detail, is_wait};
+    use serde_json::json;
+    use tracing::instrument::WithSubscriber;
+    use tracing_subscriber::prelude::*;
+
+    let session = BrocaBindIdentity::new(
+        broca_protocol::session::UNSCOPED_SESSION_ROOT,
+        "runner",
+        "replaced-chat",
+    );
+    let principal = broca_protocol::BindPrincipal::Reserved {
+        module_id: "synthetic-sender".into(),
+    };
+    let rig = ReplacedChatRig::new(&session, "displaced-send", &principal).await;
+    let bind = BindObservation {
+        principal: Some(principal),
+        ..Default::default()
+    };
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = tracing::Dispatch::new(
+        tracing_subscriber::registry()
+            .with(tracing_subscriber::EnvFilter::new("info"))
+            .with(RequestLogCapture(events.clone())),
+    );
+
+    for (method, params) in [
+        (
+            OP_SEND,
+            json!({
+                "send_id": "displaced-send", "prompt": "a synthetic message",
+                "model": {"provider": "mock", "model": "model"}, "delivery": "queue"
+            }),
+        ),
+        (OP_SEND_STATUS, json!({"send_id": "displaced-send"})),
+        (OP_SESSION_SEND_STATUS, json!({"send_id": "displaced-send"})),
+    ] {
+        let (writer, mut frames) = broca_diagnostics::channel(2, Arc::default());
+        execute_route_request(
+            RouteRequest {
+                method: method.into(),
+                params,
+            },
+            &writer,
+            PROTOCOL_VERSION,
+            7,
+            3,
+            11,
+            &session,
+            &bind,
+            &rig.registry,
+            None,
+        )
+        .with_subscriber(subscriber.clone())
+        .await
+        .unwrap();
+        let frame = next_written(&mut frames).await;
+        assert_eq!(
+            (frame.header.ty, frame.header.corr),
+            (FrameType::Error, 11),
+            "{method}"
+        );
+        let body: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
+        assert_eq!(
+            body,
+            json!({
+                "code": "outcome_unknown",
+                "message": "This chat was replaced. The message may already have run.",
+                "detail": {"class": "permanent"}
+            }),
+            "{method}"
+        );
+
+        let code = REPLACED_CHAT_OUTCOME_UNKNOWN_REFUSAL.0;
+        assert_eq!(body["code"], code);
+        assert!(!is_retryable(code));
+        assert!(!is_retryable_with_detail(code, body.get("detail")));
+        assert!(!is_wait(code));
+        assert!(frames.try_recv().is_err(), "{method}");
+    }
+
+    rig.close().await;
+    let events = events.lock().unwrap();
+    let refusals: Vec<_> = events
+        .iter()
+        .filter(|log| log.target == "session.send")
+        .collect();
+    assert_eq!(refusals.len(), 1, "{events:?}");
+    assert_eq!(
+        refusals[0].fields,
+        [
+            ("session_ref", "replaced-chat"),
+            ("send_id", "displaced-send"),
+            ("delivery_mode", "queue"),
+            ("refusal_code", "outcome_unknown"),
+            ("class", "permanent"),
+            ("field", ""),
+            ("message", "session.send refused"),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.into(), value.into()))
+        .collect()
+    );
+}
+
+pub(crate) struct ReplacedChatRig {
+    root: std::path::PathBuf,
+    pub(crate) registry: Arc<LineageRegistry>,
+}
+
+impl ReplacedChatRig {
+    pub(crate) async fn new(
+        chat: &BrocaBindIdentity,
+        send_id: &str,
+        sender: &broca_protocol::BindPrincipal,
+    ) -> Self {
+        use broca_module::store_open::{triple, StoreRuntime, StoreSlot};
+        use broca_module::store_status::outgoing::{Fingerprints, Snapshot};
+        use broca_records::session_storage::StorageClass;
+        use broca_session_store::backend::{LocalBackend, MemoryBackend, SessionAddr};
+        use broca_session_store::keys::{Cipher, DeploymentKey};
+        use broca_session_store::record::{QueuedSend, Record};
+        use broca_session_store::session::Session;
+
+        struct NoModel;
+        #[async_trait::async_trait]
+        impl broca_module::executor::RunExecutor for NoModel {}
+
+        let root = broca_test_support::scratch_root().join(format!(
+            "replaced-chat-{}-{}",
+            std::process::id(),
+            broca_core::session_addr(chat)
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let triple = triple(chat);
+        let addr = SessionAddr(broca_core::session_addr(chat));
+        let key = DeploymentKey::new(1, &[7; 32]).creating(Cipher::None);
+        let displaced = MemoryBackend::default();
+        let mut outgoing = Session::create(&displaced, addr.clone(), triple.clone(), &key, false)
+            .await
+            .unwrap();
+        outgoing
+            .append(
+                &[Record::QueuedSend(QueuedSend {
+                    wait_for_account: None,
+                    replaces_send_id: None,
+                    refuse_spend_limit: None,
+                    submission_id: "sub-displaced".into(),
+                    send_id: Some(send_id.into()),
+                    receipt: Some(serde_json::json!({"principal": sender}).into()),
+                    input: vec![],
+                    setup: vec![],
+                    media: vec![],
+                    named_speaker: None,
+                    kept_notice: None,
+                    written_at_ms: None,
+                    ts_ms: None,
+                    request: None,
+                    delivery: None,
+                    message_marks: None,
+                })],
+                true,
+            )
+            .await
+            .unwrap();
+        outgoing.close().await.unwrap();
+        let view = Session::view(&displaced, addr.clone(), &triple, &key)
+            .await
+            .unwrap();
+        let batch = Fingerprints::collect(&view).await.unwrap();
+
+        // The installed session exists, but it does not contain the displaced copy's receipts.
+        let installed =
+            LocalBackend::for_state_root(StorageClass::Ordinary.store_root(&root), &root);
+        let live = Session::create(installed, addr, triple, &key, false)
+            .await
+            .unwrap();
+        live.close().await.unwrap();
+        let executor = Arc::new(NoModel);
+        let idle = std::time::Duration::from_secs(60);
+        let runtime = StoreRuntime::open(&root, key, executor.clone(), idle)
+            .await
+            .unwrap()
+            .with_outgoing_receipts(Snapshot::for_exchange(std::num::NonZeroU128::MIN, [batch]));
+        let leases = Arc::new(broca_core::FileLeaseStore::new(root.join("leases")));
+        let registry = Arc::new(LineageRegistry::new(Arc::new(
+            broca_module::DefaultOpener::new(
+                leases.clone(),
+                executor,
+                Arc::new(StoreSlot::loaded(Arc::new(runtime))),
+            )
+            .with_idle_ttl(idle),
+        )));
+        // Completion requests carry a retention policy even when the session already exists.
+        registry.set_retention_service(Arc::new(
+            broca_module::retention::RetentionService::new(&root, leases).unwrap(),
+        ));
+        Self { root, registry }
+    }
+
+    pub(crate) async fn close(self) {
+        assert!(self.registry.stop_and_seal().await);
+        drop(self.registry);
+        broca_test_support::remove_rig_dir(&self.root);
+    }
+}
+
+#[tokio::test]
 async fn ended_ordered_send_retries_are_successful_terminal_replies() {
     let (tx, mut rx) = broca_diagnostics::channel(1, Arc::default());
     for outcome in ["superseded", "expired"] {
@@ -2234,7 +2444,7 @@ impl BindIngress {
         .expect("bind authorization did not finish")
         .unwrap()
         .unwrap();
-        finish_bind(completed, &self.writer, &mut self.routes)
+        finish_bind(completed, &self.writer, &mut self.routes, &self.registry)
             .await
             .unwrap();
     }
@@ -2300,6 +2510,36 @@ impl Drop for BindIngress {
 fn held_bind_registry() -> (BindIngress, Arc<HeldBindRead>, ReleaseBindRead) {
     let (registry, store, release) = held_bind_registry_answering(None);
     (BindIngress::new(registry), store, release)
+}
+
+#[tokio::test]
+async fn unfinished_restore_reports_health_and_refuses_before_address_lookup() {
+    let (mut ingress, _store, _release) = held_bind_registry();
+    ingress.routes.startup_block = Some(StartupBlock::RESTORE);
+    for epoch in 1..=2 {
+        ingress.bind(epoch, "blocked", true).await;
+        let reply = next_written(&mut ingress.written).await;
+        assert_eq!(reply.header.ty, FrameType::Error);
+        let error: ErrorBody = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(error.code, "restore_unfinished");
+        assert!(ingress.routes.by_channel.is_empty());
+        assert!(ingress.routes.pending_binds.is_empty());
+        assert!(ingress.routes.bind_tasks.is_empty());
+
+        let body = serde_json::to_vec(&ModuleControlRequest::HealthCheck {}).unwrap();
+        ingress
+            .frame(Frame::build(FrameType::Request, control_flags(), 0, 0, 20, body).unwrap())
+            .await;
+        let reply = next_written(&mut ingress.written).await;
+        assert_eq!(reply.header.ty, FrameType::Response);
+        let health: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(health["status"], "failing");
+        assert_eq!(health["detail"], "restore_unfinished");
+        assert_eq!(
+            health["summary"],
+            "The chat restore or Undo did not finish. Run `ck restore`."
+        );
+    }
 }
 
 #[tokio::test]
@@ -2974,6 +3214,7 @@ async fn pending_bind_goodbye_cannot_publish_a_late_ack() {
             epoch: 1,
             identity: BrocaBindIdentity::new("/tmp/project-a", "runner", "late-bind"),
             bind: BindObservation {
+                opening_agent_id: None,
                 management: true,
                 agent_data: false,
                 role: RouteRole::LlmRunner,
@@ -2987,9 +3228,11 @@ async fn pending_bind_goodbye_cannot_publish_a_late_ack() {
             },
             cancel,
             refusal: Ok(None),
+            payer: bind_payer::Completion::default(),
         },
         &writer,
         &mut routes,
+        &registry,
     )
     .await
     .unwrap();
@@ -3092,6 +3335,121 @@ async fn bind_test_route(daemon: &mut tokio::io::DuplexStream, session: &str) {
 
 async fn test_request(daemon: &mut tokio::io::DuplexStream, method: &str, corr: u64) {
     test_request_with(daemon, method, corr, serde_json::Value::Null).await;
+}
+
+#[tokio::test]
+async fn ended_cards_role_and_health_report_the_activation_result() {
+    use broca_module::{
+        late_results_store::{
+            spending::{ConfirmedWithdrawal, Withdrawal},
+            LateResultsStore,
+        },
+        spend_card::{
+            delivery::{Controller, ReconcileOutcome, Reconciliation, SendOutcome, Transport},
+            Startup,
+        },
+    };
+    use cortexkit_role_llm_runner::capabilities::CARD_WITHDRAWAL;
+    use serde_json::{json, Value};
+
+    struct Unused;
+    #[async_trait::async_trait]
+    impl Transport for Unused {
+        async fn send(&self, _: &ConfirmedWithdrawal) -> SendOutcome {
+            panic!("discovery does not send withdrawals")
+        }
+    }
+    #[async_trait::async_trait]
+    impl Reconciliation for Unused {
+        async fn reconcile(&self, _: &Withdrawal) -> ReconcileOutcome {
+            panic!("discovery does not reconcile preparations")
+        }
+    }
+
+    let root = broca_test_support::scratch_root().join("ended-card-health");
+    std::fs::create_dir_all(&root).unwrap();
+    let store = Arc::new(LateResultsStore::open(&root.join("late-results.db")).unwrap());
+    let controller = Arc::new(Controller::new(
+        store.clone(),
+        Arc::new(Unused),
+        Arc::new(Unused),
+    ));
+    controller.startup_barrier().await.unwrap();
+    let mut baseline_health = None;
+    for (enabled, status) in [
+        (false, None),
+        (false, Some(Err("startup_barrier_failed"))),
+        (true, Some(Ok(controller.clone()))),
+    ] {
+        let registry = Arc::new(test_registry(LineageRegistry::new(Arc::new(
+            RefusingOpener,
+        ))));
+        if let Some(status) = status {
+            let startup = Startup::default();
+            startup.finish(status);
+            registry.set_spending_card_startup(startup);
+        }
+        let (mut daemon, module) = tokio::io::duplex(64 * 1024);
+        let (reader, writer) = tokio::io::split(module);
+        let serving = tokio::spawn(serve_connection(
+            reader,
+            writer,
+            "broca",
+            registry.clone(),
+            registry,
+            VaultGauge::not_in_use(),
+        ));
+        bind_test_route(&mut daemon, "ended-card-discovery").await;
+        test_request(&mut daemon, OP_ROLE_DESCRIBE, 3).await;
+        let reply = read_frame(&mut daemon).await.unwrap().unwrap();
+        assert_eq!(reply.header.ty, FrameType::Response);
+        let body: Value = serde_json::from_slice(&reply.body).unwrap();
+        let describe =
+            cortexkit_role_llm_runner::describe::check_describe(&body["result"]).unwrap();
+        assert_eq!(
+            describe
+                .capabilities
+                .iter()
+                .filter(|name| *name == CARD_WITHDRAWAL)
+                .count(),
+            usize::from(enabled)
+        );
+
+        let health_request = Frame::build(
+            FrameType::Request,
+            control_flags(),
+            0,
+            0,
+            4,
+            serde_json::to_vec(&ModuleControlRequest::HealthCheck {}).unwrap(),
+        )
+        .unwrap();
+        write_frame(&mut daemon, &health_request).await.unwrap();
+        let health = read_frame(&mut daemon).await.unwrap().unwrap();
+        assert_eq!(health.header.ty, FrameType::Response);
+        let body: Value = serde_json::from_slice(&health.body).unwrap();
+        match baseline_health.as_ref() {
+            None => {
+                assert!(body["metrics"].get("ended_cards").is_none());
+                baseline_health = Some(body);
+            }
+            Some(baseline) => {
+                assert_eq!(body["status"], baseline["status"]);
+                assert_eq!(body["detail"], baseline["detail"]);
+                let expected = if enabled {
+                    json!(controller.counts())
+                } else {
+                    json!({"reason":"startup_barrier_failed"})
+                };
+                assert_eq!(body["metrics"]["ended_cards"], expected);
+            }
+        }
+        drop(daemon);
+        serving.await.unwrap().unwrap();
+    }
+    drop(controller);
+    drop(store);
+    broca_test_support::remove_rig_dir(&root);
 }
 
 async fn test_request_with(
@@ -3636,6 +3994,7 @@ async fn test_frame_loop<H: ServeHandler + 'static>(
     scope_describer: Option<Arc<broca_subc::ModuleScopeDescriber>>,
 ) -> Result<ServeEnd, ServeIoError> {
     let services = connection::Services {
+        startup_block: None,
         module_id: "broca".into(),
         handler,
         health_registry: Arc::new(test_registry(LineageRegistry::new(Arc::new(
@@ -3660,6 +4019,7 @@ async fn test_frame_loop<H: ServeHandler + 'static>(
         None,
         None,
         &accepting_drain::Drain::default(),
+        None,
         None,
     )
     .await

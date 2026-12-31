@@ -172,6 +172,7 @@ pub(super) fn one_of_each() -> Vec<Record> {
             notice: Some(Notice {
                 sender: "magic-context".into(),
                 template: None,
+                answer_check: None,
             }),
             tags_v1: Some(serde_json::json!({"parts": [3]})),
             receipt_seq: Some(4),
@@ -232,6 +233,8 @@ pub(super) fn one_of_each() -> Vec<Record> {
             kept_notice: None,
             imported_ids: None,
             render_identity: None,
+            model_follow: None,
+            refuse_spend_limit: None,
             message_marks: None,
             run_id: "run-1".into(),
             model: model(),
@@ -271,6 +274,7 @@ pub(super) fn one_of_each() -> Vec<Record> {
         }),
         Record::StepStart(StepStart {
             run_id: "run-1".into(),
+            answer_check: None,
             step_id: 1,
             mid: Some("gabc.4".into()),
             started_at_ms: None,
@@ -329,6 +333,7 @@ pub(super) fn one_of_each() -> Vec<Record> {
             stopped_usage: None,
             estimated: Vec::new(),
             stopped_after_start: None,
+            prepaid_refusal: None,
         })),
         Record::BatchStart(BatchStart {
             run_id: "run-1".into(),
@@ -377,6 +382,9 @@ pub(super) fn one_of_each() -> Vec<Record> {
             call_key: None,
         }),
         Record::QueuedSend(QueuedSend {
+            wait_for_account: None,
+            replaces_send_id: None,
+            refuse_spend_limit: None,
             named_speaker: None,
             kept_notice: None,
             media: Vec::new(),
@@ -407,6 +415,7 @@ pub(super) fn one_of_each() -> Vec<Record> {
             refetch: Vec::new(),
             system_note: Some("Answer in French.".into()),
             accepted_at_ms: Some(9),
+            model_timing: None,
         }),
         Record::RefreshPolicy(RefreshPolicy {
             generation: 2,
@@ -439,6 +448,64 @@ pub(super) fn one_of_each() -> Vec<Record> {
         Record::RestoreBoundary(RestoreBoundary {
             at_ms: 1_800_000_000_000,
         }),
+        Record::SessionHold(SessionHold {
+            on: true,
+            rev: 1,
+            reason: Some("owner_hold".into()),
+            at_ms: 1_800_000_000_000,
+        }),
+        Record::AccountWait(AccountWait {
+            submission_id: "sub".into(),
+            since_ms: 1_800_000_000_000,
+            cause_since_ms: 1_800_000_000_000,
+            reason: AccountWaitReason::AccountLimit,
+            next_ms: Some(1_800_000_001_000),
+            pool_reset: None,
+        }),
+        Record::QueuedAdmission(QueuedAdmission {
+            submission_id: "sub-fixture-run".into(),
+            previous_id: Some("fixture-run".into()),
+            question: Box::new(
+                AccountQuestion::read(Raw::Len(
+                    include_str!("account_question/account_question.golden.json")
+                        .trim_end()
+                        .as_bytes(),
+                ))
+                .unwrap(),
+            ),
+        }),
+        Record::QueuedSpendRetry(
+            QueuedSpendRetry::new(
+                "sub-fixture-run".into(),
+                AccountQuestion::read(Raw::Len(
+                    include_str!("account_question/account_question.golden.json")
+                        .trim_end()
+                        .as_bytes(),
+                ))
+                .unwrap(),
+                "fixture choice".into(),
+                40,
+                50,
+                45,
+            )
+            .unwrap(),
+        ),
+        Record::StepSpendQuestion(
+            StepSpendQuestion::new(
+                StepSpendQuestionInput {
+                    run_id: "fixture-run".into(),
+                    step_id: 1,
+                    placement_id: "fixture-placement".into(),
+                    issuer: "fixture-issuer".into(),
+                    started_at_ms: 40,
+                    credential_id: "fixture-credential".into(),
+                    phase: StepSpendPhase::Lookup,
+                },
+                r#"{"est_cost_nanos":42,"kind":"model"}"#,
+            )
+            .unwrap()
+            .into(),
+        ),
     ]
 }
 
@@ -650,6 +717,7 @@ fn a_system_note_and_an_apply_reason_are_must_understand() {
                 refetch: Vec::new(),
                 system_note: Some("note".into()),
                 accepted_at_ms: None,
+                model_timing: None,
             }),
             9,
         ),

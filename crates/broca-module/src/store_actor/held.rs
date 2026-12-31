@@ -47,6 +47,12 @@ impl SavedHeldWake {
             self.clear_retry();
             return None;
         }
+        if actor.stop_alls.hold_runs() {
+            // As under a freeze: the answer is due again once runs may go on.
+            self.attempted = 0;
+            self.clear_retry();
+            return None;
+        }
         if actor.run.is_some() {
             return None;
         }
@@ -191,6 +197,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             slots.discard_deposit(&registration, &tool_call_id);
             slots.close_call_release(&registration.module, &registration.call_key);
             return Ok(HeldIntakeDecision::saved_event(&saved.event_id, &event_id));
+        }
+        if self.inert_run() {
+            return Err(crate::held_slots::HELD_UNTIL_RESTART.into());
         }
         let kept = self.freeze_keeps_run();
         let live = self
@@ -359,7 +368,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     }
 
     fn ready_saved_held_count(&self) -> Option<usize> {
-        if self.run.is_some() || self.freeze_keeps_run() || self.session.poisoned() {
+        if self.inert_run()
+            || self.terminal_held()
+            || self.run.is_some()
+            || self.freeze_keeps_run()
+            || self.session.poisoned()
+        {
             return None;
         }
         let run = self.unfinished_run().filter(|run| run.cancel.is_none())?;
@@ -370,7 +384,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         (pending != 0
             && matches!(run.resolution(), Resolution::ProviderHeld(_))
             && !self.restart_stopping()
-            && !self.is_accepting_drain())
+            && !self.leaves_runs_for_later())
         .then_some(pending)
     }
 
@@ -389,6 +403,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// Lets the held run go on with what was handed over for it. The error is why it can't now. A
     /// result it doesn't take stays with its provider, which hands it over again.
     pub(super) async fn resume_held(&mut self) -> Result<(), String> {
+        if self.inert_run() {
+            return Err(unserved("resuming this stored run"));
+        }
         let resumed = self.continue_held().await;
         if self.run.is_none() {
             self.results_not_taken();
@@ -405,6 +422,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     }
 
     async fn continue_held(&mut self) -> Result<(), String> {
+        if self.terminal_held() {
+            return Ok(());
+        }
         self.settle_ended_calls();
         if self.freeze_keeps_run() && (self.run.is_none() || self.paused().is_some()) {
             // The held batch cannot sync the deposit until thaw. Leave the provider's entry
@@ -412,6 +432,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             return Err("session_moving: the held run is frozen".into());
         }
         if self.is_accepting_drain() && self.run.is_none() {
+            return Ok(());
+        }
+        if self.stop_alls.hold_runs() && self.run.is_none() {
+            // The result stays in its slot. Its provider keeps it, too, and its feed goes on to
+            // other chats meanwhile.
+            self.stop_alls.defer_held();
             return Ok(());
         }
         if self.run.is_some() {

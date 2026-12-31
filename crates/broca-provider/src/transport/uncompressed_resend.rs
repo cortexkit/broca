@@ -47,15 +47,24 @@ pub(super) async fn send(
                 AttemptFailure::transport_without_reissue(error, AttemptOutcome::ProviderError)
             })?;
     }
-    // Asked while `trace` still holds the refused send, so a cancellation meanwhile records it.
-    let allowed = trace.ask_send_check(client).await;
+    // Keep the refused send in `trace` during this preflight and, without a journal, during
+    // preparation and the final check. A cancellation in any of these waits still records it.
+    let allowed = async {
+        trace.ask_send_check(client).await?;
+        if trace.attempt_hook.is_none() && client.send_check.has_handoff() {
+            trace.prepare_http_handoff(client).await
+        } else {
+            Ok(None)
+        }
+    }
+    .await;
     let mut refused = std::mem::replace(trace, unsent_trace);
     trace.model_request_may_be_written = true; // The refused compressed send already reached the provider.
     trace.send_index = 2;
     let sent = match allowed {
-        Ok(()) => {
+        Ok(claim) => {
             trace.cache_work.prepare(request);
-            send_attempt(client, request, true, None, limits, trace).await
+            send_attempt(client, request, true, None, limits, trace, claim).await
         }
         Err(failure) => Err(failure),
     };

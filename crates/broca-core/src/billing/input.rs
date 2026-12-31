@@ -26,6 +26,8 @@ pub enum BillingEvent {
     /// it.
     RunStarted {
         run_id: RunId,
+        /// A queued run's placement id, validated against its stored start.
+        queued_placement_id: Option<String>,
         session: BindIdentity,
         config: Box<RunConfig>,
         ts_ms: Option<u64>,

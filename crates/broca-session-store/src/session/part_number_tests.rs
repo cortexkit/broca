@@ -136,6 +136,8 @@ fn start(run: &str) -> Record {
         refusal_schedule: None,
         imported_ids: None,
         render_identity: None,
+        model_follow: None,
+        refuse_spend_limit: None,
         message_marks: None,
     }))
 }

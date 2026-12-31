@@ -60,6 +60,13 @@ impl Commands {
             })
     }
 
+    pub(super) fn close(&mut self) {
+        match &mut self.receiver {
+            CommandReceiver::Bounded(commands) => commands.close(),
+            CommandReceiver::Unbounded(commands) => commands.close(),
+        }
+    }
+
     pub(super) fn len(&self) -> usize {
         let received = match &self.receiver {
             CommandReceiver::Bounded(commands) => commands.len(),

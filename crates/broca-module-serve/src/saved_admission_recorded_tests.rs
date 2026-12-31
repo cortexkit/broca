@@ -7,12 +7,16 @@ use broca_session_store::backend::SessionBackend;
 
 const ADDR: &str = "0123456789abcdef";
 
+#[path = "saved_admission_recorded_tests/exact_levels_tests.rs"]
+mod exact_levels;
 #[path = "moved_spending_replay_tests.rs"]
 mod moved_spending_replay;
 
 impl Rig {
     /// The session as it reopens from `backend`.
-    async fn reopened(backend: &'static MemoryBackend) -> Session<&'static MemoryBackend> {
+    pub(super) async fn reopened(
+        backend: &'static MemoryBackend,
+    ) -> Session<&'static MemoryBackend> {
         Session::load(
             backend,
             broca_session_store::backend::SessionAddr(ADDR.into()),
@@ -331,7 +335,7 @@ async fn a_recheck_ends_the_run_for_its_model_list_instead_of_waiting_on() {
         trust.answer(own);
         let executor = std::mem::replace(
             &mut rig.executor,
-            Rig::executor(&rig.root, &rig.vault, &rig.http, &rig.routing).await,
+            Rig::executor(&rig.root, &rig.vault, &rig.http, &rig.routing, rig.target).await,
         );
         rig.executor = executor.with_catalog_trust(trust.reader.clone());
         let refused = json!({"code": "catalog_withdrawn", "detail": {"state": "withdrawn"}});

@@ -72,6 +72,7 @@ async fn append_round(
     let step_start = |step_id| {
         Record::StepStart(StepStart {
             run_id: run_id.clone(),
+            answer_check: None,
             step_id,
             mid: None,
             started_at_ms: Some(REFUSED_AT - 1),

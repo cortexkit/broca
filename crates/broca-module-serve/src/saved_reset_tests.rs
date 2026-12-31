@@ -295,6 +295,7 @@ async fn a_queued_message_waits_for_a_saved_reset_and_its_turn_runs_once() {
     commands
         .send(LineageCmd::Send {
             send: broca_module::session_cmd::ActorSend {
+                opening_agent_id: None,
                 list_wait: Default::default(),
                 session_class: None,
                 retention: None,

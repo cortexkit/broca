@@ -257,6 +257,7 @@ impl Fixture {
         self.actor
             .handle(LineageCmd::Send {
                 send: crate::session_cmd::ActorSend {
+                    opening_agent_id: None,
                     list_wait: Default::default(),
                     session_class: None,
                     retention: None,
@@ -661,6 +662,7 @@ async fn reopened_with(
 }
 
 mod harness_freeze;
+mod stop_all;
 
 /// A keyed send to a session whose sign-in probe moved the run to another account and resumed
 /// it is answered while that run works, as for any running run; the actor doesn't wait for the

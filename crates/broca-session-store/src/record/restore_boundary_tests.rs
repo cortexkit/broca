@@ -18,6 +18,8 @@ fn run_start(run_id: &str) -> Record {
         kept_notice: None,
         imported_ids: None,
         render_identity: None,
+        model_follow: None,
+        refuse_spend_limit: None,
         message_marks: None,
         run_id: run_id.into(),
         model: ModelHandle::new("anthropic", "claude-opus-5"),
@@ -50,6 +52,7 @@ fn run_start(run_id: &str) -> Record {
 
 fn step_start(run_id: &str, step_id: u64) -> Record {
     Record::StepStart(StepStart {
+        answer_check: None,
         run_id: run_id.into(),
         step_id,
         mid: None,
@@ -123,6 +126,7 @@ fn attempt(run_id: &str, step_id: u64, digest: u8, sent_at_ms: u64) -> Record {
         stopped_usage: None,
         estimated: Vec::new(),
         stopped_after_start: None,
+        prepaid_refusal: None,
     }))
 }
 
@@ -182,6 +186,9 @@ fn pause(run_id: &str) -> Record {
 
 fn queued(id: &str) -> Record {
     Record::QueuedSend(crate::record::QueuedSend {
+        wait_for_account: None,
+        replaces_send_id: None,
+        refuse_spend_limit: None,
         media: Vec::new(),
         named_speaker: None,
         kept_notice: None,
@@ -268,7 +275,19 @@ fn the_boundary_has_its_own_kind_and_is_not_chat_activity() {
         crate::record::kind_stream(117),
         Some(crate::record::Stream::Ledger)
     );
-    assert_eq!(crate::record::kind_stream(118), None);
+    assert_eq!(
+        crate::record::kind_stream(121),
+        Some(crate::record::Stream::Ledger)
+    );
+    assert_eq!(
+        crate::record::kind_stream(122),
+        Some(crate::record::Stream::Ledger)
+    );
+    assert_eq!(
+        crate::record::kind_stream(123),
+        Some(crate::record::Stream::Ledger)
+    );
+    assert_eq!(crate::record::kind_stream(124), None);
     assert!(record.setup_parts().refs().is_empty());
     assert!(record_ids(&record).is_empty());
 }

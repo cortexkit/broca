@@ -31,6 +31,8 @@ use super::sample::source::{self, Import, Row};
 
 /// The picture in the first part.
 pub const PHOTO: &[u8] = b"a picture nobody can open";
+/// A picture that was already gone when its message was stored: the message holds only the reference.
+pub const GONE: &[u8] = b"a picture that somebody deleted";
 
 pub struct Chat {
     pub side: Side,
@@ -214,15 +216,19 @@ async fn add_a_picture(side: &Side) {
     start.submission_id = None;
     start.send_id = None;
     start.request_identity_digest = None;
-    let picture = json!({
-        "kind": "image", "mime": "image/png", "byte_size": PHOTO.len(), "width": 8, "height": 8,
-        "sha256": super::sample::manifest::to_hex(&Sha256::digest(PHOTO)),
-    });
+    let picture = |bytes: &[u8]| {
+        let reference = json!({
+            "kind": "image", "mime": "image/png", "byte_size": bytes.len(), "width": 8, "height": 8,
+            "sha256": super::sample::manifest::to_hex(&Sha256::digest(bytes)),
+        });
+        ContentBlock::Media(serde_json::from_value(reference).unwrap())
+    };
     let content = vec![
         ContentBlock::Text {
             text: "Look at this.".into(),
         },
-        ContentBlock::Media(serde_json::from_value(picture).unwrap()),
+        picture(PHOTO),
+        picture(GONE),
     ];
     let input = Record::Input(Input {
         run_id: "photo".into(),

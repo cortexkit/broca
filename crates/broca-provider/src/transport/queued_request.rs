@@ -17,6 +17,11 @@ enum Claim {
 pub(super) struct FrameClaim(OnceLock<Claim>);
 
 impl FrameClaim {
+    /// Check whether the attempt already gave up, without reserving the write for the pump.
+    pub(super) fn is_revoked(&self) -> bool {
+        self.0.get() == Some(&Claim::Revoked)
+    }
+
     /// Called by the pump right before it writes, not after: a write that fails may still have
     /// delivered bytes. `false` when the attempt no longer wants the request sent.
     pub(super) fn begin_write(&self) -> bool {
@@ -24,7 +29,7 @@ impl FrameClaim {
     }
 
     /// Called by the attempt when it stops waiting. `true` when no byte was or will be written.
-    fn revoke(&self) -> bool {
+    pub(super) fn revoke(&self) -> bool {
         *self.0.get_or_init(|| Claim::Revoked) == Claim::Revoked
     }
 }

@@ -72,7 +72,7 @@ pub(crate) struct CursorIdentity {
 impl CursorIdentity {
     pub(crate) fn of<B: SessionBackend>(session: &Session<B>) -> Self {
         Self {
-            incarnation: session.head().incarnation.0,
+            incarnation: session.head().served_incarnation().0,
             key: session.cursor_key(),
         }
     }

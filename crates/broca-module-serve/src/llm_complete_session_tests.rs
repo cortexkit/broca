@@ -400,6 +400,7 @@ impl AwaitingKey {
         live.provider_base_url = Some(url.to_owned());
         let executor: Arc<dyn RunExecutor> = Arc::new(live);
         let setup = broca_module::store_open::StoreRuntimeSetup {
+            outgoing_receipts: None,
             state_root: root.to_path_buf(),
             executor: executor.clone(),
             idle_ttl: Duration::from_secs(600),

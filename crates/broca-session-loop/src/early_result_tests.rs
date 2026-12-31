@@ -28,6 +28,8 @@ use crate::parts::MemoryParts;
 use crate::run::Seams;
 use crate::writer::Writer;
 
+mod restart_close_out;
+
 const ADDR: &str = "e417e417e417e417";
 
 fn finished(message: AssistantMessage, finish_reason: FinishReason) -> Vec<NormalizedEvent> {
@@ -404,6 +406,7 @@ fn loop_failed() -> broca_protocol::ProviderError {
         affordable_max_tokens: None,
         account_continue: None,
         media_failure: None,
+        pool_reset: None,
     }
 }
 

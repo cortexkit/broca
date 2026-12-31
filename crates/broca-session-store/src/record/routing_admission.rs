@@ -6,7 +6,7 @@ use broca_protocol::{json::Json, AuthMethod, PauseReason};
 use broca_records::record::ConversationKeySource;
 use serde::{Deserialize, Deserializer, Serialize};
 
-use super::{Pause, SpendLimitQuestion};
+use super::{Pause, Record, RunStart, SpendLimitQuestion};
 use crate::codec::{len_payload, DecodeError, DecodeErrorKind, Raw, Value, Wire};
 use crate::held::HeldBytes;
 
@@ -29,21 +29,24 @@ impl Value for RoutingAdmission {
     }
 
     fn read(raw: Raw<'_>) -> Result<Self, DecodeError> {
-        let bytes = len_payload(raw, Self::NAME)?;
-        let bad_json =
-            || DecodeError::new(Self::NAME, DecodeErrorKind::BadJson("invalid JSON".into()));
-        let text = std::str::from_utf8(bytes).map_err(|_| bad_json())?;
-        if let Some(json) = Json::from_canonical_text(text) {
-            return Ok(Self(json));
-        }
-        // Using the shared compact encoding rejects duplicate JSON members instead of
-        // normalizing them away. Neither syntax nor spelling errors include the input.
-        serde_json::from_str::<serde_json::Value>(text).map_err(|_| bad_json())?;
-        Err(DecodeError::new(
-            Self::NAME,
-            DecodeErrorKind::BadValue("JSON text other than its compact form"),
-        ))
+        read_private_json(raw, Self::NAME).map(Self)
     }
+}
+
+pub(super) fn read_private_json(raw: Raw<'_>, at: &'static str) -> Result<Json, DecodeError> {
+    let bytes = len_payload(raw, at)?;
+    let bad_json = || DecodeError::new(at, DecodeErrorKind::BadJson("invalid JSON".into()));
+    let text = std::str::from_utf8(bytes).map_err(|_| bad_json())?;
+    if let Some(json) = Json::from_canonical_text(text) {
+        return Ok(json);
+    }
+    // The compact encoding rejects duplicate members instead of normalizing them away.
+    // Neither syntax nor spelling errors include the input.
+    serde_json::from_str::<serde_json::Value>(text).map_err(|_| bad_json())?;
+    Err(DecodeError::new(
+        at,
+        DecodeErrorKind::BadValue("JSON text other than its compact form"),
+    ))
 }
 
 impl HeldBytes for RoutingAdmission {
@@ -64,7 +67,8 @@ impl fmt::Display for InvalidRoutingAdmission {
 
 impl std::error::Error for InvalidRoutingAdmission {}
 
-/// A request whose admission id matches the run and request ids on its spending pause.
+/// A checked view of saved routing request evidence. A queued check proves neither pause
+/// identity nor permission to use the request; use the start-aware pause accessor for replay.
 #[non_exhaustive]
 pub struct ValidatedRoutingAdmission {
     pub params: AdmissionParams,
@@ -79,6 +83,13 @@ impl ValidatedRoutingAdmission {
     pub fn params_json(&self) -> serde_json::Value {
         serde_json::to_value(&self.params).expect("validated admission params encode as JSON")
     }
+
+    fn require_wire_mode(self, wire_mode_present: bool) -> Result<Self, InvalidRoutingAdmission> {
+        if self.base_wire_model_id.is_some() && !wire_mode_present {
+            return Err(InvalidRoutingAdmission);
+        }
+        Ok(self)
+    }
 }
 
 impl RoutingAdmission {
@@ -89,25 +100,57 @@ impl RoutingAdmission {
         run_id: &str,
         wire_mode_present: bool,
     ) -> Result<Self, InvalidRoutingAdmission> {
-        let saved = Self::validate(&value, run_id, wire_mode_present)?;
-        // Version 0.4.291 cannot resume Flex, Priority or Spot from a spending
-        // pause. Accept these levels on replay only, not on a new pause.
-        if saved
-            .params
-            .service_tier
-            .as_deref()
-            .and_then(broca_protocol::LogicalServiceTier::parse)
-            .is_some_and(|level| level.is_exact_only())
-        {
-            return Err(InvalidRoutingAdmission);
-        }
+        Self::validate_pause(&value, run_id, wire_mode_present)?;
         Ok(Self(value.into()))
     }
 
-    fn validate(
+    fn validate_pause(
         value: &serde_json::Value,
-        run_id: &str,
+        expected_id: &str,
         wire_mode_present: bool,
+    ) -> Result<ValidatedRoutingAdmission, InvalidRoutingAdmission> {
+        let admission = Self::parse_saved(value)?;
+        let params = &admission.params;
+        // The ordinary pause constructor supplies the run id. The marked reader supplies the
+        // queued placement id only after checking the start and the pause's request id.
+        if params.admission_id != expected_id || params.card.is_some() {
+            return Err(InvalidRoutingAdmission);
+        }
+        admission.require_wire_mode(wire_mode_present)
+    }
+
+    /// Validate saved queued evidence and return just the bound admission id. If the evidence
+    /// includes the provider's base model id for a tier downgrade, access still requires a wire mode.
+    pub(crate) fn validate_queued_shape(
+        value: &serde_json::Value,
+        submission_id: &str,
+    ) -> Result<String, InvalidRoutingAdmission> {
+        Self::parse_queued(value, submission_id).map(|admission| admission.params.admission_id)
+    }
+
+    pub(crate) fn validate_queued(
+        value: &serde_json::Value,
+        submission_id: &str,
+        wire_mode_present: bool,
+    ) -> Result<ValidatedRoutingAdmission, InvalidRoutingAdmission> {
+        Self::parse_queued(value, submission_id)?.require_wire_mode(wire_mode_present)
+    }
+
+    fn parse_queued(
+        value: &serde_json::Value,
+        submission_id: &str,
+    ) -> Result<ValidatedRoutingAdmission, InvalidRoutingAdmission> {
+        let admission = Self::parse_saved(value)?;
+        if !is_queued_admission_id(submission_id, &admission.params.admission_id) {
+            return Err(InvalidRoutingAdmission);
+        }
+        Ok(admission)
+    }
+
+    /// A queued question and the pause that takes it must accept the same service levels.
+    /// Their callers still check the enclosing IDs and whether a card is allowed.
+    pub(super) fn parse_saved(
+        value: &serde_json::Value,
     ) -> Result<ValidatedRoutingAdmission, InvalidRoutingAdmission> {
         let envelope = Envelope::deserialize(value).map_err(|_| InvalidRoutingAdmission)?;
         // Serde accepts sequences for structs and more than one spelling for enum variants.
@@ -116,20 +159,21 @@ impl RoutingAdmission {
             return Err(InvalidRoutingAdmission);
         }
         let params = &envelope.params;
-        // Every request that gets here was made under the run id: when a send asked under another
-        // admission id and is refused at a spending limit, it starts no run that could pause.
-        if run_id.is_empty()
-            || params.admission_id != run_id
+        if params.admission_id.is_empty()
             || params.admission_id.chars().nth(128).is_some()
+            || params.service_tier.as_deref().is_some_and(|tier| {
+                // A new service-tier value must not expand the saved format automatically.
+                !matches!(
+                    tier,
+                    "standard" | "fast" | "ultrafast" | "priority" | "flex" | "spot"
+                ) || broca_protocol::LogicalServiceTier::parse(tier).is_none()
+            })
+            || !params.first_request_fits()
             || params.affinity_model != params.model
             || params.model.is_empty()
             || params.provider.is_empty()
             || params.conversation_key.is_empty()
             || params.conversation_key.chars().nth(256).is_some()
-            || params
-                .service_tier
-                .as_deref()
-                .is_some_and(|level| broca_protocol::LogicalServiceTier::parse(level).is_none())
             || params.candidates.view_digest.is_empty()
             || params
                 .candidates
@@ -154,10 +198,7 @@ impl RoutingAdmission {
                         .iter()
                         .any(|a| &a.credential_id != id)
             })
-            || envelope
-                .base_wire_model_id
-                .as_ref()
-                .is_some_and(|id| !wire_mode_present || id.is_empty())
+            || envelope.base_wire_model_id.as_deref() == Some("")
         {
             return Err(InvalidRoutingAdmission);
         }
@@ -172,7 +213,91 @@ impl RoutingAdmission {
     }
 }
 
+pub(super) fn is_queued_admission_id(submission_id: &str, id: &str) -> bool {
+    let Some(run_id) = submission_id
+        .strip_prefix("sub-")
+        .filter(|run| !run.is_empty())
+    else {
+        return false;
+    };
+    // The general ownership check also accepts uppercase. A second id must use lowercase.
+    broca_records::admission_id::is_of_run(id, run_id)
+        && (id == run_id
+            || id
+                .rsplit_once(':')
+                .is_some_and(|(_, suffix)| !suffix.bytes().any(|byte| byte.is_ascii_uppercase())))
+}
+
 impl Pause {
+    pub(crate) fn is_routing_admission_question(&self) -> bool {
+        self.spend_limit
+            .as_ref()
+            .is_some_and(|spend| spend.question == SpendLimitQuestion::RoutingAdmission)
+    }
+
+    pub(crate) fn claims_second_admission(&self) -> bool {
+        self.spend_limit.as_deref().is_some_and(|spend| {
+            spend.question == SpendLimitQuestion::RoutingAdmission
+                && (spend.request_id != self.run_id
+                    || self.routing_admission.as_ref().is_some_and(|held| {
+                        held.0.parse()["params"]["admission_id"]
+                            .as_str()
+                            .is_some_and(|id| id != self.run_id)
+                    }))
+        })
+    }
+
+    /// Validates replay evidence against the saved start. A replacement id only identifies
+    /// a question within the full run id; different runs may share the same shortened prefix.
+    /// For a replacement, compare the saved level with the level applied in `render`,
+    /// not the one requested in `RunStart.service_tier`.
+    /// Only unmarked routing pauses may lack saved evidence. Other spending questions keep
+    /// their own ids and do not use routing admission evidence.
+    pub fn validated_routing_admission_for_start(
+        &self,
+        start: &RunStart,
+        render: &serde_json::Value,
+    ) -> Result<Option<ValidatedRoutingAdmission>, InvalidRoutingAdmission> {
+        let wire_mode_present = render
+            .get("wire_mode")
+            .is_some_and(serde_json::Value::is_string);
+        let marker = start
+            .queued_placement_id()
+            .map_err(|_| InvalidRoutingAdmission)?;
+        if self.run_id != start.run_id {
+            return Err(InvalidRoutingAdmission);
+        }
+        let Some(marker) = marker.filter(|_| self.is_routing_admission_question()) else {
+            if self.claims_second_admission() {
+                return Err(InvalidRoutingAdmission);
+            }
+            return self.validated_routing_admission(wire_mode_present);
+        };
+        if self.reason != PauseReason::SpendLimit
+            || self
+                .spend_limit
+                .as_deref()
+                .is_none_or(|spend| spend.request_id != marker)
+        {
+            return Err(InvalidRoutingAdmission);
+        }
+        let held = self
+            .routing_admission
+            .as_ref()
+            .ok_or(InvalidRoutingAdmission)?;
+        let admission =
+            RoutingAdmission::validate_pause(&held.0.parse(), marker, wire_mode_present)?;
+        if admission
+            .params
+            .service_tier
+            .as_deref()
+            .is_some_and(|tier| tier != broca_protocol::frozen_service_tier(render))
+        {
+            return Err(InvalidRoutingAdmission);
+        }
+        Ok(Some(admission))
+    }
+
     pub(crate) fn validate_admission_boundary(&self) -> Result<(), InvalidRoutingAdmission> {
         match self.spend_limit.as_deref() {
             Some(spend)
@@ -196,7 +321,7 @@ impl Pause {
             return Ok(None);
         };
         let result = self.validate_admission_boundary().and_then(|()| {
-            RoutingAdmission::validate(&held.0.parse(), &self.run_id, wire_mode_present)
+            RoutingAdmission::validate_pause(&held.0.parse(), &self.run_id, wire_mode_present)
         });
         if result.is_err() {
             tracing::warn!("saved routing admission could not be validated");
@@ -205,24 +330,49 @@ impl Pause {
     }
 }
 
+/// Whether the records show a run changing accounts at a quota wall. A resume writes its
+/// `AuthRefrozen` between the sequence immediately before its append (`resumed_from_seq`)
+/// and its `Resumed` record. A refreeze outside all such intervals is a move. A move not in
+/// the supplied records (for example one already sealed away) does not count.
+pub fn moved_at_a_wall<'a>(
+    run_id: &str,
+    mut records: impl Iterator<Item = (u64, &'a Record)> + Clone,
+) -> bool {
+    let resumes: Vec<(u64, u64)> = records
+        .clone()
+        .filter_map(|(seq, record)| match record {
+            Record::Resumed(resumed) if resumed.run_id == run_id => {
+                Some((resumed.resumed_from_seq, seq))
+            }
+            _ => None,
+        })
+        .collect();
+    records.any(|(seq, record)| {
+        matches!(record, Record::AuthRefrozen(refrozen) if refrozen.run_id == run_id)
+            && !resumes
+                .iter()
+                .any(|(from, resumed)| *from < seq && seq < *resumed)
+    })
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Envelope {
-    params: AdmissionParams,
-    auth_method: String,
-    conversation_key_source: ConversationKeySource,
+pub(super) struct Envelope {
+    pub(super) params: AdmissionParams,
+    pub(super) auth_method: String,
+    pub(super) conversation_key_source: ConversationKeySource,
     #[serde(
         default,
         deserialize_with = "present",
         skip_serializing_if = "Option::is_none"
     )]
-    pinned_credential_id: Option<String>,
+    pub(super) pinned_credential_id: Option<String>,
     #[serde(
         default,
         deserialize_with = "present",
         skip_serializing_if = "Option::is_none"
     )]
-    base_wire_model_id: Option<String>,
+    pub(super) base_wire_model_id: Option<String>,
 }
 
 /// Validated shape of the `route.account_for` body, with candidates in their original order.
@@ -257,6 +407,12 @@ pub struct AdmissionParams {
         deserialize_with = "present",
         skip_serializing_if = "Option::is_none"
     )]
+    card: Option<Card>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub pool: Option<String>,
     #[serde(
         default,
@@ -276,6 +432,62 @@ pub struct AdmissionParams {
         skip_serializing_if = "Option::is_none"
     )]
     pub warm_credential: Option<String>,
+    /// The size of the run's first model request, which the router prices its question with.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub request_input_tokens: Option<u64>,
+    /// How much of that size the provider is expected to read from its cache.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub expected_cache_read_tokens: Option<u64>,
+    /// The run's own id, as the budget owner hears it on every step.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub run_id: Option<String>,
+}
+
+impl AdmissionParams {
+    /// Whether the members about the first request fit together (routing contract, group
+    /// `account_first_step`). This build doesn't send them yet. It reads them, so that a run a
+    /// later build left waiting for an approval can repeat its question here word for word.
+    fn first_request_fits(&self) -> bool {
+        match self.request_input_tokens {
+            None => self.expected_cache_read_tokens.is_none() && self.run_id.is_none(),
+            Some(size) => {
+                size > 0
+                    && self
+                        .expected_cache_read_tokens
+                        .is_none_or(|cached| cached <= size)
+                    && self.run_id.as_deref().is_none_or(|run_id| {
+                        !run_id.trim().is_empty()
+                            && !run_id.chars().any(char::is_control)
+                            && run_id.chars().nth(512).is_none()
+                            && broca_records::admission_id::is_of_run(&self.admission_id, run_id)
+                    })
+            }
+        }
+    }
+
+    /// Whether the stored request explicitly carries `card: never`.
+    pub fn card_never(&self) -> bool {
+        matches!(self.card, Some(Card::Never))
+    }
+
+    /// The credential named in the stored request's `requested_account`, if any.
+    pub fn requested_account_credential_id(&self) -> Option<&str> {
+        self.requested_account
+            .as_ref()
+            .map(|account| account.credential_id.as_str())
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -296,6 +508,12 @@ pub struct AdmissionCandidate {
 #[serde(deny_unknown_fields)]
 struct RequestedAccount {
     credential_id: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Card {
+    Never,
 }
 
 #[derive(Deserialize, Serialize)]

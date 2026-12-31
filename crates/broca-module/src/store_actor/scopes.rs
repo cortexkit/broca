@@ -184,30 +184,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         principal: Option<&BindPrincipal>,
         scope: &SendScope,
     ) -> CancelOutcome {
-        let ownership = match broca_session_loop::owner::ownership_with_plan(
-            self.session.operations(),
-            &self.parts,
-        ) {
-            Ok(ownership) => ownership,
-            Err(error) => {
-                return CancelOutcome::Error(format!(
-                    "the session's stored owner can't be read: {error}"
-                ))
-            }
+        let by_grant = match self.admits_cancel(at, principal, scope) {
+            Ok(by_grant) => by_grant,
+            Err(refused) => return refused,
         };
-        let refusal =
-            match broca_core::scope_admission::decide_owner_access(&ownership, principal, scope) {
-                Ok(()) => return self.cancel(run_id, at).await,
-                Err(refusal) => refusal,
-            };
-        let granted = at == broca_records::record::RunCancelAt::Now
-            && matches!(principal, Some(BindPrincipal::Reserved { module_id })
-                if crate::sender_admission::interrupt_granted(&ownership, module_id));
-        if !granted {
-            return CancelOutcome::ScopeRefused(refusal);
-        }
         let outcome = self.cancel(run_id, at).await;
-        if let (CancelOutcome::Ack, Some(sender)) = (&outcome, principal) {
+        if let (true, CancelOutcome::Ack, Some(sender)) = (by_grant, &outcome, principal) {
             tracing::info!(
                 session = ?self.key,
                 run_id = %run_id.0,
@@ -216,5 +198,35 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             );
         }
         outcome
+    }
+
+    /// Whether `principal`, over a route that says `scope`, may stop the session's run at `at`, and
+    /// then whether only by a grant of the plan, or else the refusal.
+    pub(super) fn admits_cancel(
+        &self,
+        at: broca_records::record::RunCancelAt,
+        principal: Option<&BindPrincipal>,
+        scope: &SendScope,
+    ) -> Result<bool, CancelOutcome> {
+        let ownership =
+            broca_session_loop::owner::ownership_with_plan(self.session.operations(), &self.parts)
+                .map_err(|error| {
+                    CancelOutcome::Error(format!(
+                        "the session's stored owner can't be read: {error}"
+                    ))
+                })?;
+        let Err(refusal) =
+            broca_core::scope_admission::decide_owner_access(&ownership, principal, scope)
+        else {
+            return Ok(false);
+        };
+        let granted = at == broca_records::record::RunCancelAt::Now
+            && matches!(principal, Some(BindPrincipal::Reserved { module_id })
+                if crate::sender_admission::interrupt_granted(&ownership, module_id));
+        if granted {
+            Ok(true)
+        } else {
+            Err(CancelOutcome::ScopeRefused(refusal))
+        }
     }
 }

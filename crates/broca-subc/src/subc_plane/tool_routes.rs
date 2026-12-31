@@ -4,7 +4,7 @@ use super::*;
 use broca_core::tool_plane::DispatchKey;
 use cortexkit_role_tool_provider::catalog::CatalogRequest;
 
-const FEDERATION_NEVER_SENT: &[&str] = &[
+pub(crate) const FEDERATION_NEVER_SENT: &[&str] = &[
     "fed_bad_call",
     "fed_bad_route",
     "fed_busy",

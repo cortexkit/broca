@@ -369,6 +369,7 @@ async fn an_ended_run_keeps_the_late_result_like_a_live_one() {
                 let sent = side.registry.route_submission(
                     &side.key,
                     crate::session_cmd::ActorSend {
+                        opening_agent_id: None,
                         list_wait: Default::default(),
                         session_class: None,
                         retention: None,

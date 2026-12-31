@@ -3,9 +3,19 @@
 //! records can't be found.
 
 use super::*;
+use crate::inert::{guarded_or_missing, guarded_send};
+use crate::parts::PartReadError;
+use crate::writer::{QueueBoundary, QueueBoundaryState};
+use broca_core::delivery_order::{appended_text, choose_mode, Boundary};
 use broca_records::record::Hooks;
 use broca_session_store::fold::operations::Pending;
+use broca_session_store::record::SendEnded;
 use serde::Deserialize;
+use std::collections::BTreeMap;
+
+mod boundary;
+pub use boundary::guarded_step_steers;
+pub(super) use boundary::{step_deliveries, StepSend};
 
 enum UnreadableSend {
     MissingRecords,
@@ -18,6 +28,7 @@ pub(super) struct OrderedSend {
     pub(super) order: DeliveryOrder,
     /// Whether it was read as promoted into this run, so `order` and `tier_matches` are a steer's.
     promoted: bool,
+    bound: bool,
     /// False leaves the send waiting for another run, but it can still expire here.
     pub(super) tier_matches: bool,
     /// The user messages a `steer` or `turn_system` delivery places: the input after the send's
@@ -79,18 +90,24 @@ impl OrderedSend {
 /// what was read of them before the batch (`ordered`). The actor may have promoted one since, so
 /// the queue the batch is built from decides how each is delivered. One queued after the read
 /// waits for the next boundary.
-pub(super) fn sends_at_boundary<'a>(
+fn sends_at_boundary<'a>(
     operations: &'a Operations,
-    ordered: &std::collections::BTreeMap<String, Arc<OrderedSend>>,
+    ordered: &BTreeMap<String, Arc<OrderedSend>>,
+    evidence: &BoundaryEvidence<'_>,
     run_id: &str,
-) -> Vec<(&'a Pending, Arc<OrderedSend>)> {
+) -> Vec<(usize, &'a Pending, Arc<OrderedSend>)> {
     operations
         .queue
         .iter()
-        .filter(|pending| pending.meets_boundaries_of(run_id))
-        .filter_map(|pending| {
+        .enumerate()
+        .filter(|(_, pending)| pending.meets_boundaries_of(run_id))
+        .filter_map(|(index, pending)| {
+            if !evidence.allows_action(pending) {
+                return None;
+            }
             let send = ordered.get(&pending.submission_id)?;
-            Some((pending, send.as_queued(pending, run_id)))
+            (send.bound == pending.spend_retry.is_some())
+                .then(|| (index, pending, send.as_queued(pending, run_id)))
         })
         .collect()
 }
@@ -104,12 +121,20 @@ fn module_or_broca(principal: Option<&broca_protocol::BindPrincipal>) -> String 
 }
 
 /// What a run has read of each ordered send waiting in the queue, by submission id, with the
-/// queue entry it was read for. What a send was queued with never changes, so each is read and
-/// decoded once while it waits rather than at every boundary; one whose entry changes, as a
-/// promotion changes it, is read again, and one that leaves the queue is forgotten.
+/// queue entry it was read for. Each ordinary send is decoded once while it waits, unless its
+/// entry changes (for example by promotion) or a new enqueue could have replaced it with
+/// identical queue fields but a different order or input.
 pub(super) struct OrderedSendsRead {
     tier: Box<str>,
-    entries: std::collections::HashMap<String, (Pending, Arc<OrderedSend>)>,
+    entries: std::collections::HashMap<String, CachedOrderedSend>,
+    queue_occurrences: u64,
+}
+
+struct CachedOrderedSend {
+    pending: Pending,
+    send: Arc<OrderedSend>,
+    exact_occurrence: bool,
+    checked_refusal_mode: bool,
 }
 
 impl OrderedSendsRead {
@@ -117,58 +142,295 @@ impl OrderedSendsRead {
         Self {
             tier: broca_protocol::frozen_service_tier(&admission.render_config).into(),
             entries: Default::default(),
+            queue_occurrences: 0,
+        }
+    }
+
+    pub(super) fn forget_if_selected(&mut self, writer: &impl Writer) {
+        if writer.names_selected_turn() || writer.names_refusal_mode() {
+            self.entries.clear();
         }
     }
 }
 
-/// The queue's sends that carry a delivery order or were promoted into this run, read from their
-/// records (or from what `read` kept of them): the order, the input, who sent each send, and when
-/// it was accepted. A send whose order or request record can't be found, or whose saved input edits
-/// can't be read, is taken out of the queue (see [`end_unreadable_sends`]) rather than blocking
-/// later boundaries.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SelectedRead {
+    Ordinary,
+    Transient,
+    Held,
+}
+
+#[derive(Default)]
+pub(super) struct BoundarySends {
+    sends: BTreeMap<String, Arc<OrderedSend>>,
+    selected_reads: BTreeMap<String, SelectedRead>,
+    occurrence_reads: std::collections::BTreeSet<String>,
+    watch: Option<QueueBoundary>,
+}
+
+struct BoundaryEvidence<'a> {
+    state: Option<std::sync::MutexGuard<'a, QueueBoundaryState>>,
+    selected_reads: &'a BTreeMap<String, SelectedRead>,
+    occurrence_reads: &'a std::collections::BTreeSet<String>,
+}
+
+impl BoundarySends {
+    pub(super) fn watch(writer: &impl Writer, ids: &[&str]) -> Self {
+        Self {
+            watch: Some(writer.watch_queue_boundary(ids)),
+            ..Self::default()
+        }
+    }
+
+    fn evidence(&self) -> BoundaryEvidence<'_> {
+        BoundaryEvidence {
+            state: self.watch.as_ref().map(QueueBoundary::state),
+            selected_reads: &self.selected_reads,
+            occurrence_reads: &self.occurrence_reads,
+        }
+    }
+
+    pub(super) fn any(&self, mut test: impl FnMut(&OrderedSend) -> bool) -> bool {
+        let evidence = self.evidence();
+        self.sends
+            .iter()
+            .any(|(id, send)| evidence.allows_id(id) && test(send))
+    }
+}
+
+impl BoundaryEvidence<'_> {
+    fn selected(&self) -> bool {
+        self.state.as_ref().is_some_and(|state| state.selected)
+    }
+
+    fn refusal_mode(&self) -> bool {
+        self.state.as_ref().is_some_and(|state| state.refusal_mode)
+    }
+
+    fn read_of(&self, pending: &Pending) -> Option<SelectedRead> {
+        if guarded_send(pending) {
+            return None;
+        }
+        self.read_of_id(&pending.submission_id)
+    }
+
+    fn read_of_id(&self, id: &str) -> Option<SelectedRead> {
+        if !self.state.as_ref()?.live.contains(id) {
+            return None;
+        }
+        self.selected_reads.get(id).copied()
+    }
+
+    fn allows_action(&self, pending: &Pending) -> bool {
+        !guarded_send(pending) && self.allows_id(&pending.submission_id)
+    }
+
+    fn allows_id(&self, id: &str) -> bool {
+        if self.selected() || self.refusal_mode() {
+            return self.read_of_id(id) == Some(SelectedRead::Ordinary);
+        }
+        !self.occurrence_reads.contains(id)
+            || self
+                .state
+                .as_ref()
+                .is_some_and(|state| state.live.contains(id))
+    }
+}
+
+fn selected_read_failure(
+    error: &broca_session_store::session::SessionError,
+) -> Option<SelectedRead> {
+    matches!(PartReadError::session(error), PartReadError::Transient(_))
+        .then_some(SelectedRead::Transient)
+}
+
+/// Read boundary candidates, caching decoded sends only when the head does not require the
+/// selected-turn reader. Under that requirement, unreadable orders follow the usual refusal
+/// path only when the indexed records after the last removal contain a queued send and none
+/// are guarded.
 pub(super) async fn ordered_sends<W: Writer>(
     writer: &mut W,
     read: &mut OrderedSendsRead,
-) -> Result<std::collections::BTreeMap<String, Arc<OrderedSend>>, LoopError> {
+) -> Result<BoundarySends, LoopError> {
+    collect_ordered_sends(writer, read, false, true).await
+}
+
+pub(super) async fn signal_ordered_sends<W: Writer>(
+    writer: &mut W,
+    read: &mut OrderedSendsRead,
+) -> Result<BoundarySends, LoopError> {
+    collect_ordered_sends(writer, read, true, true).await
+}
+
+/// Previews the same deliveries as an ordinary boundary, without retracting unreadable sends.
+pub(super) async fn inspect_ordered_sends<W: Writer>(
+    writer: &mut W,
+    read: &mut OrderedSendsRead,
+) -> Result<BoundarySends, LoopError> {
+    collect_ordered_sends(writer, read, false, false).await
+}
+
+async fn collect_ordered_sends<W: Writer>(
+    writer: &mut W,
+    read: &mut OrderedSendsRead,
+    signal_only: bool,
+    retract_unreadable: bool,
+) -> Result<BoundarySends, LoopError> {
     // The session's actor queues sends while the run waits on its model or its tools, so the
     // run's copy of the queue may lag. Without catching up, a send queued while a tool ran
     // would miss that tool's results and wait for a later boundary.
     writer.caught_up().await?;
+    let queue_occurrences = writer.operations().queue_occurrences;
+    if read.queue_occurrences != queue_occurrences {
+        // An identical queue entry can have new input and media after removal and requeue.
+        read.entries.clear();
+        read.queue_occurrences = queue_occurrences;
+    }
+    let mut names_selected_turn = writer.names_selected_turn();
+    let mut names_refusal_mode = writer.names_refusal_mode();
     let run = writer.operations().run.as_ref();
     let run_id = run.map(|run| run.run_id.clone()).unwrap_or_default();
     // In queue order, so the records ending any unreadable ones are written in that order.
-    let waiting: Vec<Pending> = writer
+    let waiting: Vec<_> = writer
         .operations()
         .queue
         .iter()
         .filter(|pending| pending.meets_boundaries_of(&run_id))
-        .cloned()
+        .map(|pending| {
+            let bound = pending.spend_retry.is_some();
+            (
+                pending.submission_id.clone(),
+                pending.joins_run(&run_id),
+                bound,
+                guarded_send(pending),
+                (!names_selected_turn && !bound).then(|| pending.clone()),
+            )
+        })
         .collect();
-    read.entries
-        .retain(|_, (kept, _)| waiting.iter().any(|pending| pending == kept));
-    let mut sends = std::collections::BTreeMap::new();
+    let mut ordered = BoundarySends::watch(
+        writer,
+        &waiting
+            .iter()
+            .map(|(id, ..)| id.as_str())
+            .collect::<Vec<_>>(),
+    );
+    if names_selected_turn {
+        read.entries.clear();
+    } else {
+        read.entries.retain(|_, kept| {
+            waiting
+                .iter()
+                .any(|(_, _, _, _, pending)| pending.as_ref() == Some(&kept.pending))
+        });
+    }
     let mut unreadable = Vec::new();
-    for pending in waiting {
-        let id = pending.submission_id.clone();
-        if let Some((_, send)) = read.entries.get(&id) {
-            sends.insert(id, Arc::clone(send));
+    for (id, promoted, bound, marked, legacy_entry) in waiting {
+        if marked {
             continue;
         }
-        let records = writer.send_records(&id).await?;
-        match ordered_send(&id, pending.joins_run(&run_id), &records, &read.tier)? {
-            Ok(send) => {
-                let send = Arc::new(send);
-                read.entries
-                    .insert(id.clone(), (pending, Arc::clone(&send)));
-                sends.insert(id, send);
+        if let Some(cached) = read
+            .entries
+            .get(&id)
+            .filter(|cached| !names_refusal_mode || (cached.checked_refusal_mode && !signal_only))
+        {
+            if cached.exact_occurrence {
+                ordered.occurrence_reads.insert(id.clone());
             }
-            Err(reason) => unreadable.push((id, reason)),
+            if cached.checked_refusal_mode {
+                ordered
+                    .selected_reads
+                    .insert(id.clone(), SelectedRead::Ordinary);
+            }
+            ordered.sends.insert(id, Arc::clone(&cached.send));
+            continue;
         }
+        let answer = match writer.send_records(&id).await {
+            Ok(answer) => answer,
+            Err(_) if signal_only && writer.names_refusal_mode() => continue,
+            Err(_) if bound && !writer.names_selected_turn() => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if (answer.names_selected_turn && !names_selected_turn)
+            || (answer.names_refusal_mode && !names_refusal_mode)
+        {
+            // Reads taken before the session head required the guard cannot authorize delivery,
+            // expiration or retraction at this boundary.
+            names_selected_turn |= answer.names_selected_turn;
+            names_refusal_mode |= answer.names_refusal_mode;
+            read.entries.clear();
+            ordered.sends.clear();
+            ordered.selected_reads.clear();
+            ordered.occurrence_reads.clear();
+            unreadable.clear();
+        }
+        let records = match answer.records {
+            Ok(records) => records,
+            Err(_) if signal_only && names_refusal_mode => {
+                ordered.selected_reads.insert(id, SelectedRead::Held);
+                continue;
+            }
+            Err(error) if names_selected_turn => {
+                if let Some(status) = selected_read_failure(&error) {
+                    ordered.selected_reads.insert(id, status);
+                }
+                continue;
+            }
+            Err(_) if bound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let exact_occurrence = Record::queued_records_have_mode(&records, &id);
+        if exact_occurrence {
+            ordered.occurrence_reads.insert(id.clone());
+        }
+        if names_selected_turn || names_refusal_mode {
+            let watch = ordered
+                .watch
+                .as_ref()
+                .expect("boundary collects before reading");
+            let first = Record::current_queued_offset(records.iter(), &id);
+            if !watch.state().live.contains(&id) || guarded_or_missing(&records[first..]) {
+                ordered.selected_reads.insert(id, SelectedRead::Held);
+                continue;
+            }
+            ordered
+                .selected_reads
+                .insert(id.clone(), SelectedRead::Ordinary);
+        }
+        let result = ordered_send(&id, promoted, bound, &records, &read.tier);
+        let decoded = match result {
+            Ok(Ok(send)) => send,
+            _ if signal_only && names_refusal_mode => {
+                ordered.selected_reads.insert(id, SelectedRead::Held);
+                continue;
+            }
+            _ if bound => continue,
+            Ok(Err(reason)) => {
+                unreadable.push((id, reason));
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let send = Arc::new(decoded);
+        if let Some(pending) = legacy_entry.filter(|_| !names_selected_turn) {
+            // Bound ids can have a different entry under the same id, and an unreadable
+            // order is never a lasting answer. Always read the current evidence next time.
+            read.entries.insert(
+                id.clone(),
+                CachedOrderedSend {
+                    pending,
+                    send: Arc::clone(&send),
+                    exact_occurrence,
+                    checked_refusal_mode: names_refusal_mode,
+                },
+            );
+        }
+        ordered.sends.insert(id, send);
     }
-    if !unreadable.is_empty() {
-        end_unreadable_sends(writer, &unreadable).await?;
+    if retract_unreadable && !unreadable.is_empty() {
+        end_unreadable_sends(writer, &unreadable, &ordered).await?;
+        read.forget_if_selected(writer);
     }
-    Ok(sends)
+    Ok(ordered)
 }
 
 /// Retracts each unreadable send before the run goes on, with a durable failure so the sender's
@@ -176,6 +438,7 @@ pub(super) async fn ordered_sends<W: Writer>(
 async fn end_unreadable_sends<W: Writer>(
     writer: &mut W,
     unreadable: &[(String, UnreadableSend)],
+    ordered: &BoundarySends,
 ) -> Result<(), LoopError> {
     let run_id = writer
         .operations()
@@ -191,13 +454,6 @@ async fn end_unreadable_sends<W: Writer>(
             UnreadableSend::InvalidInputHooks => "has invalid recorded input hooks",
         };
         let message = format!("queued send {id} {reason}");
-        tracing::warn!(
-            target: "session.send",
-            submission_id = %id,
-            run_id = %run_id,
-            reason = reason,
-            "the queued send is unreadable; the send is ended undelivered",
-        );
         let failure = broca_records::record::QueuedAdmissionFailure {
             run_id: broca_protocol::RunId(run_id.clone()),
             error: ProviderError {
@@ -218,19 +474,54 @@ async fn end_unreadable_sends<W: Writer>(
                 affordable_max_tokens: None,
                 account_continue: None,
                 media_failure: None,
+                pool_reset: None,
             },
         };
-        records.push(Record::Retraction(
-            broca_session_store::record::Retraction {
+        records.push((
+            reason,
+            Record::Retraction(broca_session_store::record::Retraction {
                 submission_id: id.clone(),
                 failure: Some(
                     serde_json::to_value(failure).map_err(|e| LoopError::Parts(e.to_string()))?,
                 ),
                 ended: None,
-            },
+            }),
         ));
     }
-    writer.append(&records, true).await?;
+    writer
+        .append_with(
+            &mut |_, operations, _| {
+                let evidence = ordered.evidence();
+                records
+                    .iter()
+                    .filter_map(|(reason, record)| {
+                        let Record::Retraction(retraction) = record else {
+                            return None;
+                        };
+                        let id = &retraction.submission_id;
+                        if operations.bound_send(id).is_some()
+                            || !evidence.allows_id(id)
+                            || operations
+                                .queue
+                                .iter()
+                                .any(|p| &p.submission_id == id && guarded_send(p))
+                        {
+                            return None;
+                        }
+                        tracing::warn!(
+                            target: "session.send",
+                            submission_id = %id,
+                            run_id = %run_id,
+                            reason = reason,
+                            "the queued send is unreadable; the send is ended undelivered",
+                        );
+                        Some(record.clone())
+                    })
+                    .collect()
+            },
+            true,
+        )
+        .await?;
     Ok(())
 }
 
@@ -241,10 +532,17 @@ async fn end_unreadable_sends<W: Writer>(
 fn ordered_send(
     id: &str,
     promoted: bool,
+    bound: bool,
     records: &[Record],
     run_tier: &str,
 ) -> Result<Result<OrderedSend, UnreadableSend>, LoopError> {
     let id = id.to_owned();
+    let records = if bound || Record::queued_records_have_mode(records, &id) {
+        let first = Record::current_queued_offset(records.iter(), &id);
+        &records[first..]
+    } else {
+        records
+    };
     let order = if promoted {
         Some(broca_core::delivery_order::promoted_order())
     } else {
@@ -314,6 +612,7 @@ fn ordered_send(
     let notice = Notice {
         sender: notice_sender,
         template: order.template.as_ref().map(|template| template.id.clone()),
+        answer_check: None,
     };
     let input = final_input
         .unwrap_or_else(|| queued.input.clone())
@@ -327,6 +626,7 @@ fn ordered_send(
     Ok(Ok(OrderedSend {
         order,
         promoted,
+        bound,
         tier_matches: promoted
             || crate::queue::service_tier_level(queued)
                 .map_err(LoopError::Parts)?
@@ -353,16 +653,26 @@ pub(super) fn tool_batch_deliveries(
     conversation: &broca_session_store::fold::conversation::Conversation,
     operations: &Operations,
     batch: &[Record],
-    ordered: &std::collections::BTreeMap<String, Arc<OrderedSend>>,
+    ordered: &BoundarySends,
     run_id: &str,
     contract: bool,
     system_after_results: bool,
     now: u64,
 ) -> Vec<Record> {
     use broca_session_store::record::{RideEnvelope, RideForm};
-    let waiting = sends_at_boundary(operations, ordered, run_id);
+    let evidence = ordered.evidence();
+    let mut waiting = sends_at_boundary(operations, &ordered.sends, &evidence, run_id);
+    let bound_queue = operations.has_spend_retries();
+    let mut records = if bound_queue {
+        boundary::expire_before_boundary(operations, &waiting, &evidence, now)
+            .into_iter()
+            .map(Record::SendEnded)
+            .collect()
+    } else {
+        Vec::new()
+    };
     if waiting.is_empty() {
-        return Vec::new();
+        return records;
     }
     // The batch's results in planned order: the results message its replies place, or the one an
     // earlier batch placed when every reply was already durable.
@@ -400,9 +710,24 @@ pub(super) fn tool_batch_deliveries(
         turn_system: system_after_results,
         ..Boundary::tool_batch(carrier.is_some())
     };
-    let mut records = Vec::new();
-    for (pending, send) in waiting {
-        if send.order.expired_at(now) {
+    if bound_queue {
+        let unreadable =
+            boundary::first_unreadable_bound(operations, &waiting, &evidence, run_id, now);
+        waiting.retain(|(index, pending, send)| {
+            *index < unreadable && !boundary::expired(pending, Some(send), now)
+        });
+        if let Some(first) = waiting.iter().position(|(_, pending, send)| {
+            pending.spend_retry.is_some()
+                && send.tier_matches
+                && carrier.is_some()
+                && appended_text(&send.input).is_some()
+                && choose_mode(&send.order, boundary, true) == Some(DeliveryMode::ToolResult)
+        }) {
+            waiting.truncate(first);
+        }
+    }
+    for (_, pending, send) in waiting {
+        if !bound_queue && send.order.expired_at(now) {
             records.push(Record::SendEnded(SendEnded {
                 submission_id: pending.submission_id.clone(),
                 reason: Some(json!({"kind": "expired"})),
@@ -474,7 +799,7 @@ pub(super) fn tool_batch_deliveries(
 
 /// The messages a `turn_system` delivery of `send` places: its text as turn-scoped system text
 /// (`broca_core::delivery_order::system_messages`).
-pub(super) fn turn_system_input(send: &OrderedSend, submission_id: &str) -> Vec<Message> {
+fn turn_system_input(send: &OrderedSend, submission_id: &str) -> Vec<Message> {
     broca_core::delivery_order::system_messages(&broca_core::delivery_order::OrderedSend {
         admitted_at_ms: send.written_at_ms,
         submission_id: broca_protocol::SubmissionId(submission_id.into()),
@@ -504,7 +829,10 @@ mod tests {
 
     const NOW: u64 = 1_800_000_000_000;
 
-    fn answer(content: ContentBlock, finish_reason: FinishReason) -> Vec<NormalizedEvent> {
+    pub(super) fn answer(
+        content: ContentBlock,
+        finish_reason: FinishReason,
+    ) -> Vec<NormalizedEvent> {
         vec![
             NormalizedEvent::Control(ProviderControl::AssistantMessage {
                 message: AssistantMessage {
@@ -529,6 +857,9 @@ mod tests {
                 sent_by: None,
             }),
             Record::QueuedSend(QueuedSend {
+                wait_for_account: None,
+                replaces_send_id: None,
+                refuse_spend_limit: None,
                 submission_id: "sub-1".into(),
                 send_id: Some("send-1".into()),
                 input: vec![Message::new(

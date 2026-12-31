@@ -6,6 +6,12 @@ use crate::delivery_rig::{normalize_snapshot_bytes, normalize_store_ids};
 fn store_id_normalization_replaces_only_whole_minted_ids() {
     assert_eq!(
         normalize_store_ids(
+            r#"{"key":"0123456789abcdef0123456789abcdef:g0123456789abcdef.11","text":"0123456789abcdef0123456789abcdef:g0123456789abcdef.11 stays"}"#
+        ),
+        r#"{"key":"@SESSION_ID@:g@GENERATION@.11","text":"0123456789abcdef0123456789abcdef:g0123456789abcdef.11 stays"}"#
+    );
+    assert_eq!(
+        normalize_store_ids(
             r#"{"mid":"g0123456789abcdef.17","call_key":"0123456789abcdef0123456789abcdef:11","text":"g0123456789abcdef.17 stays","short":"g0123.1"}"#
         ),
         r#"{"mid":"g@GENERATION@.17","call_key":"@SESSION_ID@:11","text":"g0123456789abcdef.17 stays","short":"g0123.1"}"#

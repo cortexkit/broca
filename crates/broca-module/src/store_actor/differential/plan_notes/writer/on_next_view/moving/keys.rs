@@ -146,7 +146,7 @@ async fn names_have_the_contracts_lengths() {
 }
 
 /// Leaves the mark of a move to another computer, which keeps every actor of the chat closed.
-fn held_by_another_move(module: &Module) -> std::path::PathBuf {
+pub(super) fn held_by_another_move(module: &Module) -> std::path::PathBuf {
     let fence = module
         .dir
         .join("session-store-moves/fences")

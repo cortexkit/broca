@@ -1,6 +1,40 @@
 use super::*;
 
 #[test]
+fn only_a_plain_head_stamp_supplies_a_redacted_opening_name() {
+    let opaque = "synthetic-private-agent\n ";
+    for (kind, agent, run, flow, eligible) in [
+        ("head", Some(opaque), None, None, true),
+        ("head", None, None, None, false),
+        ("head", Some(""), None, None, false),
+        ("worker", Some(opaque), None, None, false),
+        ("ephemeral", Some(opaque), None, None, false),
+        ("head", Some(opaque), Some("run"), None, false),
+        ("head", Some(opaque), None, Some("flow"), false),
+    ] {
+        let stamp = serde_json::from_value(serde_json::json!({
+            "owner": {"kind": "reserved", "module_id": "prefrontal-core"},
+            "ref": "synthetic-head", "scope_epoch": 1, "kind": kind, "owner_authorized": true,
+            "attributes": {"agent_id": agent, "run_id": run, "flow_id": flow}
+        }))
+        .unwrap();
+        let evidence = attested_opening_name(&stamp);
+        assert_eq!(evidence.is_some(), eligible);
+        if let Some(evidence) = evidence {
+            assert_eq!(evidence.as_str(), opaque);
+            let observation = BindObservation {
+                opening_agent_id: Some(evidence),
+                ..Default::default()
+            };
+            let debug = format!("{observation:?}");
+            assert!(debug.contains("<redacted opening agent ID>"));
+            assert!(!debug.contains("synthetic-private-agent"));
+            assert!(to_bind_scope(&stamp, None).scope.agent_id.is_none());
+        }
+    }
+}
+
+#[test]
 fn basal_program_bind_preserves_attested_parent_identity_and_state() {
     use broca_protocol::{ParentState, ScopeKind};
     for (wire_state, state) in [

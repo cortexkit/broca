@@ -11,9 +11,8 @@
 use super::*;
 use broca_core::saved_reset_wait::LATEST_MS;
 use broca_records::record::SendEndReason;
-use broca_session_store::fold::operations::{Operations, Pending};
+use broca_session_store::fold::operations::Pending;
 use broca_session_store::record::{SendWaitReason, SendWaiting};
-use cortexkit_role_llm_runner::awaits::RunAwaits;
 use cortexkit_role_llm_runner::send::CREDENTIAL_VAULT_WAIT_MS;
 
 /// The daemon's code for the one refusal that proves a request never reached the vault
@@ -24,41 +23,10 @@ fn deadline_of(first_refused_ms: u64) -> u64 {
     first_refused_ms.saturating_add(CREDENTIAL_VAULT_WAIT_MS)
 }
 
-/// What the sender of the queued send `submission_id` is told that it waits for: the credential
-/// vault while it does, else `restart`, the restart of broca that was under way when the send was
-/// queued, as its own record names it. That restart is over once the vault was asked for the send.
-pub(crate) fn send_awaits(
-    operations: &Operations,
-    submission_id: &str,
-    restart: Option<RunAwaits>,
-) -> Option<RunAwaits> {
-    let mut queue = operations.queue.iter();
-    let pending = queue.find(|pending| pending.submission_id == submission_id);
-    match pending.filter(|pending| pending.first_refused_ms.is_some()) {
-        Some(asked) => asked
-            .vault_wait()
-            .map(RunAwaits::credential_vault_unavailable),
-        None => restart,
-    }
-}
-
 impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
-    fn pending(&self, submission: &broca_protocol::SubmissionId) -> Option<&Pending> {
+    pub(super) fn pending(&self, submission: &broca_protocol::SubmissionId) -> Option<&Pending> {
         let mut queue = self.session.operations().queue.iter();
         queue.find(|pending| pending.submission_id == submission.0)
-    }
-
-    /// `outcome` with what its queued send waits for now ([`send_awaits`]).
-    pub(super) fn naming_vault_wait(&self, mut outcome: SendOutcome) -> SendOutcome {
-        if let SendOutcome::Pending {
-            submission_id,
-            send_awaits: said,
-        } = &mut outcome
-        {
-            let restart = said.take().map(|wait| *wait);
-            *said = send_awaits(self.session.operations(), &submission_id.0, restart).map(Box::new);
-        }
-        outcome
     }
 
     /// The latest time at which a run of the queued send may start: the end of its wait, while it
@@ -68,6 +36,23 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         submission: &broca_protocol::SubmissionId,
     ) -> Option<u64> {
         self.pending(submission)?.vault_wait().map(deadline_of)
+    }
+
+    /// A pending account choice needs the same final queue check as a vault
+    /// wait. Its own exclusive deadline comes from the eventual grant.
+    pub(super) fn queued_start_limit(
+        &self,
+        submission: &broca_protocol::SubmissionId,
+        needs_start_check: bool,
+    ) -> Option<u64> {
+        let pending = self.pending(submission);
+        pending
+            .and_then(Pending::vault_wait)
+            .map(deadline_of)
+            .or_else(|| {
+                (needs_start_check || pending.is_some_and(|p| p.wait_for_account == Some(true)))
+                    .then_some(u64::MAX)
+            })
     }
 
     /// The end of the wait that a refusal by the restarting vault at `now` leaves the send with,
@@ -138,7 +123,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         now: u64,
     ) -> bool {
         self.pending(submission).is_some_and(|pending| {
-            (refused_again || pending.vault_wait().is_some())
+            !broca_session_loop::inert::guarded_send(pending)
+                && (refused_again || pending.vault_wait().is_some())
                 && pending
                     .first_refused_ms
                     .is_some_and(|first| deadline_of(first) <= now)
@@ -153,10 +139,41 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             return None;
         }
         let queue = operations.queue.iter();
+        let ambiguous = self.ambiguous_queued_ids();
         queue
+            .filter(|pending| !ambiguous.contains(pending.submission_id.as_str()))
+            .filter(|pending| !self.session.poisoned() || !queue_identity::opted_in(pending))
+            .filter(|pending| {
+                !broca_session_loop::inert::guarded_send(pending)
+                    && !self
+                        .queued_end_originals
+                        .contains_key(&pending.submission_id)
+                    && !self.queued_original_retry_suppressed(&pending.submission_id)
+                    && self.vault_wait_timers.get(&pending.submission_id) != Some(&false)
+            })
             .filter_map(Pending::vault_wait)
             .min()
             .map(|first| deadline_of(first).max(self.vault_ends_not_before))
+    }
+
+    pub(super) async fn check_vault_wait_timers(&mut self) {
+        let operations = self.session.operations();
+        if !self.checks_queued_originals() || self.stopping || operations.released_at_ms.is_some() {
+            return;
+        }
+        for pending in &operations.queue {
+            if pending.vault_wait().is_none()
+                || broca_session_loop::inert::guarded_send(pending)
+                || self.queued_original_retry_suppressed(&pending.submission_id)
+                || self.vault_wait_timers.contains_key(&pending.submission_id)
+            {
+                continue;
+            }
+            let original = self.pending_original(pending).await;
+            let arms = original.allows_action() || original.transient();
+            self.vault_wait_timers
+                .insert(pending.submission_id.clone(), arms);
+        }
     }
 
     /// A queued send's time ran out. It ends whatever else the session does, and what comes after
@@ -184,14 +201,35 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// Ends every queued send whose wait for the vault is over.
     pub(super) async fn end_vault_waits(&mut self) -> Result<(), String> {
         let now = (self.now_ms)();
-        let over: Vec<_> = self
-            .session
-            .operations()
-            .queue
-            .iter()
-            .map(|pending| broca_protocol::SubmissionId(pending.submission_id.clone()))
-            .filter(|submission| self.vault_wait_is_over(submission, false, now))
-            .collect();
+        let ambiguous = self.ambiguous_queued_ids();
+        let mut over = Vec::new();
+        let mut held = Vec::new();
+        let mut original_reads = Vec::new();
+        for pending in &self.session.operations().queue {
+            if ambiguous.contains(pending.submission_id.as_str())
+                || broca_session_loop::inert::guarded_send(pending)
+                || self.waits_to_end_original(&pending.submission_id)
+                || self.vault_wait_timers.get(&pending.submission_id) == Some(&false)
+            {
+                continue;
+            }
+            let submission = broca_protocol::SubmissionId(pending.submission_id.clone());
+            if self.vault_wait_is_over(&submission, false, now) {
+                let original = self.pending_original(pending).await;
+                original_reads.push((submission.0.clone(), original.transient()));
+                if original.allows_action() {
+                    over.push(submission);
+                } else if !original.transient() {
+                    held.push(submission.0);
+                }
+            }
+        }
+        for (id, transient) in original_reads {
+            self.note_end_original(id, transient);
+        }
+        for id in held {
+            self.vault_wait_timers.insert(id, false);
+        }
         for submission in over {
             self.end_vault_wait(&submission).await?;
         }
@@ -225,7 +263,18 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         run_id: &RunId,
         error: broca_core::RunError,
         start_by: Option<u64>,
+        account_attempt: Option<account_refusal::AccountAttempt>,
     ) -> Result<(), String> {
+        if self.is_account_refusal(submission, account_attempt) {
+            return self
+                .settle_account_refusal(
+                    submission,
+                    run_id,
+                    account_refusal::Refusal::Run(error),
+                    account_attempt,
+                )
+                .await;
+        }
         if start_by.is_some() && self.pending(submission).is_none() {
             // Its time ran out while its run was still being asked for, and it has ended.
             return Ok(());

@@ -15,6 +15,8 @@ fn start(render_identity: Option<serde_json::Value>) -> RunStart {
         kept_notice: None,
         imported_ids: None,
         render_identity,
+        model_follow: None,
+        refuse_spend_limit: None,
         message_marks: None,
         run_id: "run-1".into(),
         model: ModelHandle {

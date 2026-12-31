@@ -112,6 +112,7 @@ async fn marked_session(catalog: Result<Vec<String>, ()>) -> (Module, Arc<Catalo
             .route_submission(
                 &m.key,
                 crate::session_cmd::ActorSend {
+                    opening_agent_id: None,
                     list_wait: Default::default(),
                     session_class: None,
                     retention: None,

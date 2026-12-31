@@ -61,6 +61,7 @@ fn refusal(code: &str) -> RoutingReply {
 
 fn chosen(params: &Value) -> RoutingReply {
     Ok(Ok(serde_json::to_vec(&json!({"result": {
+        "admission": {"id": params["admission_id"], "state": "reserved"},
         "account": {"account_id": "account-a", "credential_id": "credit-a"},
         "reason": {"decision_id": params["decision_id"]},
         "service_tier_chosen": params["service_tier"],
@@ -113,7 +114,7 @@ async fn a_spend_refusal_keeps_exactly_the_request_routing_received() {
             refused_params: kept,
             ..
         } = client(&router)
-            .account_for_inner(params.clone(), deadline(), false)
+            .account_for_inner(params.clone(), deadline(), AccountCall::Turn)
             .await;
         assert!(matches!(outcome, AccountForOutcome::Refused(ref r)
             if r.routing_code == SPEND_LIMIT_REACHED));
@@ -138,15 +139,24 @@ async fn a_spend_refusal_keeps_exactly_the_request_routing_received() {
     }
 }
 
-/// An answered admission, any other refusal and a fork's pinned admission keep nothing.
+/// Only a chat can pause to ask again. A fork or completion returns the refusal directly.
 #[tokio::test]
 async fn only_an_ordinary_spend_refusal_keeps_its_request() {
     let (_, _, params) = golden();
-    for (label, reply, pinned) in [
-        ("chosen", chosen(&params), false),
-        ("account hold", refusal("account_hold"), false),
-        ("no route", refusal("no_route"), false),
-        ("pinned fork", refusal(SPEND_LIMIT_REACHED), true),
+    for (label, reply, call) in [
+        ("chosen", chosen(&params), AccountCall::Turn),
+        ("account hold", refusal("account_hold"), AccountCall::Turn),
+        ("no route", refusal("no_route"), AccountCall::Turn),
+        (
+            "pinned fork",
+            refusal(SPEND_LIMIT_REACHED),
+            AccountCall::Fork,
+        ),
+        (
+            "completion",
+            refusal(SPEND_LIMIT_REACHED),
+            AccountCall::Completion,
+        ),
     ] {
         let router = Router::new(true, reply);
         let Admission {
@@ -154,7 +164,7 @@ async fn only_an_ordinary_spend_refusal_keeps_its_request() {
             refused_params: kept,
             ..
         } = client(&router)
-            .account_for_inner(params.clone(), deadline(), pinned)
+            .account_for_inner(params.clone(), deadline(), call)
             .await;
         if label == "chosen" {
             assert!(
@@ -240,7 +250,7 @@ async fn the_kept_request_records_the_golden_pause() {
     let (bytes, golden, params) = golden();
     let router = Router::new(true, refusal(SPEND_LIMIT_REACHED));
     let kept = client(&router)
-        .account_for_inner(params, deadline(), false)
+        .account_for_inner(params, deadline(), AccountCall::Turn)
         .await
         .refused_params;
     let request = RefusedAdmission::new(

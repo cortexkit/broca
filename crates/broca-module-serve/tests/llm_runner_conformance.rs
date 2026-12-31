@@ -352,8 +352,15 @@ mod plan_notes;
 #[path = "llm_runner_conformance/tool_routes.rs"]
 mod tool_routes;
 
+#[cfg(all(debug_assertions, feature = "test-answer-check"))]
+#[path = "llm_runner_conformance/answer_check.rs"]
+mod answer_check;
 #[path = "llm_runner_conformance/around_message.rs"]
 mod around_message;
+#[path = "llm_runner_conformance/attachment_report.rs"]
+mod attachment_report;
+#[path = "llm_runner_conformance/billing_report.rs"]
+mod billing_report;
 #[path = "llm_runner_conformance/block_order.rs"]
 mod block_order;
 #[path = "llm_runner_conformance/boundary_cancel.rs"]
@@ -400,6 +407,8 @@ mod signed_floor;
 mod step_events;
 #[path = "llm_runner_conformance/step_hooks.rs"]
 mod step_hooks;
+#[path = "llm_runner_conformance/stop_all.rs"]
+mod stop_all;
 #[path = "llm_runner_conformance/stopped_reply.rs"]
 mod stopped_reply;
 #[path = "llm_runner_conformance/tool_outcomes.rs"]
@@ -572,6 +581,9 @@ struct Shared {
     held_feed: Mutex<held_late_results::FeedState>,
     /// The scripted hook providers and the sessions whose plans have them.
     step_hooks: Mutex<step_hooks::State>,
+    stop_all: Mutex<stop_all::State>,
+    #[cfg(all(debug_assertions, feature = "test-answer-check"))]
+    answer_check_budgets: Mutex<Vec<answer_check::BudgetService>>,
 }
 
 /// One held call's two edges: the tool provider has received it, and the suite has released it.
@@ -579,6 +591,7 @@ struct Shared {
 /// rather than waiting for a wakeup that already happened.
 #[derive(Default)]
 struct HoldGate {
+    request: Option<usize>,
     /// Taken by the one request a model hold applies to.
     claimed: std::sync::atomic::AtomicBool,
     arrived: std::sync::atomic::AtomicBool,
@@ -616,10 +629,15 @@ impl HoldGate {
 }
 
 impl Shared {
-    fn claim_model_hold(&self, session: &str) -> Option<Arc<HoldGate>> {
+    fn claim_model_hold(&self, session: &str, request: usize) -> Option<Arc<HoldGate>> {
         let holds = self.model_holds.lock().unwrap();
         let queue = holds.get(session)?;
-        if let Some(gate) = queue.iter().find(|gate| gate.claim()) {
+        let mut eligible = queue
+            .iter()
+            .filter(|gate| gate.request.is_none_or(|selected| selected == request))
+            .peekable();
+        eligible.peek()?;
+        if let Some(gate) = eligible.find(|gate| gate.claim()) {
             return Some(gate.clone());
         }
         drop(holds);
@@ -1131,9 +1149,9 @@ async fn serve_model_request(
                 Some(name)
             })
     };
-    if let Some(session) = &session {
-        shared.record_model_ingress(session, &request, &buffer[body_start..body_start + length]);
-    }
+    let request_number = session.as_ref().map(|session| {
+        shared.record_model_ingress(session, &request, &buffer[body_start..body_start + length])
+    });
     let refusal = session
         .as_ref()
         .and_then(|session| shared.errors.lock().unwrap().get(session).cloned());
@@ -1262,6 +1280,7 @@ async fn serve_model_request(
             "permanent" => (400, "invalid_request_error"),
             _ => (429, "rate_limit_error"),
         };
+        let status = failure.status.unwrap_or(status);
         let body = json!({"error":{"code":code,"message":failure.message}}).to_string();
         let retry = failure
             .retry_after_secs
@@ -1273,7 +1292,10 @@ async fn serve_model_request(
         stream.write_all(response.as_bytes()).await?;
         return Ok(());
     }
-    let model_gate = shared.claim_model_hold(&session);
+    let model_gate = shared.claim_model_hold(
+        &session,
+        request_number.expect("a scripted request was observed"),
+    );
     // A stream hold belongs to the request its model hold holds.
     let stream_parts = model_gate
         .as_ref()
@@ -1516,6 +1538,7 @@ impl ToolProvider {
             .push(request.clone());
         let mut answer =
             signed_floor::catalog(request).unwrap_or_else(|| catalog::catalog(request));
+        stop_all::name_second_tool(self.module_id, request, &mut answer);
         #[cfg(feature = "test-clock")]
         if let Some(session) =
             request["arguments"]["system_text"]["params"]["mid_run_session"].as_str()
@@ -1594,6 +1617,11 @@ impl subc_client_rs::ModuleHandler for ToolProvider {
             .get(&(handle.channel, handle.epoch))
             .cloned()
             .unwrap_or_default();
+        if let Some(outcome) =
+            stop_all::answer(&self.shared, self.module_id, &session, &request).await
+        {
+            return outcome;
+        }
         if let Some(calls) = self.shared.route_calls.lock().unwrap().get_mut(&session) {
             calls.push((self.module_id.into(), request.clone()));
         }
@@ -1703,6 +1731,7 @@ fn tool_manifest_for(module_id: &str) -> subc_protocol::manifest::ModuleManifest
             provides: vec![
                 "call-yield/v1".into(),
                 "held-release/v1".into(),
+                cortexkit_role_tool_provider::STOP_SESSION_V1.into(),
                 "compaction-provider/v2".into(),
             ],
             requires: vec![],
@@ -2199,6 +2228,8 @@ struct BrocaSubject {
     /// switch also adds `tool_routes` to `role.describe`, so a check of the released describe
     /// bytes turns it off.
     test_tool_routes: bool,
+    #[cfg(all(debug_assertions, feature = "test-answer-check"))]
+    answer_check: bool,
     reserved_reader: bool,
     quick_session_direct: bool,
     #[cfg(feature = "test-clock")]
@@ -2228,6 +2259,8 @@ impl BrocaSubject {
             backup_classes: None,
             process_kills_disabled: false,
             test_tool_routes: true,
+            #[cfg(all(debug_assertions, feature = "test-answer-check"))]
+            answer_check: false,
             reserved_reader: false,
             quick_session_direct: false,
             #[cfg(feature = "test-clock")]
@@ -2412,6 +2445,8 @@ impl BrocaSubject {
         std::fs::write(&broca_config, serde_json::to_vec(&settings).unwrap())
             .map_err(|error| fail(error.to_string()))?;
         config["modules"]["broca"]["env"]["BROCA_CONFIG_PATH"] = json!(broca_config);
+        #[cfg(all(debug_assertions, feature = "test-answer-check"))]
+        answer_check::configure(self, &state_root, &mut config)?;
         #[cfg(all(debug_assertions, feature = "test-clock"))]
         if self.test_tool_routes {
             config["modules"]["broca"]["env"]["BROCA_TEST_TOOL_ROUTES"] = json!("1");
@@ -2419,6 +2454,7 @@ impl BrocaSubject {
         #[cfg(all(debug_assertions, feature = "test-clock"))]
         {
             config["modules"]["broca"]["env"]["BROCA_TEST_HELD_QUEUES"] = json!(self.held_queues());
+            config["modules"]["broca"]["env"]["BROCA_TEST_HELD_ENDS"] = json!(self.held_ends());
         }
         #[cfg(unix)]
         if let Some(upgrade) = upgrade {
@@ -2784,6 +2820,8 @@ impl Harness for BrocaSubject {
             });
             points
         };
+        #[cfg(all(debug_assertions, feature = "test-answer-check"))]
+        let points = answer_check::declare_points(self, points);
         points
     }
 
@@ -2802,6 +2840,10 @@ impl Harness for BrocaSubject {
         point: &KillPoint,
         trigger: Trigger<'_>,
     ) -> Result<KillReport, HarnessError> {
+        #[cfg(all(debug_assertions, feature = "test-answer-check"))]
+        if answer_check::CUTS.contains(&point.as_str()) {
+            return self.kill_answer_check(handle, point, trigger).await;
+        }
         #[cfg(feature = "test-clock")]
         if point.as_str() == points::RETENTION_TOMBSTONED {
             return self.kill_retention(handle, point, trigger).await;
@@ -3946,6 +3988,24 @@ impl LlmRunnerSubject for BrocaSubject {
         Ok(())
     }
 
+    async fn hold_model_request(
+        &self,
+        session: &str,
+        request: usize,
+    ) -> Result<bool, HarnessError> {
+        self.shared
+            .model_holds
+            .lock()
+            .unwrap()
+            .entry(session.into())
+            .or_default()
+            .push_back(Arc::new(HoldGate {
+                request: Some(request),
+                ..Default::default()
+            }));
+        Ok(true)
+    }
+
     async fn await_model_step(&self, session: &str) -> Result<(), HarnessError> {
         let gate = self
             .shared
@@ -4090,6 +4150,10 @@ impl LlmRunnerSubject for BrocaSubject {
         }
         if self.test_tool_routes {
             capabilities.insert(Capability::ToolRoutesFixture);
+        }
+        #[cfg(all(debug_assertions, feature = "test-answer-check"))]
+        if self.answer_check {
+            capabilities.insert(Capability::AnswerCheck);
         }
         if broca_core::delivery_order::RIDES_V2_WRITER_ENABLED {
             capabilities.insert(Capability::Notices);
@@ -4407,11 +4471,21 @@ impl LlmRunnerSubject for BrocaSubject {
             });
             if plan_view_session(session)
                 || reply_method::session(session)
+                || members.contains_key("answer_check")
                 || fork_answer::NEW_STORAGE_PLAN_MEMBERS
                     .iter()
                     .any(|member| members.contains_key(*member))
             {
                 fields.insert("session_class".into(), json!("head"));
+            }
+            if stop_all::session(session) {
+                let (items, providers) = stop_all::plan_modules(session);
+                plan["tool_items"] = items;
+                plan["composition"]["providers"] = providers;
+                plan["composition_digest"] =
+                    cortexkit_role_tool_provider::catalog::composition_digest(&plan["composition"])
+                        .unwrap()
+                        .into();
             }
             plan.as_object_mut().unwrap().extend(members.clone());
             step_hooks::extend_plan(&self.shared, session, &mut plan);
@@ -4855,6 +4929,35 @@ impl LlmRunnerSubject for BrocaSubject {
         Ok(release)
     }
 
+    async fn install_stop_all(
+        &self,
+        session: &str,
+        one_provider_fails: bool,
+    ) -> Result<bool, HarnessError> {
+        stop_all::install(&self.shared, session, one_provider_fails);
+        Ok(true)
+    }
+
+    async fn install_stop_all_on_two_computers(
+        &self,
+        session: &str,
+    ) -> Result<Option<Vec<cortexkit_role_llm_runner_conformance::StopAllTarget>>, HarnessError>
+    {
+        Ok(self.stop_all_on_two_computers(session))
+    }
+
+    async fn withhold_turn_end(&self, session: &str, withheld: bool) -> Result<bool, HarnessError> {
+        self.withhold_end(session, withheld)
+    }
+
+    async fn observe_stop_all(
+        &self,
+        session: &str,
+        request_id: &str,
+    ) -> Result<cortexkit_role_llm_runner_conformance::StopAllObservation, HarnessError> {
+        self.stop_all_observation(session, request_id).await
+    }
+
     async fn install_call_yield(
         &self,
         session: &str,
@@ -4866,7 +4969,9 @@ impl LlmRunnerSubject for BrocaSubject {
     }
 
     async fn send_staged(&self, session: &str, send_id: &str) -> Result<(), HarnessError> {
-        if held_late_results::yields_session(&self.shared, session) {
+        if held_late_results::yields_session(&self.shared, session)
+            || session.starts_with("cf-join-person-")
+        {
             // The conformance suite releases the first yield when the second steer is staged.
             // Read the store because the send's reply can wait for delivery.
             broca_test_support::wait_until("the steer is durably staged", || async {
@@ -5209,6 +5314,20 @@ impl LlmRunnerSubject for BrocaSubject {
             .unwrap()
             .insert((session.to_owned(), arguments.to_string()), outcome);
         Ok(())
+    }
+
+    #[cfg(all(debug_assertions, feature = "test-answer-check"))]
+    async fn deny_tool_call(&self, session: &str, arguments: &Value) -> Result<bool, HarnessError> {
+        self.arm_answer_check_denial(session, arguments)
+    }
+
+    #[cfg(all(debug_assertions, feature = "test-answer-check"))]
+    async fn install_card_withdrawal_budget_peer(
+        &self,
+        session: &str,
+        peer: cortexkit_role_llm_runner_conformance::CardWithdrawalBudgetPeer,
+    ) -> Result<bool, HarnessError> {
+        self.install_answer_check_budget(session, peer).await
     }
 
     async fn dispatched_schema_pin(
@@ -6057,6 +6176,9 @@ fn expected_native_case_pins() -> Vec<(&'static str, CaseOutcome)> {
         .chain(include_str!("golden/llm_runner_saved_output.applicability.txt").lines())
         .chain(include_str!("golden/llm_runner_message_hooks.applicability.txt").lines())
         .chain(send_promote::pins())
+        .chain(stop_all::pins())
+        .chain(include_str!("golden/llm_runner_01088.applicability.txt").lines())
+        .chain(include_str!("golden/llm_runner_010101.applicability.txt").lines())
         .map(|line| {
             let (status, row) = line.split_once(' ').unwrap();
             let (name, reason) = row.split_once(": ").unwrap_or((row, ""));
@@ -6273,10 +6395,32 @@ fn runner_contract_cases_pin_exact_native_outcomes() {
             }
         })
         .collect();
+    // Undeclared groups still need a verdict for each case. Check their names against
+    // the kit: a missing pin and an unrelated extra pin can cancel out in the total.
+    let pins: BTreeSet<_> = cases.iter().map(|case| case.case).collect();
+    for (prefix, count) in [
+        ("adopt_import_", 5),
+        ("wait_for_account_", 12),
+        // Changing the model during a turn is optional, but every case must have a verdict.
+        ("mid_run_model_", 17),
+    ] {
+        let group: BTreeSet<_> = CASES
+            .iter()
+            .map(|case| case.name)
+            .filter(|name| name.starts_with(prefix))
+            .collect();
+        assert_eq!(group.len(), count, "review the kit's {prefix} cases");
+        assert!(
+            group.is_subset(&pins),
+            "missing {prefix} pins: {:?}",
+            group.difference(&pins)
+        );
+    }
     assert_eq!(
         cases.len(),
-        198 + send_promote::pins().count() + stopped_reply::pins().count()
+        255 + send_promote::pins().count() + stopped_reply::pins().count()
     );
+    assert_eq!(pins.len(), cases.len(), "duplicate native case pin");
     check_native_case_pins(&cases, false).unwrap();
     for index in 0..cases.len() {
         for outcome in [
@@ -6935,7 +7079,8 @@ async fn conformance_suite_passes() {
     check_message_marks_cases(&report.cases).unwrap();
     reply_method::check_cases(&report.cases)
         .unwrap_or_else(|error| panic!("{error}\n{}", report.render()));
-    let attachment_gaps = attachment_contract_gaps(&report);
+    billing_report::check(&subject, &report);
+    let attachment_gaps = attachment_report::attachment_contract_gaps(&report);
     assert!(
         attachment_gaps.is_empty(),
         "unchecked attachment cases: {attachment_gaps:?}\n{}",
@@ -7920,6 +8065,8 @@ mod held_call_tests {
             backup_classes: None,
             process_kills_disabled: true,
             test_tool_routes: false,
+            #[cfg(all(debug_assertions, feature = "test-answer-check"))]
+            answer_check: false,
             reserved_reader: false,
             quick_session_direct: false,
             #[cfg(feature = "test-clock")]
@@ -8728,59 +8875,6 @@ async fn conformance_later_send_fields_inherit_the_frozen_tools() {
             .unwrap();
         assert!(!explicit.contains_key("tools"), "{explicit:?}");
     }
-}
-
-fn attachment_contract_gaps(
-    report: &cortexkit_role_llm_runner_conformance::SuiteReport,
-) -> Vec<&'static str> {
-    let specs = cortexkit_role_llm_runner_conformance::CASES
-        .iter()
-        .filter(|spec| spec.name.starts_with("attachments_") || spec.name == "media_only_send")
-        .collect::<Vec<_>>();
-    assert!(
-        !specs.is_empty(),
-        "the shared suite must contain attachment cases"
-    );
-    specs
-        .into_iter()
-        .filter(|spec| !matches!(report.outcome(spec.name), Some(CaseOutcome::Passed)))
-        .map(|spec| spec.name)
-        .collect()
-}
-
-#[test]
-fn attachment_report_guard_rejects_missing_or_skipped_cases() {
-    use cortexkit_role_llm_runner_conformance::{CaseReport, SuiteReport, SuiteVerdict, CASES};
-    let mut report = SuiteReport {
-        cases: CASES
-            .iter()
-            .filter(|spec| spec.name.starts_with("attachments_") || spec.name == "media_only_send")
-            .map(|spec| CaseReport {
-                case: spec.name,
-                requires: spec.requires.to_vec(),
-                outcome: CaseOutcome::Passed,
-            })
-            .collect(),
-        kills: vec![],
-        verdict: SuiteVerdict::Passed,
-    };
-    assert!(attachment_contract_gaps(&report).is_empty());
-    for index in 0..report.cases.len() {
-        let name = report.cases[index].case;
-        report.cases[index].outcome = CaseOutcome::Skipped {
-            missing: vec![Capability::Attachments],
-        };
-        assert_eq!(attachment_contract_gaps(&report), vec![name]);
-        report.cases[index].outcome = CaseOutcome::Passed;
-    }
-    let missing = report.cases.pop().unwrap();
-    assert_eq!(attachment_contract_gaps(&report), vec![missing.case]);
-    report.cases.push(missing);
-    let name = report.cases[0].case;
-    report.cases[0].outcome = CaseOutcome::PassedWithInapplicableRule {
-        reason: "not checked".into(),
-    };
-    assert_eq!(attachment_contract_gaps(&report), vec![name]);
 }
 
 #[tokio::test]

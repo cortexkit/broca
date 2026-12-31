@@ -11,11 +11,13 @@ use std::process::ExitCode;
 #[cfg(debug_assertions)]
 use std::sync::Arc;
 
+use broca_module_serve::store_replacement::{doctor_restore, DoctorMarker};
 use cortexkit_doctor::module::{CheckError, FixOutcome, PreflightError};
 use cortexkit_doctor::{Evidence, EvidenceValue, Finding, FindingId, Fix, Mode, Severity};
 
 mod catalog;
 mod disk;
+mod kept_returns;
 mod permissions;
 mod replaced;
 mod settings_check;
@@ -67,6 +69,23 @@ fn check_with_env(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
         Err(_) => return Err(CheckError),
     };
+    let marker = if root_exists {
+        doctor_restore(&state_root)
+    } else {
+        Ok(None)
+    };
+    // A chat restore and its Undo both keep a marker while the stores can be
+    // between versions. An unreadable marker cannot rule out that state.
+    let blocked = match marker {
+        Ok(Some(DoctorMarker::Restore)) => Some(state::restore_unfinished()),
+        Ok(Some(DoctorMarker::Unreadable)) => Some(state::marker_unreadable()),
+        _ => None,
+    };
+    if let Some(blocked) = blocked {
+        let mut findings = vec![blocked];
+        findings.extend(kept_returns::checks(&state_root));
+        return Ok(findings);
+    }
 
     let not_writable = writable::checks(&state_root, root_exists)?;
     if !not_writable.is_empty() {
@@ -74,8 +93,15 @@ fn check_with_env(
         // the whole answer, which would hide the finding that explains it.
         return Ok(not_writable);
     }
-    let mut findings = state::checks(&state_root, root_exists)?;
+    let mut findings = state::checks(
+        &state_root,
+        root_exists,
+        marker.map_err(|_| CheckError)? == Some(DoctorMarker::UnsupportedFormat),
+    )?;
     findings.extend(replaced::checks(&state_root, root_exists)?);
+    if root_exists {
+        findings.extend(kept_returns::checks(&state_root));
+    }
     findings.extend(settings_check::checks(&settings_file)?);
     findings.extend(catalog::checks(&state_root));
     findings.extend(disk::checks(&state_root, root_exists)?);

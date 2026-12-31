@@ -16,7 +16,7 @@ use crate::actor::IDLE_TTL;
 use crate::executor::RunExecutor;
 use crate::registry::repair::{self, NotRepaired};
 use crate::registry::{
-    ActorHandle, LineageKey, LineageOpener, OpenError, RegistryHandle, StoreCreation,
+    ActorHandle, CreationCheck, LineageKey, LineageOpener, OpenError, RegistryHandle, StoreCreation,
 };
 use crate::store_open::view_error;
 
@@ -157,7 +157,17 @@ impl<L: LeaseStore + 'static> LineageOpener for DefaultOpener<L> {
         gen: u64,
         registry: RegistryHandle,
     ) -> Result<ActorHandle, OpenError> {
-        self.open_mode(key, gen, registry, None, None, true).await
+        self.open_mode(
+            key,
+            gen,
+            registry,
+            OpenMode {
+                status: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .map(require_actor)
     }
 
     async fn open_with_retention(
@@ -167,8 +177,17 @@ impl<L: LeaseStore + 'static> LineageOpener for DefaultOpener<L> {
         registry: RegistryHandle,
         retention: Option<u64>,
     ) -> Result<ActorHandle, OpenError> {
-        self.open_mode(key, gen, registry, retention, None, false)
-            .await
+        self.open_mode(
+            key,
+            gen,
+            registry,
+            OpenMode {
+                retention,
+                ..Default::default()
+            },
+        )
+        .await
+        .map(require_actor)
     }
 
     async fn open_with_class(
@@ -179,9 +198,54 @@ impl<L: LeaseStore + 'static> LineageOpener for DefaultOpener<L> {
         retention: Option<u64>,
         session_class: Option<String>,
     ) -> Result<ActorHandle, OpenError> {
-        self.open_mode(key, gen, registry, retention, session_class, false)
-            .await
+        self.open_mode(
+            key,
+            gen,
+            registry,
+            OpenMode {
+                retention,
+                session_class,
+                ..Default::default()
+            },
+        )
+        .await
+        .map(require_actor)
     }
+
+    async fn open_with_creation_check(
+        &self,
+        key: &LineageKey,
+        gen: u64,
+        registry: RegistryHandle,
+        retention: Option<u64>,
+        session_class: Option<String>,
+        check: &CreationCheck<'_>,
+    ) -> Result<Option<ActorHandle>, OpenError> {
+        self.open_mode(
+            key,
+            gen,
+            registry,
+            OpenMode {
+                retention,
+                session_class,
+                status: false,
+                check: Some(check),
+            },
+        )
+        .await
+    }
+}
+
+#[derive(Default)]
+struct OpenMode<'a> {
+    retention: Option<u64>,
+    session_class: Option<String>,
+    status: bool,
+    check: Option<&'a CreationCheck<'a>>,
+}
+
+fn require_actor(actor: Option<ActorHandle>) -> ActorHandle {
+    actor.expect("an open without a creation check cannot suppress creation")
 }
 
 impl<L: LeaseStore + 'static> DefaultOpener<L> {
@@ -190,11 +254,9 @@ impl<L: LeaseStore + 'static> DefaultOpener<L> {
         key: &LineageKey,
         gen: u64,
         registry: RegistryHandle,
-        retention: Option<u64>,
-        session_class: Option<String>,
-        status: bool,
-    ) -> Result<ActorHandle, OpenError> {
-        self.open_mode_inner(key, gen, registry, retention, session_class, status)
+        mode: OpenMode<'_>,
+    ) -> Result<Option<ActorHandle>, OpenError> {
+        self.open_mode_inner(key, gen, registry, &mode)
             .await
             .inspect_err(|error| {
                 if crate::store_open::is_key_unavailable(error)
@@ -215,12 +277,9 @@ impl<L: LeaseStore + 'static> DefaultOpener<L> {
         key: &LineageKey,
         gen: u64,
         registry: RegistryHandle,
-        retention: Option<u64>,
-        session_class: Option<String>,
-        status: bool,
-    ) -> Result<ActorHandle, OpenError> {
-        let class = session_class.clone();
-        let open = self.open_undamaged(key, gen, registry.clone(), retention, class, status);
+        mode: &OpenMode<'_>,
+    ) -> Result<Option<ActorHandle>, OpenError> {
+        let open = self.open_undamaged(key, gen, registry.clone(), mode);
         match Box::pin(open).await {
             Err(OpenError::NeedsRecovery) => {}
             opened => return opened,
@@ -229,7 +288,7 @@ impl<L: LeaseStore + 'static> DefaultOpener<L> {
             .repair_damaged(key)
             .await
             .map_err(NotRepaired::opening)?;
-        let open = self.open_undamaged(key, gen, registry, retention, session_class, status);
+        let open = self.open_undamaged(key, gen, registry, mode);
         Box::pin(open).await.map_err(|error| match error {
             OpenError::NeedsRecovery => {
                 crate::store_open::open_error(key, SessionError::NeedsRecovery, false)
@@ -245,10 +304,15 @@ impl<L: LeaseStore + 'static> DefaultOpener<L> {
         key: &LineageKey,
         gen: u64,
         registry: RegistryHandle,
-        retention: Option<u64>,
-        session_class: Option<String>,
-        status: bool,
-    ) -> Result<ActorHandle, OpenError> {
+        mode: &OpenMode<'_>,
+    ) -> Result<Option<ActorHandle>, OpenError> {
+        let OpenMode {
+            retention,
+            session_class,
+            status,
+            check,
+        } = mode;
+        let status = *status;
         let slot = &self.store;
         debug_assert!(
             key.validate_keyable().is_ok(),
@@ -358,6 +422,11 @@ impl<L: LeaseStore + 'static> DefaultOpener<L> {
                 "retention service is not configured".into(),
             ));
         }
+        // Expiry can remove the head during the open. Decide against the creating runtime
+        // with the lease still held, before the first frame or actor can exist.
+        if creating.is_some() && check.is_some_and(|check| check(&store)) {
+            return Ok(None);
+        }
         let class = creating.as_ref().map(|creating| {
             let durable = match creating.how {
                 StoreCreation::Placed(class) => return class,
@@ -384,5 +453,6 @@ impl<L: LeaseStore + 'static> DefaultOpener<L> {
                 self.step_events.as_deref(),
             )
             .await
+            .map(Some)
     }
 }

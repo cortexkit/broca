@@ -37,9 +37,17 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     pub(super) async fn stop_for_shutdown(&mut self) {
         use broca_session_store::fold::operations::Resolution;
         self.stopping = true;
+        self.terminal_retry = None;
+        self.close_run_payer_lane(false).await;
         let Some(active) = self.run.take() else {
             return;
         };
+        if active.terminal_retry.is_some() {
+            // Only the actor can append. Dropping this task cannot publish a batch or replace
+            // the refused terminal, and a provider may still be handling its held-call cleanup.
+            active.done.abort();
+            return;
+        }
         active.seal.seal_and_wait(CUT_ATTEMPT_HAND_OVER_BOUND).await;
         active.done.abort();
         let _ = active.done.await;
@@ -50,11 +58,15 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 "the module stopped before the run's start was written".into(),
             ));
         }
+        if self.terminal_held() {
+            return;
+        }
         let operations = self.session.operations();
         let Some(run) = operations.run.as_ref().filter(|run| run.finished.is_none()) else {
             return;
         };
-        if super::held::has_saved_held_result(run)
+        if self.inert_run()
+            || super::held::has_saved_held_result(run)
             || matches!(
                 run.resolution(),
                 Resolution::Paused(_) | Resolution::ProviderHeld(_)

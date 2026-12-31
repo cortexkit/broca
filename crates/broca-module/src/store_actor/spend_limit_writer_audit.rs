@@ -130,20 +130,54 @@ async fn check_covered_move(name: &str, cold: bool, legacy: bool) {
 }
 
 #[tokio::test]
-async fn spend_limit_cold_stop_finds_prior_hold_after_plan_change() {
-    let mut fixture =
-        Fixture::new("covered-after-restart", Lane::Api, vec![held(), refused()]).await;
-    fixture.start().await;
-    let owner = fixture.executor.budget.clone();
-    assert_eq!(fixture.count_sends(), 0);
-    assert_eq!(owner.requests.lock().unwrap().len(), 2);
-    owner.plan_covered.store(true, Ordering::SeqCst);
-    owner.release_lookups.lock().unwrap().push_back(held());
-    let mut fixture = fixture.reopen().await;
-    fixture.actor.end_paused().await;
-    fixture.actor.run_current_to_end().await;
-    assert_eq!(fixture.count_sends(), 0);
-    assert_released(&fixture);
+async fn spend_limit_cold_stop_after_plan_change_only_returns_a_known_hold() {
+    for rechecked in [false, true] {
+        let name = if rechecked {
+            "covered-rechecked"
+        } else {
+            "covered-after-restart"
+        };
+        let mut fixture = Fixture::new(name, Lane::Api, vec![held(), refused()]).await;
+        fixture.start().await;
+        let owner = fixture.executor.budget.clone();
+        assert_eq!(fixture.count_sends(), 0);
+        assert_eq!(owner.requests.lock().unwrap().len(), 2);
+        owner.plan_covered.store(!rechecked, Ordering::SeqCst);
+        owner.release_lookups.lock().unwrap().push_back(held());
+        let mut fixture = fixture.reopen().await;
+        // A recheck while the turn is still open can recover the hold. Once the
+        // turn ends even a zero estimate can create a new reservation, so a missing
+        // ID in an older pause must be left to the original reservation's expiry.
+        if rechecked {
+            owner.replies.lock().unwrap().extend([held(), refused()]);
+            fixture.tick(START).await;
+            assert!(fixture.actor.spend_deadline().is_some());
+            owner.plan_covered.store(true, Ordering::SeqCst);
+        }
+        let before = owner.requests.lock().unwrap().len();
+        assert_eq!(before, if rechecked { 4 } else { 2 });
+        fixture.actor.end_paused().await;
+        fixture.actor.run_current_to_end().await;
+        let withdrawn = withdrawal::withdrawn(&fixture).await;
+        assert_eq!(withdrawn.request_id, format!("{RUN}:step-1"));
+        if rechecked {
+            broca_test_support::wait_for(
+                "the hold recovered before Stop to be returned",
+                owner.release_answered.notified(),
+                || format!("released holds: {:?}", owner.released.lock().unwrap()),
+            )
+            .await;
+            assert_eq!(
+                *owner.released.lock().unwrap(),
+                [(RUN.into(), "example-hold".into())]
+            );
+        } else {
+            assert!(owner.released.lock().unwrap().is_empty());
+        }
+        assert_eq!(fixture.count_sends(), 0);
+        assert_eq!(owner.requests.lock().unwrap().len(), before);
+        assert_eq!(owner.release_lookups.lock().unwrap().len(), 1);
+    }
 }
 
 /// A turn that started in this process on a covered sign-in took no hold and no check, so its
@@ -298,7 +332,7 @@ async fn spend_limit_audit_release_after_open_seals_an_orphan() {
 }
 
 #[tokio::test]
-async fn spend_limit_audit_release_when_cancelled_before_first_wake() {
+async fn spend_limit_audit_no_lookup_when_cancelled_before_first_wake() {
     let mut fixture = Fixture::new("cold-cancel", Lane::Api, vec![held(), refused()]).await;
     fixture.start().await;
     fixture
@@ -309,11 +343,15 @@ async fn spend_limit_audit_release_when_cancelled_before_first_wake() {
         .unwrap()
         .push_back(held());
     let mut fixture = fixture.reopen().await;
+    let owner = fixture.executor.budget.clone();
+    let before = owner.requests.lock().unwrap().len();
     fixture.actor.end_paused().await;
     fixture.actor.run_current_to_end().await;
     assert_eq!(fixture.count_sends(), 0);
     assert_eq!(fixture.executor.rechecks.load(Ordering::SeqCst), 0);
-    assert_released(&fixture);
+    assert_eq!(owner.requests.lock().unwrap().len(), before);
+    assert_eq!(owner.release_lookups.lock().unwrap().len(), 1);
+    assert!(owner.released.lock().unwrap().is_empty());
 }
 
 /// The credential vault fails after routing reserved money for a run, so the run is refused before its
@@ -350,6 +388,15 @@ async fn spend_limit_audit_release_retry_keeps_the_hold_after_a_failure() {
         .store(1, Ordering::SeqCst);
     fixture.actor.end_paused().await;
     fixture.actor.run_current_to_end().await;
+    // The turn no longer waits for cleanup. Observe the failed release itself before
+    // advancing the retry clock, not the earlier completion of the turn.
+    let owner = &fixture.executor.budget;
+    broca_test_support::wait_for(
+        "the first hold release to fail",
+        owner.release_refused.notified(),
+        || format!("released holds: {:?}", owner.released.lock().unwrap()),
+    )
+    .await;
     assert_eq!(
         fixture
             .executor
@@ -359,9 +406,7 @@ async fn spend_limit_audit_release_retry_keeps_the_hold_after_a_failure() {
         0
     );
     assert!(fixture.executor.budget.released.lock().unwrap().is_empty());
-    tokio::task::yield_now().await;
-    tokio::time::advance(std::time::Duration::from_secs(30)).await;
-    tokio::task::yield_now().await;
+    pass_release_retry(owner).await;
     assert_eq!(
         *fixture.executor.budget.released.lock().unwrap(),
         [(RUN.into(), "example-hold".into())]
@@ -426,11 +471,29 @@ async fn pass_release_retry(owner: &Budget) {
     .await;
 }
 
+async fn cold_restart_pause(name: &str) -> Fixture {
+    let mut fixture = Fixture::new(name, Lane::Api, vec![held(), refused()]).await;
+    fixture.start().await;
+    cut_at(
+        &mut fixture,
+        |record| matches!(record, Record::Pause(_)),
+        vec![Record::Pause(Pause {
+            run_id: RUN.into(),
+            reason: PauseReason::Restart,
+            ts_ms: Some(START),
+            error: None,
+            account_limit: None,
+            spend_limit: None,
+            routing_admission: None,
+        })],
+    )
+    .await;
+    fixture
+}
+
 #[tokio::test(start_paused = true)]
 async fn spend_limit_recheck_audit_cold_cancel_retries_a_timed_out_hold_lookup() {
-    let mut fixture = Fixture::new("cold-cancel-timeout", Lane::Api, vec![held(), refused()]).await;
-    fixture.start().await;
-    let mut fixture = fixture.reopen().await;
+    let mut fixture = cold_restart_pause("cold-cancel-timeout").await;
     let owner = fixture.executor.budget.clone();
     let prior = owner.requests.lock().unwrap().len();
     owner.hang_release_lookup.store(true, Ordering::SeqCst);
@@ -449,9 +512,7 @@ async fn spend_limit_recheck_audit_cold_cancel_retries_a_timed_out_hold_lookup()
 
 #[tokio::test(start_paused = true)]
 async fn spend_limit_recheck_audit_cold_release_retries_reading_the_config() {
-    let mut fixture = Fixture::new("cold-config-failure", Lane::Api, vec![held(), refused()]).await;
-    fixture.start().await;
-    let mut fixture = fixture.reopen().await;
+    let mut fixture = cold_restart_pause("cold-config-failure").await;
     fixture
         .actor
         .spend_release_config_fault

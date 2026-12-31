@@ -61,6 +61,65 @@ async fn queue_mode_reply_bytes_are_pinned() {
     }
 }
 
+#[tokio::test]
+async fn queue_ignores_undeclared_wait_for_account_member() {
+    use serde_json::{json, Value};
+
+    let mut rig = Rig::start("undeclared-wait-for-account").await;
+    rig.script.hold_model(true);
+    let active = rig.send("active", "hold the model", None).await;
+    assert_eq!(result(&active)["state"], "active");
+    rig.wait_entered().await;
+
+    for (key, member) in [
+        ("true-member", json!(true)),
+        ("false-member", json!(false)),
+        ("null-member", Value::Null),
+    ] {
+        let prompt = "wait behind the run";
+        let extra = json!({"wait_for_account": member});
+        let first = rig.send_with(key, prompt, Some("queue"), extra).await;
+        assert_golden(&first, "send_reply.pending.json", &pending_run_id(&first));
+
+        let stored = rig.records().await;
+        let submission = result(&first)["submission_id"].clone();
+        let queued = stored
+            .iter()
+            .find_map(|record| match record {
+                Record::QueuedSend(send) if send.send_id.as_deref() == Some(key) => Some(send),
+                _ => None,
+            })
+            .expect("the first send is stored under its key");
+        assert_eq!(submission, queued.submission_id);
+        assert_eq!(queued.wait_for_account, None);
+        for facts in [queued.request.as_ref(), queued.receipt.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            assert!(facts.parse().get("wait_for_account").is_none());
+        }
+        assert!(!stored
+            .iter()
+            .any(|record| matches!(record, Record::AccountWait(_))));
+
+        let repeat = rig.send(key, prompt, Some("queue")).await;
+        assert_eq!(result(&repeat), result(&first));
+        let status = rig
+            .request(
+                7,
+                json!({"method": "session.send_status", "params": {"send_id": key}}),
+            )
+            .await;
+        assert_eq!(result(&status), result(&first));
+        assert_eq!(
+            rig.records().await,
+            stored,
+            "repeat and status write nothing"
+        );
+    }
+    rig.finish().await;
+}
+
 /// Each run's end in log order: the run end's reason, or `paused`.
 fn endings(records: &[Record]) -> Vec<String> {
     records

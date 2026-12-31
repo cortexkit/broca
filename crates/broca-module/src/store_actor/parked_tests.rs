@@ -136,6 +136,103 @@ async fn parked_counts(module: &Module) -> serde_json::Value {
 }
 
 #[tokio::test]
+async fn served_history_identity_matches_on_open_closed_and_parked_chats() {
+    use crate::history::HistoryError;
+    use crate::serve::{ServeHandler, SessionReadRequest};
+    use serde_json::json;
+
+    let module = module(
+        vec![text_step("a1", "first"), text_step("a2", "second")],
+        None,
+    )
+    .await;
+    let (registry, key) = (&module.registry, &module.key);
+    let read = || SessionReadRequest::new(key.clone(), Some(1), Some(1));
+    let history = |request| async {
+        let request = serde_json::from_value(request).unwrap();
+        crate::history::read(registry, key, &request).await
+    };
+    send_turn(&module, "r1", None).await;
+    closed(&module).await;
+    let old = registry.read(read()).await.unwrap();
+    let version = old.history_version;
+    let mut previous = Vec::new();
+    for form in ["raw", "display"] {
+        let page = history(json!({"form": form, "from_ordinal": 1, "limit": 1}))
+            .await
+            .unwrap();
+        let next = json!({"form": form, "cursor": page["newer"]});
+        assert_eq!(
+            history(next.clone()).await.unwrap()["messages"][0]["ordinal"],
+            2
+        );
+        previous.push(next);
+    }
+
+    let identity = super::history_identity_tests::mark(registry, key).await;
+    assert_ne!(old.incarnation, identity);
+    for token in previous {
+        assert!(matches!(
+            history(token).await,
+            Err(HistoryError::Refused {
+                code: "cursor_expired",
+                ..
+            })
+        ));
+    }
+    let mut pinned = SessionReadRequest::new(key.clone(), None, Some(1));
+    pinned.history_version = Some(version);
+    pinned.after_mid = Some(old.messages[0].mid.clone());
+    assert_eq!(registry.read(pinned).await.unwrap().messages[0].ordinal, 2);
+
+    let assert_pages = || async {
+        let read = registry.read(read()).await.unwrap();
+        let head = registry.head(key).await.unwrap();
+        assert_eq!(head.incarnation, identity);
+        assert_eq!(head.history_version, version);
+        assert_eq!(
+            (read.incarnation, read.history_version),
+            (identity.clone(), version)
+        );
+        assert_eq!(read.head, head.head);
+        let cursor = head.head.expect("the stored run produced a stream head");
+        assert_eq!(cursor.incarnation.as_deref(), Some(identity.as_str()));
+        for form in ["raw", "display"] {
+            let page = history(json!({"form": form, "from_ordinal": 1, "limit": 1}))
+                .await
+                .unwrap();
+            let next = history(json!({"form": form, "cursor": page["newer"]}))
+                .await
+                .unwrap();
+            assert_eq!(next["messages"][0]["ordinal"], 2);
+            for page in [page, next] {
+                assert_eq!(page["incarnation"], identity);
+                assert_eq!(page["history_version"], version);
+                assert!(page.get("head").is_none());
+            }
+        }
+        cursor
+    };
+    assert_eq!(registry.slot_state(key), None);
+    assert_pages().await;
+
+    let mut stream = subscribe(&module, false, 64).await;
+    send_turn(&module, "r2", None).await;
+    let live = controls_through_run(&mut stream, "r2").await;
+    subscriber_holds(&module).await;
+    assert_eq!(registry.slot_state(key), Some("open"));
+    let open = assert_pages().await;
+    assert_eq!(open, broca_wire::CursorWire::from(live.last().unwrap().0));
+
+    park(&module).await;
+    assert_eq!(
+        parked_counts(&module).await,
+        json!({"sessions": 1, "subscriptions": 1})
+    );
+    assert_eq!(assert_pages().await, open);
+}
+
+#[tokio::test]
 async fn watched_idle_actor_parks_and_leaves_the_memory_report() {
     let (module, mut deliveries) = subscribed_head(None).await;
     controls_through_run(&mut deliveries, "r1").await;

@@ -15,6 +15,7 @@ cipher_tests!(
     a_segment_read_under_another_name_or_key_refuses,
     a_changed_or_moved_block_refuses,
     records_of_both_streams_or_out_of_order_refuse,
+    queued_admission_in_a_sealed_block_reports_decode_damage,
 );
 
 /// The test key in mode `cipher`.
@@ -32,6 +33,27 @@ fn meta() -> SegmentMeta {
         log_start: None,
         placed_before: Vec::new(),
     }
+}
+
+fn queued_admission_in_a_sealed_block_reports_decode_damage(cipher: Cipher) {
+    use crate::codec::{Raw, Value};
+    use crate::record::{AccountQuestion, QueuedAdmission};
+
+    let question = include_str!("../record/account_question/account_question.golden.json");
+    let record = Record::QueuedAdmission(QueuedAdmission {
+        // The question names another run. The block authenticates, but record decoding fails.
+        submission_id: "sub-another-run".into(),
+        previous_id: None,
+        question: Box::new(
+            AccountQuestion::read(Raw::Len(question.trim_end().as_bytes())).unwrap(),
+        ),
+    });
+    let key = key(cipher);
+    let name = b"objects/s/c/queued-admission";
+    let bytes = build(&key, name, &[(1, record)], meta()).unwrap();
+    let segment = Segment::open(&bytes, &key, name).unwrap();
+    let error = segment.find(1).unwrap_err();
+    assert!(matches!(error, SegmentError::Decode(error) if error.at == "QueuedAdmission.question"));
 }
 
 fn input(text: &str) -> Record {
@@ -415,4 +437,13 @@ fn records_of_both_streams_or_out_of_order_refuse(cipher: Cipher) {
         ),
         Err(SegmentError::BadRecords(_))
     ));
+}
+
+#[test]
+fn queued_admission_ledger_body_limits_include_the_group_overhead() {
+    assert!(super::ledger_body_fits(super::MAX_GROUP - 16));
+    assert!(!super::ledger_body_fits(super::MAX_GROUP - 15));
+    assert!(crate::frame::body_fits(crate::frame::MAX_BODY));
+    assert!(!crate::frame::body_fits(crate::frame::MAX_BODY + 1));
+    assert!(!super::ledger_body_fits(crate::frame::MAX_BODY));
 }

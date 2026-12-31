@@ -307,6 +307,7 @@ async fn spend_limit_pause_projects_the_contract_and_serves_reader_samples() {
                         tool_results: 0,
                         redone: Vec::new(),
                         indeterminate: Vec::new(),
+                        terminal_batch: None,
                     })],
                     true,
                 )

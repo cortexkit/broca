@@ -139,6 +139,7 @@ mod tests {
         for code in [
             errors::HARNESS_MOVE_PACKAGE_GONE,
             errors::HARNESS_MOVE_NOT_PERMITTED,
+            errors::HARNESS_MOVE_MEDIA_GONE,
             "unknown_method",
         ] {
             assert_eq!(
@@ -156,6 +157,7 @@ mod tests {
         };
         for error in [
             refusal(errors::TRANSIENT),
+            refusal(errors::HARNESS_MOVE_SOURCE_UNAVAILABLE),
             refusal("module_reloading"),
             refusal("unknown_module"),
             not_opened("permission_denied"),

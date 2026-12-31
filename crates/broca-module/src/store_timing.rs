@@ -98,6 +98,7 @@ pub(crate) fn read_operation(request: &StoreReadRequest) -> Option<&'static str>
 pub(crate) fn command_kind(command: &LineageCmd) -> &'static str {
     use LineageCmd::*;
     match command {
+        ObserveOwnerPayer { .. } => "ObserveOwnerPayer",
         CutLock { .. } => "CutLock",
         RepairRetention { .. } => "RepairRetention",
         ResumeRestart { .. } => "ResumeRestart",
@@ -118,6 +119,7 @@ pub(crate) fn command_kind(command: &LineageCmd) -> &'static str {
         StoreRead { request, .. } => read_kind(request),
         Cancel { .. } => "Cancel",
         CancelFrom { .. } => "CancelFrom",
+        StopAll(_) => "StopAll",
         Retract { .. } => "Retract",
         Promote { .. } => "Promote",
         SessionAdopt { .. } => "SessionAdopt",
@@ -177,11 +179,15 @@ pub(crate) fn run_request_kind(request: &broca_session_loop::shared::Request) ->
     match request {
         Append { .. } => "RunRequest::Append",
         Hold { .. } => "RunRequest::Hold",
+        WriterSnapshot { .. } => "RunRequest::WriterSnapshot",
+        ArmPayer { .. } => "RunRequest::ArmPayer",
+        PayerDecision(_) => "RunRequest::PayerDecision",
         RequireCycleGuidance { .. } => "RunRequest::RequireCycleGuidance",
         RequirePersistentReasoning { .. } => "RunRequest::RequirePersistentReasoning",
         RequireChatArrivalOrder { .. } => "RunRequest::RequireChatArrivalOrder",
         CaughtUp { .. } => "RunRequest::CaughtUp",
         SendRecords { .. } => "RunRequest::SendRecords",
+        AnswerEvidence { .. } => "RunRequest::AnswerEvidence",
         OpenLogRecords { .. } => "RunRequest::OpenLogRecords",
         ResponsesReasoningRemovals { .. } => "RunRequest::ResponsesReasoningRemovals",
         CutRecords { .. } => "RunRequest::CutRecords",

@@ -172,7 +172,7 @@ impl KeptRecords {
     }
 
     /// Follows the latest run's newest pause through one loaded or appended record.
-    fn note_pause(&mut self, seq: u64, record: &Record) {
+    pub(super) fn note_pause(&mut self, seq: u64, record: &Record) {
         match record {
             Record::RunStart(_) => self.newest_pause = OnceLock::new(),
             Record::Pause(pause) => {
@@ -183,8 +183,8 @@ impl KeptRecords {
     }
 
     /// The records kept of the log a seal has just written, whose next record takes seq
-    /// `next_seq`: none, since those up to there were copied or carried, not appended. A seal
-    /// starts no run and writes no pause, so the newest pause is still the one known before it.
+    /// `next_seq`: none, since those up to there were copied or carried, not appended. Preserve
+    /// the cached pause; the caller will note any new start or pause carried into the new log.
     pub(crate) fn after_seal(&mut self, next_seq: u64) -> Self {
         Self {
             newest_pause: std::mem::take(&mut self.newest_pause),
@@ -449,6 +449,15 @@ impl<B: SessionBackend> Session<B> {
             .unwrap_or_default()
     }
 
+    /// The kept run tail by reference, for checks that don't need released message content.
+    pub(super) fn kept_run_records(&self, run_id: &str) -> &[(u64, Record)] {
+        let Some(start) = self.kept_run_start(run_id) else {
+            return &[];
+        };
+        let (kept, _) = self.kept.tail();
+        &kept[kept.partition_point(|(seq, _)| *seq < start)..]
+    }
+
     /// The newest pause of the session's latest run `run_id`, with its seq, or `None` when the
     /// run never paused. Answered from memory, so an owner that waits on a paused run can ask
     /// again and again whatever the run's length. Only a pause already sealed when the session
@@ -516,6 +525,7 @@ impl<B: SessionBackend> Session<B> {
         if !self.encoder.unsynced() {
             return Ok(());
         }
+        let generation = self.payer_generation.take();
         let encoded = self.encoder.claim()?;
         self.poisoned = true;
         self.backend
@@ -533,6 +543,7 @@ impl<B: SessionBackend> Session<B> {
         self.poisoned = false;
         self.observed(super::Appended::Synced);
         self.await_observers().await;
+        self.payer_generation = generation;
         Ok(())
     }
 }

@@ -46,6 +46,31 @@ pub async fn answer(
     params: &Value,
 ) -> Option<Result<Value, SealedHistoryError>> {
     let decoded = decode(method, params)?;
+    // The restore coordinator probes even chats that never switched harnesses.
+    // An ordinary abort can discard a chat, so only lift a restored freeze here.
+    let move_id = match decoded.as_ref() {
+        Ok(Operation::Abort(request)) if request.move_id.starts_with("restore:") => {
+            let lifted = registry.lift_restored_freeze(session, principal, scope, request);
+            return Some(lifted.await.map(|lifted| {
+                if lifted {
+                    serde_json::json!({"lifted":"frozen"})
+                } else {
+                    serde_json::json!({})
+                }
+            }));
+        }
+        Ok(Operation::Freeze(request)) => Some(&request.move_id),
+        Ok(Operation::Import(request)) => Some(&request.move_id),
+        Ok(Operation::Leave(request)) => Some(&request.move_id),
+        Ok(Operation::Package(package::Operation::Export(request))) => Some(&request.move_id),
+        _ => None,
+    };
+    if move_id.is_some_and(|id| id.starts_with("restore:")) {
+        return Some(Err(SealedHistoryError::InvalidParams {
+            field: Some("move_id".into()),
+            message: "move ids starting with restore: are reserved for a restore".into(),
+        }));
+    }
     Some(match decoded {
         Ok(operation) => run(registry, session, principal, scope, project, operation).await,
         Err(error) => Err(error),

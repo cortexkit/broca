@@ -35,6 +35,7 @@ impl Rig {
         reply(
             self.registry
                 .send(SendRequest {
+                    opening_agent_id: None,
                     list_wait: Default::default(),
                     session_class: None,
                     retention: None,

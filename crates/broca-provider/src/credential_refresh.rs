@@ -74,6 +74,7 @@ pub(crate) fn needs_reauth_error() -> broca_protocol::ProviderError {
         affordable_max_tokens: None,
         account_continue: None,
         media_failure: None,
+        pool_reset: None,
     }
 }
 

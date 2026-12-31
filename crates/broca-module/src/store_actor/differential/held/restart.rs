@@ -19,10 +19,19 @@ async fn submit(side: &Side, run: &str, text: &str) -> SendOutcome {
     if run != "r1" {
         req.tools = None;
     }
+    submit_request(side, run, req).await
+}
+
+async fn submit_request(
+    side: &Side,
+    run: &str,
+    req: broca_protocol::SubmissionRequest,
+) -> SendOutcome {
     side.registry
         .route_submission(
             &side.key,
             crate::session_cmd::ActorSend {
+                opening_agent_id: None,
                 list_wait: Default::default(),
                 session_class: None,
                 retention: None,
@@ -276,6 +285,130 @@ async fn background_candidates_resume_an_untouched_restart_paused_store_session(
     assert_eq!(side.status().await["state"], "completed");
     assert!(side.registry.stop_and_seal().await);
     assert!(original.registry.stop_and_seal().await);
+}
+
+#[tokio::test]
+async fn restart_recovery_preserves_original_model_decision_after_account_change() {
+    assert_recovered_model_decision(Some("caller-model-decision")).await;
+}
+
+#[tokio::test]
+async fn restart_recovery_keeps_legacy_model_decision_absent_after_account_change() {
+    assert_recovered_model_decision(None).await;
+}
+
+async fn assert_recovered_model_decision(model_decision: Option<&str>) {
+    use broca_session_store::backend::{LocalBackend, SessionAddr};
+    use broca_session_store::record::{AuthRefrozen, Pause, Record};
+
+    let original = Side::new(
+        true,
+        Cipher::None,
+        vec![super::super::super::tests::auth_failure()],
+    )
+    .await;
+    original
+        .executor
+        .sign_in_fixture
+        .store(true, Ordering::SeqCst);
+    let mut req = request("first");
+    req.on_restart = Some(broca_protocol::request::OnRestart::Resume);
+    req.route_decision_id = model_decision.map(str::to_owned);
+    assert!(matches!(
+        submit_request(&original, "r1", req).await,
+        SendOutcome::Active { .. }
+    ));
+    original.idle().await;
+    assert_eq!(original.status().await["reason"], "auth_required");
+    assert!(original.registry.stop_and_seal().await);
+
+    // Record a routed account selection that replaces the one from the run's first admission,
+    // then record the restart pause. The original actor has already released the writer.
+    let runtime = original.registry.store_runtime().unwrap();
+    let class = runtime.class_of(&original.key).unwrap().unwrap();
+    let mut session = Session::load(
+        LocalBackend::new(class.store_root(&original.dir)),
+        SessionAddr(broca_core::session_addr(&original.key)),
+        &crate::store_open::triple(&original.key),
+        runtime.deployment(),
+    )
+    .await
+    .unwrap();
+    let run = session.operations().run.as_ref().unwrap();
+    assert_eq!(
+        run.start.as_ref().unwrap().route_decision_id.as_deref(),
+        model_decision
+    );
+    let now = broca_core::clock::epoch_millis();
+    Writer::append(
+        &mut session,
+        &[
+            Record::AuthRefrozen(AuthRefrozen {
+                run_id: "r1".into(),
+                ts_ms: now,
+                auth_selection: json!({
+                    "credential_id": "oauth:stub:other",
+                    "account_ref": "other-account",
+                    "account_decision": {
+                        "path": "routed", "admission_id": "r1", "decision_id": "later-account-decision"
+                    }
+                }),
+            }),
+            Record::Pause(Pause {
+                run_id: "r1".into(),
+                reason: broca_protocol::PauseReason::Restart,
+                ts_ms: now,
+                error: None,
+                account_limit: None,
+                spend_limit: None,
+                routing_admission: None,
+            }),
+        ],
+        true,
+    )
+    .await
+    .unwrap();
+    session.close().await.unwrap();
+
+    let reopened = Side::at(
+        original.dir.clone(),
+        original.key.clone(),
+        true,
+        Cipher::None,
+        vec![super::super::super::tests::text_step("m2", "done")],
+        Arc::default(),
+        None,
+    )
+    .await;
+    {
+        let view = reopened
+            .registry
+            .store_runtime()
+            .unwrap()
+            .current_view(&reopened.key)
+            .await
+            .unwrap()
+            .unwrap();
+        let run = view.operations.run.as_ref().unwrap();
+        assert_eq!(
+            run.refrozen_auth.as_ref().unwrap()["account_decision"]["decision_id"],
+            "later-account-decision"
+        );
+    }
+    reopened.registry.enable_restart_resumes();
+    reopened
+        .registry
+        .recover_store_crash_orphans()
+        .await
+        .unwrap();
+    ended_without_reading(&reopened, "r1").await;
+    assert_eq!(reopened.status().await["state"], "completed");
+    assert!(reopened.registry.stop_and_seal().await);
+    assert_eq!(
+        *reopened.executor.run_decisions.lock().unwrap(),
+        [(StoreRunMode::Resume, RunId("r1".into()), model_decision.map(str::to_owned))],
+        "the recovered RunRequest must carry the caller's model decision, not the later account decision"
+    );
 }
 
 /// Right after a start the vault can't always serve a sign-in: it is still locked, or it can't
@@ -568,6 +701,7 @@ async fn a_damaged_short_lived_chat_is_repaired_and_its_paused_turn_goes_on(ciph
             .route_submission(
                 &key,
                 crate::session_cmd::ActorSend {
+                    opening_agent_id: None,
                     list_wait: Default::default(),
                     session_class: None,
                     retention: None,
@@ -629,5 +763,36 @@ async fn a_damaged_short_lived_chat_is_repaired_and_its_paused_turn_goes_on(ciph
         let after = story(&restarted).await;
         assert_eq!(after[..before.len()], before, "{after:?}");
         assert!(restarted.registry.stop_and_seal().await);
+    }
+}
+
+/// The restart sweep asks once for a paused run to go on. When that falls into a stop of everything
+/// the session runs, the run goes on after it without being asked again.
+#[tokio::test]
+async fn a_restart_pause_resumes_once_the_session_is_not_being_stopped() {
+    let dir = scratch_dir();
+    let key = BindIdentity::new(dir.join("project"), "restart-comparison", "s1");
+    let steps = vec![
+        super::super::super::tests::text_step("m0", "first answer"),
+        super::super::super::tests::auth_failure(),
+    ];
+    let original = Side::at(dir, key, true, Cipher::None, steps, Arc::default(), None).await;
+    submit(&original, "r1", "first").await;
+    original.idle().await;
+    *original.executor.pause_as.lock().unwrap() = Some(broca_protocol::PauseReason::Restart);
+    submit(&original, "r2", "second").await;
+    original.idle().await;
+
+    let side = original.restarted().await;
+    let held = crate::store_actor::stop_all_tests::hold(&side.registry, &side.key, "r1").await;
+    side.registry.handle().enable_restart_resumes_for_test();
+    resume_command(&side).await;
+    side.idle().await;
+    assert!(side.executor.provider.inner.calls().is_empty());
+    drop(held);
+    ended_without_reading(&side, "r2").await;
+    assert_eq!(side.executor.provider.inner.calls().len(), 1);
+    for side in [&original, &side] {
+        assert!(side.registry.stop_and_seal().await);
     }
 }

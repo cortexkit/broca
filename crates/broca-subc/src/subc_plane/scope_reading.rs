@@ -20,14 +20,8 @@ pub(super) async fn describe_either_owner(
     if answer.status == ScopeStatus::Live {
         return Ok(answer);
     }
-    let Principal::Reserved { module_id } = owner else {
+    let Some(twin) = owner_twin(owner) else {
         return Ok(answer);
-    };
-    let Some(other) = broca_protocol::other_module_name(module_id) else {
-        return Ok(answer);
-    };
-    let twin = Principal::Reserved {
-        module_id: other.to_owned(),
     };
     match describer.describe(&twin, scope_ref).await {
         Ok(twin_answer) if twin_answer.status == ScopeStatus::Live => Ok(twin_answer),
@@ -128,23 +122,32 @@ pub(super) fn followable_later_epoch(
         return None;
     }
     let stamp = answer.stamp.as_ref()?;
-    let twin = match owner {
-        Principal::Reserved { module_id } => broca_protocol::other_module_name(module_id),
-        _ => None,
-    };
-    let same_owner = stamp.owner == *owner
-        || matches!((&stamp.owner, twin),
-            (Principal::Reserved { module_id }, Some(twin)) if module_id == twin);
     let later = stamp.scope_epoch > scope.scope_epoch
         && answer
             .scope_epoch
             .is_none_or(|epoch| epoch == stamp.scope_epoch);
-    (same_owner
+    (same_scope_owner(owner, &stamp.owner)
         && stamp.scope_ref == scope.scope_ref
         && later
         && stamp.parent_state != Some(ParentState::Ended)
         && follows_frozen_identity(scope, stamp))
     .then(|| stamp.clone())
+}
+
+pub(super) fn owner_twin(owner: &Principal) -> Option<Principal> {
+    let Principal::Reserved { module_id } = owner else {
+        return None;
+    };
+    broca_protocol::other_module_name(module_id).map(|twin| Principal::Reserved {
+        module_id: twin.to_owned(),
+    })
+}
+
+pub(super) fn same_scope_owner(owner: &Principal, stamped: &Principal) -> bool {
+    owner == stamped
+        || matches!((owner, stamped),
+            (Principal::Reserved { module_id: a }, Principal::Reserved { module_id: b })
+                if broca_protocol::same_module(a, b))
 }
 
 /// The stamp that `answer` gives for `scope` as it is now: at the epoch that the session recorded, or
@@ -172,14 +175,30 @@ pub fn current_stamp(
 /// that same session's scope re-synced by its owner. A flow scope frozen before flows froze
 /// their agent (`agent_id_frozen` false) recorded no agent, so admission does not compare one
 /// and neither does this.
-fn follows_frozen_identity(frozen: &SessionScope, live: &ScopeStamp) -> bool {
+pub(super) fn follows_frozen_identity(frozen: &SessionScope, live: &ScopeStamp) -> bool {
+    matches_frozen_identity(frozen, live, |expected, actual| expected == actual)
+}
+
+/// An incomplete live stamp may still say that a billed parent is pending or ended. But a
+/// supplied field that conflicts with the frozen identity means the answer is not for us.
+pub(super) fn conflicts_with_frozen_identity(frozen: &SessionScope, live: &ScopeStamp) -> bool {
+    !matches_frozen_identity(frozen, live, |expected, actual| {
+        actual.is_none() || expected == actual
+    })
+}
+
+fn matches_frozen_identity(
+    frozen: &SessionScope,
+    live: &ScopeStamp,
+    matches: impl Fn(&Option<String>, &Option<String>) -> bool,
+) -> bool {
     if frozen.run_id.is_none() && frozen.flow_id.is_none() {
         return true;
     }
     let agent_compared = frozen.run_id.is_some() || frozen.agent_id_frozen;
-    live.attributes.run_id == frozen.run_id
-        && live.attributes.flow_id == frozen.flow_id
-        && (!agent_compared || live.attributes.agent_id == frozen.agent_id)
+    matches(&frozen.run_id, &live.attributes.run_id)
+        && matches(&frozen.flow_id, &live.attributes.flow_id)
+        && (!agent_compared || matches(&frozen.agent_id, &live.attributes.agent_id))
 }
 
 /// The selector a scoped open other than the tool plane's confirmed opens

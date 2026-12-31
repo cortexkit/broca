@@ -132,17 +132,27 @@ pub(super) async fn end_resumed<W: Writer, P: Provider, T: ToolPlane>(
     let mut resumed = resumed_record(writer, resolution);
     resumed.redone.clear();
     let mut batch = Some(vec![Record::Resumed(resumed)]);
+    let marks_spend_resumes = writer.marks_spend_resumes();
     writer
         .append_with(
-            &mut |_, _, first_seq| {
+            &mut |_, operations, first_seq| {
                 let mut batch = batch.take().expect("one batch");
-                name_resumed_from(&mut batch, first_seq);
+                name_resumed_from(&mut batch, operations, first_seq, marks_spend_resumes);
                 batch
             },
             false,
         )
         .await?;
-    Box::pin(drive(writer, parts, admission, seams, None, None, None)).await
+    Box::pin(drive(
+        writer,
+        parts,
+        admission,
+        seams,
+        None,
+        None,
+        (None, None),
+    ))
+    .await
 }
 
 /// Answers the clock calls of a batch whose run gave up its scope for `reason`: the run ends with

@@ -286,13 +286,18 @@ pub struct RunBilling {
     pub shares: Vec<ModelShare>,
 }
 
-/// The `admission_id` of the facts of run `run_id`, which started under `config`.
-fn admission_id_at_start(
-    config: &broca_records::record::RunConfig,
+/// A run's spending hold is tied to its start, not to accounts selected later.
+fn admission_id_at_start<'a>(
+    queued_placement_id: Option<&'a str>,
+    config: &'a broca_records::record::RunConfig,
     run_id: &RunId,
-) -> Option<String> {
-    broca_records::admission_id::hold_id_besides_run_id(config.auth_selection.as_ref(), &run_id.0)
-        .map(str::to_owned)
+) -> Option<&'a str> {
+    queued_placement_id.or_else(|| {
+        broca_records::admission_id::hold_id_besides_run_id(
+            config.auth_selection.as_ref(),
+            &run_id.0,
+        )
+    })
 }
 
 #[derive(Debug)]
@@ -338,10 +343,11 @@ impl OpenRun {
         config: broca_records::record::RunConfig,
         ts_ms: Option<u64>,
         scope: Option<broca_protocol::SessionScope>,
+        admission_id: Option<String>,
     ) -> Self {
         Self {
             source_instance_id: source_instance_id.to_string(),
-            admission_id: admission_id_at_start(&config, &run_id),
+            admission_id,
             run_id,
             session,
             config,
@@ -595,7 +601,9 @@ impl OpenRun {
 /// and freeze timestamps come only from fields present in the records. Records that
 /// lack those fields therefore produce `None` rather than using a rebuild-time clock.
 pub fn compute_segments(records: &[BillingRecord], source_instance_id: &str) -> Vec<SpendSegment> {
-    compute_segments_matching(records, None, source_instance_id, None, &mut Vec::new())
+    compute_segments_matching(records, None, source_instance_id, None)
+        .0
+        .segments
 }
 
 /// Compute billing-homogeneous segments for one target run without constructing
@@ -605,13 +613,9 @@ pub fn compute_segments_for_run(
     run_id: &RunId,
     source_instance_id: &str,
 ) -> Vec<SpendSegment> {
-    compute_segments_matching(
-        records,
-        Some(run_id),
-        source_instance_id,
-        None,
-        &mut Vec::new(),
-    )
+    compute_segments_matching(records, Some(run_id), source_instance_id, None)
+        .0
+        .segments
 }
 
 /// [`compute_segments_for_run`], with the step shares its segments counted. `attempt_seqs`
@@ -624,25 +628,24 @@ pub fn compute_run_billing(
     source_instance_id: &str,
     attempt_seqs: &[u64],
 ) -> RunBilling {
-    let mut shares = Vec::new();
-    let segments = compute_segments_matching(
+    compute_segments_matching(
         records,
         Some(run_id),
         source_instance_id,
         Some(attempt_seqs),
-        &mut shares,
-    );
-    RunBilling { segments, shares }
+    )
+    .0
 }
 
+/// The segments and shares, with the target run's admission id for its recorded attempts.
 fn compute_segments_matching(
     records: &[BillingRecord],
     target_run: Option<&RunId>,
     source_instance_id: &str,
     attempt_seqs: Option<&[u64]>,
-    shares: &mut Vec<ModelShare>,
-) -> Vec<SpendSegment> {
+) -> (RunBilling, Option<String>) {
     let mut output = Vec::new();
+    let mut shares = Vec::new();
     let mut open: Option<OpenRun> = None;
     // The next attempt not yet placed in the segment that was open when it was recorded.
     let mut next_attempt = 0;
@@ -680,24 +683,26 @@ fn compute_segments_matching(
         match &framed.event {
             BillingEvent::RunStarted {
                 run_id,
+                queued_placement_id,
                 session,
                 config,
                 ts_ms,
                 scope,
-                ..
             } => {
+                let admission_id =
+                    admission_id_at_start(queued_placement_id.as_deref(), config, run_id);
                 episodes.insert(
                     run_id.clone(),
                     (
                         session.clone(),
                         (**config).clone(),
                         scope.clone(),
-                        admission_id_at_start(config, run_id),
+                        admission_id.map(str::to_owned),
                     ),
                 );
                 latest_run = Some(run_id.clone());
                 if let Some(previous) = open.take() {
-                    output.extend(previous.finish(shares));
+                    output.extend(previous.finish(&mut shares));
                 }
                 closed_retries_used = 0;
                 if target_run.is_none_or(|target| target == run_id) {
@@ -708,6 +713,7 @@ fn compute_segments_matching(
                         (**config).clone(),
                         *ts_ms,
                         scope.clone(),
+                        admission_id.map(str::to_owned),
                     );
                     run.attempts_known = attempt_seqs.is_some();
                     open = Some(run);
@@ -802,7 +808,7 @@ fn compute_segments_matching(
                     current.retries_used = current.retries_used.saturating_add(residue);
                     current.terminal_ts_ms = *ts_ms;
                     current.terminal_reason = Some(*reason);
-                    output.extend(current.finish(shares));
+                    output.extend(current.finish(&mut shares));
                 }
             }
             BillingEvent::StoppedAttempt { ts_ms, .. } => {
@@ -892,7 +898,7 @@ fn compute_segments_matching(
             current.terminal_ts_ms = ts_ms;
             current.terminal_reason = Some(RunFinishReason::Interrupted);
         }
-        output.extend(current.finish(shares));
+        output.extend(current.finish(&mut shares));
     }
 
     for share in shares.iter_mut() {
@@ -906,7 +912,14 @@ fn compute_segments_matching(
             }
         }
     }
-    output
+    let admission_id = target_run.and_then(|run| episodes.remove(run)?.3);
+    (
+        RunBilling {
+            segments: output,
+            shares,
+        },
+        admission_id,
+    )
 }
 
 /// Record version 2 only when the saved run configuration explicitly uses the
@@ -1244,6 +1257,7 @@ mod tests {
             seq,
             BillingEvent::RunStarted {
                 run_id: RunId(run_id.into()),
+                queued_placement_id: None,
                 session: BindIdentity::new("/tmp/project", "runner", "session"),
                 config: Box::new(config("anthropic", "claude", Some("apikey:anthropic:work"))),
                 ts_ms,
@@ -1361,6 +1375,7 @@ mod tests {
             seq,
             BillingEvent::RunStarted {
                 run_id: RunId(run_id.into()),
+                queued_placement_id: None,
                 session: BindIdentity::new("/tmp/project", "runner", "session"),
                 config: Box::new(config),
                 ts_ms,

@@ -194,11 +194,15 @@ fn questions_build_their_named_requests_and_keep_inner_results() {
             assigned: Some(run.clone()),
             send_id: "send-7".into(),
             principal: principal.clone(),
+            include_replaced: false,
+            recheck_access: false,
         },
         StoreReadRequest::SendStatus {
             assigned: Some(run.clone()),
             send_id: "send-7".into(),
             principal: principal.clone(),
+            include_replaced: false,
+            recheck_access: false,
         }
     );
     same_raw!(query::Head, StoreReadRequest::Head);
@@ -702,6 +706,8 @@ async fn compare_seven_with_fresh(m: &Module, ids: &StatusIds, when: &str) {
         .await;
     let fresh = m
         .fresh(&StoreReadRequest::SendStatus {
+            include_replaced: false,
+            recheck_access: false,
             assigned: ids.assigned.clone(),
             send_id: ids.send_id.clone(),
             principal: ids.principal.clone(),

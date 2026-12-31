@@ -137,6 +137,7 @@ async fn no_note_ordered_idle_start_keeps_masters_wire_and_queued_input() {
         .route_submission(
             &module.key,
             crate::session_cmd::ActorSend {
+                opening_agent_id: None,
                 list_wait: Default::default(),
                 session_class: None,
                 retention: None,

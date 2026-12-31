@@ -161,6 +161,32 @@ pub async fn stored_run_configs(
         .collect()
 }
 
+/// The plan in force in `identity`'s session: the latest one that a run applied.
+pub async fn stored_current_plan(
+    state_root: &Path,
+    identity: &BindIdentity,
+) -> Option<broca_records::record::PlanManifest> {
+    let address = broca_core::session_addr(identity);
+    let class = stored_class(state_root, &address).await.unwrap()?;
+    let backend = LocalBackend::new(class.store_root(state_root));
+    let loaded = broca_session_store::setup::SetupStore::new(
+        &backend,
+        &broca_session_store::setup::SetupKey::plain(),
+    )
+    .load_all()
+    .await
+    .expect("the root's plain setup parts load");
+    let parts = broca_session_loop::parts::DeploymentParts::loaded(loaded);
+    let view = stored_view(state_root, identity)
+        .await
+        .expect("a plain session reads without a writer")?;
+    let current = view.operations.plan.as_ref()?.current.as_ref()?;
+    let manifest = broca_session_loop::run::stored_manifest(current, &parts);
+    Some(broca_records::record::PlanManifest::clone(
+        &manifest.expect("the plan in force reads back"),
+    ))
+}
+
 /// Every spend fact the module in `state_root` wrote to its usage export, as JSON, in export
 /// order. Empty before the module created its export.
 pub fn stored_spend_facts(state_root: &Path) -> Vec<serde_json::Value> {

@@ -74,6 +74,7 @@ fn session_facts(flow: bool) -> RunAttemptFacts {
             seq: 10,
             event: BillingEvent::RunStarted {
                 run_id: RunId(run_id.into()),
+                queued_placement_id: None,
                 session: BindIdentity::new(
                     "/synthetic/fact-owners",
                     "synthetic-harness",

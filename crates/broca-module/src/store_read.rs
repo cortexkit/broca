@@ -26,6 +26,9 @@ use broca_session_store::fold::conversation::BlockKind;
 use broca_session_store::record::{Record, RunStart};
 use broca_session_store::session::{Session, SessionError, StoredEntry};
 
+pub(crate) mod answer_check;
+#[cfg(test)]
+mod answer_check_tests;
 mod came_along;
 mod earlier;
 mod model_fallback;
@@ -201,6 +204,8 @@ pub struct StorePage {
     /// (`crate::store_exposure::clean_entry`).
     pub reply_cleaning:
         std::collections::BTreeMap<u64, (broca_protocol::tags::ReplyCleaning, bool)>,
+    /// One-based ordinals whose stored notice marks an answer check.
+    answer_checks: std::collections::BTreeSet<u64>,
     /// The page's messages as another module's rows are served, when they are such rows.
     pub(crate) closed: Vec<crate::chat_parts::closed_rows::ClosedMessage>,
 }
@@ -265,6 +270,7 @@ async fn read_page_with_facts<B: SessionBackend>(
     let mut numbering = BTreeMap::new();
     let clean_imports = source.cleans_imported_rows();
     let mut reply_cleaning = std::collections::BTreeMap::new();
+    let mut answer_checks = std::collections::BTreeSet::new();
     for (index, entry) in entries.iter().enumerate() {
         let next = entries.get(index + 1).or(after.as_ref());
         let next_run = match next {
@@ -301,6 +307,9 @@ async fn read_page_with_facts<B: SessionBackend>(
         }
         facts.insert(entry.ordinal - 1, served);
         if let Some(facts) = &entry.state.facts {
+            if answer_check::marked(facts) {
+                answer_checks.insert(entry.ordinal);
+            }
             if facts.no_display_facts == Some(true) {
                 withheld.insert(entry.ordinal - 1);
             }
@@ -386,6 +395,7 @@ async fn read_page_with_facts<B: SessionBackend>(
         came_along,
         numbering,
         reply_cleaning,
+        answer_checks,
         closed,
     })
 }
@@ -807,6 +817,7 @@ async fn page_from<B: SessionBackend>(
         came_along,
         numbering,
         reply_cleaning,
+        answer_checks,
         closed,
     } = read_page_with_facts(source, from_ordinal, request.limit, request.page_from)
         .await
@@ -853,7 +864,7 @@ async fn page_from<B: SessionBackend>(
     };
     let mut response = crate::serve::session_read_response(page, tools);
     response.history_version = served_version;
-    response.incarnation = broca_session_store::codec::hex(&head.incarnation.0);
+    response.incarnation = broca_session_store::codec::hex(&head.served_incarnation().0);
     // The cursor at the read's durable end (see `stream_head`).
     response.head = source
         .stream_head(stream_head)
@@ -922,6 +933,9 @@ async fn page_from<B: SessionBackend>(
             crate::chat_parts::closed_rows::serve(rows, &mut response, closed, request)
                 .map_err(read_failed)?;
         }
+    }
+    if request.include_display_facts {
+        answer_check::attach(&mut response.messages, &answer_checks);
     }
     Ok(crate::store_reads::PageAnswer {
         response,

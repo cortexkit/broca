@@ -250,17 +250,32 @@ fn publish_json_bytes(
     parent: &Path,
     bytes: &[u8],
 ) -> io::Result<()> {
+    publish_bytes_from(
+        state_root,
+        path,
+        parent,
+        &path.with_extension("json.tmp"),
+        bytes,
+    )
+}
+
+fn publish_bytes_from(
+    state_root: &Path,
+    path: &Path,
+    parent: &Path,
+    temp: &Path,
+    bytes: &[u8],
+) -> io::Result<()> {
     let publication = fence_index::before(state_root, path, bytes)?;
-    let temp = path.with_extension("json.tmp");
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
-        .open(&temp)?;
+        .open(temp)?;
     file.write_all(bytes)?;
     file.sync_all()?;
     publication_ready(path)?;
-    fs::rename(&temp, path)?;
+    fs::rename(temp, path)?;
     sync_dir(parent)?;
     if let Some(publication) = publication {
         publication.finish()?;

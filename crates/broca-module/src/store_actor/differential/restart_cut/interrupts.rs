@@ -8,6 +8,7 @@ async fn interrupt(rig: &Rig, run_id: &str, key: &str, text: &str) -> SendOutcom
         .route_submission(
             &rig.key,
             crate::session_cmd::ActorSend {
+                opening_agent_id: None,
                 list_wait: Default::default(),
                 session_class: None,
                 retention: None,

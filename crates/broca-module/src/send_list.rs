@@ -505,7 +505,10 @@ pub(crate) async fn check_before_plan(
     wait.follow(registry.send_line(session));
     loop {
         if let Some(send_id) = send_id {
-            match registry.send_status(session, send_id, principal).await {
+            match registry
+                .read_send_status(session, send_id, principal, false)
+                .await
+            {
                 Err(ServeError::UnknownSend) => {}
                 Err(error) => return Err(error),
                 Ok(_) => return Ok(true),

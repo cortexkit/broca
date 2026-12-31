@@ -488,6 +488,7 @@ impl RetentionService {
                 .map(|(class, addr)| (addr.0.clone(), *class))
                 .collect();
         }
+        self.finish_left_deletions(runtime);
         for addr in cut_short {
             let _memory =
                 startup.then(|| crate::startup_memory::Pass::FullRetention.session(&addr.0));
@@ -496,7 +497,6 @@ impl RetentionService {
                     "a deletion a crash cut short is left to finish on the next pass");
             }
         }
-        self.finish_left_deletions(runtime);
         self.expire_each(runtime, &root, sessions, now_ms, startup)
             .await
     }
@@ -1250,6 +1250,19 @@ impl RetentionService {
                 "a fork question's spend is not exported yet",
             ));
         }
+        let abandoned = crate::spend_card::paused_run(operations).and_then(|run| {
+            records
+                .iter()
+                .rev()
+                .find_map(|(_, record)| match record {
+                    Record::Pause(pause) if pause.run_id == run.run_id => Some(pause),
+                    _ => None,
+                })?
+                .spend_limit
+                .as_deref()
+                .cloned()
+                .map(|pause| (broca_protocol::RunId(run.run_id.clone()), pause))
+        });
         self.remove_read_session(
             runtime,
             &backend,
@@ -1264,6 +1277,9 @@ impl RetentionService {
             policy_deleted(&view.operations),
         )
         .await?;
+        if let Some(abandoned) = abandoned {
+            crate::spend_card::withdraw(runtime.executor(), abandoned);
+        }
         // The session left no work, but the set of sessions to recover at startup may still name
         // it; a startup would find no session there.
         crate::store_open::recovery_index::remove(&class.store_root(state_root), &addr)
@@ -1394,6 +1410,11 @@ impl RetentionService {
         }
         broca_provider::transport::cache_evidence_files::remove(state_root, &addr.0);
         crate::diagnostics::retention_deleted(key);
+        // Under the lease, too. It comes last, because a caller that is dropped while it waits here
+        // skips what would follow.
+        if let Some(forget) = self.forget_requests.get() {
+            forget(key).await;
+        }
         Ok(())
     }
 }

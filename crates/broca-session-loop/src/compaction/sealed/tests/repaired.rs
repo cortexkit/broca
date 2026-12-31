@@ -3,13 +3,137 @@
 
 use broca_session_store::backend::SessionBackend;
 use broca_session_store::codec::Id128;
-use broca_session_store::record::SendEnded;
+use broca_session_store::record::{AuthRefrozen, PrepaidRefusal, SendEnded};
 use broca_session_store::session::{Recovered, Recovery};
 
 use super::*;
 
 fn answer(run: &str) -> Vec<ContentBlock> {
     vec![text(format!("done {run}"))]
+}
+
+fn routed_key(key: &str) -> Value {
+    serde_json::json!({
+        "credential_id": key, "resolved_credential_id": key, "auth_method": "apikey",
+        "account_decision": {
+            "path": "routed", "admission_id": "admission", "decision_id": key,
+            "conversation_key": "conversation", "routed_ref": key,
+        },
+    })
+}
+
+#[tokio::test]
+async fn recorded_request_rebuild_checks_prepaid_refusals_in_sealed_history() {
+    let config = anthropic(false);
+    let run = "refusal";
+    let mut chat = Chat::new(false, &config, false).await;
+    let sent = chat
+        .run(run, vec![person("hello")], vec![Step(answer(run))])
+        .await;
+    let mut prefix = Vec::new();
+    let mut original = None;
+    for (_, record) in chat.session.records_from(1).await.unwrap() {
+        match record {
+            Record::RunStart(mut start) => {
+                start.auth_selection = Some(routed_key("first"));
+                prefix.push(Record::RunStart(start));
+            }
+            Record::Attempt(attempt) => {
+                original = Some(attempt);
+                break;
+            }
+            Record::WriterOpened(_) => {}
+            other => prefix.push(other),
+        }
+    }
+    let original = original.unwrap();
+    let refused = |key: &str| {
+        let mut attempt = original.clone();
+        attempt.outcome = "http_error".into();
+        attempt.http_status = Some(402);
+        attempt.served_account_ref = None;
+        attempt.reached_cache = None;
+        attempt.requested_cache_ttl_ms = None;
+        attempt.first_content_at_ms = None;
+        attempt.last_content_at_ms = None;
+        attempt.estimated.clear();
+        attempt.prepaid_refusal = Some(Box::new(PrepaidRefusal {
+            credential_id: key.into(),
+            routed_account: key.into(),
+            observed_at_ms: 100,
+            error: serde_json::json!({
+                "class": "permanent", "status": 402, "provider_code": "billing_exhausted",
+                "message": "synthetic balance exhausted",
+            })
+            .into(),
+        }));
+        Record::Attempt(attempt)
+    };
+
+    let store = MemoryBackend::default();
+    let mut intact = Session::create(&store, addr(), triple(), &key(), false)
+        .await
+        .unwrap();
+    intact.append(&prefix, true).await.unwrap();
+    intact.append(&[refused("first")], true).await.unwrap();
+    let (log, lost) = intact.open_log();
+    intact
+        .append(
+            &[Record::AuthRefrozen(AuthRefrozen {
+                run_id: run.into(),
+                ts_ms: None,
+                auth_selection: routed_key("second"),
+            })],
+            false,
+        )
+        .await
+        .unwrap();
+    let second = intact.append(&[refused("second")], false).await.unwrap();
+    let (repaired_store, recovery) = repaired(&store, log, lost + 60).await;
+    assert_eq!(recovery.interrupted_runs, [run]);
+
+    intact.seal(None, 3_000).await.unwrap();
+    let records = intact.records_from(1).await.unwrap();
+    let rebuilt = crate::recorded_request::rebuild(
+        &intact,
+        &records,
+        &chat.parts,
+        &bind(),
+        run,
+        Some(1),
+        Through::Request,
+    )
+    .await
+    .unwrap();
+    assert_eq!(body(&config, &rebuilt.opts), body(&config, &sent[0]));
+
+    let repaired = Session::load(repaired_store, addr(), &triple(), &key())
+        .await
+        .unwrap();
+    let records = repaired.records_from(1).await.unwrap();
+    assert!(records.contains(&(second, refused("second"))));
+    let (_, end) = repaired.open_log();
+    let head = repaired_store.read_head(&addr()).await.unwrap();
+    let Err(error) = crate::recorded_request::rebuild(
+        &repaired,
+        &records,
+        &chat.parts,
+        &bind(),
+        run,
+        Some(1),
+        Through::Request,
+    )
+    .await
+    else {
+        panic!("strict historical fold accepted the second Attempt");
+    };
+    assert!(
+        error.contains("already has pending prepaid refusal evidence"),
+        "{error}"
+    );
+    assert_eq!(repaired.open_log().1, end);
+    assert_eq!(repaired_store.read_head(&addr()).await.unwrap(), head);
+    assert_eq!(repaired.records_from(1).await.unwrap(), records);
 }
 
 /// A chat whose first six messages are sealed, under the view that cuts through them.

@@ -224,6 +224,7 @@ async fn harness_freeze_keeps_a_run_cut_by_a_restart_while_a_call_waits_for_a_pe
                 tool_results: 0,
                 redone: vec![],
                 indeterminate: vec![],
+                terminal_batch: None,
             }),
         ],
     );

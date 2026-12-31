@@ -105,7 +105,7 @@ const WRITE_NOTE_FIELDS: bool = true;
 /// Direct-call refusals and whether each uses moved wording. A full apply clears the pending
 /// deliveries and installs its run's snapshot. Pending refusals still gate tools in the frozen
 /// manifest; full-apply refusals never veto a definition that the run validly reoffers.
-pub(super) fn removed_tools<'a>(
+pub(crate) fn removed_tools<'a>(
     operations: &'a broca_session_store::fold::operations::Operations,
     legacy_mid_run: &'a BTreeSet<String>,
     manifest: &ToolManifest,

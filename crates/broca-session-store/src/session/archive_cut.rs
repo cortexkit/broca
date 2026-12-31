@@ -151,6 +151,7 @@ impl<B: SessionBackend> Session<B> {
             }
             let open = self.read_open_log().await?;
             let plan = self.plan_cut(keep_through, &open).await?;
+            self.fence_queue_cut(&open.0).await?;
             let change = random_id();
             let intent = Record::ChangeIntent(ChangeIntent {
                 change,
@@ -362,11 +363,7 @@ impl<B: SessionBackend> Session<B> {
             history_version,
             tag_high,
         });
-        let mut ledger: Vec<(u64, Record)> = records
-            .iter()
-            .filter(|(_, record)| record.stream() == Stream::Ledger)
-            .cloned()
-            .collect();
+        let (mut ledger, segment_features) = super::store_features::ledger_for_segment(records);
         ledger.push((reverted_seq, reverted.clone()));
         let mut settled = Operations::clone(&self.operations);
         settled.open_change = None;
@@ -411,7 +408,7 @@ impl<B: SessionBackend> Session<B> {
             Some(self.list_abandoned(&name, dropped).await?)
         };
 
-        self.fence_checkpoint(&settled)?;
+        self.fence_checkpoint(&settled, segment_features).await?;
         let activity_ms = self.window.newest_activity_ms;
         let next_seq = reverted_seq + 1;
         let checkpoint_body = Checkpoint {

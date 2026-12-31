@@ -18,7 +18,7 @@ use broca_session_store::setup::{SetupError, SetupKey, SetupStore};
 
 use crate::media::HeldInputMedia;
 use crate::parts::{Parts, SharedParts};
-use crate::writer::Writer;
+use crate::writer::{SendRecords, Writer};
 
 /// Where setup parts are stored durably.
 #[allow(async_fn_in_trait)]
@@ -97,8 +97,30 @@ pub struct Durable<'a, W, S> {
 }
 
 impl<W: Writer, S: PartStore> Writer for Durable<'_, W, S> {
+    fn marks_spend_resumes(&self) -> bool {
+        self.writer.marks_spend_resumes()
+    }
+
+    async fn answer_evidence(
+        &self,
+        query: crate::answer_evidence::Query,
+    ) -> Result<crate::answer_evidence::Row, SessionError> {
+        self.writer.answer_evidence(query).await
+    }
+
     fn record_tool_outcome_watermarks(&self, records: &mut [Record]) -> Result<(), SessionError> {
         self.writer.record_tool_outcome_watermarks(records)
+    }
+
+    async fn rejected_before_append(
+        &mut self,
+        records: &[Record],
+        barrier: bool,
+        error: SessionError,
+    ) -> SessionError {
+        self.writer
+            .rejected_before_append(records, barrier, error)
+            .await
     }
 
     async fn require_cycle_guidance(&mut self) -> Result<(), SessionError> {
@@ -170,7 +192,9 @@ impl<W: Writer, S: PartStore> Writer for Durable<'_, W, S> {
     }
 
     async fn append(&mut self, records: &[Record], barrier: bool) -> Result<u64, SessionError> {
-        store_unstored(self.parts, self.store).await?;
+        if let Err(error) = store_unstored(self.parts, self.store).await {
+            return Err(self.rejected_before_append(records, barrier, error).await);
+        }
         match self.media.as_deref_mut() {
             Some(held) => Ok(held.append(self.writer, records, barrier).await?.0),
             None => self.writer.append(records, barrier).await,
@@ -183,7 +207,9 @@ impl<W: Writer, S: PartStore> Writer for Durable<'_, W, S> {
         media: Vec<NewInputMedia>,
         barrier: bool,
     ) -> Result<(u64, Vec<Record>), SessionError> {
-        store_unstored(self.parts, self.store).await?;
+        if let Err(error) = store_unstored(self.parts, self.store).await {
+            return Err(self.rejected_before_append(records, barrier, error).await);
+        }
         self.writer
             .append_input_media(records, media, barrier)
             .await
@@ -206,7 +232,35 @@ impl<W: Writer, S: PartStore> Writer for Durable<'_, W, S> {
         self.writer.caught_up().await
     }
 
-    async fn send_records(&mut self, submission_id: &str) -> Result<Vec<Record>, SessionError> {
+    async fn writer_snapshot(
+        &self,
+    ) -> Result<crate::payer_confirmation::WriterSnapshot, SessionError> {
+        self.writer.writer_snapshot().await
+    }
+
+    fn issue_payer_validity_token(
+        &mut self,
+    ) -> Option<broca_session_store::session::PayerValidityToken> {
+        self.writer.issue_payer_validity_token()
+    }
+
+    fn payer_confirmation(&self) -> Option<&dyn crate::payer_confirmation::PayerConfirmation> {
+        self.writer.payer_confirmation()
+    }
+
+    fn names_selected_turn(&self) -> bool {
+        self.writer.names_selected_turn()
+    }
+
+    fn names_refusal_mode(&self) -> bool {
+        self.writer.names_refusal_mode()
+    }
+
+    fn watch_queue_boundary(&self, submission_ids: &[&str]) -> crate::writer::QueueBoundary {
+        self.writer.watch_queue_boundary(submission_ids)
+    }
+
+    async fn send_records(&mut self, submission_id: &str) -> Result<SendRecords, SessionError> {
         self.writer.send_records(submission_id).await
     }
 
@@ -233,6 +287,10 @@ impl<W: Writer, S: PartStore> Writer for Durable<'_, W, S> {
 
     fn session_id(&self) -> String {
         self.writer.session_id()
+    }
+
+    fn account_history(&self) -> broca_session_store::codec::Id128 {
+        self.writer.account_history()
     }
 
     fn next_seq(&self) -> u64 {

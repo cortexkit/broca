@@ -118,6 +118,7 @@ mod attempt_observation;
 #[path = "transport_websocket.rs"]
 mod responses_websocket;
 mod send_check;
+pub use send_check::{HandoffCheck, HandoffClaim};
 mod uncompressed_resend;
 use account_identity::{
     account_changed_error, changed_vault_account, refreshed_account_changed_error,
@@ -231,7 +232,7 @@ pub struct ProviderHttpClient {
     // A run-local clone also sends prompt-cache warm requests reconstructed from a saved
     // render config; those requests do not pass through the ordinary attempt loop.
     warm_quota_observer: Option<Arc<dyn crate::quota::QuotaObserver>>,
-    /// Set on a run-local clone; see `with_send_check`.
+    /// Set on a run-local clone; see `with_send_check` and `with_handoff_check`.
     send_check: send_check::SendCheck,
     pools: Arc<http_pools::HttpPools>,
     request_gzip: request_gzip::RequestGzipPolicy,
@@ -285,7 +286,7 @@ impl ProviderHttpClient {
         self.pools.client(anthropic_api_host, journaled)
     }
 
-    /// A new HTTP/1.1 client for one retry past a broken pool, with this client's send check and
+    /// A new HTTP/1.1 client for one retry past a broken pool, with this client's send checks and
     /// other settings.
     fn http1_escape(&self) -> Self {
         let own = Arc::clone(&self.pools);
@@ -318,15 +319,6 @@ impl ProviderHttpClient {
     /// The executor-owned, full-session-bind socket owner; never serialized or global.
     pub fn chatgpt_connections(&self) -> &ChatgptConnections {
         &self.chatgpt_connections
-    }
-
-    /// A client that sends `api.anthropic.com` to a local test server, with its own gzip latch.
-    #[cfg(any(test, feature = "test-harness"))]
-    pub fn resolving_anthropic_api_to(address: std::net::SocketAddr, gzip_enabled: bool) -> Self {
-        Self::build(
-            move || provider_client_builder().resolve(request_gzip::ANTHROPIC_API_HOST, address),
-            request_gzip::RequestGzipPolicy::isolated(gzip_enabled),
-        )
     }
 }
 
@@ -410,13 +402,13 @@ pub struct LiveProvider<F: WireFamily + 'static> {
 
 /// Owns the rendered body behind a reference count so retry requests do not copy the prompt.
 #[derive(Clone)]
-struct PreparedHttpRequest {
+pub(crate) struct PreparedHttpRequest {
     quota_observer: Option<Arc<dyn crate::quota::QuotaObserver>>,
     cache_session: Option<(Arc<cache_runtime::Session>, Arc<FrozenRenderConfig>)>,
     cache_model: Option<String>,
     cache_provenance: Option<Arc<broca_protocol::render_provenance::RenderProvenance>>,
     attempt_hook: Option<Arc<dyn broca_core::run::AttemptHook>>,
-    before_attempt: Option<Arc<dyn broca_core::provider::BeforeAttempt>>,
+    pub(crate) before_attempt: Option<Arc<dyn broca_core::provider::BeforeAttempt>>,
     /// Local diagnostic policy, never part of the rendered request or its digest.
     ephemeral_session: bool,
     negotiated_media: bool,
@@ -428,7 +420,7 @@ struct PreparedHttpRequest {
     body: Bytes,
     /// The request's wire family, so a non-2xx answer is classified by the family that sent it.
     /// `None` only for a request built outside a render job (tests). Read only on error.
-    family: Option<crate::spec::WireFamilyId>,
+    pub(crate) family: Option<crate::spec::WireFamilyId>,
     subscription_auth: bool,
     /// The actual dispatch target for recognizing tier-specific non-2xx responses.
     service_tier: Option<crate::service_tier::TierRefusalTarget>,
@@ -2041,6 +2033,7 @@ fn spawn_transport_task<F: WireFamily + 'static>(
                     affordable_max_tokens: None,
                     account_continue: None,
                     media_failure: None,
+                    pool_reset: None,
                 };
                 tokio::select! {
                     biased;
@@ -2546,7 +2539,7 @@ where
                     use_escape_client = false;
                     continue;
                 }
-                if request.send_once {
+                if request.send_once || attempt_policy::skip_wait(&request, &failure.error) {
                     return Err((failure.error, attempts.retries_used()));
                 }
                 let facts = AttemptFacts {
@@ -3114,8 +3107,16 @@ async fn drive_http_attempt(
     let limits = (header_timeout, normalizer.content_deadline());
     trace.ask_before_attempt(request).await?;
     trace.ask_send_check(client).await?;
-    let (mut resp, mut deadlines) =
-        send_attempt(client, request, anthropic_api_host, gzip, limits, trace).await?;
+    let (mut resp, mut deadlines) = send_attempt(
+        client,
+        request,
+        anthropic_api_host,
+        gzip,
+        limits,
+        trace,
+        None,
+    )
+    .await?;
     // A 400 from Anthropic to a compressed request has its body read to tell a JSON parse
     // failure from an ordinary invalid request. When it is ordinary, that text is the error.
     let mut error_text = None;
@@ -3289,6 +3290,7 @@ async fn send_attempt(
     gzip: Option<Bytes>,
     (header_timeout, content_limit): (Duration, Option<Duration>),
     trace: &mut AttemptTrace,
+    mut claim: Option<Box<dyn HandoffClaim>>,
 ) -> Result<(reqwest::Response, StepDeadlines), AttemptFailure> {
     let url = attempt_url(&request.url, trace.served_account_ref.as_deref()).map_err(|error| {
         AttemptFailure::transport_without_reissue(*error, AttemptOutcome::ProviderError)
@@ -3315,9 +3317,9 @@ async fn send_attempt(
     });
     if trace.attempt_hook.is_some() {
         trace.reserve_send(request, body.len(), compressed).await?;
-        // The reservation can outlast what the first check allowed. Nothing may be awaited
-        // between this check and handing the request to the client below.
-        trace.ask_send_check(client).await?;
+    }
+    if claim.is_none() {
+        claim = trace.prepare_http_handoff(client).await?;
     }
     // A deterministic connect refusal still reserves an attempt, but never stamps a send.
     #[cfg(test)]
@@ -3333,6 +3335,7 @@ async fn send_attempt(
             AttemptOutcome::ConnectFailed,
         ));
     }
+    trace.claim_http_handoff(claim)?;
     #[cfg(test)]
     attempt_test_hooks::send(trace.attempt_ordinal, trace.send_index, false);
     // Stamped as the request is handed to the client: a provider's prompt cache counts its
@@ -3755,6 +3758,7 @@ fn stream_timeout_error(activity: &str) -> ProviderError {
         affordable_max_tokens: None,
         account_continue: None,
         media_failure: None,
+        pool_reset: None,
     }
 }
 
@@ -3795,6 +3799,7 @@ fn normalize_error(e: NormalizeError) -> ProviderError {
         affordable_max_tokens: None,
         account_continue: None,
         media_failure: None,
+        pool_reset: None,
     }
 }
 
@@ -3828,6 +3833,7 @@ fn stream_too_slow_error(measured_bytes_per_sec: f64, floor: StreamFloor) -> Pro
         affordable_max_tokens: None,
         account_continue: None,
         media_failure: None,
+        pool_reset: None,
     }
 }
 
@@ -3850,6 +3856,7 @@ fn stream_limit_error(message: &str) -> ProviderError {
         affordable_max_tokens: None,
         account_continue: None,
         media_failure: None,
+        pool_reset: None,
     }
 }
 
@@ -3941,6 +3948,7 @@ fn classify_chatgpt_upstream_key_rejection(
     affordable_max_tokens: None,
     account_continue: None,
     media_failure: None,
+    pool_reset: None,
     }
 }
 
@@ -4577,6 +4585,7 @@ fn http_error_in_family(
         affordable_max_tokens: None,
         account_continue: None,
         media_failure: None,
+        pool_reset: None,
     };
     // Run after the context-overflow and billing classification above, so a 400 those give a
     // more specific code keeps it.

@@ -1,6 +1,7 @@
 use super::*;
 
 mod link_staging;
+mod send_namespace;
 
 fn identity() -> BindIdentity {
     BindIdentity {

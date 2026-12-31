@@ -138,6 +138,164 @@ async fn leave(module: &Module) -> Result<(), String> {
 }
 
 #[tokio::test]
+async fn the_owner_can_confirm_a_switch_that_the_backup_predates() {
+    let (mut module, _) = chat_in(State::Quiet).await;
+    assert!(
+        leave(&module).await.is_err(),
+        "a normal restart isn't a restore"
+    );
+    mark_restored(&mut module).await;
+    let other = broca_protocol::BindPrincipal::Reserved {
+        module_id: "z-compactor".into(),
+    };
+    let scope = broca_protocol::SendScope::Unstamped;
+    let request = LeaveRequest::new("move-one", "leave-one");
+    assert!(module
+        .registry
+        .leave_session(&module.key, Some(&other), &scope, &request)
+        .await
+        .is_err());
+    leave(&module).await.unwrap();
+    next_process(&mut module, claude(Vec::new())).await;
+    leave(&module).await.unwrap();
+    let another = LeaveRequest::new("move-two", "leave-two");
+    assert!(module
+        .registry
+        .leave_session(&module.key, Some(&core()), &scope, &another)
+        .await
+        .is_err());
+}
+
+async fn mark_restored(module: &mut Module) {
+    let mut session = module.load().await;
+    let boundary = broca_session_store::record::RestoreBoundary { at_ms: 123 };
+    session
+        .append(&[Record::RestoreBoundary(boundary)], true)
+        .await
+        .unwrap();
+    session.close().await.unwrap();
+    next_process(module, claude(Vec::new())).await;
+}
+
+#[tokio::test]
+async fn the_restore_probe_lifts_only_an_untouched_restored_freeze() {
+    use broca_protocol::BindPrincipal;
+    use serde_json::json;
+    async fn read(module: &Module) -> broca_session_store::session::SessionView<LocalBackend> {
+        Session::view(
+            LocalBackend::new(module.dir.join(broca_records::SESSION_STORAGE_DIR)),
+            broca_session_store::backend::SessionAddr(broca_core::session_addr(&module.key)),
+            &crate::store_open::triple(&module.key),
+            &broca_session_store::keys::DeploymentKey::new(1, &[7; 32]),
+        )
+        .await
+        .unwrap()
+    }
+    async fn probe(module: &Module, principal: BindPrincipal) -> serde_json::Value {
+        let result = crate::sealed_history::answer(
+            &module.registry,
+            &module.key,
+            Some(&principal),
+            &broca_protocol::SendScope::Unstamped,
+            None,
+            "harness_move.abort",
+            &json!({"move_id":"restore:run:agent", "request_key":"restore-abort"}),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(module.registry.slot_state(&module.key), None);
+        result
+    }
+    let (mut module, _) = chat_in(State::Quiet).await;
+    let before = read(&module).await.next_seq();
+    assert_eq!(probe(&module, core()).await, json!({}));
+    assert_eq!(read(&module).await.next_seq(), before);
+    let chat = Serving::open(&module, Vec::new()).await;
+    freeze(&chat.commands, plain("one")).await;
+    drop(chat.close().await);
+    assert_eq!(probe(&module, core()).await, json!({}));
+    mark_restored(&mut module).await;
+    let start = read(&module).await.next_seq();
+    let stranger = BindPrincipal::Reserved {
+        module_id: "z-compactor".into(),
+    };
+    assert_eq!(probe(&module, stranger).await, json!({}));
+    let fence = keys::held_by_another_move(&module);
+    assert_eq!(probe(&module, core()).await, json!({}));
+    std::fs::remove_file(fence).unwrap();
+    assert_eq!(read(&module).await.next_seq(), start);
+    // Simulate a process lost after acquiring its writer but before lifting the freeze.
+    drop(module.load().await);
+    next_process(&mut module, claude(Vec::new())).await;
+    assert_eq!(probe(&module, core()).await, json!({"lifted":"frozen"}));
+    assert_eq!(probe(&module, core()).await, json!({}));
+    let session = read(&module).await;
+    let written = session.records_from(start).await.unwrap();
+    assert!(
+        matches!(&written[..], [(_, Record::WriterOpened(_)), (_, Record::WriterOpened(_)), (_, Record::HarnessThawed(thaw))] if thaw.move_id == "move-one" && thaw.request_key == "restore-abort")
+    );
+    assert!(session.operations.harness_freeze.is_none());
+    drop(session);
+    let chat = Serving::open(&module, Vec::new()).await;
+    freeze(&chat.commands, plain("two")).await;
+    drop(chat.close().await);
+    let newer = read(&module).await.next_seq();
+    assert_eq!(probe(&module, core()).await, json!({}));
+    assert_eq!(read(&module).await.next_seq(), newer);
+    mark_restored(&mut module).await;
+    let request = LeaveRequest::new("move-two", "leave-two");
+    module
+        .registry
+        .leave_session(
+            &module.key,
+            Some(&core()),
+            &broca_protocol::SendScope::Unstamped,
+            &request,
+        )
+        .await
+        .unwrap();
+    assert_eq!(probe(&module, core()).await, json!({}));
+    assert!(matches!(
+        module.registry.check_move(&module.key, true),
+        Err(crate::registry::OpenError::SessionLeft)
+    ));
+}
+
+#[tokio::test]
+async fn a_new_freeze_or_a_message_ends_the_restore_exception() {
+    let (mut module, _) = chat_in(State::Quiet).await;
+    mark_restored(&mut module).await;
+    let chat = Serving::open(&module, Vec::new()).await;
+    freeze(&chat.commands, sealed("two", None)).await;
+    drop(chat.close().await);
+    assert!(
+        leave(&module).await.is_err(),
+        "another switch owns the freeze"
+    );
+    let chat = Serving::open(&module, Vec::new()).await;
+    try_abort(&chat.commands, "two").await.unwrap();
+    drop(chat.close().await);
+    assert!(
+        leave(&module).await.is_err(),
+        "the abort changed the session"
+    );
+
+    let (mut module, _) = chat_in(State::Quiet).await;
+    mark_restored(&mut module).await;
+    let chat = Serving::open(&module, Vec::new()).await;
+    // This note alone does not make the chat busy. It must still end the exception.
+    order(
+        &chat.commands,
+        "z-compactor",
+        serde_json::json!({"modes":["tool_result"]}),
+    )
+    .await;
+    drop(chat.close().await);
+    assert!(leave(&module).await.is_err());
+}
+
+#[tokio::test]
 async fn an_idle_answer_an_export_and_a_leave_agree_in_every_state() {
     for state in [
         State::Quiet,

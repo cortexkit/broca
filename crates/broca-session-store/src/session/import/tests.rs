@@ -5,15 +5,19 @@ use futures::executor::block_on;
 use futures::FutureExt as _;
 use sha2::{Digest as _, Sha256};
 
+#[path = "replacement_drops_binding.rs"]
+mod replacement_drops_binding;
+
 use super::{is_broca_id_form, NewInputMedia, MAX_BATCH_RECORDS};
 use crate::backend::{MemoryBackend, SessionAddr, SessionBackend as _};
-use crate::codec::{hex, DecodeErrorKind, Message as _};
-use crate::head::SessionTriple;
+use crate::codec::{hex, DecodeErrorKind, Id128, Message as _};
+use crate::head::{self, SessionTriple};
 use crate::keys::{Cipher, DeploymentKey};
 use crate::record::{
-    CallFacts, EntryFacts, ImportReceipt, ImportedIds, ImportedMove, Input, InputMedia, Placement,
-    Record, RunEnd, RunStart, TurnFacts,
+    CallFacts, EntryFacts, Event, ImportReceipt, ImportedIds, ImportedMove, Input, InputMedia,
+    Placement, Record, RunEnd, RunStart, TurnFacts,
 };
+use crate::session::tests::billing_binding::binding;
 use crate::session::{Session, SessionError};
 
 cipher_tests!(
@@ -24,6 +28,8 @@ cipher_tests!(
     an_imported_tool_turn_reads_with_its_results_after_a_seal,
     an_import_larger_than_one_batch_reads_back_whole,
     a_replacement_keeps_the_session_and_takes_its_place_once_published,
+    billing_binding_is_checked_across_import_chunks_before_preparation_writes,
+    a_writer_reopen_and_staged_import_preserve_the_history_identity,
 );
 
 fn an_import_accepts_only_its_own_plan_opening(cipher: Cipher) {
@@ -221,6 +227,8 @@ fn start(run: &str, seeded: bool) -> Record {
         refusal_schedule: None,
         imported_ids: None,
         render_identity: None,
+        model_follow: None,
+        refuse_spend_limit: None,
         message_marks: None,
     }))
 }
@@ -407,6 +415,118 @@ fn import_batch(a: &[u8]) -> (Vec<Record>, Vec<NewInputMedia>, Vec<(String, u64)
         ("msg_a1".to_owned(), 2),
     ];
     (records, media, ids)
+}
+
+#[test]
+fn import_preparation_rejects_invalid_timing_after_valid_records_before_storing_objects() {
+    use crate::record::{ModelMoment, ModelTiming, SessionRefresh};
+
+    block_on(async {
+        let backend = MemoryBackend::default();
+        let mut session =
+            Session::create(&backend, addr(), triple(), &deployment(Cipher::None), true)
+                .await
+                .unwrap();
+        let (mut records, media, ids) = import_batch(b"imported image");
+        records.push(Record::SessionRefresh(SessionRefresh {
+            generation: 1,
+            policy: "immediately".into(),
+            run_in_progress: false,
+            applies_from_next_run: true,
+            setup: vec![],
+            manifest: None,
+            selection: None,
+            refetch: vec![],
+            system_note: None,
+            accepted_at_ms: Some(1),
+            model_timing: Some(ModelTiming {
+                requested: ModelMoment::NextRun,
+                basis: None,
+                effective: ModelMoment::NextRun,
+            }),
+        }));
+        let objects = backend.object_names(&addr());
+        let before = backend.read_head(&addr()).await.unwrap();
+        let at = session.next_seq();
+        let error = session
+            .prepare_import(&records, media.clone(), ids.clone(), &receipt(), None)
+            .await
+            .err();
+        assert_eq!(
+            backend.object_names(&addr()),
+            objects,
+            "no media, receipt or id-map object may be stored"
+        );
+        assert!(
+            matches!(error, Some(SessionError::InvalidModelChoice(_))),
+            "{error:?}"
+        );
+        assert_eq!(backend.read_head(&addr()).await.unwrap(), before);
+        assert_eq!(session.next_seq(), at);
+
+        records.pop();
+        session
+            .append_import(&records, media, ids, &receipt())
+            .await
+            .unwrap();
+        assert_eq!(session.find_message("msg_a1").await.unwrap(), Some(2));
+        assert!(session.head().features.is_empty());
+        session.close().await.unwrap();
+    });
+}
+
+fn billing_binding_is_checked_across_import_chunks_before_preparation_writes(cipher: Cipher) {
+    block_on(async {
+        let store = MemoryBackend::default();
+        let mut session = Session::create(&store, addr(), triple(), &deployment(cipher), true)
+            .await
+            .unwrap();
+        let head = store.read_head(&addr()).await.unwrap();
+        let (log, offset) = session.open_log();
+        let bytes = store.read_log(&addr(), &log, 0..offset).await.unwrap();
+        let state = (session.operations.encode(), session.conversation.encode());
+        let (mut records, media, ids) = import_batch(b"imported image");
+        records.resize_with(MAX_BATCH_RECORDS - 1, || {
+            Record::Event(Event {
+                name: "import fixture".into(),
+                run_id: None,
+                body: None,
+            })
+        });
+        // The first chunk can be written on its own. Only the next chunk contradicts it.
+        records.push(binding(false, Some("original"), None, false));
+        records.push(binding(false, Some("different"), None, false));
+        let error = session
+            .append_import(&records, media, ids, &receipt())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            SessionError::BillingBindingRefused(
+                "an existing billing binding can only be locked without changing its identity"
+            )
+        ));
+        assert!(!session.poisoned());
+        assert!(store.object_names(&addr()).is_empty());
+        assert_eq!(store.read_head(&addr()).await.unwrap(), head);
+        assert_eq!(store.log_end(&addr(), &log).await.unwrap(), offset);
+        assert_eq!(
+            store.read_log(&addr(), &log, 0..offset).await.unwrap(),
+            bytes
+        );
+        assert_eq!(
+            (session.operations.encode(), session.conversation.encode()),
+            state
+        );
+
+        let (records, media, ids) = import_batch(b"imported image");
+        session
+            .append_import(&records, media, ids, &receipt())
+            .await
+            .unwrap();
+        assert_eq!(session.find_message("msg_a1").await.unwrap(), Some(2));
+        session.close().await.unwrap();
+    });
 }
 
 /// An import's media is stored before its batch and reads back from the stored record, and its
@@ -717,6 +837,15 @@ fn an_imported_tool_turn_reads_with_its_results_after_a_seal(cipher: Cipher) {
 /// An import of more records than one log batch holds is appended in as many batches as it
 /// needs, and reads back whole, after a reload too.
 fn an_import_larger_than_one_batch_reads_back_whole(cipher: Cipher) {
+    check_large_import(cipher, false);
+}
+
+#[test]
+fn spend_mode_import_checks_a_logical_list_larger_than_one_batch() {
+    check_large_import(Cipher::None, true);
+}
+
+fn check_large_import(cipher: Cipher, marked: bool) {
     let backend = MemoryBackend::default();
     block_on(async {
         let mut session = Session::create(&backend, addr(), triple(), &deployment(cipher), true)
@@ -740,6 +869,37 @@ fn an_import_larger_than_one_batch_reads_back_whole(cipher: Cipher) {
         records.push(end("seed"));
         assert!(records.len() > MAX_BATCH_RECORDS);
         let first = session.next_seq();
+        if marked {
+            let Record::RunStart(start) = &mut records[0] else {
+                unreachable!()
+            };
+            start.refuse_spend_limit = Some(true);
+            assert!(matches!(session.append(&records, true).await,
+                Err(SessionError::Log(crate::log::LogError::BatchTooLarge(n))) if n == records.len()));
+            assert_eq!(session.next_seq(), first);
+            assert!(!session
+                .head()
+                .names(broca_records::floor::PREPAID_REFUSAL_FEATURE));
+
+            // An ID staged before the first physical cut must still be known after it.
+            let mut first_send = crate::record::QueuedSend::decode(b"\x12\x01s").unwrap();
+            first_send.refuse_spend_limit = Some(true);
+            let mut contradicting = records.clone();
+            contradicting.insert(1, Record::QueuedSend(first_send.clone()));
+            first_send.refuse_spend_limit = None;
+            contradicting.push(Record::QueuedSend(first_send));
+            let head = backend.read_head(&addr()).await.unwrap();
+            let objects = backend.object_names(&addr());
+            let result = session
+                .prepare_import_without_receipt(&contradicting, Vec::new(), Vec::new())
+                .await;
+            assert!(
+                matches!(result, Err(SessionError::Fold(why)) if why.contains("RefuseSpendLimitMismatch"))
+            );
+            assert_eq!(backend.read_head(&addr()).await.unwrap(), head);
+            assert_eq!(backend.object_names(&addr()), objects);
+            assert_eq!(session.next_seq(), first);
+        }
         let (at, appended) = session
             .append_import(&records, Vec::new(), ids, &receipt())
             .await
@@ -755,6 +915,12 @@ fn an_import_larger_than_one_batch_reads_back_whole(cipher: Cipher) {
             .unwrap();
         assert_eq!(loaded.conversation.placed, messages);
         assert!(loaded.operations.run.as_ref().unwrap().finished.is_some());
+        assert_eq!(
+            loaded
+                .head()
+                .names(broca_records::floor::PREPAID_REFUSAL_FEATURE),
+            marked
+        );
         assert_eq!(loaded.import_receipt().await.unwrap(), Some(receipt()));
         for n in [1, messages / 2, messages] {
             assert_eq!(
@@ -849,5 +1015,65 @@ fn a_replacement_keeps_the_session_and_takes_its_place_once_published(cipher: Ci
         assert!(append.as_mut().now_or_never().is_none());
         drop(written);
         append.await.unwrap();
+    });
+}
+
+fn a_writer_reopen_and_staged_import_preserve_the_history_identity(cipher: Cipher) {
+    use broca_records::floor::REPLACED_HISTORY_FEATURE;
+
+    let deploy = deployment(cipher);
+    block_on(async {
+        for marked in [false, true] {
+            let live = MemoryBackend::default();
+            let session = Session::create(&live, addr(), triple(), &deploy, true)
+                .await
+                .unwrap();
+            assert_eq!(session.head().history_identity, None);
+            assert!(!session.head().names(REPLACED_HISTORY_FEATURE));
+            session.close().await.unwrap();
+
+            let (stored, version) = live.read_head(&addr()).await.unwrap().unwrap();
+            let (mut head, key) = head::open(&stored, &deploy).unwrap();
+            let physical = head.incarnation;
+            let identity = marked.then(|| {
+                // Choose a nonzero synthetic id distinct from the generated physical one.
+                let first = Id128([3; 16]);
+                if physical == first {
+                    Id128([4; 16])
+                } else {
+                    first
+                }
+            });
+            head.history_identity = identity;
+            head.features.push(REPLACED_HISTORY_FEATURE.into());
+            live.write_head(
+                &addr(),
+                &head::seal(&head, &key),
+                Some(version),
+                version + 1,
+            )
+            .await
+            .unwrap();
+
+            // Loading a writer commits a new head generation even when the head has no history identity.
+            let session = Session::load(&live, addr(), &triple(), &deploy)
+                .await
+                .unwrap();
+            let (rewritten, rewritten_version) = live.read_head(&addr()).await.unwrap().unwrap();
+            assert!(rewritten_version > version + 1);
+            let (rewritten, _) = head::open(&rewritten, &deploy).unwrap();
+            let staging = MemoryBackend::default();
+            let staged = session.stage_replacement(&staging, 77, None).await.unwrap();
+            let (staged_bytes, _) = staging.read_head(&addr()).await.unwrap().unwrap();
+            let (staged_head, _) = head::open(&staged_bytes, &deploy).unwrap();
+            assert_eq!(staged.head(), &staged_head);
+            for reopened in [rewritten, staged_head] {
+                assert_eq!(reopened.session_id, head.session_id);
+                assert_eq!(reopened.incarnation, physical);
+                assert_eq!(reopened.features, head.features);
+                assert_eq!(reopened.history_identity, identity);
+                assert_eq!(reopened.served_incarnation(), identity.unwrap_or(physical));
+            }
+        }
     });
 }

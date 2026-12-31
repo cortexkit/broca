@@ -102,6 +102,7 @@ async fn the_head_keeps_the_latest_step_stamp_even_when_it_clears_the_run_start_
                         refetch: Vec::new(),
                         system_note: None,
                         accepted_at_ms: None,
+                        model_timing: None,
                     }),
                     Record::RefreshApplied(RefreshApplied {
                         generation,

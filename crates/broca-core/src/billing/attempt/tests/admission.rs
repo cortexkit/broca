@@ -155,3 +155,49 @@ fn an_attempt_exported_at_its_steps_end_names_the_admission_as_at_the_runs_end()
     assert_eq!(exported, settled.attempts);
     assert_eq!(exported.len(), 3);
 }
+
+#[test]
+fn a_queued_placement_names_live_attempts_segments_and_only_unreserved_warms() {
+    let (mut records, attempts) = run(None);
+    let BillingEvent::RunStarted {
+        config,
+        queued_placement_id,
+        ..
+    } = &mut records[0].event
+    else {
+        unreachable!();
+    };
+    config.auth_selection = None;
+    *queued_placement_id = Some(SECOND.into());
+
+    let mut reserved_warm = records[4].clone();
+    let BillingEvent::Warmed { admission_id, .. } = &mut reserved_warm.event else {
+        unreachable!();
+    };
+    *admission_id = Some("warm-reservation".into());
+    reserved_warm.seq += 1;
+    records.insert(5, reserved_warm);
+
+    let mut live = StepAttemptBilling::new(&records[0], "instance-a").unwrap();
+    live.attempt(attempts[0].clone());
+    live.attempt(attempts[1].clone());
+    let mut published = live.apply(&records[1], true);
+    assert!(live.apply(&records[2], true).is_empty());
+    live.attempt(attempts[2].clone());
+    published.extend(live.apply(&records[3], true));
+
+    let settled = compute_attempt_facts(&records, &RunId("run".into()), &attempts, "instance-a");
+    assert_eq!(published, settled.attempts);
+    assert_eq!(published.len(), 3);
+    for fact in published {
+        assert_eq!(fact.admission_id.as_deref(), Some(SECOND));
+    }
+    let (warms, steps): (Vec<_>, Vec<_>) = settled.segments.iter().partition(|fact| fact.warm);
+    assert_eq!(warms.len(), 2);
+    assert_eq!(warms[0].admission_id.as_deref(), Some(SECOND));
+    assert_eq!(warms[1].admission_id.as_deref(), Some("warm-reservation"));
+    assert_eq!(steps.len(), 2);
+    assert!(steps
+        .iter()
+        .all(|fact| fact.admission_id.as_deref() == Some(SECOND)));
+}

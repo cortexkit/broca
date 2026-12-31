@@ -103,6 +103,8 @@ fn legacy_head() -> Head {
         cipher: Some(Cipher::None),
         start: None,
         earlier: None,
+        billing_uncertain: None,
+        history_identity: None,
     }
 }
 

@@ -78,6 +78,27 @@
       "class": "device-local",
       "mechanism": "filetree",
       "path": "request-dumps"
+    },
+    {
+      "entry_id": "broca/restore-kept",
+      "class": "device-local",
+      "mechanism": "filetree",
+      "path": "restore-kept",
+      "reason": "chats held briefly after undoing an exchange are not part of the current store"
+    },
+    {
+      "entry_id": "broca/restore-sends-pointer",
+      "class": "device-local",
+      "mechanism": "filetree",
+      "path": "restore-sends.json",
+      "reason": "the current exchange and its send evidence belong to this state root"
+    },
+    {
+      "entry_id": "broca/restore-sends",
+      "class": "device-local",
+      "mechanism": "filetree",
+      "path": "restore-sends",
+      "reason": "displaced send fingerprints only protect retries on this computer"
     }
   ]
 }

@@ -2,24 +2,34 @@
 //! separate from the codec declarations so adding a field or kind requires a floor decision.
 
 use super::{FieldDescriptor, Message, Raw, Value};
-use crate::fold::operations::{Operations, Pending, PendingInput, Plan};
+use crate::fold::operations::{Operations, Owner, Pending, PendingInput, Plan};
 use crate::head::Head;
 use crate::record::{self, PartKind, Record};
 use broca_records::floor::{
-    ADOPT_IMPORT_FEATURE as V23, CATALOG_TRUST_FEATURE as V16, CHAT_ARRIVAL_ORDER_FEATURE as V10,
-    HARNESS_EXPORT_FEATURE as V18, HARNESS_FREEZE_FEATURE as V17,
-    HOOKED_HELD_RESULT_FEATURE as V19, KNOWN_FEATURES, LOGICAL_SERVICE_TIER_FEATURE as V15,
-    PERSISTENT_REASONING_FEATURE as V8, RECORD_FIELDS_FEATURE_V1 as V1,
-    RECORD_FIELDS_FEATURE_V2 as V2, RECORD_FIELDS_FEATURE_V3 as V3, RECORD_FIELDS_FEATURE_V4 as V4,
-    RECORD_FIELDS_FEATURE_V5 as V5, RECORD_FIELDS_FEATURE_V6 as V6, RECORD_FIELDS_FEATURE_V7 as V7,
-    REPLY_CLEANING_FEATURE as V38, RESTORE_BOUNDARY_FEATURE as V22,
-    ROUTED_CONTEXT_WINDOW_FEATURE as V11, ROUTING_ADMISSION_FEATURE as V13, SEALED_IMPORT_FEATURE,
+    ACCOUNT_WAIT_FEATURE as V25, ADOPT_IMPORT_FEATURE as V23, ANSWER_CHECK_FEATURE as V35,
+    BILLING_BINDING_FEATURE as V31, CATALOG_TRUST_FEATURE as V16,
+    CHAT_ARRIVAL_ORDER_FEATURE as V10, HARNESS_EXPORT_FEATURE as V18,
+    HARNESS_FREEZE_FEATURE as V17, HOOKED_HELD_RESULT_FEATURE as V19, KNOWN_FEATURES,
+    LOGICAL_SERVICE_TIER_FEATURE as V15, MODEL_CHOICE_FEATURE, OPENING_AGENT_ID_FEATURE as V34,
+    PERSISTENT_REASONING_FEATURE as V8, QUEUED_ADMISSION_FEATURE as V26,
+    RECORD_FIELDS_FEATURE_V1 as V1, RECORD_FIELDS_FEATURE_V2 as V2, RECORD_FIELDS_FEATURE_V3 as V3,
+    RECORD_FIELDS_FEATURE_V4 as V4, RECORD_FIELDS_FEATURE_V5 as V5, RECORD_FIELDS_FEATURE_V6 as V6,
+    RECORD_FIELDS_FEATURE_V7 as V7, REPLACED_HISTORY_FEATURE, REPLY_CLEANING_FEATURE as V38,
+    RESTORE_BOUNDARY_FEATURE as V22, ROUTED_CONTEXT_WINDOW_FEATURE as V11,
+    ROUTING_ADMISSION_FEATURE as V13, SEALED_IMPORT_FEATURE, SELECTED_TURN_FEATURE as V32,
     SEND_PROMOTED_FEATURE as V20, SEND_WAITING_FEATURE as V21, SESSION_ADOPTED_FEATURE as V14,
+    SESSION_HOLD_FEATURE as V24, SPEND_CHECK_WAIT_FEATURE as V27, SPEND_RESUME_FEATURE as V37,
     STOPPED_STEP_USAGE_FEATURE as V9, TOOL_REMOVALS_FEATURE as V12, TOOL_ROUTES_FEATURE,
     WRITTEN_RECORD_FIELDS_FEATURES,
 };
 use std::any::TypeId;
 use std::collections::BTreeSet;
+
+mod selected_turn;
+
+use broca_records::floor::PREPAID_REFUSAL_FEATURE as V30;
+mod spend_check;
+mod spend_resume;
 
 type FloorRow = (u32, &'static str, &'static str);
 
@@ -40,6 +50,7 @@ const fn message<T: Message + 'static>(fields: &'static [FloorRow]) -> MessageCo
 }
 
 const MESSAGES: &[MessageCoverage] = &[
+    message::<record::Notice>(&[(3, "answer_check", V35)]),
     message::<record::Input>(&[(9, "pruned", V1), (10, "media", V1)]),
     message::<record::Assistant>(&[(10, "pruned", V1), (11, "fallback_reasoning", V3)]),
     message::<record::ToolReply>(&[(6, "media", V1)]),
@@ -58,7 +69,10 @@ const MESSAGES: &[MessageCoverage] = &[
         (30, "named_speaker", V1),
         (31, "kept_notice", V1),
         (32, "render_identity", V1),
+        (33, "model_follow", MODEL_CHOICE_FEATURE),
+        (34, "refuse_spend_limit", V30),
     ]),
+    message::<record::StepStart>(&[(7, "answer_check", V35)]),
     message::<record::StepEnd>(&[
         (15, "by_model", V1),
         (16, "estimated", V9),
@@ -68,9 +82,11 @@ const MESSAGES: &[MessageCoverage] = &[
         (25, "stopped_usage", V9),
         (26, "estimated", V9),
         (27, "stopped_after_start", V9),
+        (28, "prepaid_refusal", V30),
     ]),
     message::<record::ToolIntent>(&[(15, "wake_at_ms", V8)]),
     message::<record::Pause>(&[(6, "spend_limit", V6), (7, "routing_admission", V13)]),
+    message::<record::Resumed>(&[(8, "terminal_batch", V37)]),
     message::<record::ConfigRefrozen>(&[(5, "context_limit", V11)]),
     message::<record::HarnessHeldResult>(&[(8, "hooked", V19)]),
     message::<record::HarnessExported>(&[(2, "receipt", V18)]),
@@ -85,9 +101,15 @@ const MESSAGES: &[MessageCoverage] = &[
         (11, "message_marks", V1),
         (12, "named_speaker", V1),
         (13, "kept_notice", V1),
+        (14, "wait_for_account", V25),
+        (15, "replaces_send_id", V32),
+        (16, "refuse_spend_limit", V30),
     ]),
     message::<record::SessionOpening>(&[(5, "import_generation", V23)]),
-    message::<record::SessionRefresh>(&[(9, "system_note", V1)]),
+    message::<record::SessionRefresh>(&[
+        (9, "system_note", V1),
+        (11, "model_timing", MODEL_CHOICE_FEATURE),
+    ]),
     message::<record::RefreshApplied>(&[
         (6, "reason", V1),
         (7, "at_step", V5),
@@ -103,12 +125,15 @@ const MESSAGES: &[MessageCoverage] = &[
         (8, "kept_notice", V1),
     ]),
     message::<record::Retraction>(&[(3, "ended", V16)]),
+    message::<record::WriterOpened>(&[(2, "opening_agent_id", V34)]),
     message::<record::StepRefused>(&[(9, "by_model", V1), (11, "credited", V3)]),
     message::<record::TranscriptReverted>(&[(6, "tag_high", V1)]),
     message::<Head>(&[
         (19, "cipher", V1),
         (20, "start", SEALED_IMPORT_FEATURE),
         (21, "earlier", SEALED_IMPORT_FEATURE),
+        (22, "billing_uncertain", V31),
+        (23, "history_identity", REPLACED_HISTORY_FEATURE),
     ]),
     message::<PendingInput>(&[
         (9, "media", V1),
@@ -123,6 +148,14 @@ const MESSAGES: &[MessageCoverage] = &[
         (12, "promoted_into", V20),
         (13, "first_refused_ms", V21),
         (14, "waits_for_vault", V21),
+        (16, "wait_for_account", V25),
+        (17, "account_wait", V25),
+        (18, "account_question", V26),
+        (19, "first_spend_check_ms", V27),
+        (20, "waits_for_spend_check", V27),
+        (21, "spend_retry", crate::session::SPEND_RETRY_FEATURE),
+        (22, "selected_turn", V32),
+        (23, "refuse_spend_limit", V30),
     ]),
     message::<Operations>(&[
         (27, "source_lineage", V1),
@@ -130,9 +163,20 @@ const MESSAGES: &[MessageCoverage] = &[
         (34, "released_at_ms", V1),
         (38, "harness_freeze", V17),
         (39, "native_run", SEALED_IMPORT_FEATURE),
+        (40, "hold", V24),
     ]),
     message::<Plan>(&[(13, "notes", V1)]),
-    message::<crate::fold::operations::Run>(&[(36, "removals", V12)]),
+    message::<Owner>(&[(9, "billing_binding", V31), (10, "opening_agent_id", V34)]),
+    message::<crate::fold::operations::Run>(&[
+        (36, "removals", V12),
+        (37, "pending_prepaid_refusal", V30),
+        (41, "answer_check_step", V35),
+        (
+            42,
+            "step_spend_question",
+            broca_records::floor::STEP_SPEND_QUESTION_FEATURE,
+        ),
+    ]),
     message::<crate::fold::operations::Call>(&[
         (9, "wake_at_ms", V8),
         (10, "slept_from_ms", V8),
@@ -220,6 +264,16 @@ const KINDS: &[FloorRow] = &[
     (115, "SendPromoted", V20),
     (116, "SendWaiting", V21),
     (117, "RestoreBoundary", V22),
+    (118, "SessionHold", V24),
+    (119, "AccountWait", V25),
+    (120, "QueuedAdmission", V26),
+    (121, "QueuedSpendRetry", crate::session::SPEND_RETRY_FEATURE),
+    (122, "BillingBinding", V31),
+    (
+        123,
+        "StepSpendQuestion",
+        broca_records::floor::STEP_SPEND_QUESTION_FEATURE,
+    ),
 ];
 
 // The existing tool-routes floor covers the routed plan variant, not the record kinds or setup
@@ -308,6 +362,13 @@ fn mid_run_refresh_floor_is_reader_only() {
 }
 
 #[test]
+fn opening_agent_id_floor_is_reader_only() {
+    assert_eq!(V34, "record-fields/v34");
+    check_floor(V34);
+    assert!(!WRITTEN_RECORD_FIELDS_FEATURES.contains(&V34));
+}
+
+#[test]
 fn session_adopted_floor_is_not_raised_on_open() {
     assert_eq!(V23, "record-fields/v23");
     check_floor(V23);
@@ -315,6 +376,27 @@ fn session_adopted_floor_is_not_raised_on_open() {
     assert_eq!(V14, "record-fields/v14");
     check_floor(V14);
     assert!(!WRITTEN_RECORD_FIELDS_FEATURES.contains(&V14));
+}
+
+#[test]
+fn session_hold_floor_is_not_raised_on_open() {
+    assert_eq!(V24, "record-fields/v24");
+    check_floor(V24);
+    assert!(!WRITTEN_RECORD_FIELDS_FEATURES.contains(&V24));
+}
+
+#[test]
+fn account_wait_floor_is_not_raised_on_open() {
+    assert_eq!(V25, "record-fields/v25");
+    check_floor(V25);
+    assert!(!WRITTEN_RECORD_FIELDS_FEATURES.contains(&V25));
+}
+
+#[test]
+fn queued_admission_floor_is_not_raised_on_open() {
+    assert_eq!(V26, "record-fields/v26");
+    check_floor(V26);
+    assert!(!WRITTEN_RECORD_FIELDS_FEATURES.contains(&V26));
 }
 
 /// The fold keeps an undelivered run's end in a plain optional field: every build that knows
@@ -471,6 +553,16 @@ fn reply_cleaning_floor_is_only_required_by_stamped_replies() {
     let error = record::EntryFacts::decode(&unreadable).unwrap_err();
     assert!(error.to_string().contains("reply_cleaning"), "{error}");
     assert_eq!(error.kind, super::DecodeErrorKind::UnknownVariant(7));
+}
+
+#[test]
+fn answer_check_placement_has_a_reader_only_floor() {
+    assert_eq!(
+        record::Placement::read(Raw::Varint(8)).unwrap(),
+        record::Placement::AnswerCheck
+    );
+    check_floor(V35);
+    assert!(!WRITTEN_RECORD_FIELDS_FEATURES.contains(&V35));
 }
 
 #[test]

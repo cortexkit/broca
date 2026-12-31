@@ -2,8 +2,11 @@
 //! connects to a real host: a scripted dialler says whether there is a network.
 
 use super::*;
-use crate::transport::network::{no_proxy, Dial, Network};
-use broca_core::ShutdownSeal;
+use crate::transport::{
+    network::{no_proxy, Dial, Network},
+    provider_client_builder, request_gzip,
+};
+use broca_core::{provider::BeforeAttempt, ShutdownSeal};
 
 #[path = "lost_connection.rs"]
 pub(in crate::transport) mod lost_connection;
@@ -125,14 +128,38 @@ pub(in crate::transport) struct Step {
     progress: broca_core::provider::LiveStepProgress,
 }
 
+pub(in crate::transport) struct NoNetworkWait;
+
+#[async_trait::async_trait]
+impl BeforeAttempt for NoNetworkWait {
+    async fn check(&self) -> Result<(), ProviderError> {
+        Ok(())
+    }
+
+    fn allows_network_wait(&self) -> bool {
+        false
+    }
+}
+
 impl Step {
     /// Starts a step as a run does, whose status can be read while it goes on.
     pub(in crate::transport) async fn start(
         provider: &impl broca_core::Provider,
         run: &str,
+        opts: CallOptions,
+        seal: ShutdownSeal,
+        cancel: CancellationToken,
+    ) -> Self {
+        Self::start_with_gate(provider, run, opts, seal, cancel, None).await
+    }
+
+    pub(in crate::transport) async fn start_with_gate(
+        provider: &impl broca_core::Provider,
+        run: &str,
         mut opts: CallOptions,
         seal: ShutdownSeal,
         cancel: CancellationToken,
+        before_attempt: Option<Arc<dyn BeforeAttempt>>,
     ) -> Self {
         let progress = Arc::new(Mutex::new(Some(broca_protocol::provider::InFlightStep {
             report_awaits: true,
@@ -166,7 +193,7 @@ impl Step {
                 progress: Some(progress.clone()),
                 first_attempt: 0,
                 attempt_hook: None,
-                before_attempt: None,
+                before_attempt,
             },
         )
         .await;
@@ -228,6 +255,90 @@ pub(in crate::transport) fn awaits(events: &[NormalizedEvent]) -> Vec<serde_json
             _ => None,
         })
         .collect()
+}
+
+#[tokio::test]
+async fn https_connect_failure_ends_without_waiting_when_the_request_opts_out() {
+    for opt_out in [true, false] {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let hello = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            // End the handshake before it can carry a model request.
+            socket.read_u8().await.unwrap()
+        });
+        let mut provider =
+            retry_test_provider_at(format!("https://provider.example:{}", address.port()));
+        provider.client = ProviderHttpClient::build(
+            move || {
+                provider_client_builder()
+                    .no_proxy()
+                    .resolve("provider.example", address)
+            },
+            request_gzip::RequestGzipPolicy::isolated(false),
+        );
+        let dials = Arc::new(AtomicUsize::new(0));
+        provider.client.network = Arc::new(Network::new(
+            Reachable {
+                provider_at: None,
+                others_at: None,
+                back: Arc::new(|| unreachable!("both network probes fail")),
+                dials: dials.clone(),
+            },
+            no_proxy(),
+        ));
+        let before_attempt = opt_out.then(|| Arc::new(NoNetworkWait) as Arc<dyn BeforeAttempt>);
+        let cancel = CancellationToken::new();
+        let mut step = Step::start_with_gate(
+            &provider,
+            "r1",
+            CallOptions::new(Vec::new()),
+            chat(),
+            cancel.clone(),
+            before_attempt,
+        )
+        .await;
+        let guard = Duration::from_secs(5);
+        if opt_out {
+            let events = tokio::time::timeout(guard, step.ended())
+                .await
+                .expect("an opted-out connect failure must end instead of waiting");
+            assert!(awaits(&events).is_empty());
+            assert_eq!(dials.load(Ordering::SeqCst), 0);
+            let attempts = attempt_records(&events);
+            let [attempt] = attempts.as_slice() else {
+                panic!("expected one failed attempt: {attempts:?}");
+            };
+            assert_eq!(attempt.attempt, 0);
+            assert_eq!(attempt.outcome, AttemptOutcome::ConnectFailed);
+            assert_eq!(attempt.transport.as_deref(), Some("https"));
+            assert_eq!(attempt.http_status, None);
+            let Some(NormalizedEvent::Control(ProviderControl::Error {
+                error,
+                retries_used,
+            })) = events.last()
+            else {
+                panic!("expected a terminal connection error: {events:?}");
+            };
+            assert_eq!(*retries_used, 0);
+            assert_eq!(error.class, ErrorClass::Transient);
+            assert_eq!(error.provider_code.as_deref(), Some("connection_failed"));
+        } else {
+            let (awaits, attempts) = tokio::time::timeout(guard, step.waits())
+                .await
+                .expect("the default request must wait for the offline network");
+            assert_eq!(attempts, 1);
+            assert_eq!(awaits["reason"], "no_network");
+            assert!(dials.load(Ordering::SeqCst) > 0);
+            cancel.cancel();
+            assert!(terminal_error_if_any(&step.ended().await).is_none());
+        }
+        // A TLS handshake record reached the peer in both cases; this is not a fake connect error.
+        assert_eq!(
+            tokio::time::timeout(guard, hello).await.unwrap().unwrap(),
+            22
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]

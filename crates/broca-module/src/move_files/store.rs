@@ -1,4 +1,5 @@
 use super::*;
+mod returning;
 use broca_records::session_storage::StorageClass;
 use broca_session_store::{
     backend::{LocalBackend, SessionAddr},
@@ -13,6 +14,7 @@ use broca_wire::agent_data::{
     errors::{Detail, IncompatibleVersionDetail},
     release::ReleaseTarget,
 };
+pub use returning::accepts_return;
 
 pub fn incompatible_version(
     found: impl Into<String>,
@@ -374,8 +376,7 @@ impl FileCutArtifacts {
                     }
                     Residence::Local(()) if !resuming && !plan.is_part() => {
                         let version = local.as_ref().unwrap().1;
-                        if !export
-                            .matches_pinned(&backend, &addr, version, runtime.deployment())
+                        if !accepts_return(&export, &backend, &addr, version, runtime.deployment())
                             .await
                             .map_err(failure)?
                         {

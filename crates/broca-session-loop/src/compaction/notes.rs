@@ -67,7 +67,12 @@ async fn estimate<W: Writer>(
                 prompt.push(message.as_ref().clone());
             }
             for (index, message) in prompt.iter_mut().enumerate() {
-                message.ordinal = Some(whole.window_start() - 1 + index as u64);
+                let row = whole.window_start() + index as u64;
+                message.ordinal = Some(row - 1);
+                let facts = whole
+                    .window_entry(row)
+                    .and_then(|(_, state)| state.facts.as_deref());
+                crate::entries::project_answer_check(message, row, facts);
             }
             let mut base = CallOptions::new(prompt);
             if let Some(episodes) = episodes {
@@ -314,7 +319,12 @@ pub(super) async fn restore_options<W: Writer>(
         prompt.push(message.as_ref().clone());
     }
     for (index, message) in prompt.iter_mut().enumerate() {
-        message.ordinal = Some(conversation.window_start() - 1 + index as u64);
+        let row = conversation.window_start() + index as u64;
+        message.ordinal = Some(row - 1);
+        let facts = conversation
+            .window_entry(row)
+            .and_then(|(_, state)| state.facts.as_deref());
+        crate::entries::project_answer_check(message, row, facts);
     }
     let mut opts = CallOptions::new(prompt);
     // Messages a view brings back can hold a note's place again.
@@ -328,7 +338,7 @@ pub(super) async fn restore_options<W: Writer>(
     Ok(opts)
 }
 
-/// The sealed messages `front` holds, each with its own position, as stored.
+/// The sealed messages `front` holds, with the positions and roles the request uses.
 fn stamped(front: &super::SealedMessages) -> Vec<broca_protocol::Message> {
     front
         .messages
@@ -336,6 +346,11 @@ fn stamped(front: &super::SealedMessages) -> Vec<broca_protocol::Message> {
         .map(|sealed| {
             let mut message = broca_protocol::Message::clone(&sealed.message);
             message.ordinal = Some(sealed.ordinal - 1);
+            crate::entries::project_answer_check(
+                &mut message,
+                sealed.ordinal,
+                sealed.state.facts.as_deref(),
+            );
             message
         })
         .collect()

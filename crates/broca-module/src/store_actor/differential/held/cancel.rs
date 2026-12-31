@@ -613,6 +613,7 @@ async fn a_boundary_cancel_before_a_held_call_closes_it_and_leaves_the_session_u
         .route_submission(
             &side.key,
             crate::session_cmd::ActorSend {
+                opening_agent_id: None,
                 list_wait: Default::default(),
                 session_class: None,
                 retention: None,

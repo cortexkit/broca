@@ -21,6 +21,7 @@ mod intake;
 mod provider_code;
 mod release;
 mod sign_in;
+mod stop_all;
 
 #[tokio::test]
 async fn run_awaits_held_call_is_active_on_all_surfaces() {
@@ -239,8 +240,11 @@ impl ToolPlane for HoldingTools {
     }
 }
 
+type RunDecision = (StoreRunMode, RunId, Option<String>);
+
 struct HeldExecutor {
     auth_selection: std::sync::Mutex<Option<broca_records::record::AuthSelection>>,
+    run_decisions: std::sync::Mutex<Vec<RunDecision>>,
     provider: Gated,
     tools: Arc<HoldingTools>,
     slots: Arc<HeldSlots>,
@@ -315,6 +319,7 @@ impl HeldExecutor {
             signed_out: false.into(),
             sign_in_fixture: false.into(),
             auth_selection: Default::default(),
+            run_decisions: Default::default(),
         }
     }
 
@@ -366,6 +371,11 @@ impl RunExecutor for HeldExecutor {
             mode,
             ..
         } = job;
+        self.run_decisions.lock().unwrap().push((
+            mode,
+            req.run_id.clone(),
+            req.route_decision_id.clone(),
+        ));
         if mode == StoreRunMode::Resume
             && !control
                 .cancel
@@ -634,6 +644,7 @@ impl Side {
                 .route_submission(
                     key,
                     crate::session_cmd::ActorSend {
+                        opening_agent_id: None,
                         list_wait: Default::default(),
                         session_class: None,
                         retention: None,
@@ -1187,6 +1198,8 @@ async fn startup_recovery_work_ignores_idle_store_sessions() {
                             kept_notice: None,
                             imported_ids: None,
                             render_identity: None,
+                            model_follow: None,
+                            refuse_spend_limit: None,
                             message_marks: None,
                             run_id: "orphan".into(),
                             model: broca_protocol::ModelHandle::new("stub", "m"),
@@ -1243,14 +1256,14 @@ async fn startup_recovery_work_ignores_idle_store_sessions() {
             let view = Session::view(&backend, addr, &crate::store_open::triple(key), &deployment)
                 .await
                 .unwrap();
-            if let Some(run) = view
+            if view
                 .operations
                 .run
                 .as_ref()
-                .filter(|run| run.finished.is_none())
+                .is_some_and(|run| run.finished.is_none())
             {
                 assert!(matches!(
-                    crate::store_actor::recovery_mode(run, false),
+                    crate::store_actor::recovery_mode(&view.operations),
                     Some(StoreRunMode::Seal(broca_core::seal::SealCause::CrashOrphan))
                 ));
                 unfinished += 1;
@@ -1530,6 +1543,7 @@ async fn held_record_boundary_cuts_rejoin_without_redispatch(cipher: Cipher) {
             signed_out: false.into(),
             sign_in_fixture: false.into(),
             auth_selection: Default::default(),
+            run_decisions: Default::default(),
         });
         let actor = super::super::StoreActor::new(
             source.key.clone(),

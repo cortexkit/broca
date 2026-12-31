@@ -10,6 +10,7 @@ use broca_session_loop::writer::Writer as _;
 use broca_session_store::backend::SessionBackend;
 use broca_session_store::idindex::IdKind;
 use broca_session_store::record::Record;
+use cortexkit_role_llm_runner::delivery_order::PlanSender;
 
 use super::{
     finished, read_failed, turn_receipt, warn_refusal, Keyed, StoreActor, READ_SEND_FAILED,
@@ -120,11 +121,17 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 .await
                 .map_err(|error| PartReadError::session(&error))
         };
-        let by_run = find(IdKind::RunId, run_id.0.clone()).await?;
-        let submission = find(IdKind::SubmissionId, format!("sub-{}", run_id.0)).await?;
-        // A template's text comes from the first send's record, and a module may have changed it
-        // there. The order that both sends are compared on names the template and its values.
-        let recorded = submission.iter().find_map(|(_, record)| match record {
+        let queued_id = format!("sub-{}", run_id.0);
+        let submission = find(IdKind::SubmissionId, queued_id.clone()).await?;
+        let exact = session.operations().pending_queued_records(
+            &submission,
+            &queued_id,
+            self.reads_selected_turns(),
+        );
+        let current = exact.unwrap_or(&submission);
+        // A template uses the queued text a module may already have changed. The delivery order
+        // that both sends are compared on names the template and its values.
+        let recorded = current.iter().find_map(|(_, record)| match record {
             Record::QueuedSend(send) => {
                 broca_session_loop::queue::receipt_field(send, "request_identity_digest")
             }
@@ -135,6 +142,19 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .and(recorded.as_ref().and_then(serde_json::Value::as_str))
             .and_then(|stored| broca_core::admission::digest_with_input_of(&digest, stored))
             .unwrap_or(digest);
+        if exact.is_some() {
+            // Records admitting or ending an earlier occurrence cannot answer for a queued send.
+            // Let the queue compare the current request and order.
+            return if current
+                .iter()
+                .any(|(_, record)| matches!(record, Record::QueuedSend(_)))
+            {
+                Ok(Keyed::Fresh(digest))
+            } else {
+                Err(super::queued::missing_queued_record(&queued_id))
+            };
+        }
+        let by_run = find(IdKind::RunId, run_id.0.clone()).await?;
         let Some(start) = by_run.iter().find_map(|(_, record)| match record {
             Record::RunStart(start) => Some(start),
             _ => None,
@@ -144,18 +164,21 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 holders.extend(find(IdKind::SendId, send_id.to_owned()).await?);
             }
             // A key whose send is still queued is answered by the queue (`queue`).
-            let queued_id = format!("sub-{}", run_id.0);
             let still_queued = !holders.is_empty()
                 && holders.iter().all(|(_, record)| {
                     // A promotion leaves the send queued, or finds that it no longer is. A
                     // recorded wait says only what holds the queued send back.
-                    matches!(
-                        record,
+                    match record {
                         Record::QueuedSend(_)
-                            | Record::DeliveryOrdered(_)
-                            | Record::SendPromoted(_)
-                            | Record::SendWaiting(_)
-                    )
+                        | Record::DeliveryOrdered(_)
+                        | Record::SendPromoted(_)
+                        | Record::SendWaiting(_)
+                        | Record::AccountWait(_) => true,
+                        Record::QueuedAdmission(_)
+                        | Record::QueuedSpendRetry(_)
+                        | Record::StepSpendQuestion(_) => false,
+                        _ => false,
+                    }
                 })
                 && self
                     .session
@@ -235,6 +258,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         reason @ (broca_protocol::PauseReason::Restart
                         | broca_protocol::PauseReason::AccountLimit
                         | broca_protocol::PauseReason::SpendLimit
+                        | broca_protocol::PauseReason::SpendCheck
                         | broca_protocol::PauseReason::ToolHeld),
                     ),
                 ) => SendOutcome::Paused {
@@ -302,6 +326,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     }
 
     /// Resolve the module's own receipt or the receipt of the sender it succeeds in the plan.
+    /// Keep the list used for the lookup so that a later miss can use the same declaration.
     /// Other sends use the unqualified run ID already resolved by admission.
     pub(super) async fn sender_run_id(
         &self,
@@ -309,7 +334,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         base: &RunId,
         key: &SendKey,
         sender: Option<&broca_protocol::BindPrincipal>,
-    ) -> Result<RunId, PartReadError> {
+    ) -> Result<(RunId, Option<Vec<PlanSender>>), PartReadError> {
         match (sender, key.send_id()) {
             (Some(sender @ broca_protocol::BindPrincipal::Reserved { .. }), Some(send_id)) => {
                 #[cfg(test)]
@@ -324,9 +349,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     self.forgotten_generation,
                 )
                 .await
-                .map(|(run_id, _)| run_id)
             }
-            _ => Ok(base.clone()),
+            _ => Ok((base.clone(), None)),
         }
     }
 

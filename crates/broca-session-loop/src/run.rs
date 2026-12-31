@@ -16,7 +16,6 @@ use std::sync::Arc;
 use broca_core::capability::ApprovalPolicy;
 use broca_core::capability::ToolManifest;
 use broca_core::compaction_v2::{between_runs::RunFacts, request::AfterApply};
-use broca_core::delivery_order::{appended_text, choose_mode, Boundary};
 use broca_core::output_events::OutputEvent;
 use broca_core::provider::{Provider, StepRuntime};
 use broca_core::stop_conditions::{limiting_stop_satisfied, stop_satisfied};
@@ -46,8 +45,8 @@ use broca_session_store::fold::operations::{CallState, Operations, Resolution};
 use broca_session_store::record::{
     Assistant, BatchEnd, BatchStart, CallOutcome, CancelPoint, CeilingDecided, Delivery,
     HarnessHeldResult, Input, Notice, PartKind, PartRef, Pause, Placement, Record, Redo,
-    ResultAppend, Resumed, RunEnd, RunStart, SendEnded, SetupStub, StepEnd, StepStart, ToolHeld,
-    ToolIntent, ToolOutcome, ToolReply,
+    ResultAppend, Resumed, RunEnd, RunStart, SetupStub, StepEnd, StepStart, ToolHeld, ToolIntent,
+    ToolOutcome, ToolReply,
 };
 use broca_session_store::session::SessionError;
 use futures::channel::oneshot;
@@ -63,6 +62,8 @@ use crate::restart_timing::RestartTiming;
 use crate::writer::Writer;
 
 mod account_limit;
+mod answer_check;
+use answer_check::optional;
 mod attempt;
 pub(crate) use account_limit::run_selection;
 use account_limit::{account_limit_of, account_limit_pause, waited_for_routing};
@@ -75,10 +76,12 @@ mod warming;
 pub(crate) use warming::Warming;
 pub use warming::{warm_count, warm_spend};
 mod close_out;
+pub(crate) use close_out::restored_end;
 mod limits;
 pub use close_out::{
-    end_restart_resume_refused, end_run_with_error, end_run_with_error_and_interrupt_reason,
-    open_run_facts, stale_sign_in_error, SIGN_IN_WAIT_LIMIT_MS,
+    end_refused_terminal, end_restart_resume_refused, end_run_with_error,
+    end_run_with_error_and_interrupt_reason, open_run_facts, stale_sign_in_error, RefusedTerminal,
+    SIGN_IN_WAIT_LIMIT_MS,
 };
 use close_out::{
     end_with_error, finished, held_close_result, missing_sign_in_end, run_end, stale_sign_in_end,
@@ -90,6 +93,8 @@ mod call_plan;
 use call_plan::{hook_plan, hook_runtime, plan_calls, CallPlan};
 mod dispatch;
 mod dispatch_records;
+mod driver;
+use driver::drive;
 mod fallback_send;
 mod frozen;
 use dispatch_records::{terminal, terminal_with_reason};
@@ -105,7 +110,7 @@ mod model_step;
 pub(crate) use dispatch::Known;
 use dispatch::{dispatch_all, entry_guard, known_calls, tool_open_guard, DispatchPlan, Dispatched};
 use mid_run::{frozen_admission, resumed_admission};
-use model_step::{incomplete_stream, model_step};
+use model_step::{incomplete_stream, model_step, Step, StepFailure};
 mod pause;
 mod refused;
 mod spend_limit;
@@ -118,9 +123,10 @@ use resolved::{resolve, Resolved, Unanswered};
 mod stopped_usage;
 mod stops;
 pub(crate) mod waiting_cut;
+pub(crate) use stops::append_end;
 use stops::{
-    append_end, closing_places, finish, finish_idle, hard_stop, name_resumed_from,
-    pause_before_batch, recorded_stop, stop_resumed, stopped_batch, stopped_batch_in,
+    closing_places, finish, finish_idle, hard_stop, name_resumed_from, pause_before_batch,
+    recorded_stop, stop_resumed, stopped_batch, stopped_batch_in,
 };
 mod scope_end;
 mod sealing;
@@ -140,8 +146,10 @@ mod setup;
 use setup::{store_setup, Setup};
 mod ordered_sends;
 mod start_config;
+pub use ordered_sends::guarded_step_steers;
 use ordered_sends::{
-    ordered_sends, sends_at_boundary, tool_batch_deliveries, turn_system_input, OrderedSendsRead,
+    ordered_sends, step_deliveries, tool_batch_deliveries, BoundarySends, OrderedSendsRead,
+    StepSend,
 };
 use start_config::differs_only_in_persona;
 mod tag_numbering;
@@ -419,7 +427,7 @@ impl<'a, P, T> Seams<'a, P, T> {
 }
 
 /// The run loop's account reports. Each names the record it reports by `event_id`, the
-/// session's id and the record's seq. The hooks must not block: a reporter queues the event
+/// account history and the record's seq. The hooks must not block: a reporter queues the event
 /// and returns. An attempt's record is appended without a barrier unless the attempt failed,
 /// so a reporter that must only report durable records waits for the session's durable bound
 /// to reach `seq`.
@@ -455,9 +463,10 @@ pub trait AccountReports: Send + Sync {
     }
 }
 
-/// The id an account report names a record by: the session's id and the record's seq.
+/// Routing uses this ID to deduplicate reports. The cache also records it so a later
+/// step can identify the exact model attempt whose cached input it may reuse.
 fn event_id<W: Writer>(writer: &W, seq: u64) -> String {
-    format!("{}:{seq}", writer.session_id())
+    format!("{}:{seq}", writer.account_report_prefix())
 }
 
 /// How a run ended.
@@ -480,6 +489,8 @@ pub enum LoopError {
     FloorRead(String),
     /// A case this build of the loop doesn't handle yet.
     Unsupported(&'static str),
+    /// Resuming a marked run requires cancellation to have already been requested.
+    Held,
     /// The tool plane refused something the run can't go on without, such as registering a
     /// batch's call keys for late results.
     Tools(String),
@@ -490,6 +501,7 @@ pub enum LoopError {
 }
 
 mod entry;
+mod inert_resume;
 pub use entry::{read_for_run, run};
 
 /// Takes the system messages out of a run's input and decides the system text its requests
@@ -555,6 +567,9 @@ where
     P: Provider,
     T: ToolPlane,
 {
+    if let Some(ended) = inert_resume::end_marked(writer, parts, seams).await {
+        return ended;
+    }
     if let Some(ended) = frozen::end_or_refuse(writer, parts, seams).await {
         return ended;
     }
@@ -640,7 +655,7 @@ where
     if let Some(reason) = run.finished {
         return Ok(finished(writer, reason));
     }
-    let resolution = run.resolution();
+    let mut resolution = run.resolution();
     let cancelling_held = seams.cancel.is_cancelled()
         && run
             .open_batch
@@ -688,15 +703,33 @@ where
         return end_resumed(writer, parts, seams, &admission, &resolution).await;
     }
     let run_id = &admission.run_id;
-    if matches!(resolution, Resolution::Paused(_)) && !cancelling_held {
+    let (restarting_reminder, dropped_reminder) = match Box::pin(optional::prepare_resume(
+        writer,
+        seams,
+        &admission,
+        &resolution,
+    ))
+    .await?
+    {
+        optional::Resume::Ordinary => (false, false),
+        optional::Resume::Replay => (true, false),
+        optional::Resume::CarrySteer => {
+            resolution = Resolution::Paused(PauseReason::Restart);
+            (false, true)
+        }
+        optional::Resume::End(finished) => return Ok(finished),
+    };
+    if matches!(resolution, Resolution::Paused(_)) && !cancelling_held && !restarting_reminder {
         if let Some(finished) = call_ready::refused_resume_end(writer, seams, run_id).await? {
             return Ok(finished);
         }
     }
-    let (spend_move, spend_admitted) = if resolution == Resolution::Paused(PauseReason::SpendLimit)
+    let (spend_move, spend_admitted) = if let Resolution::Paused(
+        reason @ (PauseReason::SpendLimit | PauseReason::SpendCheck),
+    ) = resolution
     {
         let wake = Box::pin(spend_limit::wake(writer, parts, seams, &admission)).await.unwrap_or_else(|error| {
-            tracing::error!(target: "budget", run_id = %admission.run_id, ?error, "could not recheck the spend-limit pause; keeping the run paused");
+            tracing::error!(target: "budget", run_id = %admission.run_id, ?error, "could not recheck spending; keeping the run paused");
             spend_limit::Wake::Waiting
         });
         match wake {
@@ -705,7 +738,7 @@ where
             }
             spend_limit::Wake::Waiting => {
                 return Ok(Finished {
-                    paused: Some(PauseReason::SpendLimit),
+                    paused: Some(reason),
                     ..finished(writer, RunFinishReason::Interrupted)
                 })
             }
@@ -901,7 +934,10 @@ where
         Resolution::Idle(_) | Resolution::Interrupted(_) => None,
     };
     let mut refrozen = Vec::new();
-    if let Resolution::Paused(reason) = resolution {
+    if let Some(reason) = match resolution {
+        Resolution::Paused(reason) if !restarting_reminder => Some(reason),
+        _ => None,
+    } {
         let same_renderer = seams.provider.renderer_version() == admission.renderer_version;
         // A new account has none of the old one's cache, so its request can use a refrozen persona.
         let persona_follows_account = crate::account_move::resumed_persona_account_changed(
@@ -942,7 +978,8 @@ where
             // Before any provider call no request depends on the old config, so the run takes
             // the provider's current one; after a call, or when either config can't be read, the
             // run can't go on.
-            if (run_state(writer).provider_call_started
+            if (!dropped_reminder
+                && run_state(writer).provider_call_started
                 && !persona_follows_account
                 && !limits_follow_account
                 && !(same_renderer && lowered_window.is_some()))
@@ -1058,13 +1095,14 @@ where
     refrozen.push(Record::Resumed(resumed));
     let mut batch = Some(refrozen);
     let mut auth_seq = None;
+    let marks_spend_resumes = writer.marks_spend_resumes();
     let started = timing.start();
     let appended = writer
         .append_with(
-            &mut |_, _, first_seq| {
+            &mut |_, operations, first_seq| {
                 let mut batch = batch.take().expect("one batch");
                 auth_seq = auth_position.map(|position| first_seq + position as u64);
-                name_resumed_from(&mut batch, first_seq);
+                name_resumed_from(&mut batch, operations, first_seq, marks_spend_resumes);
                 batch
             },
             barrier,
@@ -1113,7 +1151,17 @@ where
     }
     let compaction = compaction_ctx(writer, parts, &admission, seams, false, None).await?;
     let finished = match resolution {
-        Resolution::Idle(reason) => finish_idle(writer, seams, &admission, reason).await,
+        Resolution::Idle(reason) => {
+            Box::pin(answer_check::resume_idle(
+                writer,
+                parts,
+                &admission,
+                seams,
+                compaction.as_ref(),
+                reason,
+            ))
+            .await
+        }
         Resolution::Interrupted(_) => close_interrupted(writer, seams, &admission, None).await,
         // A held call's late result arrived: the run goes on from its open batch, taking saved
         // results or waiting on the provider rather than sending any held call again.
@@ -1123,7 +1171,8 @@ where
             PauseReason::AuthRequired
             | PauseReason::Restart
             | PauseReason::AccountLimit
-            | PauseReason::SpendLimit,
+            | PauseReason::SpendLimit
+            | PauseReason::SpendCheck,
         ) => {
             Box::pin(drive(
                 writer,
@@ -1132,7 +1181,7 @@ where
                 seams,
                 compaction.as_ref(),
                 None,
-                None,
+                (None, None),
             ))
             .await
         }
@@ -1351,6 +1400,7 @@ fn resumed_record<W: Writer>(writer: &W, resolution: &Resolution) -> Resumed {
         tool_results: tool_results as u64,
         redone,
         indeterminate: run.indeterminate(),
+        terminal_batch: None,
     }
 }
 
@@ -1755,98 +1805,6 @@ pub use preview::{
     offline_next_media_request, offline_request, HistoryRequestConfig,
 };
 
-/// Model steps and tool batches from the run's current state until a decision ends the run.
-///
-/// A step whose account spent its usage window may move the run to another account (see
-/// [`crate::account_move`]): the step is then entered again on the new account's provider, under
-/// the selection and render config the move made durable, until the run ends or moves again.
-async fn drive<W, P, T>(
-    writer: &mut W,
-    parts: &dyn Parts,
-    admission: &Admission,
-    seams: &Seams<'_, P, T>,
-    compaction: Option<&crate::compaction::Ctx>,
-    previous_cut_run: Option<Box<signed_floor::Prior>>,
-    mut preparing: Option<RunPreparing>,
-) -> Result<Finished, LoopError>
-where
-    W: Writer,
-    P: Provider,
-    T: ToolPlane,
-{
-    let mut moving = None;
-    let mut tool_sets = ToolSetCache::with_previous(previous_cut_run, run_facts::held(seams));
-    let finished = drive_from(
-        writer,
-        parts,
-        admission,
-        seams,
-        compaction,
-        None,
-        &mut moving,
-        &mut tool_sets,
-        &mut preparing,
-    )
-    .await?;
-    let Some(mut next) = moving.take() else {
-        return Ok(finished);
-    };
-    // The account the run left is not sent to again by this run.
-    seams.provider.close_run_transport();
-    // A head's turn isn't frozen in the run's start (see `Admission::head_turn`), so the
-    // admission read back below says false: the run keeps the one it began under, and routing
-    // hears of a head's turn at every usage wall that asks it for another account, not just
-    // the first.
-    let head_turn = admission.head_turn;
-    loop {
-        let run = run_state(writer);
-        let structured_downgraded = run.structured_downgraded;
-        // The run goes on under what the move refroze, as a resume reads it back.
-        let mut admission = mid_run::after_refreeze(writer, parts, admission).await?;
-        admission.head_turn = head_turn;
-        let crate::account_move::Moving { moved, reentry } = next;
-        // A strict schema the run already downgraded stays downgraded on the new provider, which
-        // was built from the run's frozen config without it.
-        if structured_downgraded {
-            moved.provider.downgrade_structured_output();
-        }
-        // The new account's provider owns its transport for the rest of the run, as the run's
-        // own provider does: bound to the session, seeded with what the log says the new
-        // account last accepted (which a timed pause on it weighs), and completed or closed
-        // with the run's end, or closed at the next move.
-        let mut transport = crate::transport::Guard::bind(&moved.provider, &seams.bind);
-        crate::transport::seed(
-            &*writer,
-            &moved.provider,
-            Some(broca_records::account_identity::evidence_account(
-                &moved.selection,
-            )),
-            &admission.render_config,
-            (seams.now_ms)(),
-        )
-        .await?;
-        let moved_seams = seams.moved_to(&moved.provider, moved.selection.clone());
-        let finished = drive_from(
-            writer,
-            parts,
-            &admission,
-            &moved_seams,
-            compaction,
-            Some(reentry),
-            &mut moving,
-            &mut tool_sets,
-            &mut preparing,
-        )
-        .await?;
-        let Some(again) = moving.take() else {
-            transport.finished(&finished);
-            return Ok(finished);
-        };
-        drop(transport);
-        next = again;
-    }
-}
-
 /// [`drive`], from the run's current state or, with `reentry`, from inside the step a move
 /// interrupted. A move at a wall puts what it made durable in `moving` and returns a placeholder
 /// the caller discards.
@@ -2111,6 +2069,7 @@ where
     // A resumed run that enters a step a restart cut numbers the step's tries after those its
     // records hold, the cut try among them, as a live step reentry does.
     let mut step_clock = None;
+    let mut reminder_recovery = None;
     // A `client`-mode round step the serving model refused for its context window: the step is
     // entered again with the round ended, and goes once to the run's own model, uncompacted.
     let mut round_overflowed = false;
@@ -2118,6 +2077,9 @@ where
         None if run_state(writer).provider_call_started => {
             let step_id = run_state(writer).completed_steps + 1;
             let records = writer.open_log_records().await?;
+            if optional::is_step(run_state(writer)) {
+                reminder_recovery = Some(optional::recovery(&admission.run_id, step_id, &records));
+            }
             // A prior StepEnd may be the last durable boundary. Only an existing start for
             // the next step makes it a replay; starts written below are live steps.
             let started = records.iter().any(|(_, record)| matches!(record,
@@ -2126,8 +2088,11 @@ where
             // Only the newest pause counts. A step that a spending limit held, and that a restart
             // or another pause interrupted since then, starts over like any interrupted step: at
             // an ordinary boundary, which places the messages that wait.
-            let held_by_spending =
-                started && run_state(writer).paused == Some(PauseReason::SpendLimit);
+            let held_by_spending = started
+                && matches!(
+                    run_state(writer).paused,
+                    Some(PauseReason::SpendLimit | PauseReason::SpendCheck)
+                );
             let account = run_selection(seams, admission).and_then(|s| s.account_ref.clone());
             step_clock = client_fallback::recorded_clock(&records, admission, step_id, account);
             (
@@ -2141,15 +2106,25 @@ where
         }
         _ => (None, None, None),
     };
-    loop {
+    'steps: loop {
         let admission = changed_admission.as_ref().unwrap_or(original_admission);
         // A live reentry writes no start. A timed account-limit replay writes a start to end
         // the pause but takes no new input: its request must match the one the provider refused.
         let mut entering = reentry.take();
+        let answer_step = optional::is_step(run_state(writer));
+        let recovered = reminder_recovery.take();
+        let mut optional =
+            answer_step && !recovered.as_ref().is_some_and(|recovered| recovered.output);
+        if let Some(retries) = recovered.and_then(|recovered| recovered.failed) {
+            match optional::finish_optional(writer, seams, admission, retries, None).await? {
+                Some(finished) => return Ok(finished),
+                None => continue,
+            }
+        }
         let replaying_account_limit = account_limit_replay.is_some();
         let replaying_spend_limit =
             spend_replay_step == Some(run_state(writer).completed_steps + 1);
-        let replaying_boundary = replaying_account_limit || replaying_spend_limit;
+        let replaying_boundary = replaying_account_limit || replaying_spend_limit || answer_step;
         let mut media_step = entering.as_mut().map_or_else(Default::default, |entering| {
             std::mem::take(&mut entering.media)
         });
@@ -2233,7 +2208,7 @@ where
                 return compaction_unavailable(writer, seams, admission, &message).await;
             }
         }
-        if !ending {
+        if !ending && !answer_step {
             signed_floor::follow_view(writer, admission, compaction, tool_sets, &mut episodes)
                 .await?;
         }
@@ -2243,7 +2218,7 @@ where
         let ordered = if entering.is_none() && !replaying_boundary {
             Box::pin(ordered_sends(writer, &mut sends_read)).await?
         } else {
-            Default::default()
+            BoundarySends::watch(writer, &[])
         };
         // A view first rendered by a same-step retry waits for the next eligible boundary:
         // every attempt of an already sent step keeps its plan.
@@ -2276,6 +2251,7 @@ where
                         deferred_reply_start = defers_reply_start(operations, step_id);
                         let start = Record::StepStart(StepStart {
                             run_id: run_id.clone(),
+                            answer_check: None,
                             step_id,
                             // The message id is assigned once the batch's record seqs are known.
                             mid: None,
@@ -2283,12 +2259,11 @@ where
                             account_ref,
                             steers: Vec::new(),
                         });
-                        if run.next_start_keeps_waiting() {
-                            // This start leaves the accepted messages waiting for the next step,
-                            // so a copy placed here would be placed there again. That is true of
-                            // more starts than `replaying_boundary` names: routing can refuse a
-                            // restarted run at a spending limit between two steps, and the next
-                            // step then never started.
+                        if answer_step || run.next_start_keeps_waiting() {
+                            // Replaying the answer-check step keeps its prompt, even if a steer
+                            // arrived before restart. Routing can also refuse a resumed run at a
+                            // spending limit before its next ordinary step has started. In either
+                            // case, the next boundary is responsible for placing waiting steers.
                             return vec![start];
                         }
                         // A step starts: ordered sends whose first possible mode here is `steer` or
@@ -2298,55 +2273,32 @@ where
                         // start, which also takes the step's held-release steer baseline.
                         let mut batch = Vec::new();
                         let mut delivered = Vec::new();
-                        let queued = sends_at_boundary(operations, &ordered, &run_id);
-                        // A turn-scoped system message is possible only where the route takes one:
-                        // after the message it would follow (the last one placed here so far, else
-                        // the last steered, else the conversation's last) and, on a route that
-                        // needs it last, with no user message to follow it in this request. Any
-                        // later send that may steer counts as a user message following it.
-                        let mut preceding = run
-                            .pending_steers
-                            .iter()
-                            .rev()
-                            .find_map(|pending| pending.messages.last())
-                            .or(conversation.newest().map(|message| &**message))
-                            .map(std::borrow::Cow::Borrowed);
-                        let last_user = queued.iter().rposition(|(_, send)| {
-                            send.tier_matches
-                                && !send.order.expired_at(now)
-                                && send.order.modes.contains(&DeliveryMode::Steer)
-                        });
-                        for (index, (pending, send)) in queued.iter().enumerate() {
-                            if send.order.expired_at(now) {
-                                batch.push(Record::SendEnded(SendEnded {
-                                    submission_id: pending.submission_id.clone(),
-                                    reason: Some(json!({"kind": "expired"})),
-                                }));
-                                continue;
-                            }
-                            if !send.tier_matches {
-                                continue;
-                            }
-                            let has_text = appended_text(&send.input).is_some();
-                            let followed_by_user = last_user.is_some_and(|last| last > index);
-                            let boundary = Boundary {
-                                turn_system: seams
-                                    .provider
-                                    .turn_system_possible(preceding.as_deref(), followed_by_user),
-                                ..Boundary::STEP
+                        let (_, actions) = step_deliveries(
+                            operations,
+                            conversation,
+                            &ordered,
+                            &run_id,
+                            now,
+                            |preceding, followed| {
+                                seams.provider.turn_system_possible(preceding, followed)
+                            },
+                        );
+                        for action in actions {
+                            let delivery = match action {
+                                StepSend::End(record) => {
+                                    batch.push(Record::SendEnded(record));
+                                    continue;
+                                }
+                                StepSend::Deliver(delivery) => delivery,
                             };
-                            let (mode, placement, input) =
-                                match choose_mode(&send.order, boundary, has_text) {
-                                    Some(DeliveryMode::Steer) => {
-                                        ("steer", Placement::Delivered, send.input.clone())
-                                    }
-                                    Some(DeliveryMode::TurnSystem) => (
-                                        "turn_system",
-                                        Placement::DeliveredTurnSystem,
-                                        turn_system_input(send, &pending.submission_id),
-                                    ),
-                                    _ => continue,
-                                };
+                            let (pending, send, input) =
+                                (delivery.pending, delivery.send, delivery.input);
+                            let id = pending.submission_id.as_str();
+                            let (mode, placement) = if delivery.mode == DeliveryMode::Steer {
+                                ("steer", Placement::Delivered)
+                            } else {
+                                ("turn_system", Placement::DeliveredTurnSystem)
+                            };
                             let seq = first_seq + batch.len() as u64;
                             delivered.extend(input.iter().map(|message| {
                                 Record::Input(Input {
@@ -2357,18 +2309,15 @@ where
                                     placement,
                                     message: Arc::new(message.clone()),
                                     written_at_ms: send.written_at_ms,
-                                    submission_id: Some(pending.submission_id.clone()),
+                                    submission_id: Some(id.into()),
                                     notice: None,
                                     tags_v1: None,
                                     receipt_seq: Some(seq),
                                     pruned: Vec::new(),
                                 })
                             }));
-                            if let Some(last) = input.last() {
-                                preceding = Some(std::borrow::Cow::Owned(last.clone()));
-                            }
                             batch.push(Record::Delivery(Delivery {
-                                submission_id: pending.submission_id.clone(),
+                                submission_id: id.into(),
                                 run_id: run_id.clone(),
                                 mode: mode.into(),
                                 input,
@@ -2390,6 +2339,8 @@ where
                 )
                 .await?
         };
+        drop(ordered);
+        sends_read.forget_if_selected(writer);
         match decision(&boundary) {
             Some(Record::RunEnd(end)) => return Ok(finished(writer, end.reason)),
             Some(Record::Pause(_)) => {
@@ -2398,6 +2349,12 @@ where
                 return Ok(paused);
             }
             _ => {}
+        }
+        if optional && call_ready::step_refused(writer, seams).await.is_some() {
+            match optional::finish_optional(writer, seams, admission, 0, None).await? {
+                Some(finished) => return Ok(finished),
+                None => continue,
+            }
         }
         // A persistent run's renewal or time reminder, recorded after the messages the step's
         // start placed and before the request that carries it.
@@ -2416,7 +2373,7 @@ where
             run_tag_rules(writer, parts, &episodes, &facts).await?
         };
         let enrollment = writer.enrollment().await?;
-        if compaction.is_some() {
+        if compaction.is_some() && !answer_step {
             kept_prompt
                 .update(
                     writer,
@@ -2426,6 +2383,11 @@ where
                 )
                 .await?;
         }
+        let whole = if answer_step && compaction.is_some() {
+            Some(crate::writer::whole_conversation(writer).await?)
+        } else {
+            None
+        };
         let mut opts = call_options(
             writer,
             admission,
@@ -2437,8 +2399,10 @@ where
             compaction.is_some(),
             defer_media_tags,
             enrollment.as_ref(),
-            compaction.map(|_| &mut *kept_prompt),
-            None,
+            compaction
+                .filter(|_| !answer_step)
+                .map(|_| &mut *kept_prompt),
+            whole.as_ref(),
         )?;
         if let Some(removals) = &mut responses_removals {
             removals.apply(&mut opts, step_id);
@@ -2452,7 +2416,11 @@ where
         let finalizing = crate::budget::finalize_tool_choice(writer.operations(), &mut opts);
         // The session's original system message, which a plan's system text takes the place of
         // in the provider view below.
-        let durable_system: Vec<Message> = opts.prompt.first().cloned().into_iter().collect();
+        let window = writer.conversation();
+        let first_facts = window
+            .window_entry(window.window_start())
+            .and_then(|(_, state)| state.facts.as_deref());
+        let durable_system = crate::entries::durable_system(opts.prompt.first(), first_facts);
         // What the step's request waits for before it can be rendered (`Seams::model_call_ready`,
         // such as the session's media) is waited for here, before anything below renders it: the
         // compaction estimate, the enrolling run's own estimate, the output cap's estimate and the
@@ -2469,6 +2437,9 @@ where
                 _ = seams.cancel.cancelled() => {
                     return finish(writer, seams, &admission.run_id, RunFinishReason::Cancelled)
                         .await;
+                }
+                _ = optional::stopping(seams), if optional => {
+                    return pause(writer, seams, &admission.run_id, PauseReason::Restart, None, None, None).await;
                 }
             },
             None => Ok(()),
@@ -2488,7 +2459,20 @@ where
         // citation of a number in its answer can be resolved later (`tag_read`). Only a request
         // rendered for the compaction contract shows numbers.
         let mut shown_tags = Vec::new();
-        if let Some(ctx) = compaction.filter(|_| call_ready) {
+        if call_ready && answer_step && compaction.is_some() {
+            (opts, shown_tags) = crate::compaction::reminder_prompt(
+                writer,
+                parts,
+                admission,
+                &seams.bind,
+                step_id,
+                opts,
+            )
+            .await?;
+            seams.provider.set_cache_evidence_view(
+                Some(opts.applied_view_version).filter(|version| *version != 0),
+            );
+        } else if let Some(ctx) = compaction.filter(|_| call_ready) {
             let cut = durable_media_step.filter(|_| entering.is_none() && !replaying_account_limit);
             let after_apply = mid_run::recovery_ride(writer, admission, cut).await?;
             let prepared = crate::compaction::prepare(
@@ -2552,28 +2536,38 @@ where
             fallback_opts.as_ref(),
             overflowed,
         );
-        let blocked = fallback_send::blocked(seams, admission).await;
-        let mut route = mid_run::first_route(
-            writer,
-            parts,
-            &seams.bind,
-            seams.provider,
-            mid_run::FirstRoute {
-                blocked: &blocked,
-                cut_step: durable_media_step
-                    .filter(|_| (next_boundary || replaying_spend_limit) && call_ready),
-                step: step_id,
-                applied_eligibility: fallback_allowed,
-                prompt: &opts.prompt,
-                admission,
-            },
-            || {
-                step_clock
-                    .take()
-                    .unwrap_or_else(|| client_fallback::clock(seams, admission))
-            },
-        )
-        .await?;
+        let inherited_route = answer_step && run_state(writer).refused_step != Some(step_id);
+        let mut answer_refusal = answer_step && !inherited_route;
+        let blocked = if inherited_route {
+            Vec::new()
+        } else {
+            fallback_send::blocked(writer, seams, admission).await
+        };
+        let mut route = if inherited_route {
+            optional::route(writer, seams.provider, &admission.run_id, step_id).await?
+        } else {
+            mid_run::first_route(
+                writer,
+                parts,
+                &seams.bind,
+                seams.provider,
+                mid_run::FirstRoute {
+                    blocked: &blocked,
+                    cut_step: durable_media_step
+                        .filter(|_| (next_boundary || replaying_spend_limit) && call_ready),
+                    step: step_id,
+                    applied_eligibility: fallback_allowed,
+                    prompt: &opts.prompt,
+                    admission,
+                },
+                || {
+                    step_clock
+                        .take()
+                        .unwrap_or_else(|| client_fallback::clock(seams, admission))
+                },
+            )
+            .await?
+        };
         let mut opts = client_fallback::routed_options(
             writer,
             seams,
@@ -2697,7 +2691,10 @@ where
         let mut refusal_retries = 0u32;
         drop(request_timing);
         // A seal or a plan applied before this request can have replaced the list.
-        writer.share_window(crate::compaction::WeakWindow::of(window, &episodes));
+        writer.share_window(crate::compaction::WeakWindow::of(
+            compaction.map(|ctx| &ctx.window),
+            &episodes,
+        ));
         let mut check_spend = call_ready;
         let mut probe_for_reasoning = route
             .client
@@ -2705,18 +2702,31 @@ where
             .is_some_and(|client| client.probe_for_reasoning);
         let outcome = loop {
             if std::mem::take(&mut check_spend) {
-                match Box::pin(spend_limit::check(
-                    writer, seams, admission, step_id, &route, &opts,
-                ))
-                .await
-                {
-                    Ok(Some(pause)) => {
-                        return pause::write_pause(writer, seams, *pause, None).await
+                if optional {
+                    if !Box::pin(optional::may_send(
+                        writer, seams, admission, step_id, &route, &opts,
+                    ))
+                    .await?
+                    {
+                        match optional::finish_optional(writer, seams, admission, 0, None).await? {
+                            Some(finished) => return Ok(finished),
+                            None => continue 'steps,
+                        }
                     }
-                    Ok(None) => {}
-                    Err(spend_limit::CheckError::Read(error)) => return Err(error),
-                    Err(spend_limit::CheckError::Request(error)) => {
-                        break Err(StepFailure::Error(error, 0, None))
+                } else {
+                    match Box::pin(spend_limit::check(
+                        writer, seams, admission, step_id, &route, &opts,
+                    ))
+                    .await
+                    {
+                        Ok(Some(pause)) => {
+                            return pause::write_pause(writer, seams, *pause, None).await
+                        }
+                        Ok(None) => {}
+                        Err(spend_limit::CheckError::Read(error)) => return Err(error),
+                        Err(spend_limit::CheckError::Request(error)) => {
+                            break Err(StepFailure::Error(error, 0, None))
+                        }
                     }
                 }
             }
@@ -2750,11 +2760,31 @@ where
                 None,
                 route.routing(),
                 admission,
+                &mut optional,
             )
             .await?;
             // A failed call may be retried on a downgraded grammar or another account.
             if outcome.is_err() {
                 reset_live_display(display::Lanes::of(seams), live_display).await;
+            }
+            if optional {
+                break outcome;
+            }
+            if answer_step
+                && !answer_refusal
+                && matches!(&outcome, Ok(step) if step.finish_reason == FinishReason::ContentFilter)
+            {
+                optional::enable_refusal(
+                    writer,
+                    seams,
+                    admission,
+                    step_id,
+                    fallback_allowed,
+                    &opts,
+                    &mut route,
+                )
+                .await?;
+                answer_refusal = true;
             }
             if let Err(StepFailure::Error(error, retries_used, _)) = &outcome {
                 // The provider decides: it answers yes only for its own strict schema's refusal.
@@ -2860,6 +2890,16 @@ where
                 Err(failure) => Err(failure),
             };
         };
+        if optional {
+            if let Some((retries, reply)) = optional::gave_up(&outcome, &route) {
+                #[cfg(all(debug_assertions, feature = "test-answer-check"))]
+                optional::cut_after_failure(&outcome).await;
+                match optional::finish_optional(writer, seams, admission, retries, reply).await? {
+                    Some(finished) => return Ok(finished),
+                    None => continue 'steps,
+                }
+            }
+        }
         let step = match outcome {
             Ok(step) => step,
             Err(StepFailure::Cancelled) => {
@@ -3221,9 +3261,15 @@ where
                             {
                                 let detail =
                                     answer.spend_limit.clone().expect("checked hold detail");
+                                // The continuation names the admission in the current selection,
+                                // which may differ from the run id after an admission conflict.
+                                let request_id = run_selection(seams, admission)
+                                    .and_then(|selection| selection.account_decision.as_ref())
+                                    .and_then(|decision| decision.admission_id.clone())
+                                    .expect("a quota continuation requires a routed admission");
                                 let record = Box::new(broca_session_store::record::SpendLimitPause {
                                     detail: *detail,
-                                    request_id: admission.run_id.clone(),
+                                    request_id,
                                     question: broca_session_store::record::SpendLimitQuestion::RoutingContinuation { wall_attempt_seq: wall.attempt_seq },
                                 });
                                 crate::account_move::with_routing_answer(
@@ -3377,14 +3423,18 @@ where
         );
         // What the step records about the refusal fallback. A refusal after a completed tool
         // call commits as a tool step and arms the schedule.
-        let refusal = route.committed(
-            writer,
-            &admission.model,
-            &step.message,
-            step.finish_reason == FinishReason::ContentFilter,
-            step.served.served_model.as_deref(),
-            client_fallback::commit_clock(seams),
-        )?;
+        let refusal = if answer_step && !answer_refusal {
+            optional::committed(&route)
+        } else {
+            route.committed(
+                writer,
+                &admission.model,
+                &step.message,
+                step.finish_reason == FinishReason::ContentFilter,
+                step.served.served_model.as_deref(),
+                client_fallback::commit_clock(seams),
+            )?
+        };
         if refusal.after_tool_use {
             step.finish_reason = FinishReason::ToolCalls;
         }
@@ -3503,56 +3553,41 @@ where
             .await?;
         }
         if calls.is_empty() {
-            // A message steered in during the step makes the run take one more step, unless a
-            // stop condition that limits the run was met. Otherwise the run ends here.
-            let end = run_end(
+            match Box::pin(answer_check::transition(
                 writer,
-                &admission.run_id,
-                RunFinishReason::Completed,
-                (seams.now_ms)(),
-            );
-            let run_id = admission.run_id.clone();
-            let mut end = Some(end);
-            // A completed run admitted with structured output records what it produced with its
-            // end: a `final_text` run its answer's text, a `submit_tool` run that never called
-            // `submit_result` nothing.
-            let mut produced = structured.as_ref().map(|frozen| {
-                let text = (frozen.mode == broca_protocol::structured_output::Mode::FinalText)
-                    .then(|| broca_core::structured_output::joined_text(&step.message));
-                structured_result(
-                    &run_id,
-                    broca_protocol::structured_output::result(
-                        frozen,
-                        true,
-                        None,
-                        text.as_deref(),
-                        Vec::new(),
-                    ),
-                )
-            });
-            let appended = writer
-                .append_with(
-                    &mut |_, operations, _| {
-                        let run = operations.run.as_ref().expect("a run is active");
-                        // The finalize step is the run's last, whatever was steered in.
-                        let extends = !finalizing
-                            && run.natural_end.is_some_and(|end| end.extendable)
-                            && run.pending_messages() > 0;
-                        if extends {
-                            return Vec::new();
-                        }
-                        let mut batch = placed_copies(operations, &run_id);
-                        batch.extend(produced.take());
-                        batch.extend(end.take());
-                        batch
-                    },
-                    true,
-                )
-                .await?;
-            if appended.is_empty() {
-                continue;
+                parts,
+                admission,
+                seams,
+                Some(&manifest),
+                &mut sends_read,
+                finalizing,
+            ))
+            .await?
+            {
+                answer_check::Transition::End => {}
+                answer_check::Transition::OrdinaryStep => continue,
+                answer_check::Transition::Reminder(entered) => {
+                    reentry = Some(*entered);
+                    continue;
+                }
+                answer_check::Transition::Cancelled => {
+                    return finish(writer, seams, &admission.run_id, RunFinishReason::Cancelled)
+                        .await;
+                }
             }
-            return Ok(finished(writer, RunFinishReason::Completed));
+            if let Some(finished) = stops::finish_natural(
+                writer,
+                seams,
+                admission,
+                &step.message,
+                structured.as_ref(),
+                finalizing,
+            )
+            .await?
+            {
+                return Ok(finished);
+            }
+            continue;
         }
         // A `submit_tool` run ends at the step that calls `submit_result`, before anything is
         // dispatched or a stop condition is weighed. A `submit_result` call the provider cut
@@ -3672,220 +3707,6 @@ fn refusal_schedule<W: Writer>(
     .map_err(|e| LoopError::Parts(e.to_string()))
 }
 
-/// Writes the run's start, naming the setup parts [`store_setup`] stored. `refusal_schedule` is
-/// what [`refusal_schedule`] decided. `checkpoint` is the highest part number the session has
-/// shown ([`shown_high`]), which the run's computed numbering continues after. `enrolled` is the
-/// record of the session's move onto the current compaction contract when this run makes it,
-/// which its start's batch carries, and `last`, a pause or end the run starts with.
-async fn admit<W: Writer>(
-    writer: &mut W,
-    admission: &Admission,
-    setup: Setup,
-    refusal_schedule: Option<Value>,
-    checkpoint: u64,
-    enrolled: Option<broca_session_store::record::CompactionEnrolled>,
-    last: Option<Record>,
-) -> Result<u64, LoopError> {
-    let Setup {
-        parts: setup,
-        manifest_rest,
-        hooks_manifest,
-        render_identity,
-    } = setup;
-    let tool_names = admission
-        .tools
-        .iter()
-        .map(|tool| tool.name.clone())
-        .collect();
-    let mut config = serde_json::Map::new();
-    if writer.admit_mid_run_apply() || mid_run::declared(writer.operations()) {
-        config.insert("mid_run_apply".into(), json!(true));
-    }
-    config.insert("tool_choice".into(), json!(admission.tool_choice));
-    config.insert("generation".into(), json!(admission.generation));
-    if let Some(limit) = admission.asked_context_limit {
-        config.insert("asked_context_limit".into(), json!(limit));
-    }
-    if admission.routed_limits {
-        config.insert("routed_limits".into(), json!(true));
-        if let Some(limits) = &admission.route_limits {
-            config.insert("route_limits".into(), json!(limits));
-        }
-    }
-    if !admission.provider_options.is_null() {
-        config.insert(
-            "provider_options".into(),
-            admission.provider_options.clone(),
-        );
-    }
-    // A plan that asks for part numbers in the model's view freezes that on the run, as today.
-    if frozen_render_tags(admission) {
-        config.insert("render_tags".into(), json!(true));
-    }
-    // Computed tag rules start after the highest number the session has shown.
-    config.insert("computed_tags".into(), json!({ "checkpoint": checkpoint }));
-    config.insert("context_epoch".into(), json!(0));
-    if !admission.stop_when.is_empty() {
-        config.insert("stop_when".into(), json!(admission.stop_when));
-    }
-    if let Some(budget) = &admission.budget {
-        config.insert("budget".into(), json!(budget));
-    }
-    if admission.account_limit_pause {
-        config.insert("account_limit_pause".into(), json!(true));
-    }
-    // The members the current run config serializes only when set.
-    for (key, value) in [
-        (
-            "turn_directives_v1",
-            to_value(admission.directives.as_ref())?,
-        ),
-        ("work_class", to_value(admission.work_class.as_ref())?),
-        ("account_route", to_value(admission.account_route.as_ref())?),
-        (
-            "served_provider",
-            to_value(admission.served_provider.as_ref())?,
-        ),
-        ("trust_id", to_value(admission.trust_id.as_ref())?),
-        ("variant", to_value(admission.variant.as_ref())?),
-        (
-            "context_management",
-            to_value(admission.context_management.as_ref())?,
-        ),
-        (
-            "tools_were_omitted",
-            admission.tools_were_omitted.then_some(json!(true)),
-        ),
-    ] {
-        if let Some(value) = value {
-            config.insert(key.into(), value);
-        }
-    }
-    let mut choices = serde_json::Map::new();
-    choices.insert("config".into(), Value::Object(config));
-    if !admission.transport.is_empty() {
-        choices.insert("transport".into(), json!(admission.transport));
-    }
-    if let Some(hooks) = hooks_manifest {
-        choices.insert(broca_session_store::record::HOOKS_MANIFEST.into(), hooks);
-    }
-    if let Some(rest) = manifest_rest {
-        choices.insert("manifest".into(), rest);
-    }
-    let mut record = serde_json::Map::new();
-    if let Some(version) = admission.marker_order_version {
-        record.insert("marker_order_version".into(), json!(version));
-    }
-    if let Some(sent_by) = to_value(admission.send.sent_by.as_ref())? {
-        record.insert("sent_by".into(), sent_by);
-    }
-    choices.insert("record".into(), Value::Object(record));
-    let mut records = Vec::new();
-    if writer.operations().setup_changed(&setup, &admission.model) {
-        records.push(Record::SetupStub(SetupStub {
-            parts: setup.clone(),
-            model: admission.model.clone(),
-            tool_names,
-            render_key: Some(
-                crate::parts::render_key(&admission.render_config).map_err(LoopError::Parts)?,
-            ),
-        }));
-    }
-    let message_marks = to_value(admission.send.message_marks.as_ref())?;
-    records.push(Record::RunStart(Box::new(RunStart {
-        imported_ids: None,
-        render_identity,
-        named_speaker: broca_session_store::record::marks_name_speaker(message_marks.as_ref()),
-        kept_notice: broca_session_store::record::marks_kept_notice(message_marks.as_ref()),
-        message_marks,
-        run_id: admission.run_id.clone(),
-        model: admission.model.clone(),
-        setup,
-        renderer_version: admission.renderer_version,
-        submission_id: admission.send.submission_id.clone(),
-        send_id: admission.send.send_id.clone(),
-        request_identity_digest: admission.send.request_identity_digest.clone(),
-        ts_ms: admission.ts_ms,
-        written_at_ms: admission.written_at_ms,
-        session_class: admission.send.session_class.clone(),
-        retention_secs: admission.send.retention_secs,
-        title: admission.send.title.clone(),
-        context_limit: admission.context_limit,
-        service_tier: admission.service_tier.map(|tier| tier.as_str().to_owned()),
-        route_decision_id: admission.route_decision_id.clone(),
-        compaction_plan_version: admission.compaction_plan_version,
-        auth_selection: admission
-            .auth_selection
-            .as_ref()
-            .map(serde_json::to_value)
-            .transpose()
-            .map_err(|e| LoopError::Parts(e.to_string()))?,
-        run_choices: Some(Value::Object(choices)),
-        origin: Some(json!({ "kind": "fresh" })),
-        principal: to_value(admission.send.principal.as_ref())?,
-        scope: to_value(admission.send.scope.as_ref())?,
-        hooks: to_value(admission.send.hooks.as_ref())?,
-        keep_warm: admission
-            .keep_warm
-            .as_ref()
-            .map(serde_json::to_value)
-            .transpose()
-            .map_err(|e| LoopError::Parts(e.to_string()))?,
-        on_restart: admission
-            .on_restart
-            .map(serde_json::to_value)
-            .transpose()
-            .map_err(|e| LoopError::Parts(e.to_string()))?,
-        seeded: None,
-        refusal_schedule,
-    })));
-    for message in &admission.input {
-        records.push(Record::Input(Input {
-            media: Vec::new(),
-            run_id: admission.run_id.clone(),
-            placement: Placement::RunInput,
-            message: Arc::new(message.clone()),
-            written_at_ms: admission.written_at_ms,
-            submission_id: None,
-            notice: None,
-            tags_v1: None,
-            receipt_seq: None,
-            pruned: Vec::new(),
-        }));
-    }
-    records.extend(plan_notes::change_records(admission, writer));
-    // So is the session's enrollment, in the same batch as the start that moves it onto the
-    // contract: once the batch commits, the session is enrolled for good.
-    if let Some(enrolled) = enrolled {
-        records.push(Record::CompactionEnrolled(enrolled));
-    }
-    // And the storage policy the send freezes: the batch that holds the send holds its policy.
-    if let Some(policy) = &admission.send.retention_policy {
-        records.push(Record::Retention(broca_session_store::record::Retention {
-            event: broca_session_store::record::RetentionEvent::Set,
-            at_ms: admission.written_at_ms.or(admission.ts_ms).unwrap_or(0),
-            policy: Some(policy.clone()),
-        }));
-    }
-    records.extend(last);
-    // The start's seq is the one the batch took, which a writer shared with the session actor
-    // knows only once it is appended.
-    let position = records
-        .iter()
-        .position(|record| matches!(record, Record::RunStart(_)))
-        .expect("the batch holds the run's start") as u64;
-    if crate::repetition::requires_cycle_guidance(&admission.render_config) {
-        writer.require_cycle_guidance().await?;
-    }
-    // A persistent run's start carries the mode in its render config, which only a build that
-    // reads `record-fields/v8` resumes as it ran.
-    if persistent::holds_mode(admission) {
-        writer.require_persistent_reasoning().await?;
-    }
-    let first = writer.append(&records, true).await?;
-    Ok(first + position)
-}
-
 mod shown_tags;
 use shown_tags::shown_high;
 
@@ -3935,6 +3756,7 @@ fn call_options<W: Writer>(
     let conversation = whole.unwrap_or_else(|| writer.conversation());
     let overflow = |_| LoopError::Unsupported("part numbers past the numbering limit");
     let kept = kept.filter(|_| contract && compacted);
+    let mut reminders = Vec::new();
     let mut prompt = match kept {
         Some(_) => Vec::new(),
         // A session on the current compaction contract renders its numbers from the entries.
@@ -3972,7 +3794,21 @@ fn call_options<W: Writer>(
             // `window_start - 1`.
             let first = conversation.window_start() - 1;
             for (index, message) in prompt.iter_mut().enumerate() {
-                message.ordinal = Some(first + index as u64);
+                let position = first + index as u64;
+                message.ordinal = Some(position);
+                let row = position + 1;
+                if let Some(facts) = conversation
+                    .window_entry(row)
+                    .and_then(|(_, state)| state.facts.as_deref())
+                    .filter(|facts| {
+                        facts
+                            .notice
+                            .as_deref()
+                            .is_some_and(crate::entries::is_answer_check)
+                    })
+                {
+                    reminders.push((index, row, facts));
+                }
             }
             // A session on the established layout numbers each run's messages by that run's
             // frozen rules, in the order they were placed, and renders them in place.
@@ -4024,6 +3860,9 @@ fn call_options<W: Writer>(
         );
     } else if !contract {
         clean_computed_into(&mut prompt);
+    }
+    for (index, row, facts) in reminders {
+        crate::entries::project_answer_check(&mut prompt[index], row, Some(facts));
     }
     let mut opts = CallOptions::new(prompt);
     opts.marker_order_version = admission.marker_order_version;
@@ -4081,36 +3920,6 @@ fn call_options<W: Writer>(
     let opts = broca_core::compaction_v2::render::options(&opts, prompt);
     broca_core::compaction_v2::systems::view(opts, &admission.global_system)
         .map_err(LoopError::Parts)
-}
-
-struct Step {
-    message: AssistantMessage,
-    usage: Usage,
-    usage_owned_by_cut: bool,
-    finish_reason: FinishReason,
-    /// The retries made inside the step's provider calls. What the loop itself sends again under
-    /// another account, model or form isn't one of them, unless `client_fallback` sent it.
-    retries_used: u32,
-    served: Served,
-    cuts: Vec<broca_protocol::provider::ToolArgsTrailingGarbage>,
-    /// Why the provider refused the step and how it may be retried, on a refused step.
-    refusal: Option<broca_protocol::provider::RefusalStop>,
-}
-
-enum StepFailure {
-    Cancelled,
-    /// broca restarts, and the step waited for a network with no request out.
-    Restarted,
-    /// A fallback retry the provider never sent (only a refused step's retry can be one).
-    NotSent,
-    /// The step failed, after this many retries. `limited` is its last attempt the provider
-    /// refused because the account's limit was reached, with its record's seq: the evidence a
-    /// timed pause on the same account may rest on.
-    Error(
-        Box<ProviderError>,
-        u32,
-        Option<Box<FailedAccountLimitAttempt>>,
-    ),
 }
 
 use broca_core::account_limit_pause::FailedAccountLimitAttempt;
@@ -4306,7 +4115,7 @@ where
         manifest.has_routed_tools(),
     )
     .await?;
-    let session = writer.session_id();
+    let keys = crate::call_key::CallKeys::for_writer(writer);
     let now = (seams.now_ms)();
     let mut prepared = Vec::with_capacity(calls.len());
     for (call, plan) in calls.iter().zip(&plans) {
@@ -4401,9 +4210,7 @@ where
                             CallPlan::Dispatch(hooks),
                             Some((digest, args, module_id, schema_pin)),
                         ) => {
-                            // The key names the durable intent, so a late result or withdrawal
-                            // finds this call. Restoring an older backup can reuse a sequence
-                            // in the same session while the provider still holds the old key.
+                            // Only new intents mint keys. A resumed call keeps its recorded key.
                             let seq = first_seq + records.len() as u64;
                             records.push(Record::ToolIntent(ToolIntent {
                                 run_id: run_id.into(),
@@ -4413,7 +4220,7 @@ where
                                 module_id: module_id.clone(),
                                 args_digest: *digest,
                                 args: args.clone(),
-                                call_key: Some(format!("{session}:{seq}")),
+                                call_key: Some(keys.at(seq)),
                                 approval_digest: None,
                                 dispatched_at_ms: Some(now),
                                 schema_pin: (schema_pin.as_ref().map(|pin| {
@@ -4512,6 +4319,8 @@ where
             true,
         )
         .await?;
+    drop(ordered);
+    sends_read.forget_if_selected(writer);
     if finish.is_none() && (deferred || !dispatching) {
         let _ = seams.tools.batch_finished(&ctx).await;
     }
@@ -4762,6 +4571,8 @@ where
             true,
         )
         .await?;
+    drop(ordered);
+    sends_read.forget_if_selected(writer);
     if let Some(changes) = changes {
         changes.tell(writer, seams).await;
     }

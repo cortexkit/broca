@@ -82,6 +82,7 @@ fn auth_required_error() -> ProviderError {
         affordable_max_tokens: None,
         account_continue: None,
         media_failure: None,
+        pool_reset: None,
     }
 }
 

@@ -1,6 +1,8 @@
 use super::*;
 
+mod marked_interrupt;
 mod projection;
+mod replaced_chat;
 
 async fn closed_run() -> Module {
     closed_run_with_view_cap(1).await
@@ -132,6 +134,8 @@ async fn closed_send_status_repeat_does_not_load_whole_view() {
         assigned: None,
         send_id: "first".into(),
         principal: None,
+        include_replaced: false,
+        recheck_access: false,
     };
     let bytes = |reply| match reply {
         StoreReadReply::SendStatus(Ok(status)) => serde_json::to_vec(&status).unwrap(),
@@ -164,6 +168,8 @@ async fn closed_send_status_repeat_does_not_load_whole_view() {
         principal: Some(broca_protocol::BindPrincipal::Reserved {
             module_id: "other".into(),
         }),
+        include_replaced: false,
+        recheck_access: false,
     };
     let is_unknown = |reply| {
         matches!(

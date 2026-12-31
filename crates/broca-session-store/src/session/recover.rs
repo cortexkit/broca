@@ -50,6 +50,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use broca_protocol::caller::RunFinishReason;
 use broca_protocol::content::{ContentBlock, Message, Role, ToolOutput, ToolResult};
 use broca_protocol::ids::ToolCallId;
+use broca_records::floor::SELECTED_TURN_FEATURE;
 use sha2::{Digest as _, Sha256};
 
 use crate::backend::{SessionAddr, SessionBackend, Version};
@@ -57,6 +58,7 @@ use crate::checkpoint::Checkpoint;
 use crate::codec::{hex, Digest, Id128, Message as _};
 use crate::damage::{self, Lost, Verdict};
 use crate::fold::conversation::{BlockKind, Conversation, WindowMessage};
+use crate::fold::operations::FoldError;
 use crate::head::{self, Head, PendingDeletion, Residence, SessionTriple};
 use crate::idindex::{self, OpenIds};
 use crate::keys::{random_id, DataKey, DeploymentKey};
@@ -213,6 +215,13 @@ fn fold_error(error: impl std::fmt::Debug) -> SessionError {
     SessionError::Fold(format!("recovery: {error:?}"))
 }
 
+fn operations_error(error: FoldError) -> SessionError {
+    match error {
+        FoldError::StepSpendQuestion(why) => SessionError::StepSpendQuestionFold(why),
+        other => fold_error(other),
+    }
+}
+
 /// Folds a record the recovery keeps into the media fold it continues, when the damaged log's
 /// checkpoint named one, and the record comes after what that fold was current through. Nothing
 /// is handed over: the recovery's session is loaded again before anyone reads its media.
@@ -311,10 +320,11 @@ impl<B: SessionBackend> Session<B> {
         if &head.triple != triple {
             return Err(SessionError::TripleMismatch);
         }
+        let indexed_selection = head.names(SELECTED_TURN_FEATURE);
         let resuming = match head.residence {
             Residence::Recovering(change) => {
                 // That recovery never committed: what it created is unreferenced.
-                if !display_facts {
+                if !display_facts && !indexed_selection {
                     discard_repair(&backend, &addr, &change, version).await?;
                 }
                 Some(change)
@@ -347,8 +357,12 @@ impl<B: SessionBackend> Session<B> {
         let debris = match verdict {
             Verdict::Debris(debris) => debris,
             Verdict::Opens(_) => {
+                // A clean log needs no repair. Normal load still validates its queue transitions.
                 if let Some(change) = resuming {
-                    if display_facts {
+                    if indexed_selection {
+                        backend.require_features(&[SELECTED_TURN_FEATURE])?;
+                    }
+                    if display_facts || indexed_selection {
                         discard_repair(&backend, &addr, &change, version).await?;
                     }
                     head.residence = Residence::Local(());
@@ -399,23 +413,33 @@ impl<B: SessionBackend> Session<B> {
                 None => (None, 0, None),
             };
 
+        // A contradictory spending question is not repairable damage. When there is one to
+        // check, defer publishing a repair intent until the kept ledger has folded.
+        let defer_repair =
+            super::store_features::state_has_step_spend_question(&checkpoint.operational)
+                || debris.harvested.iter().any(|frame| {
+                    frame.header.seq > checkpoint.covers_through
+                        && frame
+                            .record
+                            .as_ref()
+                            .is_some_and(super::store_features::record_has_step_spend_question)
+                });
         let change = random_id();
-        if !display_facts {
-            version = begin_repair(&backend, &addr, &mut head, &key, version, change).await?;
-        }
 
         // Keep every ledger record, and the transcript up to the first record that doesn't
         // chain to the last one kept.
         let mut transcript: Vec<(u64, u64, Record)> = Vec::new();
         let mut dropped: Vec<Record> = Vec::new();
         let mut ledger: Vec<(u64, Record)> = Vec::new();
+        let mut segment_features = super::store_features::SegmentFeatures::default();
+        let mut ledger_after_gap = None;
         // The records the session's compaction views are rebuilt from (see `views`).
         let mut view_records: Vec<Record> = Vec::new();
         let ledger_gap = debris
             .regions
             .iter()
             .find(|region| region.ledger == Lost::CantProve)
-            .map(|region| region.bytes.start);
+            .map(|region| &region.bytes);
         let mut last_transcript = checkpoint.transcript_base;
         for frame in &debris.harvested {
             let Some(record) = &frame.record else {
@@ -423,8 +447,14 @@ impl<B: SessionBackend> Session<B> {
             };
             match record.stream() {
                 Stream::Ledger if frame.header.seq > checkpoint.covers_through => {
+                    segment_features.note(record);
+                    // A missing frame can leave a zero-length region, with the next frame
+                    // beginning exactly where the loss occurred.
+                    if ledger_gap.is_some_and(|gap| frame.at >= gap.end) {
+                        ledger_after_gap.get_or_insert(ledger.len());
+                    }
                     if matches!(record, Record::View(_) | Record::ViewApplied(_))
-                        && ledger_gap.is_none_or(|gap| frame.at < gap)
+                        && ledger_gap.is_none_or(|gap| frame.at < gap.start)
                     {
                         view_records.push(record.clone());
                     }
@@ -458,6 +488,25 @@ impl<B: SessionBackend> Session<B> {
             .regions
             .iter()
             .any(|region| region.ledger == Lost::CantProve);
+        let selected_turn = indexed_selection
+            || segment_features.selected_turn
+            || checkpoint
+                .operational
+                .queue
+                .iter()
+                .any(|entry| entry.selected_turn.is_some());
+        if !display_facts && !selected_turn && !defer_repair {
+            version = begin_repair(&backend, &addr, &mut head, &key, version, change).await?;
+        }
+        let place = super::stored::Place {
+            backend: &backend,
+            addr: &addr,
+            head: &head,
+            key: &key,
+            log: &open.change,
+            kept: None,
+        };
+        let mut origins = super::selected_turn::QueueOrigins::default();
 
         // In seq order: a session's enrollment in the current compaction contract changes how
         // the conversation folds the transcript records after it (`Conversation::enrolled`).
@@ -469,8 +518,8 @@ impl<B: SessionBackend> Session<B> {
             OpenLogIndex::from_checkpoint(checkpoint.activity_ms, checkpoint.next_seq);
         conversation.enrolled(operations.enrolled_through());
         let mut kept_transcript = transcript.iter().map(kept_record).peekable();
-        for (seq, record) in &ledger {
-            reply_fallbacks.note(*seq, record);
+        let mut latest_start_had_mode_conflict = false;
+        for (at, (seq, record)) in ledger.iter().enumerate() {
             while let Some((kept_seq, kept)) =
                 kept_transcript.next_if(|(transcript_seq, _)| transcript_seq < seq)
             {
@@ -487,15 +536,111 @@ impl<B: SessionBackend> Session<B> {
                     .map_err(fold_error)?;
                 activity.note(kept_seq, kept);
             }
-            fold_media(
-                &mut media,
-                media_through,
-                *seq,
-                record,
-                &conversation,
-                &operations,
-            );
-            operations.apply(record).map_err(fold_error)?;
+            let after_gap = ledger_after_gap.is_some_and(|first| at >= first);
+            // A lost removal cannot make a replacement safe while its predecessor still has a
+            // bound retry. Check before either selected-turn path can keep a record without folding it.
+            if matches!(record, Record::QueuedSend(_)) {
+                operations
+                    .check_spend_retry_conflicts(record)
+                    .map_err(super::operations_fold_error)?;
+            }
+            if selected_turn && after_gap && record.selected_turn_queue_target().is_some() {
+                match operations.check_selected_turn_queue(record) {
+                    // The missing bytes may have removed the earlier entry. Keep the survivor
+                    // in the ledger, not the queue: repair still has to end the uncertain send.
+                    Err(FoldError::SelectedTurnQueue(_)) => continue,
+                    Err(error) => return Err(fold_error(error)),
+                    Ok(()) => {}
+                }
+            }
+            if indexed_selection {
+                if let Some(id) = origins.indexed_target(&operations, record) {
+                    if let Some(error) = Box::pin(super::selected_turn::sealed_original_conflict(
+                        &place, id, record,
+                    ))
+                    .await?
+                    {
+                        if after_gap {
+                            continue;
+                        }
+                        return Err(fold_error(error));
+                    }
+                }
+                origins.note(record);
+            }
+            // These folds need the state before the ledger record. An end or pause that
+            // repair won't apply must not close a run or placement in either fold.
+            let skip_fold = after_gap
+                && matches!(record, Record::RunEnd(_) | Record::Pause(_))
+                && operations.check_prepaid_run_transitions(record).is_err();
+            if !skip_fold {
+                reply_fallbacks.note(*seq, record);
+                fold_media(
+                    &mut media,
+                    media_through,
+                    *seq,
+                    record,
+                    &conversation,
+                    &operations,
+                );
+            }
+            // Prepaid evidence and a named writer opening depend on their original sequences.
+            // Other harvested records still fold without a sequence.
+            let record_seq = match record {
+                Record::Attempt(attempt) if attempt.prepaid_refusal.is_some() => Some(*seq),
+                Record::WriterOpened(opened) if opened.opening_agent_id.is_some() => Some(*seq),
+                _ => None,
+            };
+            let folded = operations.apply_at(record_seq, record);
+            if matches!(record, Record::RunStart(_)) {
+                latest_start_had_mode_conflict =
+                    matches!(folded, Err(FoldError::RefuseSpendLimitMismatch(_)));
+            }
+            match folded {
+                Ok(()) => {}
+                Err(FoldError::QueuedAdmission(_)) if after_gap => {
+                    // A missing send or predecessor can explain the mismatch after ledger loss.
+                    // The record is still sealed as evidence, and repair ends every queued send.
+                    let Record::QueuedAdmission(admission) = record else {
+                        unreachable!()
+                    };
+                    if operations.bound_send(&admission.submission_id).is_some() {
+                        return Err(SessionError::QueuedSpendRetryFold(
+                            "queued admission does not fit the bound send",
+                        ));
+                    }
+                    for entry in operations
+                        .queue
+                        .iter_mut()
+                        .filter(|entry| entry.submission_id == admission.submission_id)
+                    {
+                        entry.account_question = None;
+                    }
+                }
+                Err(error @ (FoldError::QueuedSpendRetry(_) | FoldError::StepSpendQuestion(_))) => {
+                    return Err(super::operations_fold_error(error));
+                }
+                Err(FoldError::RefuseSpendLimitMismatch(_)) if after_gap => {
+                    operations
+                        .apply_after_ledger_gap(record)
+                        .map_err(fold_error)?;
+                }
+                Err(FoldError::PrepaidRefusal(_) | FoldError::PrepaidRefusalTransition(_))
+                    if after_gap =>
+                {
+                    // Keep the original record in the sealed ledger. A missing predecessor can
+                    // explain a replacement start or refusal, but a conflicting end or pause
+                    // must not change the current run. open_runs still sees the named end.
+                    match record {
+                        Record::Attempt(_) | Record::RunStart(_) => operations
+                            .apply_after_ledger_gap(record)
+                            .map_err(fold_error)?,
+                        Record::RunEnd(_) | Record::Pause(_) => continue,
+                        _ => unreachable!("prepaid refusal checks only reject run records"),
+                    }
+                }
+                Err(error) => return Err(fold_error(error)),
+            }
             activity.note(*seq, record);
             conversation.enrolled(operations.enrolled_through());
         }
@@ -511,12 +656,16 @@ impl<B: SessionBackend> Session<B> {
             conversation.apply_at(Some(seq), kept).map_err(fold_error)?;
             activity.note(seq, kept);
         }
+        if !display_facts && !selected_turn && defer_repair {
+            version = begin_repair(&backend, &addr, &mut head, &key, version, change).await?;
+        }
 
         // A change whose intent the damaged log holds never committed: the head's open log is
         // still this one.
         let mut final_batch = Vec::new();
-        if let Some(crashed) = operations.open_change {
-            if !display_facts {
+        let operations_change = operations.open_change;
+        if let Some(crashed) = operations_change {
+            if !display_facts && !selected_turn {
                 discard_repair(&backend, &addr, &crashed, version).await?;
             }
             final_batch.push(Record::ChangeAborted(ChangeAborted { change: crashed }));
@@ -643,6 +792,7 @@ impl<B: SessionBackend> Session<B> {
                 &ledger,
                 &transcript,
                 checkpoint.covers_through,
+                latest_start_had_mode_conflict,
             ) {
                 recovered.interrupted_runs.push(run_id.clone());
                 closing_ledger.push(Record::RunEnd(RunEnd {
@@ -682,7 +832,8 @@ impl<B: SessionBackend> Session<B> {
                 display.note(record);
             }
             display.stamp(&mut closing_ledger)?;
-
+        }
+        if display_facts && !selected_turn {
             // Validate watermarks before touching the durable repair state.
             if let Some(previous) = resuming {
                 discard_repair(&backend, &addr, &previous, version).await?;
@@ -747,7 +898,7 @@ impl<B: SessionBackend> Session<B> {
                 &conversation,
                 &operations,
             );
-            operations.apply(&record).map_err(fold_error)?;
+            operations.apply(&record).map_err(operations_error)?;
             ledger.push((seq, record));
         }
         let intent_seq = seq;
@@ -757,6 +908,12 @@ impl<B: SessionBackend> Session<B> {
         let media = super::media_index::recovery_commit(media, intent_seq);
         let mut settled = operations;
         settled.open_change = None;
+        // An unreadable ledger region could include a binding or a permanent
+        // refusal. A missing transcript block alone cannot hide either.
+        if unattributed_risk && head.names(broca_records::floor::BILLING_BINDING_FEATURE) {
+            head.billing_uncertain = Some(true);
+        }
+        super::stored::apply_head_floors(&head, &mut settled);
         // The views' records are sealed with the ledger, and the new log needs them as after any
         // seal.
         let views = views::carry(&mut settled, view_records.iter());
@@ -766,6 +923,22 @@ impl<B: SessionBackend> Session<B> {
             raise_tag_high(&checkpoint.conversation, &mut settled, record);
         }
 
+        if selected_turn {
+            // Validate the repaired queue before publishing an intent or feature requirement.
+            settled
+                .validate_selected_turn_queue()
+                .map_err(SessionError::Checkpoint)?;
+            backend.require_features(&[SELECTED_TURN_FEATURE])?;
+            super::store_features::mark_required(&mut head, SELECTED_TURN_FEATURE);
+            version = begin_repair(&backend, &addr, &mut head, &key, version, change).await?;
+            if let Some(previous) = resuming {
+                discard_repair(&backend, &addr, &previous, version).await?;
+            }
+            if let Some(crashed) = operations_change {
+                discard_repair(&backend, &addr, &crashed, version).await?;
+            }
+        }
+
         let activity_ms = activity.newest_activity_ms;
         let mut session = Session {
             backend,
@@ -773,9 +946,13 @@ impl<B: SessionBackend> Session<B> {
             head,
             version,
             key: key.clone(),
+            setup_read_keys: Default::default(),
             encoder: LogEncoder::new(frame_key.clone(), bind, 0, ChainBase::default()),
             log: open.change,
             poisoned: false,
+            payer_head_uncertain: false,
+            payer_generation: None,
+            viewed_log_len: None,
             conversation: checkpoint.conversation.clone(),
             operations: Box::new(settled.clone()),
             open_ids: OpenIds::new(idindex::hash_key(&key)),
@@ -796,7 +973,8 @@ impl<B: SessionBackend> Session<B> {
             interner: Default::default(),
             reply_fallbacks,
         };
-        session.fence_checkpoint(&settled)?;
+        session.fence_checkpoint(&settled, segment_features).await?;
+        let version = session.version;
         let checkpoint_body = Checkpoint {
             covers_through: intent_seq,
             next_seq: intent_seq + 1,
@@ -861,6 +1039,7 @@ impl<B: SessionBackend> Session<B> {
             }
             let mut batch = vec![Record::WriterOpened(WriterOpened {
                 generation: session.head.generation,
+                opening_agent_id: None,
             })];
             let first = encoder.next_seq();
             let prefix = session.message_id_prefix();
@@ -931,7 +1110,7 @@ impl<B: SessionBackend> Session<B> {
                     Stream::Transcript => conversation
                         .apply_at(Some(first + offset as u64), record)
                         .map_err(fold_error)?,
-                    Stream::Ledger => operations.apply(record).map_err(fold_error)?,
+                    Stream::Ledger => operations.apply(record).map_err(operations_error)?,
                 }
             }
             let encoded = encoder.batch(&batch)?;
@@ -1359,6 +1538,7 @@ fn open_runs(
     ledger: &[(u64, Record)],
     transcript: &[(u64, u64, Record)],
     covers_through: u64,
+    latest_start_had_mode_conflict: bool,
 ) -> Vec<String> {
     let mut named: Vec<String> = Vec::new();
     let mut ended: BTreeSet<String> = BTreeSet::new();
@@ -1394,6 +1574,16 @@ fn open_runs(
             Record::Assistant(assistant) => name(&assistant.run_id),
             Record::ToolReply(reply) => name(&reply.run_id),
             _ => {}
+        }
+    }
+    // A RunStart can reuse a run id, so an older RunEnd may belong to a different run.
+    // Trust the folded state when the run has `refuse_spend_limit` or pending prepaid
+    // evidence, or its start disagreed with the queued send's `refuse_spend_limit`.
+    if let Some(run) = &operations.run {
+        if run.finished.is_none()
+            && (latest_start_had_mode_conflict || run.has_prepaid_transition_rules())
+        {
+            ended.remove(&run.run_id);
         }
     }
     named.retain(|id| !ended.contains(id));

@@ -7,20 +7,24 @@ use broca_protocol::{
 };
 use broca_session_store::backend::{MemoryBackend, SessionAddr, SessionBackend};
 use broca_session_store::checkpoint::Checkpoint;
-use broca_session_store::codec::Message as _;
+use broca_session_store::codec::{Message as _, Raw, Value as _};
 use broca_session_store::head::{self, SessionTriple};
 use broca_session_store::keys::{Cipher, DeploymentKey};
 use broca_session_store::log::{self, ChainBase, LogEncoder};
-use broca_session_store::record::{Pause, Record, RoutingAdmission};
+use broca_session_store::record::{Pause, Record, RoutingAdmission, SpendLimitPause};
 use broca_session_store::session::{Session, SessionError};
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use crate::account_move::{AccountContinue, Answer, Wall};
 use crate::parts::MemoryParts;
 use crate::run::Seams;
 use crate::writer::Writer;
+
+#[path = "spend_limit_audit_tests/linked.rs"]
+mod linked;
 
 const RUN: &str = "example-run";
 const HOLD: &str = "example-hold";
@@ -29,6 +33,8 @@ struct Owner {
     replies: Mutex<VecDeque<(Duration, BudgetReply)>>,
     requests: Mutex<Vec<VerdictRequest>>,
     reserved: Mutex<BTreeMap<String, u64>>,
+    removed: AtomicBool,
+    prices: AtomicBool,
 }
 
 impl Owner {
@@ -41,6 +47,8 @@ impl Owner {
             replies: Mutex::new(replies.into_iter().collect()),
             requests: Mutex::new(Vec::new()),
             reserved: Mutex::new(BTreeMap::new()),
+            removed: AtomicBool::new(false),
+            prices: AtomicBool::new(false),
         })
     }
 }
@@ -51,7 +59,14 @@ impl BudgetOwner for Owner {
         true
     }
     fn rates(&self, _: &str, _: &str) -> Option<CostSchedule> {
-        None
+        self.prices.load(Ordering::Relaxed).then(|| CostSchedule {
+            input: Some(1.0),
+            output: Some(2.0),
+            ..Default::default()
+        })
+    }
+    async fn removed(&self) -> bool {
+        self.removed.load(Ordering::Relaxed)
     }
     async fn verdict(
         &self,
@@ -133,10 +148,12 @@ async fn spend_limit_audit_lost_first_reply_cannot_authorize_step_two() {
     assert!(run
         .check(None, RUN, &selection(), 1, cost(21), None)
         .await
+        .unwrap()
         .is_none());
     let pause = run
         .check(None, RUN, &selection(), 2, cost(34), None)
         .await
+        .unwrap()
         .expect("step two must check its own estimate");
     assert_eq!(pause.request_id, "example-run:step-2");
     let requests = owner.requests.lock().unwrap();
@@ -153,16 +170,19 @@ async fn spend_limit_audit_hold_first_placed_on_step_two_reserves_once_after_a_c
     assert!(run
         .check(None, RUN, &selection(), 1, cost(21), None)
         .await
+        .unwrap()
         .is_none());
     assert!(run
         .check(None, RUN, &selection(), 2, cost(34), None)
         .await
+        .unwrap()
         .is_none());
     drop(run);
     let cold = RunBudget::new(owner.clone(), session());
     assert!(cold
         .check(None, RUN, &selection(), 2, cost(34), None)
         .await
+        .unwrap()
         .is_none());
     assert_eq!(owner.reserved.lock().unwrap().values().sum::<u64>(), 34);
     let requests = owner.requests.lock().unwrap();
@@ -178,10 +198,12 @@ async fn spend_limit_audit_open_is_attempted_again_after_a_failed_cold_check() {
     assert!(cold
         .check(None, RUN, &selection(), 2, cost(21), None)
         .await
+        .unwrap()
         .is_none());
     let pause = cold
         .check(None, RUN, &selection(), 3, cost(34), None)
         .await
+        .unwrap()
         .expect("step three still extends a recovered hold");
     assert_eq!(pause.request_id, "example-run:step-3");
     assert_eq!(pause.detail.card_id.as_deref(), Some("example-card"));
@@ -198,6 +220,7 @@ async fn spend_limit_audit_a_cold_open_refusal_is_the_pause_answer() {
         let pause = cold
             .check(None, RUN, &selection(), 2, cost(34), None)
             .await
+            .unwrap()
             .expect("a refusal on the open ask still parks the run");
         assert_eq!(pause.request_id, RUN);
         assert_eq!(pause.question, SpendLimitQuestion::BudgetOwner);
@@ -214,18 +237,31 @@ async fn spend_limit_a_second_admission_names_each_question_that_opens_the_hold(
     const SECOND: &str = "example-run:0123456789abcdef";
     let admitted_twice = |owner: &Arc<Owner>| {
         let run = RunBudget::new(owner.clone(), session());
-        run.hold_request_id.set(SECOND.into()).unwrap();
+        run.placement
+            .set(HoldPlacement::Legacy(SECOND.into()))
+            .unwrap();
         Arc::new(run)
     };
     let asked = |owner: &Arc<Owner>| -> Vec<String> {
         let requests = owner.requests.lock().unwrap();
+        for ask in requests.iter() {
+            assert!(ask.est_covers.is_none());
+            if ask.request_id == SECOND {
+                assert_eq!(ask.est_cost_nanos, 0);
+                assert!(ask.max_cost_nanos.is_none());
+                assert!(ask.hold_id.is_none());
+            } else {
+                assert_eq!(ask.est_cost_nanos, 21);
+                assert_eq!(ask.hold_id.as_deref(), Some(HOLD));
+            }
+        }
         requests.iter().map(|ask| ask.request_id.clone()).collect()
     };
 
     let owner = Owner::new([held(), held()]);
     let run = admitted_twice(&owner);
     let paused = run.check(None, RUN, &selection(), 1, cost(21), None).await;
-    assert!(paused.is_none());
+    assert!(paused.unwrap().is_none());
     assert_eq!(asked(&owner), [SECOND, "example-run:step-1"]);
 
     let owner = Owner::new([held(), held()]);
@@ -240,10 +276,11 @@ async fn spend_limit_a_second_admission_names_each_question_that_opens_the_hold(
     let owner = Owner::new([refuse(), held(), held()]);
     let run = admitted_twice(&owner);
     let paused = run.check(None, RUN, &selection(), 1, cost(21), None).await;
-    assert_eq!(paused.unwrap().request_id, SECOND);
+    assert_eq!(paused.unwrap().unwrap().request_id, SECOND);
     let held_quote = run.held_request(1).unwrap();
     assert!(matches!(
-        run.recheck(None, RUN, 1, held_quote).await,
+        run.recheck(None, RUN, 1, held_quote, &CancellationToken::new(), false)
+            .await,
         Recheck::Ready
     ));
     assert_eq!(asked(&owner), [SECOND, SECOND, "example-run:step-1"]);
@@ -306,6 +343,25 @@ impl BudgetOwner for HoldsByRequestId {
     }
 }
 
+/// A pending card is not a hold. After the owner refuses a cleanup lookup, asking again
+/// could take a later approval even though the run has finished.
+#[tokio::test]
+async fn spend_limit_cleanup_stops_on_a_pending_cards_refusal_but_not_on_a_lost_reply() {
+    let owner = Owner::new([BudgetReply::Unavailable, refuse()]);
+    let run = RunBudget::new(owner.clone(), session());
+    let account = || async {
+        Ok(Some(ReleaseAccount {
+            scope: None,
+            selection: selection(),
+        }))
+    };
+    let deadline = Instant::now() + RELEASE_WINDOW;
+    assert!(!run.try_cleanup(RUN, &account, deadline).await);
+    assert!(run.try_cleanup(RUN, &account, deadline).await);
+    assert_eq!(owner.requests.lock().unwrap().len(), 2);
+    assert!(!run.has_hold());
+}
+
 /// A run admitted twice loses its hold's id in memory while its hold still exists at the spending
 /// service. Giving its hold back then looks it up through the question it noted (`last_checked`),
 /// and that question must carry the admission id, not the run id: a lookup under the run id would
@@ -319,13 +375,15 @@ async fn spend_limit_a_lost_hold_id_is_found_for_release_by_the_second_admission
         released: Mutex::default(),
     });
     let run = Arc::new(RunBudget::new(owner.clone(), session()));
-    run.hold_request_id.set(SECOND.to_owned()).unwrap();
+    run.placement
+        .set(HoldPlacement::Legacy(SECOND.into()))
+        .unwrap();
     // The second step's question names the hold, which the lookup must not do.
     for step in 1..=2 {
         let pause = run
             .check(None, RUN, &selection(), step, cost(21), None)
             .await;
-        assert!(pause.is_none(), "step {step}");
+        assert!(pause.unwrap().is_none(), "step {step}");
     }
     assert_eq!(
         owner
@@ -381,7 +439,8 @@ async fn spend_limit_audit_cold_extension_wakes_when_open_finds_no_limit() {
         unpriced: false,
     };
     assert!(matches!(
-        cold.recheck(None, RUN, 2, held).await,
+        cold.recheck(None, RUN, 2, held, &CancellationToken::new(), false)
+            .await,
         Recheck::Ready
     ));
     assert_eq!(owner.requests.lock().unwrap().len(), 1);
@@ -403,7 +462,7 @@ async fn spend_limit_audit_both_verdicts_share_one_dispatch_deadline() {
     tokio::time::advance(Duration::from_millis(100)).await;
     assert!(matches!(
         futures::poll!(&mut check),
-        std::task::Poll::Ready(None)
+        std::task::Poll::Ready(Ok(None))
     ));
 }
 
@@ -419,10 +478,12 @@ async fn spend_limit_recheck_audit_timed_out_extension_does_not_spend_the_next_d
     assert!(budget
         .check(None, RUN, &selection(), 1, cost(21), None)
         .await
+        .unwrap()
         .is_none());
     let pause = budget
         .check(None, RUN, &selection(), 2, cost(34), None)
         .await
+        .unwrap()
         .expect("the next extension still gets a verdict");
     assert_eq!(pause.request_id, "example-run:step-2");
     let requests = owner.requests.lock().unwrap();
@@ -441,6 +502,7 @@ async fn spend_limit_unknown_scope_refusal_pauses_and_round_trips() {
     let evidence = budget
         .check(None, RUN, &selection(), 1, cost(21), None)
         .await
+        .unwrap()
         .expect("the refused step must pause, not send");
     assert_eq!(evidence.detail.limit.scope.as_str(), "workspace");
     assert_eq!(evidence.request_id, "example-run:step-1");
@@ -498,9 +560,10 @@ fn spend_limit_step_ids_tell_the_form_and_stay_within_the_contracts_bound() {
 }
 
 struct WakeAccounts {
-    budget: RunBudget,
+    budget: Arc<RunBudget>,
     budget_lookups: AtomicUsize,
     continuation_requests: AtomicUsize,
+    routing_refusal: Option<SpendLimitPause>,
 }
 
 #[async_trait::async_trait]
@@ -522,11 +585,14 @@ impl AccountContinue<StubProvider> for WakeAccounts {
     fn recheck_spend_limit(&self) -> bool {
         true
     }
+
+    fn spend_at_admission(&self) -> Option<&SpendLimitPause> {
+        self.routing_refusal.as_ref()
+    }
 }
 
-fn saved_admission() -> RoutingAdmission {
-    RoutingAdmission::from_json(
-        serde_json::json!({
+fn saved_envelope() -> Value {
+    json!({
             "params": {
                 "provider": "stub", "model": "m", "affinity_model": "m",
                 "conversation_key": "example-conversation", "admission_id": RUN,
@@ -537,11 +603,11 @@ fn saved_admission() -> RoutingAdmission {
                 ]}
             },
             "auth_method": "apikey", "conversation_key_source": "caller"
-        }),
-        RUN,
-        false,
-    )
-    .unwrap()
+    })
+}
+
+fn saved_admission() -> RoutingAdmission {
+    RoutingAdmission::from_json(saved_envelope(), RUN, false).unwrap()
 }
 
 // Simulate history written elsewhere, after confirming the real appender refuses the pair.
@@ -576,7 +642,29 @@ async fn append_fixture_frame(
         .unwrap();
 }
 
-async fn resume_spending_pause(malformed_pair: Option<SpendLimitQuestion>) {
+enum ChangeToPause {
+    None,
+    MisplacedEvidence(SpendLimitQuestion),
+    InvalidPlacement,
+    MarkedWithoutHold,
+    MarkedMissingPrice,
+    Replay(Replay),
+}
+
+struct Replay {
+    label: &'static str,
+    marker: Option<String>,
+    recorded_account: bool,
+    grant_on_start: bool,
+    render: Option<Option<Value>>,
+    pause: Pause,
+    usable: bool,
+}
+
+async fn resume_spending_pause(change: ChangeToPause) {
+    let marked_without_hold = matches!(change, ChangeToPause::MarkedWithoutHold);
+    let missing_price = matches!(change, ChangeToPause::MarkedMissingPrice);
+    let marked = marked_without_hold || missing_price;
     let backend = MemoryBackend::default();
     let addr = SessionAddr("5e55105e55105e55".into());
     let triple = SessionTriple {
@@ -589,12 +677,24 @@ async fn resume_spending_pause(malformed_pair: Option<SpendLimitQuestion>) {
         .await
         .unwrap();
     let mut parts = MemoryParts::default();
-    let owner = Owner::new([refuse(), unlimited()]);
-    let accounts = WakeAccounts {
-        budget: RunBudget::new(owner.clone(), session()),
+    let owner = if missing_price {
+        Owner::new([held(), pending(), held(), unlimited()])
+    } else if marked_without_hold {
+        Owner::new([held(), pending(), unlimited()])
+    } else {
+        Owner::new([refuse(), unlimited()])
+    };
+    let make_accounts = |routing_refusal| WakeAccounts {
+        budget: Arc::new(RunBudget::new(owner.clone(), session())),
         budget_lookups: AtomicUsize::new(0),
         continuation_requests: AtomicUsize::new(0),
+        routing_refusal,
     };
+    let accounts = make_accounts(None);
+    let cold_accounts = make_accounts(match &change {
+        ChangeToPause::Replay(replay) => replay.pause.spend_limit.as_deref().cloned(),
+        _ => None,
+    });
     let provider = StubProvider::new(vec![vec![
         NormalizedEvent::Control(ProviderControl::AssistantMessage {
             message: AssistantMessage {
@@ -610,7 +710,7 @@ async fn resume_spending_pause(malformed_pair: Option<SpendLimitQuestion>) {
             retries_used: 0,
         }),
     ]]);
-    let seams = Seams {
+    let mut seams = Seams {
         provider: &provider,
         tools: &StubToolPlane::new(),
         bind: session(),
@@ -664,18 +764,21 @@ async fn resume_spending_pause(malformed_pair: Option<SpendLimitQuestion>) {
         .await
         .unwrap();
     assert_eq!(parked.paused, Some(PauseReason::SpendLimit));
-    assert_eq!(owner.requests.lock().unwrap().len(), 1);
+    assert_eq!(
+        owner.requests.lock().unwrap().len(),
+        if marked { 2 } else { 1 }
+    );
     assert!(provider.calls().is_empty());
     owner.requests.lock().unwrap().clear();
     accounts.budget_lookups.store(0, Ordering::Relaxed);
 
-    let malformed = malformed_pair.is_some();
-    if let Some(question) = malformed_pair {
+    let malformed = matches!(change, ChangeToPause::MisplacedEvidence(_));
+    if let ChangeToPause::MisplacedEvidence(question) = &change {
         let (_, Record::Pause(mut pause)) = store.open_log_records().await.unwrap().pop().unwrap()
         else {
             panic!("the refused run must end at a spending pause");
         };
-        pause.spend_limit.as_mut().unwrap().question = question;
+        pause.spend_limit.as_mut().unwrap().question = question.clone();
         pause.routing_admission = Some(Box::new(saved_admission()));
         let malformed = Record::Pause(pause);
         assert!(matches!(
@@ -685,7 +788,9 @@ async fn resume_spending_pause(malformed_pair: Option<SpendLimitQuestion>) {
         let next = store.next_seq();
         drop(store);
         append_fixture_frame(&backend, &addr, &key, next, malformed).await;
-        store = Session::load(&backend, addr, &triple, &key).await.unwrap();
+        store = Session::load(&backend, addr.clone(), &triple, &key)
+            .await
+            .unwrap();
         let decoded = store
             .open_log_records()
             .await
@@ -700,21 +805,217 @@ async fn resume_spending_pause(malformed_pair: Option<SpendLimitQuestion>) {
         assert!(decoded.validated_routing_admission(false).is_err());
     }
 
+    let invalid = matches!(change, ChangeToPause::InvalidPlacement);
+    let second = broca_records::admission_id::second_admission_id(RUN, 2);
+    if invalid || marked {
+        // The invalid claim never decodes. For the valid claim, start directly at the later step
+        // pause so the test observes hold recovery without making a new routing request.
+        let run = store.operations.run.as_mut().unwrap();
+        let start = run.start.as_mut().unwrap();
+        start.submission_id = Some(format!("sub-{RUN}"));
+        start.send_id = Some("fixture-send".into());
+        let selected = start.auth_selection.take();
+        run.refrozen_auth = selected;
+        start.run_choices.as_mut().unwrap()["record"]["queued_placement_id"] = if invalid {
+            serde_json::Value::Null
+        } else {
+            serde_json::json!(second)
+        };
+        assert_eq!(start.queued_placement_id().is_err(), invalid);
+    }
+    if let ChangeToPause::Replay(replay) = &change {
+        let next = store.next_seq();
+        drop(store);
+        append_fixture_frame(
+            &backend,
+            &addr,
+            &key,
+            next,
+            Record::Pause(replay.pause.clone()),
+        )
+        .await;
+        store = Session::load(&backend, addr, &triple, &key).await.unwrap();
+        let run = store.operations.run.as_mut().unwrap();
+        if let Some(wire_mode) = &replay.render {
+            let config = crate::run::run_config_of_run(run, &parts).unwrap();
+            let mut render = config.frozen_render_config;
+            let members = render.as_object_mut().unwrap();
+            match wire_mode {
+                Some(mode) => {
+                    members.insert("wire_mode".into(), mode.clone());
+                }
+                None => {
+                    members.remove("wire_mode");
+                }
+            }
+            run.refrozen_render = Some(json!({
+                "renderer_version": config.renderer_version, "render_config": render,
+            }));
+        }
+        let start = run.start.as_mut().unwrap();
+        if !replay.grant_on_start {
+            let auth = start.auth_selection.take();
+            if replay.recorded_account {
+                run.refrozen_auth = auth;
+            }
+        } else {
+            start.auth_selection.as_mut().unwrap()["account_decision"] = json!({
+                "path": "routed", "admission_id": second,
+            });
+        }
+        if let Some(marker) = &replay.marker {
+            start.submission_id = Some(format!("sub-{RUN}"));
+            start.send_id = Some("fixture-send".into());
+            start.run_choices.as_mut().unwrap()["record"]["queued_placement_id"] = json!(marker);
+        }
+        assert_eq!(
+            start.queued_placement_id().unwrap(),
+            replay.marker.as_deref()
+        );
+    }
+    let replay = match &change {
+        ChangeToPause::Replay(replay) => Some(replay),
+        _ => None,
+    };
+    let accounts = if invalid || marked || replay.is_some() {
+        &cold_accounts
+    } else {
+        &accounts
+    };
+    seams.account_continue = Some(accounts);
+    owner.prices.store(!missing_price, Ordering::Relaxed);
+
     let next = store.next_seq();
     let result = Box::pin(crate::run::resume(&mut store, &parts, &seams))
         .await
         .unwrap();
-    if malformed {
+    if missing_price {
+        {
+            let requests = owner.requests.lock().unwrap();
+            let asked: Vec<_> = requests
+                .iter()
+                .map(|r| {
+                    (
+                        r.request_id.as_str(),
+                        r.est_cost_nanos,
+                        r.hold_id.as_deref(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                provider.calls().len(),
+                0,
+                "price missing on a paused step: asked {asked:?}, pause {:?}",
+                result.paused
+            );
+            assert_eq!(result.paused, Some(PauseReason::SpendLimit));
+            assert_eq!(store.next_seq(), next);
+            assert!(asked.is_empty());
+        }
+        owner.prices.store(true, Ordering::Relaxed);
+        let retried = Box::pin(crate::run::resume(&mut store, &parts, &seams))
+            .await
+            .unwrap();
+        assert_eq!(retried.reason, broca_protocol::RunFinishReason::Completed);
+        assert_eq!(provider.calls().len(), 1);
+        let requests = owner.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].request_id, second);
+        assert_eq!(requests[1].request_id, priced_step_id(RUN, 1));
+        assert!(requests[1].est_cost_nanos > 0);
+        assert_eq!(requests[1].hold_id.as_deref(), Some(HOLD));
+        return;
+    }
+    if malformed || invalid || marked_without_hold || replay.is_some() {
+        assert_eq!(result.paused, Some(PauseReason::SpendLimit));
+        assert!(provider.calls().is_empty());
+        assert_eq!(accounts.continuation_requests.load(Ordering::Relaxed), 0);
+        assert_eq!(store.next_seq(), next);
+    }
+    if let Some(replay) = replay {
+        assert_eq!(
+            accounts.budget_lookups.load(Ordering::Relaxed) != 0,
+            replay.usable,
+            "{}",
+            replay.label
+        );
+        assert_eq!(
+            accounts.budget.latest().is_some(),
+            replay.usable,
+            "{}",
+            replay.label
+        );
+        assert!(
+            owner.requests.lock().unwrap().is_empty(),
+            "{}",
+            replay.label
+        );
+    } else if malformed {
         assert_eq!(
             accounts.budget_lookups.load(Ordering::Relaxed),
             0,
             "malformed saved evidence must be rejected before the budget lookup"
         );
-        assert_eq!(result.paused, Some(PauseReason::SpendLimit));
-        assert_eq!(owner.requests.lock().unwrap().len(), 0);
-        assert_eq!(accounts.continuation_requests.load(Ordering::Relaxed), 0);
-        assert_eq!(provider.calls().len(), 0);
-        assert_eq!(store.next_seq(), next);
+        assert!(owner.requests.lock().unwrap().is_empty());
+    } else if invalid {
+        let budget = &accounts.budget;
+        assert!(!budget.has_usable_placement());
+        assert!(matches!(
+            budget
+                .check(None, RUN, &selection(), 1, cost(21), None)
+                .await,
+            Err(DispatchBlocked::InvalidPlacement)
+        ));
+        assert!(
+            !budget
+                .reserve_fallback(None, RUN, 1, 1, &selection(), 21)
+                .await
+        );
+        budget
+            .release(RUN, || async {
+                panic!("an invalid placement must not read a sign-in")
+            })
+            .await;
+        assert!(owner.requests.lock().unwrap().is_empty());
+        assert!(!budget.is_checked(1));
+    } else if marked_without_hold {
+        let budget = &accounts.budget;
+        let (_, pause) = store.newest_pause(RUN).await.unwrap().unwrap();
+        let evidence = pause.spend_limit.as_deref().unwrap();
+        assert_eq!(evidence.request_id, "example-run:step-1");
+        assert_eq!(evidence.detail.card_id.as_deref(), Some("example-card"));
+        for reply in [unlimited(), BudgetReply::Unavailable, BudgetReply::Removed] {
+            owner
+                .replies
+                .lock()
+                .unwrap()
+                .push_back((Duration::ZERO, reply));
+            assert!(matches!(
+                budget
+                    .check(None, RUN, &selection(), 1, cost(21), None)
+                    .await,
+                Err(DispatchBlocked::HoldUnconfirmed)
+            ));
+            assert!(!budget.is_checked(1));
+        }
+        owner
+            .replies
+            .lock()
+            .unwrap()
+            .push_back((Duration::ZERO, unlimited()));
+        assert!(
+            !budget
+                .reserve_fallback(None, RUN, 1, 1, &selection(), 21)
+                .await
+        );
+        let requests = owner.requests.lock().unwrap();
+        assert_eq!(requests.len(), 5);
+        for request in requests.iter() {
+            assert_eq!(request.request_id, second);
+            assert_eq!(request.est_cost_nanos, 0);
+            assert_eq!(request.hold_id, None);
+        }
+        assert_eq!(requests.last().unwrap().card, Some(CardPolicy::Never));
     } else {
         assert_eq!(result.reason, broca_protocol::RunFinishReason::Completed);
         assert_eq!(result.paused, None);
@@ -726,18 +1027,275 @@ async fn resume_spending_pause(malformed_pair: Option<SpendLimitQuestion>) {
 
 #[tokio::test]
 async fn spending_wake_rejects_saved_admission_on_budget_owner_pause() {
-    resume_spending_pause(Some(SpendLimitQuestion::BudgetOwner)).await;
+    resume_spending_pause(ChangeToPause::MisplacedEvidence(
+        SpendLimitQuestion::BudgetOwner,
+    ))
+    .await;
 }
 
 #[tokio::test]
 async fn spending_wake_rejects_saved_admission_on_routing_continuation_pause() {
-    resume_spending_pause(Some(SpendLimitQuestion::RoutingContinuation {
-        wall_attempt_seq: 1,
-    }))
+    resume_spending_pause(ChangeToPause::MisplacedEvidence(
+        SpendLimitQuestion::RoutingContinuation {
+            wall_attempt_seq: 1,
+        },
+    ))
     .await;
 }
 
 #[tokio::test]
 async fn spending_wake_resumes_legacy_budget_owner_pause() {
-    resume_spending_pause(None).await;
+    resume_spending_pause(ChangeToPause::None).await;
+}
+
+#[tokio::test]
+async fn spending_invalid_placement_stays_waiting_and_makes_no_budget_requests() {
+    resume_spending_pause(ChangeToPause::InvalidPlacement).await;
+}
+
+#[tokio::test]
+async fn spending_marked_wake_without_a_recovered_hold_does_not_send() {
+    resume_spending_pause(ChangeToPause::MarkedWithoutHold).await;
+}
+
+#[tokio::test]
+async fn spending_marked_wake_with_a_recovered_hold_but_missing_price_does_not_send() {
+    resume_spending_pause(ChangeToPause::MarkedMissingPrice).await;
+}
+
+fn replay_pause(request_id: &str, envelope: Option<Value>) -> Pause {
+    Pause {
+        run_id: RUN.into(),
+        reason: PauseReason::SpendLimit,
+        ts_ms: Some(1_001),
+        error: None,
+        account_limit: None,
+        spend_limit: Some(Box::new(SpendLimitPause {
+            detail: broca_protocol::SpendLimitReached::new(limit()),
+            request_id: request_id.into(),
+            question: SpendLimitQuestion::RoutingAdmission,
+        })),
+        routing_admission: envelope.map(|value| {
+            Box::new(RoutingAdmission::read(Raw::Len(value.to_string().as_bytes())).unwrap())
+        }),
+    }
+}
+
+#[tokio::test]
+async fn spending_wake_requires_the_marked_pause_evidence_before_budget_access() {
+    let id = broca_records::admission_id::second_admission_id(RUN, 2);
+    let retired = broca_records::admission_id::second_admission_id(RUN, 1);
+    let mut saved = saved_envelope();
+    saved["params"]["admission_id"] = json!(id);
+    let control = |label| Replay {
+        label,
+        marker: Some(id.clone()),
+        recorded_account: false,
+        grant_on_start: false,
+        render: None,
+        pause: replay_pause(&id, Some(saved.clone())),
+        usable: false,
+    };
+    let mut cases = vec![
+        Replay {
+            usable: true,
+            ..control("current replacement")
+        },
+        Replay {
+            marker: None,
+            ..control("no marker")
+        },
+        Replay {
+            marker: None,
+            grant_on_start: true,
+            ..control("grant is not a marker")
+        },
+        Replay {
+            marker: Some(retired.clone()),
+            ..control("different marker")
+        },
+        Replay {
+            pause: replay_pause(&retired, Some(saved.clone())),
+            ..control("retired request id")
+        },
+        Replay {
+            pause: replay_pause(RUN, Some(saved_envelope())),
+            ..control("bare id")
+        },
+        Replay {
+            pause: replay_pause(&id, None),
+            ..control("missing evidence")
+        },
+        Replay {
+            marker: None,
+            pause: replay_pause(&id, None),
+            ..control("unmarked second id without evidence")
+        },
+        Replay {
+            marker: None,
+            pause: replay_pause(RUN, None),
+            usable: true,
+            ..control("legacy bare pause")
+        },
+    ];
+    let mut different = saved.clone();
+    different["params"]["admission_id"] = json!(retired);
+    cases.push(Replay {
+        pause: replay_pause(&id, Some(different)),
+        ..control("retired evidence id")
+    });
+    let mut queued_only = saved.clone();
+    queued_only["params"]["service_tier"] = json!("priority");
+    cases.push(Replay {
+        pause: replay_pause(&id, Some(queued_only)),
+        ..control("queued-only tier")
+    });
+
+    let mut wire = saved.clone();
+    wire["base_wire_model_id"] = json!("example-wire-model");
+    for (label, mode, usable) in [
+        ("absent wire mode", None, false),
+        ("null wire mode", Some(Value::Null), false),
+        ("numeric wire mode", Some(json!(7)), false),
+        ("string wire mode", Some(json!("fast")), true),
+    ] {
+        cases.push(Replay {
+            render: Some(mode),
+            pause: replay_pause(&id, Some(wire.clone())),
+            usable,
+            ..control(label)
+        });
+    }
+
+    let mut changed_decision = saved.clone();
+    changed_decision["params"]["decision_id"] = json!("another-decision");
+    for (label, render, recorded_account) in [
+        ("another decision before approval", None, false),
+        ("render-only refreeze", Some(Some(json!("fast"))), false),
+        ("after account refreeze", None, true),
+    ] {
+        cases.push(Replay {
+            render,
+            recorded_account,
+            usable: recorded_account,
+            pause: replay_pause(&id, Some(changed_decision.clone())),
+            ..control(label)
+        });
+    }
+    for replay in cases {
+        resume_spending_pause(ChangeToPause::Replay(replay)).await;
+    }
+}
+
+fn marked_budget(owner: Arc<Owner>) -> (RunBudget, String) {
+    let id = broca_records::admission_id::second_admission_id(RUN, 2);
+    let budget = RunBudget::new(owner, session());
+    budget
+        .placement
+        .set(HoldPlacement::Marked(id.clone()))
+        .unwrap();
+    (budget, id)
+}
+
+#[tokio::test(start_paused = true)]
+async fn spending_marked_hold_only_authorizes_an_answered_priced_extension() {
+    #[derive(Debug, Clone, Copy)]
+    enum Send {
+        Dispatch,
+        Fallback,
+        Wake,
+    }
+    const ESTIMATE: u64 = 31;
+    let step_id = priced_step_id(RUN, 1);
+    for known in [false, true] {
+        for send in [Send::Dispatch, Send::Fallback, Send::Wake] {
+            for (answer, delay, allowed) in [
+                (BudgetReply::Removed, Duration::ZERO, false),
+                (BudgetReply::Unavailable, Duration::ZERO, false),
+                (held(), CHECK_BOUND + Duration::from_millis(1), false),
+                (held(), Duration::ZERO, true),
+                (unlimited(), Duration::ZERO, true),
+            ] {
+                let owner = Owner::delayed(
+                    (!known)
+                        .then(|| (Duration::ZERO, held()))
+                        .into_iter()
+                        .chain([(delay, answer)]),
+                );
+                let (budget, id) = marked_budget(owner.clone());
+                if known {
+                    budget.learn_hold(HOLD.into());
+                }
+                let ready = match send {
+                    Send::Dispatch => match budget
+                        .check(None, RUN, &selection(), 1, cost(ESTIMATE), None)
+                        .await
+                    {
+                        Ok(None) => true,
+                        Err(_) => false,
+                        other => panic!("expected a dispatch answer, not {other:?}"),
+                    },
+                    Send::Fallback => {
+                        budget
+                            .reserve_fallback(None, RUN, 1, 1, &selection(), ESTIMATE)
+                            .await
+                    }
+                    Send::Wake => matches!(
+                        budget
+                            .recheck(
+                                None,
+                                RUN,
+                                1,
+                                Quote {
+                                    request: request(&step_id, &selection(), ESTIMATE),
+                                    reprice_usage: None,
+                                    unpriced: false,
+                                },
+                                &CancellationToken::new(),
+                                false,
+                            )
+                            .await,
+                        Recheck::Ready
+                    ),
+                };
+                assert_eq!(ready, allowed, "{send:?}, known={known}, delay={delay:?}");
+                assert_eq!(
+                    budget.is_checked(1),
+                    allowed && !matches!(send, Send::Fallback)
+                );
+
+                let requests = owner.requests.lock().unwrap();
+                assert_eq!(requests.len(), if known { 1 } else { 2 });
+                if !known {
+                    assert_eq!(requests[0].request_id, id);
+                    assert_eq!(requests[0].est_cost_nanos, 0);
+                    assert_eq!(requests[0].hold_id, None);
+                }
+                let extension = requests.last().unwrap();
+                let expected_id = match send {
+                    Send::Fallback => format!("{step_id}:fallback-1"),
+                    Send::Dispatch | Send::Wake => step_id.clone(),
+                };
+                assert_eq!(extension.request_id, expected_id);
+                assert_eq!(extension.est_cost_nanos, ESTIMATE);
+                assert_eq!(extension.hold_id.as_deref(), Some(HOLD));
+                if matches!(send, Send::Fallback) {
+                    assert_eq!(extension.card, Some(CardPolicy::Never));
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn spending_marked_known_hold_cannot_bypass_an_extension_when_the_owner_is_removed() {
+    let owner = Owner::new([]);
+    owner.removed.store(true, Ordering::Relaxed);
+    let (marked, _) = marked_budget(owner.clone());
+    marked.learn_hold(HOLD.into());
+    assert!(!marked.owner_removed().await);
+
+    let legacy = RunBudget::new(owner, session());
+    legacy.learn_hold(HOLD.into());
+    assert!(legacy.owner_removed().await);
 }

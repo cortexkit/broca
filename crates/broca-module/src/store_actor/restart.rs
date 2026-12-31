@@ -34,6 +34,10 @@ impl Retry {
         self.at
     }
 
+    pub(super) fn disarm(&mut self) {
+        self.at = None;
+    }
+
     pub(super) fn later(&mut self) {
         let wait = self
             .waited
@@ -77,11 +81,24 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// run that a freeze keeps: each checks that for itself, because a command, a timer or a run's
     /// end can also ask for it later.
     pub(super) async fn recover(&mut self) {
+        if self.terminal_held() {
+            return;
+        }
         self.close_saved_held_releases();
         self.bill_owed().await;
         self.bill_recorded_idle_warms().await;
+        if self.inert_run() {
+            if self.marked_run_owes_end() || self.runnable_pause_interrupt().await {
+                self.end_paused().await;
+                self.run_current_to_end().await;
+            }
+            return;
+        }
         if self.park_held().await {
             return;
+        }
+        if self.runnable_pause_interrupt().await {
+            return self.end_paused().await;
         }
         let frozen = self.harness_frozen();
         let operations = self.session.operations();
@@ -89,22 +106,22 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             return self.drain().await;
         };
         if run.paused == Some(broca_protocol::PauseReason::Restart) && run.cancel.is_none() {
-            if self.interrupt_waits_on_pause() {
-                return self.end_paused().await;
-            }
             return self.retry_restart_resume().await;
         }
-        let mode = match recovery_mode(run, self.freeze_keeps_run()) {
+        let mode = match recovery_mode(operations) {
             Some(mode) => mode,
             None => {
-                if self.interrupt_waits_on_pause() {
-                    return self.end_paused().await;
-                }
                 if run.paused == Some(broca_protocol::PauseReason::AccountLimit) {
                     self.arm_account_limit().await;
                     return;
                 }
-                if run.paused == Some(broca_protocol::PauseReason::SpendLimit) {
+                if matches!(
+                    run.paused,
+                    Some(
+                        broca_protocol::PauseReason::SpendLimit
+                            | broca_protocol::PauseReason::SpendCheck
+                    )
+                ) {
                     self.arm_spend_limit(true).await;
                     return;
                 }
@@ -123,7 +140,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                             ),
                         }
                     }
-                    // The boot sweep skips the same pauses (`recovery::needs_recovery`).
+                    // The boot sweep skips the same pauses (`recovery::recovery_owed`).
                     if !routed && !self.waits_for_sign_in() {
                         return;
                     }
@@ -189,6 +206,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// Continues the restart-paused run, if there is one, and logs why when that failed.
     pub(super) async fn retry_restart_resume(&mut self) {
         self.restart_retry.at = None;
+        if self.terminal_held() {
+            return;
+        }
         if let Err(error) = Box::pin(self.resume_restart_pause()).await {
             warn_resume_failed(&error);
         }
@@ -216,7 +236,14 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         if held_for_test(&self.key.session) {
             return true;
         }
-        self.is_accepting_drain()
+        self.leaves_runs_for_later() || self.terminal_held()
+    }
+
+    /// Whether this session starts no new run just now: the module finishes its work before a
+    /// restart, or everything the session runs is being stopped. A send that would start one is
+    /// kept in the queue whole, with the plan and the scope that only its run records.
+    pub(super) fn leaves_runs_for_later(&self) -> bool {
+        self.is_accepting_drain() || self.stop_alls.hold_runs()
     }
 
     /// Whether the module finishes its work before a restart, and this session leaves new runs and
@@ -257,6 +284,19 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     }
 
     pub(super) async fn resume_restart_pause(&mut self) -> Result<RestartRecovery, String> {
+        if self.terminal_held() {
+            return Err(crate::spend_card::terminal::REFUSAL.to_owned());
+        }
+        if self.run.is_none()
+            && !self.is_accepting_drain()
+            && (self.marked_run_owes_end() || self.runnable_pause_interrupt().await)
+        {
+            self.end_paused().await;
+            return Ok(RestartRecovery::NotResumed);
+        }
+        if self.inert_run() {
+            return Ok(RestartRecovery::NotResumed);
+        }
         if self.freeze_keeps_run() || self.run.is_some() || self.is_accepting_drain() {
             return Ok(self.restart_recovery());
         }
@@ -271,11 +311,6 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let started = timing.start();
         let prepared = self.recovery_start(run);
         timing.finish("frozen_run_request", started);
-        // Caller intent still ends a pause; readiness gates only automatic continuation.
-        if self.interrupt_waits_on_pause() {
-            self.end_paused().await;
-            return Ok(RestartRecovery::NotResumed);
-        }
         // An old pause ends here whether or not the run's dependencies have registered: it
         // needs none of them. A cancelled run skips this and ends Cancelled below, as its
         // caller asked.
@@ -310,6 +345,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         }
         if !cancelled && !self.restart_resumes_ready() {
             return Ok(RestartRecovery::PendingRoutes);
+        }
+        if !cancelled && self.stop_alls.hold_runs() {
+            self.stop_alls.defer_restart();
+            return Ok(RestartRecovery::NotResumed);
         }
         if self.restart_stopping() {
             return Err("shutdown interrupted restart admission".into());
@@ -348,6 +387,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         run_id: &RunId,
         error: PartReadError,
     ) -> Result<RestartRecovery, String> {
+        if self.inert_run() {
+            return Ok(RestartRecovery::NotResumed);
+        }
         match error {
             PartReadError::Transient(error) => {
                 self.restart_retry.later();
@@ -412,26 +454,23 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             affordable_max_tokens: None,
             account_continue: None,
             media_failure: None,
+            pool_reset: None,
         };
-        let now = (self.now_ms)();
-        let held = self.executor.provider_held_lifecycle();
-        let facts = broca_session_loop::run::open_run_facts(&self.session, &self.parts)
-            .await
-            .inspect_err(|error| {
-                tracing::warn!(run_id = %run_id.0, ?error, "read the refused run's facts");
-            })
-            .ok();
-        broca_session_loop::run::end_restart_resume_refused(
-            &mut self.durable(),
-            facts,
-            &run_id.0,
+        let paused = if self.executor.spending_cards().is_none() {
+            crate::spend_card::current(&self.session, &run_id.0).await
+        } else {
+            None
+        };
+        self.write_direct_end(
+            run_id,
+            crate::spend_card::terminal::Origin::Restart { recorded_resume },
             &error,
-            now,
-            !recorded_resume,
-            held.as_deref(),
         )
         .await
         .map_err(|error| format!("seal refused restart resume: {error:?}"))?;
+        if paused.is_some() {
+            self.ended_spend_pause = paused;
+        }
         self.release_finished_budget(run_id).await;
         // A turn is billed as its task ends, and here it can end without one.
         self.bill_owed().await;
@@ -449,6 +488,20 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
 fn held_for_test(session: &str) -> bool {
     std::env::var_os("BROCA_TEST_HELD_QUEUES")
         .is_some_and(|folder| std::path::Path::new(&folder).join(session).exists())
+}
+
+/// Keeps what the stopped run of `session` writes, its end included, from being stored while a file
+/// of that name lies in the folder `BROCA_TEST_HELD_ENDS`. A test makes a turn this way that doesn't
+/// end in time when it is stopped.
+#[cfg(all(debug_assertions, feature = "test-clock"))]
+pub(super) async fn end_held_for_test(session: &str) {
+    let Some(folder) = std::env::var_os("BROCA_TEST_HELD_ENDS") else {
+        return;
+    };
+    let file = std::path::Path::new(&folder).join(session);
+    while file.exists() {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
 }
 
 #[cfg(test)]

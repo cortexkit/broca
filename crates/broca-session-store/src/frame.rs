@@ -50,6 +50,10 @@ pub const PLAIN_FRAME_OVERHEAD: usize = LENGTH_LEN + HEADER_LEN + CRC_LEN + CHEC
 /// The largest body a frame may carry. Larger bodies are blobs; a length above this is damage.
 pub const MAX_BODY: usize = 64 << 20;
 
+pub(crate) fn body_fits(len: usize) -> bool {
+    len <= MAX_BODY
+}
+
 /// The record can be skipped by a reader that doesn't know its kind.
 pub const FLAG_SKIPPABLE: u8 = 1;
 /// A claim-only frame (5.2): no record, only a sync claim.
@@ -285,7 +289,7 @@ impl FrameKey {
 }
 
 /// The result of reading a frame from the start of a byte slice.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub enum FrameRead {
     Frame {
         header: FrameHeader,
@@ -295,6 +299,20 @@ pub enum FrameRead {
     },
     /// The slice ends before the frame does.
     Incomplete,
+}
+
+impl std::fmt::Debug for FrameRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Frame { header, body, len } => f
+                .debug_struct("Frame")
+                .field("header", header)
+                .field("body_len", &body.len())
+                .field("len", len)
+                .finish(),
+            Self::Incomplete => f.write_str("Incomplete"),
+        }
+    }
 }
 
 fn write_header(header: &FrameHeader, out: &mut Vec<u8>) -> Result<(), FrameError> {
@@ -382,7 +400,7 @@ pub fn seal(
     key: &FrameKey,
     bind: &[u8],
 ) -> Result<Vec<u8>, FrameError> {
-    if body.len() > MAX_BODY {
+    if !body_fits(body.len()) {
         return Err(FrameError::BodyTooLarge);
     }
     if header.key_id != key.id {

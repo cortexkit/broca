@@ -34,18 +34,27 @@ static ALLOCATOR: broca_test_support::alloc::CountingAlloc =
 
 pub mod account_move;
 pub mod admit;
+#[doc(hidden)]
+pub mod answer_check;
+#[doc(hidden)]
+pub mod answer_evidence;
 pub mod billing;
 pub mod budget;
+mod call_key;
 pub mod compaction;
 pub mod durable;
 pub mod enroll;
 pub mod entries;
 pub mod freeze;
+#[doc(hidden)]
+pub mod inert;
 pub mod media;
 pub mod media_index;
 pub mod output;
 pub mod owner;
 pub mod parts;
+pub mod payer_confirmation;
+pub mod payer_handoff;
 pub mod plan;
 pub mod plan_tools;
 pub mod queue;
@@ -55,6 +64,7 @@ pub mod responses_reasoning;
 #[doc(hidden)]
 pub mod restart_timing;
 pub mod run;
+mod settle_restored;
 pub mod shared;
 pub mod spend_limit;
 mod transport;
@@ -63,7 +73,9 @@ pub mod writer;
 
 pub use media::{HeldInputMedia, PendingMedia};
 pub use parts::{MemoryParts, Parts};
+pub use payer_confirmation::session_payer;
 pub use run::{resume, run, seal, AccountReports, Admission, Finished, LoopError, Seams};
+pub use settle_restored::settle_restored;
 pub use writer::Writer;
 
 #[cfg(test)]

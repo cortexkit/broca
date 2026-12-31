@@ -137,8 +137,15 @@ async fn upload_link_refusals_keep_private_evidence_out_of_logs(cipher: Cipher) 
         };
         assert_eq!(error.code, fault.code(), "{fault:?}");
         assert_eq!(error.subject, ID, "{fault:?}");
-        assert_refusal_logged(&logs, "store actor operation failed", fault);
+        assert!(logs.iter().any(|event| {
+            event.message() == "store actor operation failed"
+                && event
+                    .fields
+                    .get("code")
+                    .is_some_and(|code| code == fault.code())
+        }));
         assert_link_warning(&logs, fault);
+        forbidden.push(ID.into());
         assert_private(&logs, &forbidden, fault);
         drop(actor);
 

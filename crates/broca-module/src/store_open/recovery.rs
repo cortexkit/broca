@@ -1,7 +1,10 @@
 //! Boot discovery for the session store uses heads and operational folds, never the run index.
 
 use super::*;
+use broca_records::floor::PREPAID_REFUSAL_FEATURE;
+use broca_session_loop::inert::{dispatch, guarded_or_missing, guarded_send, MarkedRun};
 use broca_session_store::{fold::operations::Operations, session::StoredLedger};
+use broca_session_store::{idindex::IdKind, record::Record};
 use std::collections::HashMap;
 use std::time::Instant;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -13,6 +16,8 @@ use crate::startup_memory::{Pass, PassMemory};
 
 mod startup_shapes;
 pub(super) use startup_shapes::StartupShapes;
+#[cfg(test)]
+mod registration_tests;
 
 /// How many sessions the sweep has open at once whose work isn't going on yet. A turn that goes on
 /// first waits for its sign-in and its account, up to minutes when the vault or routing is slow, so
@@ -36,33 +41,29 @@ pub fn register_candidate(root: &Path, addr: &SessionAddr) -> std::io::Result<()
     super::recovery_index::insert(root, addr)
 }
 
-/// Whether a session's stored state leaves its open-time recovery anything to do: queued sends,
-/// usage billing still owed (when `billing` runs), an unfinished run that opening acts on, or a
-/// session whose latest run asked for warming and so needs its warming timer back at boot. The
-/// boot sweep arms that timer without opening the session, only while its cache is live (see
-/// [`LineageRegistry::idle_warm_due_at`]), and retires its registration once the cache is gone.
-/// Installing a converted old session ([`retire_settled_install`]) happens with no module to ask
-/// for the route's cache policy, so it keeps such a session registered and leaves the decision
-/// to the next boot's sweep.
-///
-/// The one unfinished run opening leaves as it is: a run paused for sign-in on an account
-/// routing didn't choose, in a session that isn't a kept chat (see `StoreActor::is_kept_chat`).
-/// Only its caller's own command moves it, so opening it at boot changes nothing. Such pauses
-/// outlive the caller that started them (one-shot
-/// workers whose account was signed out weeks ago), and keeping them counted re-opened hundreds
-/// of sessions at every restart. The actor's open-time recovery makes the same decision (see
-/// `StoreActor::recover`). Without the session's class and setup parts (`stored`) the run's
-/// account can't be read, so every unfinished run counts.
-pub(crate) fn needs_recovery(
-    operations: &broca_session_store::fold::operations::Operations,
+/// A marked item stays discoverable for a later reader, even if opening it would do nothing.
+fn must_stay_registered(operations: &Operations) -> bool {
+    operations.queue.iter().any(guarded_send)
+        || operations.run.as_ref().is_some_and(|run| run.is_marked())
+}
+
+/// The actor also keeps sessions that owe boot work or may need their cache warming timer back.
+/// The sweep can retire the latter once the cache is gone.
+pub(crate) fn keeps_recovery_registration(
+    operations: &Operations,
     billing: bool,
     stored: Option<(StorageClass, &dyn broca_session_loop::parts::Parts)>,
 ) -> bool {
-    owes_recovery(operations, billing, stored) || warms_itself(operations)
+    must_stay_registered(operations)
+        || owes_recovery(operations, billing, stored)
+        || warms_itself(operations)
 }
 
 /// Whether the session's latest run froze a keep-warm mode, so its cache is warmed while idle.
 fn warms_itself(operations: &broca_session_store::fold::operations::Operations) -> bool {
+    if crate::store_actor::blocks_warm(operations) {
+        return false;
+    }
     operations.run.as_ref().is_some_and(|run| {
         run.start
             .as_ref()
@@ -74,8 +75,7 @@ fn warms_itself(operations: &broca_session_store::fold::operations::Operations) 
     })
 }
 
-/// [`needs_recovery`] without the warming timer: what an open does for a session whatever its
-/// cache.
+/// Whether boot should open the session, independently of registration or cache warming.
 fn owes_recovery(
     operations: &broca_session_store::fold::operations::Operations,
     billing: bool,
@@ -84,10 +84,9 @@ fn owes_recovery(
     recovery_owed(operations, billing, stored).is_some()
 }
 
-/// What the session owes that keeps it a recovery candidate, named for the boot sweep's
-/// counts, or `None` when it owes nothing ([`owes_recovery`] is `false`). The first thing owed
-/// is named: queued sends opening would start or expire ([`opening_drains`]), then unwritten
-/// billing, then the unfinished run by how it stands.
+/// Why boot would open the session, named for the sweep's counts. Queue work takes precedence,
+/// then billing, then the unfinished run. A worker's unrouted sign-in pause does not justify an
+/// open by itself: only the caller's command can move it while the pause is still young.
 pub(crate) fn recovery_owed(
     operations: &broca_session_store::fold::operations::Operations,
     billing: bool,
@@ -95,15 +94,25 @@ pub(crate) fn recovery_owed(
 ) -> Option<&'static str> {
     use broca_protocol::PauseReason;
     use broca_session_store::fold::operations::Resolution;
-    if operations
-        .queue
-        .iter()
-        .any(|pending| opening_drains(pending, None))
+    // Boot opens vault waits to enforce or re-arm their deadlines. A cold read only
+    // projects the recorded wait; it does not open an actor to end the send.
+    if opening_drains(operations, None)
+        || operations
+            .queue
+            .iter()
+            .any(|pending| !guarded_send(pending) && pending.vault_wait().is_some())
     {
         return Some("queued_sends");
     }
     if billing && !operations.billing_owed.is_empty() {
         return Some("billing_owed");
+    }
+    match dispatch(operations).marked_run() {
+        Some(MarkedRun::Held) => {
+            return crate::store_actor::pause_interrupt_waits(operations).then_some("run_cancel");
+        }
+        Some(MarkedRun::Ending) => return Some("run_cancel"),
+        None => {}
     }
     let run = operations.run.as_ref().filter(|run| {
         run.finished.is_none()
@@ -124,18 +133,30 @@ pub(crate) fn recovery_owed(
     })
 }
 
-/// Whether opening the session would do something for the queued send `pending`, at `now` when
-/// given: start its run, or end it as expired. An ordered send that can't start a run waits for
-/// a running run, so opening an idle session does nothing for it until it expires. Without
-/// `now`, any expiry counts, since it comes due later.
-pub(crate) fn opening_drains(
-    pending: &broca_session_store::fold::operations::Pending,
-    now: Option<u64>,
-) -> bool {
-    super::left::starts_a_run(pending)
-        || pending
-            .expires_at_ms
-            .is_some_and(|at| now.is_none_or(|now| at <= now))
+/// Whether opening would start a queued run or expire an ordered send. For a cold read
+/// (`Some(now)`), only a due expiry counts, and only while no run is unfinished. Without
+/// a clock cutoff, future ordered expiries count too. Boot handles vault waits separately.
+pub(crate) fn opening_drains(operations: &Operations, now: Option<u64>) -> bool {
+    if now.is_some()
+        && operations
+            .run
+            .as_ref()
+            .is_some_and(|run| run.finished.is_none())
+    {
+        return false;
+    }
+    dispatch(operations).queue_owes_start()
+        // A selected-only starter still gets its existing open at boot; the actor will hold it.
+        || (now.is_none() && operations.queue.iter().any(|pending| {
+            pending.selected_turn == Some(true) && !broca_session_loop::inert::marked_send(pending)
+        }))
+        || operations.queue.iter().any(|pending| {
+            !guarded_send(pending)
+                && !pending.was_promoted()
+                && pending
+                    .expires_at_ms
+                    .is_some_and(|at| now.is_none_or(|now| at <= now))
+        })
 }
 
 /// Whether `run` is paused for sign-in with nothing opening could do for it: no cancel to
@@ -475,7 +496,7 @@ async fn recovery_operations(
     triple: &SessionTriple,
     memory: &mut crate::startup_memory::SessionMemory<'_>,
     waits: &mut RecoveryWaits,
-) -> Result<Box<Operations>, SessionError> {
+) -> Result<(Box<Operations>, bool), SessionError> {
     let queued = Instant::now();
     let slot = crate::closed_view_load::acquire(&addr.0, "startup.recovery").await;
     waits.read_slot += queued.elapsed();
@@ -492,7 +513,12 @@ async fn recovery_operations(
         .await
         {
             memory.open_log_bytes(ledger.position().len);
-            return Ok(ledger.into_operations());
+            if must_stay_registered(ledger.operations())
+                || ledger.operations().queue.is_empty()
+                || !ledger.head().features.iter().any(|name| name == PREPAID_REFUSAL_FEATURE)
+            {
+                return Ok((ledger.into_operations(), false));
+            }
         }
         tracing::debug!(session = %addr.0, "startup recovery projection fell back to the full view");
         let view = Box::pin(Session::view(
@@ -503,9 +529,33 @@ async fn recovery_operations(
         ))
         .await?;
         memory.open_log_bytes(view.open_log().1);
-        Ok(view.operations.clone())
+        let mut keep = false;
+        if view.head().features.iter().any(|name| name == PREPAID_REFUSAL_FEATURE) {
+            for pending in &view.operations.queue {
+                let id = &pending.submission_id;
+                if original_keeps_registration(view.find_id(IdKind::SubmissionId, id).await, id) {
+                    keep = true;
+                    break;
+                }
+            }
+        }
+        Ok((view.operations.clone(), keep))
     })
     .await
+}
+
+fn original_keeps_registration(
+    records: Result<Vec<(u64, Record)>, SessionError>,
+    id: &str,
+) -> bool {
+    match records {
+        Ok(records) => guarded_or_missing(
+            Record::current_queued_records(&records, id)
+                .iter()
+                .map(|(_, record)| record),
+        ),
+        Err(_) => true,
+    }
 }
 
 impl crate::registry::LineageRegistry {
@@ -826,19 +876,17 @@ impl crate::registry::LineageRegistry {
                     .map_err(|error| format!("retire recovery: {error}"))?;
                 return Ok(Disposition::Retired);
             }
-            // The fold reads every record that reached the store, the ones a crash left
-            // past the head included, so a session it finds with nothing owed has
-            // nothing for an open to do. A registration only says a session might owe
-            // something; when it owes nothing the registration is retired here, without
-            // opening the session.
+            // Fold through the records a crash left past the head. An item the reader must
+            // leave alone can still need its registration, even when the session owes no open.
             let mut warm_due = None;
+            let mut keep_registered = false;
             let operations =
                 recovery_operations(runtime, class, addr, &triple, &mut memory, &mut waits).await;
             if stopping.is_cancelled() {
                 return Ok(Disposition::Stopping);
             }
             let owed = match operations {
-                Ok(operations) => {
+                Ok((operations, original_keeps_registration)) => {
                     if runtime
                         .check_recovery_setup(class, cipher, &operations)
                         .is_err()
@@ -848,6 +896,8 @@ impl crate::registry::LineageRegistry {
                     }
                     let parts =
                         runtime.parts_for(class, cipher) as &dyn broca_session_loop::parts::Parts;
+                    keep_registered =
+                        original_keeps_registration || must_stay_registered(&operations);
                     if startup_shapes::recent_send_hint(&operations, now_ms()) {
                         recovery.shape = Some(crate::store_actor::preview_warm::Candidate {
                             class,
@@ -892,6 +942,13 @@ impl crate::registry::LineageRegistry {
                 return Ok(Disposition::WarmArmed);
             }
             let Some(owed) = owed else {
+                if keep_registered {
+                    if !registered.contains(&addr.0) {
+                        super::recovery_index::insert(root, addr)
+                            .map_err(|error| format!("register recovery: {error}"))?;
+                    }
+                    return Ok(Disposition::Settled);
+                }
                 if registered.contains(&addr.0) {
                     return self
                         .retire_settled_candidate(
@@ -963,11 +1020,13 @@ impl crate::registry::LineageRegistry {
         let settled = match recovery_operations(runtime, class, addr, &triple(key), memory, waits)
             .await
         {
-            Ok(operations) => {
+            Ok((operations, original_keeps_registration)) => {
                 let parts = runtime.parts_for(class, cipher);
                 runtime
                     .check_recovery_setup(class, cipher, &operations)
                     .is_ok()
+                    && !original_keeps_registration
+                    && !must_stay_registered(&operations)
                     && !owes_recovery(
                         &operations,
                         runtime.billing.is_some(),

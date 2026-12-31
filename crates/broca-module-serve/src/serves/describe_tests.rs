@@ -19,7 +19,12 @@ fn served_role_description_pins_the_complete_writer_reply() {
     ));
     reply.role = stores().declare(reply.role);
     let bytes = serde_json::to_string(&reply).unwrap();
-    let golden = include_str!("../../tests/golden/served_role_describe.json");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/golden/served_role_describe.json");
+    if std::env::var_os("BROCA_REGENERATE_ROLE_DESCRIBE_GOLDEN").is_some() {
+        std::fs::write(&path, &bytes).unwrap();
+    }
+    let golden = std::fs::read_to_string(path).unwrap();
     assert_eq!(bytes, golden);
 }
 

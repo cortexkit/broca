@@ -24,6 +24,7 @@ use crate::actor::{CancelOutcome, LineageCmd, LineageStatus, SendKey, SendOutcom
 use crate::executor::{
     RunExecutor, RunKind, StoreRunEnd, StoreRunError, StoreRunJob, StoreRunMode,
 };
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Copy a state root for restart, omitting only the top-level `leases` entry.
 /// Those leases belong to the old process, not the one opening the copy.
@@ -390,6 +391,8 @@ pub(super) struct LoopExecutor {
     /// The planes the executor offers the session's runs.
     pub(super) planes: Planes,
     pub(super) tool_dispatches: Option<Arc<std::sync::Mutex<Vec<String>>>>,
+    pub(super) tool_batches: Option<Arc<AtomicUsize>>,
+    pub(super) approvals: Option<Arc<AtomicUsize>>,
     /// Holds the tool plane's batch close after tool results are durable.
     pub(super) batch_close_gate: Option<(Arc<Notify>, Arc<Notify>)>,
     /// When set, each tool call's approval signals the first `Notify` and waits on the second,
@@ -441,11 +444,14 @@ impl broca_session_loop::run::ModelCallReady for MediaWait {
 }
 
 /// Allows every call, once the test lets it (see [`LoopExecutor::approval_gate`]).
-struct GatedApproval(Option<(Arc<Notify>, Arc<Notify>)>);
+struct GatedApproval(Option<(Arc<Notify>, Arc<Notify>)>, Option<Arc<AtomicUsize>>);
 
 #[async_trait]
 impl broca_core::capability::ApprovalPolicy for GatedApproval {
     async fn decide(&self, call: &broca_protocol::ToolCall) -> broca_protocol::ApprovalResponse {
+        if let Some(count) = &self.1 {
+            count.fetch_add(1, Ordering::SeqCst);
+        }
         if let Some((reached, release)) = &self.0 {
             reached.notify_one();
             release.notified().await;
@@ -481,6 +487,7 @@ pub(super) struct GatedTools {
     gate: Option<(Arc<Notify>, Arc<Notify>)>,
     batch_close_gate: Option<(Arc<Notify>, Arc<Notify>)>,
     dispatches: Option<Arc<std::sync::Mutex<Vec<String>>>>,
+    batches: Option<Arc<AtomicUsize>>,
     major_changed: Option<serde_json::Value>,
     compatible_tools: Vec<broca_core::tool_plane::CompatibleTool>,
 }
@@ -494,6 +501,7 @@ impl GatedTools {
             gate,
             batch_close_gate: None,
             dispatches: None,
+            batches: None,
             major_changed: None,
             compatible_tools: Vec::new(),
         }
@@ -517,6 +525,9 @@ impl broca_core::tool_plane::ToolPlane for GatedTools {
         calls: &[broca_protocol::ToolCall],
         manifest: &broca_core::ToolManifest,
     ) -> Result<(), broca_core::tool_plane::ToolPlaneError> {
+        if let Some(count) = &self.batches {
+            count.fetch_add(1, Ordering::SeqCst);
+        }
         self.inner.batch_started(ctx, calls, manifest).await
     }
 
@@ -598,6 +609,8 @@ pub(super) fn executor(
         drain_gate: None,
         planes: Planes::default(),
         tool_dispatches: None,
+        tool_batches: None,
+        approvals: None,
         batch_close_gate: None,
         approval_gate: None,
         close_gate: None,
@@ -774,6 +787,7 @@ impl LoopExecutor {
             let mut tools = GatedTools::new(&self.tool_text, self.planes.tool_gate.clone());
             tools.batch_close_gate.clone_from(&self.batch_close_gate);
             tools.dispatches.clone_from(&self.tool_dispatches);
+            tools.batches.clone_from(&self.tool_batches);
             tools.major_changed.clone_from(&self.planes.major_changed);
             tools
                 .compatible_tools
@@ -786,7 +800,7 @@ impl LoopExecutor {
                     |clock| clock.now_ms(),
                 )
             };
-            let approval = GatedApproval(self.approval_gate.clone());
+            let approval = GatedApproval(self.approval_gate.clone(), self.approvals.clone());
             *self.steer_yields.lock().unwrap() = control.steer_yields.clone();
             let seams = Seams {
                 ordered: None,
@@ -1093,6 +1107,7 @@ pub(super) async fn send_exactly(
     commands
         .send(LineageCmd::Send {
             send: crate::session_cmd::ActorSend {
+                opening_agent_id: None,
                 list_wait: Default::default(),
                 session_class: session_class.map(str::to_owned),
                 retention: None,
@@ -1384,6 +1399,7 @@ async fn a_refused_send_writes_nothing() {
     commands
         .send(LineageCmd::Send {
             send: crate::session_cmd::ActorSend {
+                opening_agent_id: None,
                 list_wait: Default::default(),
                 session_class: None,
                 retention: None,
@@ -1425,6 +1441,7 @@ async fn a_retained_send_records_its_policy() {
     commands
         .send(LineageCmd::Send {
             send: crate::session_cmd::ActorSend {
+                opening_agent_id: None,
                 list_wait: Default::default(),
                 session_class: None,
                 retention: Some(3_600),
@@ -1537,6 +1554,7 @@ async fn a_cancel_behind_a_send_lands_after_the_runs_start() {
     commands
         .send(LineageCmd::Send {
             send: crate::session_cmd::ActorSend {
+                opening_agent_id: None,
                 list_wait: Default::default(),
                 session_class: None,
                 retention: None,
@@ -2705,6 +2723,7 @@ pub(super) async fn send_planned(
     commands
         .send(LineageCmd::Send {
             send: crate::session_cmd::ActorSend {
+                opening_agent_id: None,
                 list_wait: Default::default(),
                 session_class: None,
                 retention: None,
@@ -2861,6 +2880,7 @@ fn send_ordered(
     commands
         .send(LineageCmd::Send {
             send: crate::session_cmd::ActorSend {
+                opening_agent_id: None,
                 list_wait: Default::default(),
                 session_class: None,
                 retention: None,
@@ -3588,6 +3608,7 @@ impl crate::registry::LineageOpener for ClosesOnceOpener {
         Ok(crate::registry::ActorHandle {
             tx,
             gen,
+            session_id: None,
             run_in_flight: Arc::default(),
             first_episode: Arc::default(),
         })

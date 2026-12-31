@@ -38,6 +38,7 @@ async fn send(commands: &Commands, run_id: &str, request: SubmissionRequest) -> 
     commands
         .send(LineageCmd::Send {
             send: crate::session_cmd::ActorSend {
+                opening_agent_id: None,
                 list_wait: Default::default(),
                 session_class: None,
                 retention: None,

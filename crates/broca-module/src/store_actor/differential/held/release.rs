@@ -5,6 +5,8 @@ use broca_core::tool_plane::{HeldRelease, HeldReleaseDelivery, SteerYield};
 use broca_protocol::{BindPrincipal, Delivery, DeliveryOrder, SubmissionRequest};
 use broca_records::record::{FetchOutcome, FrozenProviderDeclarations, ProviderFetch};
 
+mod refusal_orders;
+
 pub(super) fn person(text: &str) -> SubmissionRequest {
     let mut request = request(text);
     request.tools = None;
@@ -68,6 +70,7 @@ pub(super) async fn send(
         .route_submission(
             &side.key,
             crate::session_cmd::ActorSend {
+                opening_agent_id: None,
                 list_wait: Default::default(),
                 session_class: None,
                 retention: None,
@@ -356,6 +359,7 @@ async fn keyed_ordered_steer(side: &Side, text: &str) -> SendOutcome {
         .route_submission(
             &side.key,
             crate::session_cmd::ActorSend {
+                opening_agent_id: None,
                 list_wait: Default::default(),
                 session_class: None,
                 retention: None,

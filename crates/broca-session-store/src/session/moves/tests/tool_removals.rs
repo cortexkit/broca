@@ -38,6 +38,7 @@ fn refresh() -> Record {
         refetch: vec![],
         system_note: None,
         accepted_at_ms: None,
+        model_timing: None,
     })
 }
 

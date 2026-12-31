@@ -133,6 +133,7 @@ fn host_refused(message: String) -> ProviderError {
         affordable_max_tokens: None,
         account_continue: None,
         media_failure: None,
+        pool_reset: None,
     }
 }
 

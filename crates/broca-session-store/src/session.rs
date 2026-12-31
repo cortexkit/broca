@@ -20,7 +20,7 @@
 //! it's a barrier. A writer whose fold or write fails is poisoned: it accepts nothing more, and
 //! its caller loads the session again, so it never appends on top of an end it isn't sure of.
 
-use broca_records::floor::SEALED_IMPORT_FEATURE;
+use broca_records::floor::{MODEL_CHOICE_FEATURE, REPLACED_HISTORY_FEATURE, SEALED_IMPORT_FEATURE};
 
 use crate::backend::{BackendError, SessionAddr, SessionBackend, Version};
 use crate::checkpoint::Checkpoint;
@@ -34,7 +34,7 @@ use crate::idindex::{self, OpenIds};
 use crate::keys::{self, random_id, Cipher, DataKey, DeploymentKey};
 use crate::log::{ChainBase, FramePlace, LogEncoder, LogEnd, LogError, ReadLog};
 use crate::metrics::{step, Step};
-use crate::record::{ChangeAborted, Record, Stream, WriterOpened};
+use crate::record::{ChangeAborted, OpeningAgentId, Record, Stream, WriterOpened};
 
 /// The id of every session's first data key. The data key never rotates.
 const DATA_KEY_ID: u16 = 1;
@@ -48,18 +48,46 @@ pub enum SessionError {
     Missing,
     /// The head was created for another (project root, harness, session).
     TripleMismatch,
-    /// The checkpoint authenticated but doesn't decode.
+    /// An authenticated checkpoint or the folded state for a new checkpoint is invalid.
     Checkpoint(DecodeError),
     /// Invalid tool removal facts supplied for a write. Nothing was published.
     InvalidToolRemovalFacts(DecodeError),
+    /// The saved choice of model or service level conflicts with the run or refresh. Nothing was written.
+    InvalidModelChoice(DecodeError),
     /// Saved admission evidence was attached to the wrong pause. Nothing was published.
     InvalidRoutingAdmission(crate::record::InvalidRoutingAdmission),
+    /// Invalid prepaid refusal evidence supplied for a write. Nothing was published.
+    InvalidPrepaidRefusal(DecodeError),
+    /// An answer-check append was refused before any record or feature was written.
+    InvalidAnswerCheckAppend(&'static str),
     /// The records carry imported display metadata, which only the prepared import of an archive
     /// may write.
     UnsupportedImportedDisplay,
     /// A `RestoreBoundary` arrived while the latest run was unfinished or sends were queued,
     /// checked before any floor was raised. Nothing was appended and the writer is usable.
     RestoreBoundaryRefused(&'static str),
+    /// The hold's shape, revision or session lifetime forbids the append. Nothing was written.
+    SessionHoldRefused(SessionHoldRefusal),
+    /// An account wait or opt-in could not be written. Nothing was appended.
+    AccountWaitRefused(AccountWaitRefusal),
+    /// The spending-check wait did not identify one eligible pending send. Nothing was published.
+    SpendCheckWaitRefused {
+        submission_id: String,
+    },
+    /// The proposed question could not be installed. No feature or record was written.
+    QueuedAdmissionRefused(&'static str),
+    /// The proposed retry or conflicting record was refused before any publication.
+    QueuedSpendRetryRefused(&'static str),
+    /// An invalid billing binding was refused before any publication. The writer is still usable.
+    BillingBindingRefused(&'static str),
+    /// The spending-resume mark contradicts the saved pause or append. Nothing was published.
+    SpendResumeRefused(&'static str),
+    /// Evidence in a committed batch contradicts a queued spending retry.
+    QueuedSpendRetryFold(&'static str),
+    /// A step spending question or a conflicting transition was refused before any publication.
+    StepSpendQuestionRefused(&'static str),
+    /// A stored record contradicts a step spending question or the run it names.
+    StepSpendQuestionFold(&'static str),
     /// The open log is damaged, or acknowledged bytes are missing from it. Nothing was changed.
     Damaged(LogEnd),
     /// The records don't fold. The writer is poisoned.
@@ -131,6 +159,19 @@ pub enum SessionError {
     SessionArchived {
         archive: String,
     },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum SessionHoldRefusal {
+    Invalid(DecodeError),
+    StaleRevision { current: u64 },
+    Released,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum AccountWaitRefusal {
+    Invalid(DecodeError),
+    IneligibleSubmission,
 }
 
 impl From<BackendError> for SessionError {
@@ -205,7 +246,12 @@ impl Folds {
 
     /// Folds the log's next record, at `seq` with its frame at `place`, and keeps it if the
     /// session keeps it. A ledger record the checkpoint already covers is only kept.
-    fn fold(&mut self, seq: u64, mut record: Record, place: FramePlace) -> Result<(), String> {
+    fn fold(
+        &mut self,
+        seq: u64,
+        mut record: Record,
+        place: FramePlace,
+    ) -> Result<(), SessionError> {
         // Interned before the fold and the kept records share it.
         self.interner.record(&mut record);
         self.window.note(seq, &record);
@@ -220,7 +266,7 @@ impl Folds {
             if ledger {
                 from_memory = self.open_ids.file(seq, &record, place);
             }
-            apply(&mut self.conversation, &mut self.operations, seq, &record)?;
+            apply_checked(&mut self.conversation, &mut self.operations, seq, &record)?;
         }
         if seq > self.covers_through || matches!(record, Record::View(_) | Record::ViewApplied(_)) {
             self.request_history
@@ -260,68 +306,122 @@ fn fold_log(
     hash_key: [u8; 32],
     per_run: bool,
 ) -> Result<(ReadLog, Box<Folds>), SessionError> {
-    let mut reader = crate::log::LogReader::new(&bytes, frame_key, bind, synced_len, chain_base);
-    let mut folds: Option<Box<Folds>> = None;
-    // Why the first record that didn't fold didn't, or the checkpoint didn't decode; nothing
-    // after it is folded.
-    let mut failed = None;
-    while let Some(batch) = reader.next_batch()? {
-        if failed.is_some() {
-            continue;
-        }
-        if folds.is_none() {
-            match stored::decode_checkpoint(head, reader.checkpoint()) {
-                Ok(checkpoint) => folds = Some(Folds::start(checkpoint, hash_key, per_run)),
-                Err(error) => {
-                    failed = Some(SessionError::Checkpoint(error));
-                    continue;
-                }
-            }
-        }
-        let started = folds.as_mut().expect("the folds start at the first batch");
+    let mut replay = LogReplay::new(head, &bytes, frame_key, bind, synced_len, hash_key, per_run);
+    while let Some(batch) = replay.next_batch()? {
+        let started = replay
+            .folds
+            .as_mut()
+            .expect("the folds start at the first batch");
         for ((seq, record), place) in batch.records.into_iter().zip(batch.places) {
             if let Err(error) = started.fold(seq, record, place) {
-                failed = Some(SessionError::Fold(error));
+                replay.failed = Some(error);
                 break;
             }
         }
     }
-    let read = reader.finish();
-    let read = match crate::damage::verdict(
-        read, &bytes, frame_key, bind, synced_len, chain_base, None,
-    )? {
-        crate::damage::Verdict::Opens(read) => read,
-        crate::damage::Verdict::Debris(_) => return Err(SessionError::NeedsRecovery),
-        crate::damage::Verdict::Corrupt { at, durable_bound } => {
-            return Err(SessionError::Corrupt { at, durable_bound })
-        }
-    };
-    // The log opened, so its first frame is its checkpoint.
-    let checkpoint_len = crate::log::first_frame_len(&bytes).and_then(std::num::NonZeroU32::new);
-    drop(bytes);
-    if let Some(error) = failed {
-        return Err(error);
-    }
-    // A log that opens with no batch read has no folds started yet: they start from its
-    // checkpoint, decoded from what was read of it.
-    let mut folds = match folds {
-        Some(folds) => folds,
-        None => Folds::start(
-            stored::decode_checkpoint(head, &read.checkpoint).map_err(SessionError::Checkpoint)?,
+    replay.finish()
+}
+
+/// Shared streaming decode for ordinary opens and opens that can consult sealed queue evidence.
+struct LogReplay<'a> {
+    head: &'a Head,
+    bytes: &'a [u8],
+    frame_key: &'a crate::frame::FrameKey,
+    bind: &'a [u8],
+    synced_len: u64,
+    hash_key: [u8; 32],
+    per_run: bool,
+    reader: crate::log::LogReader<'a, CheckpointChain>,
+    folds: Option<Box<Folds>>,
+    failed: Option<SessionError>,
+}
+
+type CheckpointChain = fn(&[u8]) -> Result<ChainBase, String>;
+
+impl<'a> LogReplay<'a> {
+    fn new(
+        head: &'a Head,
+        bytes: &'a [u8],
+        frame_key: &'a crate::frame::FrameKey,
+        bind: &'a [u8],
+        synced_len: u64,
+        hash_key: [u8; 32],
+        per_run: bool,
+    ) -> Self {
+        Self {
+            head,
+            bytes,
+            frame_key,
+            bind,
+            synced_len,
             hash_key,
             per_run,
-        ),
-    };
-    // At a seal, the checkpoint can already know the run ended while its transcript still folds
-    // from the records above the cut.
-    drop_finished_repetition(&mut folds.conversation, &folds.operations);
-    if let Some(len) = checkpoint_len {
-        // A view reads that frame back to serve its open log whole, rather than holding the
-        // checkpoint, whose state is already folded into the view.
-        let covers_through = folds.covers_through;
-        folds.kept.view_checkpoint(len, covers_through);
+            reader: crate::log::LogReader::new(bytes, frame_key, bind, synced_len, chain_base),
+            folds: None,
+            failed: None,
+        }
     }
-    Ok((read, folds))
+
+    fn next_batch(&mut self) -> Result<Option<crate::log::ReadBatch>, SessionError> {
+        while let Some(batch) = self.reader.next_batch()? {
+            // Even after the first fold failure, finish decoding for the log's damage verdict.
+            if self.failed.is_some() {
+                continue;
+            }
+            if self.folds.is_none() {
+                match stored::decode_checkpoint(self.head, self.reader.checkpoint()) {
+                    Ok(checkpoint) => {
+                        self.folds = Some(Folds::start(checkpoint, self.hash_key, self.per_run))
+                    }
+                    Err(error) => {
+                        self.failed = Some(SessionError::Checkpoint(error));
+                        continue;
+                    }
+                }
+            }
+            return Ok(Some(batch));
+        }
+        Ok(None)
+    }
+
+    fn finish(self) -> Result<(ReadLog, Box<Folds>), SessionError> {
+        let read = match crate::damage::verdict(
+            self.reader.finish(),
+            self.bytes,
+            self.frame_key,
+            self.bind,
+            self.synced_len,
+            chain_base,
+            None,
+        )? {
+            crate::damage::Verdict::Opens(read) => read,
+            crate::damage::Verdict::Debris(_) => return Err(SessionError::NeedsRecovery),
+            crate::damage::Verdict::Corrupt { at, durable_bound } => {
+                return Err(SessionError::Corrupt { at, durable_bound })
+            }
+        };
+        if let Some(error) = self.failed {
+            return Err(error);
+        }
+        // A log with no record batches folds from just the checkpoint.
+        let mut folds = match self.folds {
+            Some(folds) => folds,
+            None => Folds::start(
+                stored::decode_checkpoint(self.head, &read.checkpoint)
+                    .map_err(SessionError::Checkpoint)?,
+                self.hash_key,
+                self.per_run,
+            ),
+        };
+        drop_finished_repetition(&mut folds.conversation, &folds.operations);
+        if let Some(len) =
+            crate::log::first_frame_len(self.bytes).and_then(std::num::NonZeroU32::new)
+        {
+            // A view reads that frame back to serve its open log whole.
+            folds.kept.view_checkpoint(len, folds.covers_through);
+        }
+        Ok((read, folds))
+    }
 }
 
 /// Folds one record, at `seq`, into whichever fold its stream belongs to. Appending uses it, and
@@ -336,19 +436,47 @@ pub fn apply(
     seq: u64,
     record: &Record,
 ) -> Result<(), String> {
+    apply_checked(conversation, operations, seq, record).map_err(fold_reason)
+}
+
+fn fold_reason(error: SessionError) -> String {
+    match error {
+        SessionError::Fold(why) => why,
+        other => format!("operations: {other:?}"),
+    }
+}
+
+fn operations_fold_error(error: crate::fold::operations::FoldError) -> SessionError {
+    match error {
+        crate::fold::operations::FoldError::QueuedSpendRetry(why) => {
+            SessionError::QueuedSpendRetryFold(why)
+        }
+        crate::fold::operations::FoldError::StepSpendQuestion(why) => {
+            SessionError::StepSpendQuestionFold(why)
+        }
+        other => SessionError::Fold(format!("operations: {other:?}")),
+    }
+}
+
+fn apply_checked(
+    conversation: &mut Conversation,
+    operations: &mut Operations,
+    seq: u64,
+    record: &Record,
+) -> Result<(), SessionError> {
     match record.stream() {
         Stream::Transcript => {
             conversation.enrolled(operations.enrolled_through());
             conversation
                 .apply_at(Some(seq), record)
-                .map_err(|e| format!("conversation: {e:?}"))?;
+                .map_err(|e| SessionError::Fold(format!("conversation: {e:?}")))?;
             crate::placement::raise_tag_high(conversation, operations, record);
             Ok(())
         }
         Stream::Ledger => {
             operations
                 .apply_at(Some(seq), record)
-                .map_err(|e| format!("operations: {e:?}"))?;
+                .map_err(operations_fold_error)?;
             conversation.enrolled(operations.enrolled_through());
             if matches!(record, Record::RunEnd(_)) {
                 drop_finished_repetition(conversation, operations);
@@ -453,14 +581,22 @@ impl<B: SessionBackend> std::ops::Deref for SessionView<B> {
 /// A session open for writing. It holds the head version it last committed, which fences every
 /// write it makes.
 pub struct Session<B: SessionBackend> {
+    // Drop the validity owner before any of the writer's other resources.
+    payer_generation: Option<payer_validity::PayerGeneration>,
     backend: B,
     addr: SessionAddr,
     head: Head,
     version: Version,
     key: DataKey,
+    /// Keys available when this writer opened. A queued start uses them to read its
+    /// saved model settings for the spending check, without keeping the settings here.
+    setup_read_keys: crate::setup::ReadKeys,
     encoder: LogEncoder,
     log: Id128,
     poisoned: bool,
+    payer_head_uncertain: bool,
+    /// Full file length at a read-only open, including any incomplete append.
+    viewed_log_len: Option<u64>,
     pub conversation: Conversation,
     /// Boxed: this state (what the session's ledger records add up to: its runs, tool calls and
     /// queued sends) is most of a session's size, and a session is moved by value through every
@@ -504,6 +640,13 @@ pub struct Session<B: SessionBackend> {
     reply_fallbacks: model_fallback::ReplyFallbacks,
 }
 
+mod queued_pause;
+mod queued_start;
+pub use queued_start::{compare_queued_pause, compare_queued_start};
+mod payer_validity;
+mod selected_turn;
+pub use payer_validity::PayerValidityToken;
+mod answer_check;
 mod store_features;
 
 /// Where a session stood when it was read: the head version, the open log, and how many of the
@@ -618,6 +761,21 @@ pub type PositionedAppendObserver = Box<dyn FnMut(Appended<'_>, AppendPosition) 
 pub type FoldedAppendObserver =
     Box<dyn FnMut(Appended<'_>, AppendPosition, &Operations) + Send + Sync>;
 
+#[derive(Default)]
+struct Creation {
+    history_version: u64,
+    beginning: Beginning,
+    opening_agent_id: Option<OpeningAgentId>,
+}
+
+#[derive(Default)]
+enum Beginning {
+    #[default]
+    Ordinary,
+    Archive(SessionStart),
+    AfterReplacement(Id128),
+}
+
 impl<B: SessionBackend> Session<B> {
     /// Creates a session at `addr`, in the cipher mode `deployment` creates sessions in (see
     /// [`DeploymentKey::creating`]): the mode is recorded in the head and never changes.
@@ -658,8 +816,61 @@ impl<B: SessionBackend> Session<B> {
             triple,
             deployment,
             appends_in_conversation,
-            history_version,
-            None,
+            Creation {
+                history_version,
+                ..Creation::default()
+            },
+        )
+        .await
+    }
+
+    /// Creates a synthetic session with an optional verified name in its first writer opening.
+    #[cfg(any(test, feature = "fs-override"))]
+    #[doc(hidden)]
+    pub async fn create_with_opening_agent_id(
+        backend: B,
+        addr: SessionAddr,
+        triple: SessionTriple,
+        deployment: &DeploymentKey,
+        appends_in_conversation: bool,
+        opening_agent_id: Option<OpeningAgentId>,
+    ) -> Result<Self, SessionError> {
+        Self::create_starting(
+            backend,
+            addr,
+            triple,
+            deployment,
+            appends_in_conversation,
+            Creation {
+                opening_agent_id,
+                ..Creation::default()
+            },
+        )
+        .await
+    }
+
+    /// Creates the first chat at an address whose previous chat left in an exchange.
+    /// The caller supplies the same identity on every attempt to create this chat, even
+    /// when a refused first send has discarded an earlier, untouched head.
+    pub async fn create_after_replacement(
+        backend: B,
+        addr: SessionAddr,
+        triple: SessionTriple,
+        deployment: &DeploymentKey,
+        history_version: u64,
+        history: Id128,
+    ) -> Result<Self, SessionError> {
+        Self::create_starting(
+            backend,
+            addr,
+            triple,
+            deployment,
+            false,
+            Creation {
+                history_version,
+                beginning: Beginning::AfterReplacement(history),
+                opening_agent_id: None,
+            },
         )
         .await
     }
@@ -696,8 +907,10 @@ impl<B: SessionBackend> Session<B> {
             triple,
             deployment,
             appends_in_conversation,
-            0,
-            Some(start),
+            Creation {
+                beginning: Beginning::Archive(start),
+                ..Creation::default()
+            },
         )
         .await
     }
@@ -708,9 +921,23 @@ impl<B: SessionBackend> Session<B> {
         triple: SessionTriple,
         deployment: &DeploymentKey,
         appends_in_conversation: bool,
-        history_version: u64,
-        start: Option<SessionStart>,
+        Creation {
+            history_version,
+            beginning,
+            opening_agent_id,
+        }: Creation,
     ) -> Result<Self, SessionError> {
+        let (start, history_identity, features) = match beginning {
+            Beginning::Ordinary => (None, None, Vec::new()),
+            Beginning::Archive(start) => {
+                (Some(start), None, vec![SEALED_IMPORT_FEATURE.to_owned()])
+            }
+            Beginning::AfterReplacement(history) => (
+                None,
+                Some(history),
+                vec![REPLACED_HISTORY_FEATURE.to_owned()],
+            ),
+        };
         let key_timing = crate::metrics::OpenProbe::new(&addr.0, None).start("session_key");
         let session_id = random_id();
         let (key, wrapped, cipher) = match deployment.new_sessions() {
@@ -737,10 +964,7 @@ impl<B: SessionBackend> Session<B> {
             incarnation: random_id(),
             history_version,
             residence: Residence::Creating(log),
-            features: start
-                .iter()
-                .map(|_| SEALED_IMPORT_FEATURE.to_owned())
-                .collect(),
+            features,
             keys: wrapped,
             generation: random_id(),
             next_seq: 1,
@@ -755,8 +979,14 @@ impl<B: SessionBackend> Session<B> {
             cipher,
             start,
             earlier: None,
+            billing_uncertain: None,
+            history_identity,
         };
-        Self::create_from_head(backend, addr, head, &key, log).await
+        let mut session =
+            Self::create_from_head_with_opening(backend, addr, head, &key, log, opening_agent_id)
+                .await?;
+        session.setup_read_keys = deployment.setup_keys(key.cipher());
+        Ok(session)
     }
 
     /// Creates a session from `head`, whose residence names `log` as the log being created and
@@ -768,6 +998,17 @@ impl<B: SessionBackend> Session<B> {
         key: &DataKey,
         log: Id128,
     ) -> Result<Self, SessionError> {
+        Self::create_from_head_with_opening(backend, addr, head, key, log, None).await
+    }
+
+    async fn create_from_head_with_opening(
+        backend: B,
+        addr: SessionAddr,
+        head: Head,
+        key: &DataKey,
+        log: Id128,
+        opening_agent_id: Option<OpeningAgentId>,
+    ) -> Result<Self, SessionError> {
         head.check_beginning()
             .map_err(|error| SessionError::Head(HeadError::Decode(error)))?;
         // The state root names the feature before any head that needs it exists, so a rollback
@@ -775,10 +1016,16 @@ impl<B: SessionBackend> Session<B> {
         if head.start.is_some() {
             backend.require_features(&[SEALED_IMPORT_FEATURE])?;
         }
+        if head.names(broca_records::floor::SELECTED_TURN_FEATURE) {
+            backend.require_features(&[broca_records::floor::SELECTED_TURN_FEATURE])?;
+        }
+        if head.replacement_history().is_some() {
+            backend.require_features(&[REPLACED_HISTORY_FEATURE])?;
+        }
         let version = backend
             .write_head(&addr, &head::seal(&head, key), None, 1)
             .await?;
-        Self::finish_creation(backend, addr, head, version, key, log).await
+        Self::finish_creation(backend, addr, head, version, key, log, opening_agent_id).await
     }
 
     /// Syncs the checkpoint and writer announcement before publishing the local head.
@@ -790,6 +1037,7 @@ impl<B: SessionBackend> Session<B> {
         version: Version,
         key: &DataKey,
         log: Id128,
+        opening_agent_id: Option<OpeningAgentId>,
     ) -> Result<Self, SessionError> {
         backend.create_log(&addr, &log, version).await?;
         let mut encoder = LogEncoder::new(
@@ -822,6 +1070,7 @@ impl<B: SessionBackend> Session<B> {
         let next_seq = encoder.next_seq();
         let opened = Record::WriterOpened(WriterOpened {
             generation: head.generation,
+            opening_agent_id,
         });
         let mut session = Self {
             backend,
@@ -829,9 +1078,13 @@ impl<B: SessionBackend> Session<B> {
             head,
             version,
             key: key.clone(),
+            setup_read_keys: Default::default(),
             encoder,
             log,
             poisoned: false,
+            payer_head_uncertain: false,
+            payer_generation: None,
+            viewed_log_len: None,
             conversation,
             operations: Box::new(operations),
             open_ids: OpenIds::new(idindex::hash_key(key)),
@@ -867,8 +1120,8 @@ impl<B: SessionBackend> Session<B> {
             .write_head(
                 &session.addr,
                 &head::seal(&session.head, key),
-                Some(version),
-                version + 1,
+                Some(session.version),
+                session.version + 1,
             )
             .await?;
         Ok(session)
@@ -882,17 +1135,20 @@ impl<B: SessionBackend> Session<B> {
         triple: &SessionTriple,
         deployment: &DeploymentKey,
     ) -> Result<Self, SessionError> {
-        match Self::read(backend, addr, triple, deployment, None, true).await? {
+        let mut session = match Self::read(backend, addr, triple, deployment, None, true).await? {
             Loaded::Creating {
                 backend,
                 addr,
-                head,
+                mut head,
                 version,
                 key,
                 log,
             } => {
-                // Creation crashed before its commit, so the session has no records yet.
-                Self::finish_creation(backend, addr, *head, version, &key, log).await
+                // Creation crashed before its commit, so no opening was recorded. The draft's
+                // floor may remain in the root, but this retry publishes an unnamed session.
+                head.features
+                    .retain(|name| name != store_features::OPENING_AGENT_ID_FEATURE);
+                Self::finish_creation(backend, addr, *head, version, &key, log, None).await?
             }
             Loaded::Open {
                 mut session,
@@ -906,9 +1162,11 @@ impl<B: SessionBackend> Session<B> {
                 }
                 let key = session.key.clone();
                 session.open_writer_over(&key, &read, end).await?;
-                Ok(*session)
+                *session
             }
-        }
+        };
+        session.setup_read_keys = deployment.setup_keys(session.key.cipher());
+        Ok(session)
     }
 
     /// Loads the session at `addr` for reading only, writing nothing. A torn tail reads as not
@@ -980,9 +1238,12 @@ impl<B: SessionBackend> Session<B> {
     fn loaded_view(loaded: Loaded<B>) -> Result<SessionView<B>, SessionError> {
         match loaded {
             Loaded::Creating { .. } => Err(SessionError::Missing),
-            Loaded::Open { mut session, .. } => {
+            Loaded::Open {
+                mut session, end, ..
+            } => {
                 // No writer was opened, so nothing may be appended: every write checks this.
                 session.poisoned = true;
+                session.viewed_log_len = Some(end);
                 Ok(SessionView(*session))
             }
         }
@@ -1069,17 +1330,37 @@ impl<B: SessionBackend> Session<B> {
         let bytes = backend.read_log(&addr, &open.change, 0..end).await?;
         let bind = log_bind(&head.session_id, &open.change);
         let frame_key = key.frame_key();
-        let (read, folds) = step(Step::Decode, || {
-            fold_log(
-                &head,
+        let (read, folds) = if head.names(broca_records::floor::SELECTED_TURN_FEATURE) {
+            let place = stored::Place {
+                backend: &backend,
+                addr: &addr,
+                head: &head,
+                key: &key,
+                log: &open.change,
+                kept: None,
+            };
+            Box::pin(selected_turn::fold_log(
+                place,
                 bytes,
                 &frame_key,
                 &bind,
                 open.synced_len,
-                idindex::hash_key(&key),
                 per_run,
-            )
-        })?;
+            ))
+            .await?
+        } else {
+            step(Step::Decode, || {
+                fold_log(
+                    &head,
+                    bytes,
+                    &frame_key,
+                    &bind,
+                    open.synced_len,
+                    idindex::hash_key(&key),
+                    per_run,
+                )
+            })?
+        };
         let Folds {
             next_seq: checkpoint_next_seq,
             conversation,
@@ -1093,7 +1374,7 @@ impl<B: SessionBackend> Session<B> {
             reply_fallbacks,
             ..
         } = *folds;
-        operations.history_version = operations.history_version.max(head.history_version);
+        stored::apply_head_floors(&head, &mut operations);
         let next_seq = replay_next_seq(&head, checkpoint_next_seq, read.last_seq);
         kept.loaded(next_seq);
         let session = Self {
@@ -1102,9 +1383,13 @@ impl<B: SessionBackend> Session<B> {
             head,
             version,
             key: key.clone(),
+            setup_read_keys: Default::default(),
             encoder: LogEncoder::resume(frame_key, bind, &read, next_seq),
             log: open.change,
             poisoned: false,
+            payer_head_uncertain: false,
+            payer_generation: None,
+            viewed_log_len: None,
             conversation,
             operations: Box::new(operations),
             open_ids,
@@ -1169,6 +1454,10 @@ impl<B: SessionBackend> Session<B> {
         read: &ReadLog,
         end: u64,
     ) -> Result<(), SessionError> {
+        if self.head.names(broca_records::floor::SELECTED_TURN_FEATURE) {
+            self.backend
+                .require_features(&[broca_records::floor::SELECTED_TURN_FEATURE])?;
+        }
         self.head.generation = random_id();
         self.head.next_seq = self.encoder.next_seq();
         // A writer opening the session wakes it, if it was cold.
@@ -1195,6 +1484,7 @@ impl<B: SessionBackend> Session<B> {
         }
         let opened = Record::WriterOpened(WriterOpened {
             generation: self.head.generation,
+            opening_agent_id: None,
         });
         // A change whose intent ends the log never committed: a committed change's new log
         // would be the head's open log. Undo it: delete what it created, then reopen the log.
@@ -1215,7 +1505,8 @@ impl<B: SessionBackend> Session<B> {
         Ok(())
     }
 
-    /// Folds `records` into the state, then appends them as one batch, synced if `barrier`.
+    /// Folds `records` into the state, then appends them as one batch, synced if `barrier` or the
+    /// batch contains a billing binding.
     /// Returns the seq of the first record.
     pub async fn append(&mut self, records: &[Record], barrier: bool) -> Result<u64, SessionError> {
         self.append_from(AppendSource::Caller, records, barrier)
@@ -1247,24 +1538,51 @@ impl<B: SessionBackend> Session<B> {
         records: &[Record],
         barrier: bool,
     ) -> Result<(u64, MediaFeed), SessionError> {
+        let generation = self.take_payer_generation_for(records);
         if self.poisoned {
             return Err(SessionError::Poisoned);
         }
+        let step_spend = self.check_step_spend_append(source, records, barrier)?;
+        let answer_check = self
+            .preflight_answer_check(records)
+            .map_err(SessionError::InvalidAnswerCheckAppend)?;
         // A closed log accepts only a batch that opens with its change's abort.
         if self.operations.open_change.is_some()
             && !matches!(records.first(), Some(Record::ChangeAborted(_)))
         {
             return Err(SessionError::ChangeOpen);
         }
-        // Refuse a misplaced restore boundary before any floor or head feature is raised.
+        // Check the whole batch before any floor or head feature is raised.
+        let spend_resume = self.check_spend_resume(records, barrier)?;
+        let billing_binding = self.check_billing_bindings(records)?;
+        let barrier = barrier || billing_binding;
+        let queue_features = self.check_queue_records(records, 0).await?;
+        let marked_close = self.check_queued_start_batch(records).await?;
+        let routing_evidence = self
+            .check_routing_admission_records(records, self.next_seq(), marked_close)
+            .await?;
+        let names_opening = self.check_opening_agent_ids(records)?;
         let restores = self.check_restore_boundaries(records)?;
+        let holds = self.check_session_holds(records)?;
+        let account_waits = self.check_account_waits(records)?;
+        let spend_check_waits = self.check_spend_check_waits(records)?;
+        let model_choice = store_features::check_model_choice_records(records)?;
         if source == AppendSource::Caller {
             store_features::reject_imported_displays(records)?;
             self.check_archive_append(records)?;
         } else {
             self.require_import_features(false).await?;
         }
-        self.fence_routing_admission_records(records).await?;
+        if spend_resume {
+            self.require_record_feature(broca_records::floor::SPEND_RESUME_FEATURE)
+                .await?;
+        }
+        self.fence_routing_admission_records(routing_evidence)
+            .await?;
+        self.fence_step_spend_questions(step_spend).await?;
+        if model_choice {
+            self.require_record_feature(MODEL_CHOICE_FEATURE).await?;
+        }
         if records
             .iter()
             .any(|record| matches!(record, Record::SessionAdopted(_)))
@@ -1340,9 +1658,13 @@ impl<B: SessionBackend> Session<B> {
             self.require_record_feature(broca_records::floor::SEND_PROMOTED_FEATURE)
                 .await?;
         }
-        // A build that can't read it would let the send wait another five minutes.
-        if records.iter().any(store_features::record_has_send_wait) {
+        // An older build must not lose the send's wait or restart its clock.
+        if spend_check_waits || records.iter().any(store_features::record_has_send_wait) {
             self.require_record_feature(broca_records::floor::SEND_WAITING_FEATURE)
+                .await?;
+        }
+        if spend_check_waits || records.iter().any(store_features::record_is_spend_check) {
+            self.require_record_feature(broca_records::floor::SPEND_CHECK_WAIT_FEATURE)
                 .await?;
         }
         // A build that can't read a restore boundary refuses the session once its head names it.
@@ -1354,6 +1676,18 @@ impl<B: SessionBackend> Session<B> {
             |record| matches!(record, Record::EntryFacts(facts) if facts.reply_cleaning.is_some()),
         ) {
             self.require_record_feature(broca_records::floor::REPLY_CLEANING_FEATURE)
+                .await?;
+        }
+        self.fence_session_hold_records(holds).await?;
+        self.fence_account_wait_records(account_waits).await?;
+        self.fence_queue_records(queue_features).await?;
+        self.fence_billing_binding(billing_binding).await?;
+        if answer_check {
+            self.require_record_feature(broca_records::floor::ANSWER_CHECK_FEATURE)
+                .await?;
+        }
+        if names_opening {
+            self.require_record_feature(store_features::OPENING_AGENT_ID_FEATURE)
                 .await?;
         }
         let timing = crate::metrics::Phase::Append
@@ -1441,6 +1775,7 @@ impl<B: SessionBackend> Session<B> {
             durable: barrier,
         });
         self.await_observers().await;
+        self.payer_generation = generation;
         Ok((first, media))
     }
 
@@ -1569,6 +1904,7 @@ impl<B: SessionBackend> Session<B> {
     /// Appends a claim-only frame, so the log's last barrier counts toward its durable bound.
     /// A writer does this when it goes idle or closes.
     pub async fn close(mut self) -> Result<(), SessionError> {
+        drop(self.payer_generation.take());
         if self.poisoned {
             return Err(SessionError::Poisoned);
         }
@@ -1595,7 +1931,8 @@ impl<B: SessionBackend> Session<B> {
     /// That goes for a writer whose append failed, too. It can't tell what the append left in the
     /// log, but whoever sent it was told that it wasn't taken, and only the head is asked: if
     /// a head was written that this writer doesn't know of, nothing is deleted.
-    pub async fn discard(self) -> Result<(), SessionError> {
+    pub async fn discard(mut self) -> Result<(), SessionError> {
+        drop(self.payer_generation.take());
         self.backend
             .delete_session(&self.addr, self.version)
             .await?;
@@ -1762,6 +2099,11 @@ impl<B: SessionBackend> Session<B> {
         self.request_history.previous
     }
 
+    /// Ledger record of the currently applied view, not necessarily the one last sent.
+    pub fn applied_request_view(&self) -> Option<RequestView> {
+        self.request_history.applied
+    }
+
     /// What this session holds in memory, by holder (see [`SessionHeld`]). The backend handle
     /// counts by its inline size only.
     pub fn held_bytes(&self) -> SessionHeld {
@@ -1783,6 +2125,7 @@ impl<B: SessionBackend> Session<B> {
             .lock()
             .map_or(0, |enrollment| enrollment.heap_bytes());
         let rest = std::mem::size_of::<Self>()
+            + self.setup_read_keys.heap_bytes()
             + (conversation.heap_bytes() - messages - entry_facts)
             + self.operations.heap_bytes()
             + self.window.heap_bytes()
@@ -1828,7 +2171,7 @@ mod import;
 pub(crate) use import::numbers::highest_after;
 pub use import::numbers::{numbered_part, NumberedPart};
 pub use import::{
-    is_broca_id_form, MovedThrough, NewInputMedia, PreparedImport, MAX_BATCH_RECORDS,
+    is_broca_id_form, ImportMedia, MovedThrough, NewInputMedia, PreparedImport, MAX_BATCH_RECORDS,
 };
 mod media_index;
 pub use crate::fold::media::{
@@ -1871,10 +2214,13 @@ mod archive_cut;
 pub use archive_cut::CutRefusal;
 mod seal;
 pub use seal::{Carry, Sealed, GRACE_MS};
+pub use store_features::{is_dispatch_or_refusal, is_resume_step, SPEND_RETRY_FEATURE};
 mod collect;
 pub use collect::{collect_stored, stored_due};
 pub mod restore;
 
+#[cfg(test)]
+mod answer_check_tests;
 #[cfg(test)]
 mod archive_tests;
 #[cfg(test)]

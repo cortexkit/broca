@@ -563,6 +563,7 @@ pub fn unavailable_error(message: &str) -> broca_protocol::ProviderError {
         affordable_max_tokens: None,
         account_continue: None,
         media_failure: None,
+        pool_reset: None,
     }
 }
 
@@ -866,7 +867,39 @@ pub async fn offline_prompt<W: Writer>(
     step: u64,
     opts: broca_protocol::request::CallOptions,
 ) -> Result<broca_protocol::request::CallOptions, LoopError> {
-    offline_prompt_with_view(writer, parts, admission, bind, step, opts, false).await
+    offline_prompt_with_view(writer, parts, admission, bind, step, opts, (false, None)).await
+}
+
+/// A reminder keeps the recorded view and still records the part numbers its tool calls see.
+pub(crate) async fn reminder_prompt<W: Writer>(
+    writer: &W,
+    parts: &dyn crate::parts::Parts,
+    admission: &Admission,
+    bind: &BindIdentity,
+    step: u64,
+    opts: broca_protocol::request::CallOptions,
+) -> Result<
+    (
+        broca_protocol::request::CallOptions,
+        Vec<broca_session_store::record::TagRange>,
+    ),
+    LoopError,
+> {
+    let rendered = v2::render::RenderCache::default();
+    let opts = offline_prompt_with_view(
+        writer,
+        parts,
+        admission,
+        bind,
+        step,
+        opts,
+        (false, Some(&rendered)),
+    )
+    .await?;
+    Ok((
+        opts,
+        broca_session_store::record::TagRange::of_sorted(&rendered.shown_tags()),
+    ))
 }
 
 pub(crate) async fn offline_prompt_with_view<W: Writer>(
@@ -876,7 +909,7 @@ pub(crate) async fn offline_prompt_with_view<W: Writer>(
     bind: &BindIdentity,
     step: u64,
     opts: broca_protocol::request::CallOptions,
-    prospective: bool,
+    (prospective, rendered): (bool, Option<&v2::render::RenderCache>),
 ) -> Result<broca_protocol::request::CallOptions, LoopError> {
     let records = writer.open_log_records().await?;
     let state = restore(&records, bind, writer.operations()).map_err(LoopError::Parts)?;
@@ -961,7 +994,7 @@ pub(crate) async fn offline_prompt_with_view<W: Writer>(
         Arc::make_mut(&mut opts.render_episodes).signed_floor = Some(boundary.ordinal);
     }
     let rides = placed_rides(&transcript.rides, admission);
-    let prompt = v2::render::prompt_with_rides(
+    let prompt = v2::render::prompt_with_rides_cached(
         &opts.prompt,
         &transcript.entries,
         &rides,
@@ -970,6 +1003,7 @@ pub(crate) async fn offline_prompt_with_view<W: Writer>(
         // A view's inserted image is no medium the session captured: the prompt names it by
         // reference, and its bytes come from the view itself.
         v2::host::image_reference,
+        rendered,
     )
     .map_err(LoopError::Parts)?;
     let media = view

@@ -28,7 +28,7 @@ pub struct RequestHistory {
 #[derive(Default)]
 pub(super) struct RequestHistoryIndex {
     latest: Option<RequestView>,
-    applied: Option<RequestView>,
+    pub(super) applied: Option<RequestView>,
     applied_version: u64,
     pub(super) previous: Option<RequestHistory>,
 }

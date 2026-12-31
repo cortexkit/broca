@@ -4,6 +4,75 @@ use super::*;
 use broca_session_loop::restart_timing::RestartTiming;
 
 impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
+    /// The run recovery carries on or ends: the session's unfinished `run`, under the request
+    /// its start froze. The resumed run renders from its start record, not from this request;
+    /// the request names what the executor resolves the run's provider by.
+    pub(super) fn recovery_start(
+        &self,
+        run: &broca_session_store::fold::operations::Run,
+    ) -> Result<Start, PartReadError> {
+        if run.is_marked() {
+            return Err(PartReadError::Damaged(
+                "a marked run can only be prepared for cancellation".into(),
+            ));
+        }
+        self.read_recovery_start(run)
+    }
+
+    pub(super) fn cancelled_recovery_start(
+        &self,
+        run: &broca_session_store::fold::operations::Run,
+        cancel: &CancellationToken,
+    ) -> Result<Start, PartReadError> {
+        if !cancel.is_cancelled() {
+            return Err(PartReadError::Damaged(
+                "close-out cannot be prepared before cancellation is requested".into(),
+            ));
+        }
+        self.read_recovery_start(run)
+    }
+
+    fn read_recovery_start(
+        &self,
+        run: &broca_session_store::fold::operations::Run,
+    ) -> Result<Start, PartReadError> {
+        let start = run
+            .start
+            .as_ref()
+            .ok_or_else(|| format!("the run {} has no start in the session", run.run_id))
+            .map_err(PartReadError::Damaged)?;
+        let admission = admission_checked(start, &self.parts)?;
+        let request = serde_json::from_value(serde_json::json!({
+            "model": admission.model,
+            "route_decision_id": admission.route_decision_id,
+            "input": [],
+            "tools": admission.tools,
+            "policy_allowed": admission.tools.iter().map(|tool| &tool.name).collect::<Vec<_>>(),
+            "tool_choice": admission.tool_choice,
+            "generation": admission.generation,
+            "stop_when": admission.stop_when,
+            "context_limit": admission.context_limit,
+            "on_restart": admission.on_restart,
+        }))
+        .map_err(|error| PartReadError::Damaged(format!("the run's frozen request: {error}")))?;
+        Ok(Start {
+            conversation_key: None,
+            run_id: RunId(run.run_id.clone()),
+            one_shot: false,
+            request,
+            title: None,
+            send_id: None,
+            identity: None,
+            sent_by: None,
+            scope: self.ownership().map_err(PartReadError::Damaged)?.scope,
+            // The run renders from its own start, which recorded any manifest and label.
+            manifest: None,
+            session_class: None,
+            prepared: Prepared::default(),
+            message_marks: None,
+        })
+    }
+
     /// Starts a run of `start` on the idle session: a send's own run, whose sender's `reply`
     /// waits for the run's start to be durable or for its refusal, or one `drained` from the
     /// queue, which no sender waits on. In any other `mode` the session's latest run goes on or
@@ -126,6 +195,30 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         cancel: CancellationToken,
         (mailbox, phases): (Option<&mut Commands>, &mut send_preview::SendPhases),
     ) -> Result<(), PartReadError> {
+        if self.terminal_quarantined(&start.run_id.0) || self.pending_terminal(&start.run_id.0) {
+            let error = PartReadError::Transient(crate::spend_card::terminal::REFUSAL.to_owned());
+            if let Some(reply) = reply {
+                let _ = reply.send(SendOutcome::Error(
+                    crate::spend_card::terminal::REFUSAL.to_owned(),
+                ));
+            }
+            return Err(error);
+        }
+        // No run starts or goes on from a pause while everything this session runs is being stopped.
+        // Timers, late results and repeated sends wait before they come here, so that they lose
+        // nothing (see `StoreActor::stop_all_over`). A start that comes here all the same is
+        // refused.
+        if self.stop_alls.hold_runs() && !self.only_ends(mode, &cancel) {
+            let error = PartReadError::Transient(
+                "everything this session runs is being stopped. Try again in a moment.".into(),
+            );
+            if mode != StoreRunMode::Fresh {
+                self.stop_alls.defer_other();
+            }
+            return Err(self
+                .refuse_run_preparation(&start.run_id, drained.as_ref(), reply, error)
+                .await);
+        }
         // The executor can write a RunStart even when spending pauses before the first dispatch.
         // Fence the fresh start before handing it over; a resumed run has already started.
         if mode == StoreRunMode::Fresh
@@ -182,9 +275,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         if let Some(registry) = &self.registry {
             registry.stop_idle_warm(&self.key, "real_run");
         }
+        let marked_close_out =
+            mode == StoreRunMode::Resume && cancel.is_cancelled() && self.inert_run();
         let started = timing.start();
         let mut media = match mode {
             StoreRunMode::Seal(_) => None,
+            _ if marked_close_out => None,
             _ => Some(send_phase!(phases, RunMedia, self.run_media().await)),
         };
         timing.finish("run_media", started);
@@ -275,11 +371,15 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .as_ref()
             .and_then(|run_cache| run_cache.keep_warm.as_ref());
         let started = timing.start();
-        let keep_warm = send_phase!(
-            phases,
-            KeepWarm,
-            self.keep_warm_for(fresh_warming, mode, &mut media).await
-        );
+        let keep_warm = if marked_close_out {
+            None
+        } else {
+            send_phase!(
+                phases,
+                KeepWarm,
+                self.keep_warm_for(fresh_warming, mode, &mut media).await
+            )
+        };
         timing.finish("keep_warm_restore", started);
         // Every run's model steps carry a seal a graceful stop trips (`stop_for_shutdown`):
         // keep-warm's, on which each send is noted, or one that keeps no request, since nothing
@@ -437,7 +537,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let window = broca_session_loop::shared::RunWindow::default();
         let started = timing.start();
         let attempt_evidence = match (&self.step_exports, &self.billing, mode) {
-            (Some(exports), Some(billing), mode) if !matches!(mode, StoreRunMode::Seal(_)) => {
+            (Some(exports), Some(billing), mode)
+                if !marked_close_out && !matches!(mode, StoreRunMode::Seal(_)) =>
+            {
                 send_phase!(
                     phases,
                     Exports,
@@ -461,6 +563,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             Some(Arc::clone(&tool_media) as Arc<dyn broca_core::tool_media::MediaCapture>),
         );
         let writer = writer
+            .with_spend_resume_marks(self.executor.spending_cards().is_some())
             .with_cache_evidence(self.cache_evidence.clone())
             .sharing_window(Arc::clone(&window))
             .with_message_ids(self.step_message_ids.clone())
@@ -512,6 +615,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         } else {
             None
         };
+        let resume_pending = resume
+            && !only_ends
+            && self
+                .unfinished_run()
+                .is_some_and(|run| run.paused.is_some());
         // Replacing a run whose task is still out would drop its handle, so its end would
         // never reach `finish_run`.
         debug_assert!(
@@ -519,18 +627,23 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             "a run starts while another run's task is out"
         );
         let started = timing.start();
+        self.terminal_spending.begin_dispatch();
         let done = tokio::spawn(broca_session_store::metrics::accounted(async move {
             timing.finish("executor_dispatch", started);
             executor.execute_on_store(job, out).await
         }));
+        let account_attempt = drained.as_ref().and_then(|drained| drained.account_attempt);
         let submission = drained.map(|drained| drained.submission);
-        let no_end = prepared.list_wait.is_some().then_some(u64::MAX);
-        let start_by = submission
-            .as_ref()
-            .and_then(|submission| self.vault_start_limit(submission).or(no_end));
+        let start_by = submission.as_ref().and_then(|id| {
+            self.queued_start_limit(
+                id,
+                account_attempt.is_some() || prepared.list_wait.is_some(),
+            )
+        });
         self.run = Some(ActiveRun {
             restart_from_seq: self.restart_admitting.then(|| self.session.next_seq()),
             cancelling_pause,
+            resume_pending,
             one_shot,
             account_limit_resume: false,
             preserve_auth_pause: matches!(mode, StoreRunMode::ProbeSignIn { .. }),
@@ -544,6 +657,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             history_reconcile: prepared.history_reconcile,
             submission,
             start_by,
+            account_attempt,
             done,
             step,
             tool_media,
@@ -551,6 +665,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             window,
             steer_yields,
             seal,
+            terminal_retry: None,
         });
         Ok(())
     }
@@ -590,13 +705,19 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             };
             let start_by = self.vault_start_limit(&drained.submission);
             match self
-                .settle_refused_send(&drained.submission, run_id, refusal, start_by)
+                .settle_refused_send(
+                    &drained.submission,
+                    run_id,
+                    refusal,
+                    start_by,
+                    drained.account_attempt,
+                )
                 .await
             {
-                Ok(()) => SendOutcome::Pending {
-                    submission_id: drained.submission.clone(),
-                    send_awaits: None,
-                },
+                Ok(()) => {
+                    self.pending_reply(drained.submission.clone(), None, None)
+                        .await
+                }
                 Err(error) => {
                     tracing::error!(
                         target: "broca.store_actor",

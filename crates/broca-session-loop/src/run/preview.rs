@@ -400,7 +400,11 @@ async fn base_request<W: Writer>(
     };
     crate::budget::finalize_tool_choice(writer.operations(), &mut opts);
     if !compacted {
-        let durable_system: Vec<Message> = opts.prompt.first().cloned().into_iter().collect();
+        let window = writer.conversation();
+        let first_facts = window
+            .window_entry(window.window_start())
+            .and_then(|(_, state)| state.facts.as_deref());
+        let durable_system = crate::entries::durable_system(opts.prompt.first(), first_facts);
         let opts = with_plan_system(writer, &admission, &durable_system, opts);
         return Ok((opts, admission));
     }
@@ -411,7 +415,7 @@ async fn base_request<W: Writer>(
         bind,
         step_id,
         opts,
-        prospective_view,
+        (prospective_view, None),
     )
     .await?;
     if let Some(removals) = &mut removals {

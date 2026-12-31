@@ -39,6 +39,18 @@ pub fn finish(state_root: &Path) -> io::Result<()> {
     sync_dir(state_root)
 }
 
+/// Makes missing names inconclusive before exchanging the heads. Keep the existing names as
+/// candidates for the rebuild. Repeat the directory barrier even if a prior attempt renamed it.
+/// The caller excludes name writers and readers until the exchange has finished.
+pub fn invalidate(state_root: &Path) -> io::Result<()> {
+    match fs::rename(state_root.join(NAMES), state_root.join(PARTIAL)) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    sync_dir(state_root)
+}
+
 fn folder(state_root: &Path, part: &str) -> PathBuf {
     state_root.join(NAMES).join(part)
 }

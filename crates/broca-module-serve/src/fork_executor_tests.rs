@@ -19,7 +19,11 @@ impl broca_module_serve::account_routing::RoutingTransport for ForkRouting {
         use broca_module_serve::routing_capabilities::CapabilitySupport;
         match (
             self.fork_of,
-            name == cortexkit_role_routing::capabilities::ACCOUNT_FORK_OF,
+            matches!(
+                name,
+                cortexkit_role_routing::capabilities::ACCOUNT_FORK_OF
+                    | cortexkit_role_routing::capabilities::ACCOUNT_FOR_CARD
+            ),
         ) {
             (true, true) => CapabilitySupport::Declared,
             (true, false) => CapabilitySupport::NotDeclared,
@@ -836,9 +840,13 @@ async fn fork_names_the_head_admission_when_routing_declares_fork_of() {
     assert!(params.get("requested_account").is_none(), "{params}");
     assert_eq!(params["admission_id"], "fork-admission");
     assert_eq!(params["mode"], "admit");
+    assert_eq!(params["card"], "never");
     let checked = cortexkit_role_routing::account::parse_account_for_request_serving(
         params,
-        &[cortexkit_role_routing::capabilities::ACCOUNT_FORK_OF.to_owned()],
+        &[
+            cortexkit_role_routing::capabilities::ACCOUNT_FORK_OF,
+            cortexkit_role_routing::capabilities::ACCOUNT_FOR_CARD,
+        ],
     );
     assert!(
         checked.is_ok(),

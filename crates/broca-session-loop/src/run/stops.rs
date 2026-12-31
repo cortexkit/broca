@@ -2,6 +2,10 @@
 //! or cancel that arrived between the model's answer and the batch. No call is sent.
 
 use super::*;
+use broca_session_store::session::{is_dispatch_or_refusal, is_resume_step};
+
+#[cfg(test)]
+mod resume_trial;
 
 /// Keep the unanswered tool turn intact for the restart, which sends its calls: a stop or an
 /// accepting drain that comes between the model's answer and the batch pauses the run
@@ -287,6 +291,59 @@ pub(super) async fn finish<W: Writer, P, T>(
     Ok(finished(writer, reason))
 }
 
+/// A steer during the last step can keep the run going, unless it met a limiting stop.
+pub(super) async fn finish_natural<W: Writer, P, T>(
+    writer: &mut W,
+    seams: &Seams<'_, P, T>,
+    admission: &Admission,
+    message: &AssistantMessage,
+    structured: Option<&broca_protocol::structured_output::FrozenStructuredOutput>,
+    finalizing: bool,
+) -> Result<Option<Finished>, LoopError> {
+    let run_id = &admission.run_id;
+    let mut end = Some(run_end(
+        writer,
+        run_id,
+        RunFinishReason::Completed,
+        (seams.now_ms)(),
+    ));
+    // A final-text run stores its answer with its end; a submit-tool run that never called
+    // the submit tool has no structured answer.
+    let mut produced = structured.map(|frozen| {
+        let text = (frozen.mode == broca_protocol::structured_output::Mode::FinalText)
+            .then(|| broca_core::structured_output::joined_text(message));
+        structured_result(
+            run_id,
+            broca_protocol::structured_output::result(
+                frozen,
+                true,
+                None,
+                text.as_deref(),
+                Vec::new(),
+            ),
+        )
+    });
+    let appended = writer
+        .append_with(
+            &mut |_, operations, _| {
+                let run = operations.run.as_ref().expect("a run is active");
+                let extends = !finalizing
+                    && run.natural_end.is_some_and(|end| end.extendable)
+                    && run.pending_messages() > 0;
+                if extends {
+                    return Vec::new();
+                }
+                let mut batch = placed_copies(operations, run_id);
+                batch.extend(produced.take());
+                batch.extend(end.take());
+                batch
+            },
+            true,
+        )
+        .await?;
+    Ok((!appended.is_empty()).then(|| finished(writer, RunFinishReason::Completed)))
+}
+
 /// Ends a run a crash left idle: its last step answered without calls, and the run's end was
 /// never written. A completed run admitted with structured output records what it produced with
 /// that end, as the step would have: the step writes both in one barrier, so neither is durable.
@@ -324,7 +381,7 @@ pub(super) async fn finish_idle<W: Writer, P, T>(
 /// Appends `records`, which end with the run's end, as one durable batch. Messages steered or
 /// delivered since the previous step boundary enter the conversation just before the end, so
 /// the run ends with them in its conversation.
-pub(super) async fn append_end<W: Writer>(
+pub(crate) async fn append_end<W: Writer>(
     writer: &mut W,
     run_id: &str,
     mut records: Vec<Record>,
@@ -338,6 +395,7 @@ pub(super) async fn append_end<W: Writer>(
     }
     let run_id = run_id.to_string();
     let mut records = Some(records);
+    let marks_spend_resumes = writer.marks_spend_resumes();
     writer
         .append_with(
             &mut |_, operations, first_seq| {
@@ -345,7 +403,7 @@ pub(super) async fn append_end<W: Writer>(
                 let end = batch.pop().expect("the batch ends with the run's end");
                 batch.extend(placed_copies(operations, &run_id));
                 batch.push(end);
-                name_resumed_from(&mut batch, first_seq);
+                name_resumed_from(&mut batch, operations, first_seq, marks_spend_resumes);
                 batch
             },
             true,
@@ -357,12 +415,71 @@ pub(super) async fn append_end<W: Writer>(
 /// Names, in each `Resumed` record of a batch, the record just before the batch: the seq before
 /// the batch's first. Only the append knows that seq, since a writer the session actor shares
 /// (`ActorWriter`) can lag the records the actor appended since the run last saw the folds.
-pub(super) fn name_resumed_from(batch: &mut [Record], first_seq: u64) {
+pub(super) fn name_resumed_from(
+    batch: &mut [Record],
+    operations: &Operations,
+    first_seq: u64,
+    marks_spend_resumes: bool,
+) {
+    let terminal_batch = if marks_spend_resumes {
+        terminal_batch(batch, operations)
+    } else {
+        None
+    };
     for record in batch {
         if let Record::Resumed(resumed) = record {
             resumed.resumed_from_seq = first_seq.saturating_sub(1);
+            resumed.terminal_batch = terminal_batch;
         }
     }
+}
+
+/// Decide from the store's pre-append state, not the run's potentially stale view. The append
+/// that supplies a terminal always syncs, and placement adds its turn and entry facts later.
+fn terminal_batch(batch: &[Record], operations: &Operations) -> Option<bool> {
+    let index = batch.iter().position(|r| matches!(r, Record::Resumed(_)))?;
+    let (before, [Record::Resumed(resumed), after @ ..]) = batch.split_at(index) else {
+        unreachable!("index of the resume record");
+    };
+    let run = operations.run.as_ref()?;
+    if operations.run_going
+        || run.finished.is_some()
+        || run.seeded
+        || run.run_id != resumed.run_id
+        || run.paused != Some(PauseReason::SpendLimit)
+        || before.iter().any(|r| matches!(r, Record::RunStart(_)))
+        || after
+            .iter()
+            .any(|r| matches!(r, Record::RunStart(_) | Record::Resumed(_)))
+        || before
+            .iter()
+            .any(|r| is_resume_step(r) || matches!(r, Record::Pause(_) | Record::RunEnd(_)))
+    {
+        return None;
+    }
+
+    let Some(end_index) = after.iter().position(|r| matches!(r, Record::RunEnd(_))) else {
+        return Some(false);
+    };
+    let (closing, [Record::RunEnd(end), trailing @ ..]) = after.split_at(end_index) else {
+        unreachable!("index of the run end record");
+    };
+    if end.run_id != run.run_id
+        || before.iter().any(is_dispatch_or_refusal)
+        || closing
+            .iter()
+            .any(|r| is_resume_step(r) || is_dispatch_or_refusal(r))
+    {
+        return None;
+    }
+    let trailing = match trailing {
+        [Record::TurnFacts(_), rest @ ..] if end.reason == RunFinishReason::Cancelled => rest,
+        _ => trailing,
+    };
+    trailing
+        .iter()
+        .all(|r| matches!(r, Record::EntryFacts(facts) if facts.run_id.as_deref() == Some(run.run_id.as_str())))
+        .then_some(true)
 }
 
 /// How many messages a batch that closes the open tool turn places before anything after it:

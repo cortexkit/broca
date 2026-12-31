@@ -1,5 +1,7 @@
 use broca_core::hooks::{HookAnswer, HookCall};
+use broca_core::media_uploads::{UploadStaging, Uploads};
 use broca_core::{HookPlane, HookUnavailable};
+use broca_protocol::json::Json;
 use broca_protocol::{Role, RunId, SessionScope};
 use broca_session_store::record::Record;
 use cortexkit_role_compaction::read::Role as ExportRole;
@@ -162,25 +164,58 @@ async fn exercise(cipher: Cipher, linked: bool) -> Outputs {
         .await
         .unwrap()
         .unwrap();
-    let records = view.records_from(first_new).await.unwrap();
-    assert!(records
-        .iter()
-        .any(|(_, record)| matches!(record, Record::QueuedSend(_))));
-    for (run, from_queue) in [("placed", true), ("resent", false)] {
+    let tag = if linked {
+        TAG.to_owned()
+    } else {
+        let UploadStaging::Answer(Ok(staged)) = Uploads::at(&store.side.dir)
+            .read_committed_for_send(&store.side.key, ID, crate::person_media::now_seconds())
+        else {
+            panic!("the staged upload must still have its checked tag");
+        };
+        staged.tag
+    };
+    let expected = json!([links::entry(&tag, &png, "image/jpeg")]);
+    let (mut queued_count, mut drained_count, mut direct_count) = (0, 0, 0);
+    for (seq, mut record) in view.records_from(first_new).await.unwrap() {
+        match &mut record {
+            Record::QueuedSend(send) => {
+                queued_count += 1;
+                let mut receipt = send.receipt.as_ref().unwrap().parse();
+                assert_eq!(
+                    receipt.as_object_mut().unwrap().remove("uploads"),
+                    Some(expected.clone())
+                );
+                send.receipt = Some(Json::from_value(&receipt));
+            }
+            Record::RunStart(start) if start.run_id == "placed" => {
+                drained_count += 1;
+                assert!(start.submission_id.is_some());
+                assert!(start
+                    .run_choices
+                    .as_ref()
+                    .unwrap()
+                    .pointer("/record/uploads")
+                    .is_none());
+            }
+            Record::RunStart(start) if start.run_id == "resent" => {
+                direct_count += 1;
+                assert!(start.submission_id.is_none());
+                let receipt = start.run_choices.as_mut().unwrap()["record"]
+                    .as_object_mut()
+                    .unwrap();
+                assert_eq!(receipt.remove("uploads"), Some(expected.clone()));
+            }
+            _ => {}
+        }
+        // After removing uploads from the queued and direct receipts, check each full record
+        // for leaked tags.
+        let remaining = format!("{record:?}");
         assert!(
-            records
-                .iter()
-                .any(|(_, record)| matches!(record, Record::RunStart(start)
-            if start.run_id == run && start.submission_id.is_some() == from_queue)),
-            "no RunStart for {run}"
+            !remaining.contains(TAG) && !remaining.contains(&tag),
+            "upload tag propagated outside its acceptance receipt in record {seq}"
         );
     }
-    for (seq, record) in records {
-        assert!(
-            !format!("{record:?}").contains(TAG),
-            "planted tag propagated into record {seq}"
-        );
-    }
+    assert_eq!((queued_count, drained_count, direct_count), (1, 1, 1));
 
     outputs(&store, &hooks, vec![busy, queued, resent], &png).await
 }

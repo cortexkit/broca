@@ -14,6 +14,7 @@ mod cuts;
 mod enrolled;
 mod files;
 mod fixture;
+mod history_identity;
 mod import_costs;
 mod media_bytes;
 mod numbering;

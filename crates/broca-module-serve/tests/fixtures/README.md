@@ -21,3 +21,10 @@ session-derived id; every replacement byte, range, version and request id stays
 literal. The copied upstream README uses “Setup” for the provider's per-session
 compaction initialization and “initial view” for the history-head messages it
 returns before the first model request; the payload files remain unmodified.
+
+## Account wait wire samples
+
+`llm-runner-v1/wait-for-account.json` is copied byte for byte from the published
+`cortexkit-role-llm-runner` 0.10.88 crate's `test-vectors/llm-runner-v1/` directory.
+It describes a runner that declares `wait_for_account`; Broca's production `session.send`
+does not opt into that capability.

@@ -323,8 +323,9 @@ async fn a_queued_send_reports_its_restart_wait_until_its_run_starts() {
         assert_eq!(result(reply), pending);
     }
     let decoded: cortexkit_role_llm_runner::send::SendReply =
-        serde_json::from_value(pending).unwrap();
+        serde_json::from_value(pending.clone()).unwrap();
     assert!(decoded.send_awaits.is_some());
+    assert_eq!(serde_json::to_value(decoded).unwrap(), pending);
     for reply in [&started_send, &started_status] {
         let body = result(reply);
         assert_eq!(body["state"], "active", "{body}");
@@ -376,6 +377,9 @@ async fn an_ordered_idle_start_reports_its_restart_wait() {
         "{pending}"
     );
     assert_eq!(result(&send_status(&mut rig, "ordered").await), pending);
+    let decoded: cortexkit_role_llm_runner::send::SendReply =
+        serde_json::from_value(pending.clone()).unwrap();
+    assert_eq!(serde_json::to_value(decoded).unwrap(), pending);
     rig.finish().await;
 }
 

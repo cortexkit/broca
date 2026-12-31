@@ -689,8 +689,13 @@ fn replay(
     seq: u64,
     record: &Record,
 ) -> Result<(), SessionError> {
-    super::apply(conversation, operations, seq, record).map_err(|error| {
-        SessionError::Fold(format!("record {seq} ({}): {error}", record.name()))
+    super::apply_checked(conversation, operations, seq, record).map_err(|error| match error {
+        SessionError::StepSpendQuestionFold(_) => error,
+        other => SessionError::Fold(format!(
+            "record {seq} ({}): {}",
+            record.name(),
+            super::fold_reason(other)
+        )),
     })?;
     conversation.discard_placed();
     Ok(())

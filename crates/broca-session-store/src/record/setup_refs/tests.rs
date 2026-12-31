@@ -65,6 +65,8 @@ fn every_field_that_could_hide_a_reference_was_looked_at() {
         "StepEnd.hooks",
         "Attempt.billing",
         "Attempt.telemetry",
+        // The refusal must round-trip as a ProviderError, which has no setup manifest.
+        "Attempt.prepaid_refusal.error",
         "ToolIntent.args",
         "ToolIntent.schema_pin",
         "ToolIntent.hooks",
@@ -108,6 +110,8 @@ fn every_field_that_could_hide_a_reference_was_looked_at() {
         "SessionAdopted.opening.manifest",
         "SessionAdopted.retention_policy",
         "HarnessHeldResult.hooked.hooks",
+        // Only a count and an optional reset time and window. None can name a stored part.
+        "AccountWait.pool_reset",
     ];
     assert_eq!(
         Record::places(<serde_json::Value as crate::codec::Value>::NAME),

@@ -16,7 +16,9 @@
 //! mode only: a head failing its check in the mode it names is damage, never read in the other
 //! mode.
 
-use broca_records::floor::{SEALED_IMPORT_FEATURE, SEALED_IMPORT_FEATURE_V2};
+use broca_records::floor::{
+    REPLACED_HISTORY_FEATURE, SEALED_IMPORT_FEATURE, SEALED_IMPORT_FEATURE_V2,
+};
 
 use crate::codec::{ByteBuf, DecodeError, DecodeErrorKind, Id128, Message as _};
 use crate::keys::{self, Cipher, DataKey, DeploymentKey, UnwrapError};
@@ -235,10 +237,35 @@ crate::message! {
         /// wrote them. Written with the start and never changed, so it needs no record of its own,
         /// and must-understand, so no reader takes the session's first message for the chat's.
         21 opt [must] earlier: EarlierParts,
+        /// A repair discarded history that could have forbidden further spending.
+        /// Stored outside that history so another cut cannot erase the restriction.
+        22 opt [must] billing_uncertain: bool,
+        /// The local served identity after a history replacement. Sealed parts and stored work
+        /// still belong to `incarnation`.
+        23 opt [must] history_identity: Id128,
     }
 }
 
 impl Head {
+    /// The incarnation served to readers of this chat's history.
+    pub fn served_incarnation(&self) -> Id128 {
+        self.history_identity.unwrap_or(self.incarnation)
+    }
+
+    /// Names new account reports, not the session or its archived work. A restored copy can
+    /// reuse a sequence. If repair later clears its replacement marker, the new physical
+    /// incarnation keeps its reports distinct from the original session's reports too.
+    pub fn account_history(&self) -> Id128 {
+        self.replacement_history().unwrap_or(self.session_id)
+    }
+
+    /// Only replaced histories allocate new work in a separate namespace. A repair can
+    /// clear the marker, but the recorded feature keeps the namespace distinct.
+    pub fn replacement_history(&self) -> Option<Id128> {
+        self.names(REPLACED_HISTORY_FEATURE)
+            .then(|| self.served_incarnation())
+    }
+
     /// The session's cipher mode, as its head names it.
     pub fn cipher(&self) -> Cipher {
         self.cipher.unwrap_or(Cipher::XChaCha20Poly1305)
@@ -265,11 +292,33 @@ impl Head {
         self.features.iter().any(|name| name == feature)
     }
 
-    /// Refuses a head whose account of where the session begins can't be true. A writer checks it
-    /// before it writes the session's first head, and every reader checks it again.
+    /// Checks where the session begins and which history identity it serves. A writer checks
+    /// these before writing the session's first head, and readers check them again.
     pub(crate) fn check_beginning(&self) -> Result<(), DecodeError> {
+        if self.billing_uncertain.is_some()
+            && (self.billing_uncertain != Some(true)
+                || !self.names(broca_records::floor::BILLING_BINDING_FEATURE))
+        {
+            return Err(DecodeError::new(
+                "Head.billing_uncertain",
+                DecodeErrorKind::BadValue("invalid billing recovery marker"),
+            ));
+        }
         self.check_start()?;
-        self.check_earlier()
+        self.check_earlier()?;
+        let Some(identity) = self.history_identity else {
+            return Ok(());
+        };
+        let refused = if identity == Id128([0; 16]) {
+            "history_identity is zero"
+        } else if identity == self.incarnation {
+            "history_identity equals incarnation"
+        } else if !self.names(REPLACED_HISTORY_FEATURE) {
+            "history_identity without the feature record-fields/v33"
+        } else {
+            return Ok(());
+        };
+        Err(DecodeError::new("Head", DecodeErrorKind::BadValue(refused)))
     }
 
     /// The start and the feature are written together, so a head with only one of them wasn't
@@ -345,6 +394,79 @@ pub fn stored_triple(bytes: &[u8]) -> Result<SessionTriple, HeadError> {
     Ok(Head::decode(body).map_err(HeadError::Decode)?.triple)
 }
 
+/// Checks the format and returns the claimed bind for a stopped restore's collision check.
+/// This is not permission to serve a chat: only [`open`] authenticates the head, using the
+/// deployment keys the running module receives from the vault.
+pub fn preview_restore(bytes: &[u8]) -> Result<SessionTriple, HeadError> {
+    preview_restore_keys(bytes, |_| {})
+}
+
+/// Also report the alternatives for opening an encrypted head. These numbers
+/// are hints, not authority to fetch a key. Only the vault determines access.
+pub fn preview_restore_keys(
+    bytes: &[u8],
+    report: impl FnOnce(Vec<u16>),
+) -> Result<SessionTriple, HeadError> {
+    let preview = preview_stopped(bytes)?;
+    if preview.cipher == Cipher::XChaCha20Poly1305 {
+        report(preview.deployment_ids);
+    }
+    Ok(preview.triple)
+}
+
+/// Fields a stopped restore can use to refuse a candidate or plan what it needs to open.
+/// For an encrypted head these are unauthenticated claims, never proof that two chats match.
+#[derive(Debug)]
+pub struct StoppedHeadPreview {
+    pub triple: SessionTriple,
+    pub session_id: Id128,
+    /// The physical incarnation, not the identity served to readers of the history.
+    pub incarnation: Id128,
+    pub cipher: Cipher,
+    pub is_local: bool,
+    pub residence: Residence,
+    /// Candidate deployment key IDs in the order listed by the head. Empty for a plain head.
+    pub deployment_ids: Vec<u16>,
+}
+
+/// Checks a head's format and features, then previews it without opening it.
+/// A plain head must pass its unkeyed check. An encrypted head must list at least one wrapped data key.
+/// Use [`open`] to authenticate an encrypted head before trusting its fields.
+pub fn preview_stopped(bytes: &[u8]) -> Result<StoppedHeadPreview, HeadError> {
+    let (tag, body) = bytes
+        .split_at_checked(TAG_LEN)
+        .ok_or(HeadError::Malformed)?;
+    let head = Head::decode(body).map_err(HeadError::Decode)?;
+    if head.format != HEAD_FORMAT {
+        return Err(HeadError::Format(head.format));
+    }
+    if head
+        .features
+        .iter()
+        .any(|name| !broca_records::floor::KNOWN_FEATURES.contains(&name.as_str()))
+    {
+        return Err(HeadError::UnsupportedFeature("session feature in backup"));
+    }
+    head.check_beginning().map_err(HeadError::Decode)?;
+    let cipher = head.cipher();
+    let valid = match cipher {
+        Cipher::None => plain_head_checks(&head, tag, body),
+        Cipher::XChaCha20Poly1305 => !head.keys.is_empty(),
+    };
+    if !valid {
+        return Err(HeadError::Authentication);
+    }
+    Ok(StoppedHeadPreview {
+        triple: head.triple,
+        session_id: head.session_id,
+        incarnation: head.incarnation,
+        cipher,
+        is_local: matches!(head.residence, Residence::Local(())),
+        residence: head.residence,
+        deployment_ids: head.keys.iter().map(|key| key.deployment).collect(),
+    })
+}
+
 /// The session id a stored head names, read without checking the head. Only for finding the expiry
 /// marker of a deletion that a crash cut short, which is filed under it.
 pub fn stored_session_id(bytes: &[u8]) -> Result<Id128, HeadError> {
@@ -365,8 +487,15 @@ pub fn stored_earlier(bytes: &[u8]) -> Result<Vec<EarlierPart>, HeadError> {
 /// The incarnation a stored head names, read without checking the head. Only for refusing
 /// it, or for telling it from another session's.
 pub fn stored_incarnation(bytes: &[u8]) -> Result<Id128, HeadError> {
+    stored_history(bytes).map(|(incarnation, _)| incarnation)
+}
+
+/// The physical incarnation and optional replacement identity as stored. Only for locating a
+/// fence while keys may still be loading; opening the session authenticates the head separately.
+pub fn stored_history(bytes: &[u8]) -> Result<(Id128, Option<Id128>), HeadError> {
     let body = bytes.get(TAG_LEN..).ok_or(HeadError::Malformed)?;
-    Ok(Head::decode(body).map_err(HeadError::Decode)?.incarnation)
+    let head = Head::decode(body).map_err(HeadError::Decode)?;
+    Ok((head.incarnation, head.history_identity))
 }
 
 /// What a stored head is waiting to delete (see [`PendingDeletion`]), read without checking the

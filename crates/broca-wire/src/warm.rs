@@ -340,6 +340,7 @@ mod golden {
                         affordable_max_tokens: None,
                         account_continue: None,
                         media_failure: None,
+                        pool_reset: None,
                     }
                     .into(),
                 }),

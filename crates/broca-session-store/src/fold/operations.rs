@@ -21,16 +21,30 @@ use std::sync::Arc;
 
 use crate::fold::Bound;
 use crate::record::{
-    BudgetFiring, CallOutcome, CancelPoint, HarnessHeldResult, OutcomeDisplayFact, Record, Stream,
-    ToolOutcome,
+    AccountQuestion, BillingBinding, BudgetFiring, CallOutcome, CancelPoint, HarnessHeldResult,
+    OpeningAgentId, OutcomeDisplayFact, QueuedSpendRetry, Record, Stream, ToolOutcome,
 };
 use broca_protocol::session_change::{
     model_key, Applying, Pending as PendingTransition, ToolRemoval, Transitions,
 };
 
+mod account_wait;
+mod answer_check;
 mod harness_freeze;
 mod held_result;
+mod prepaid_refusal;
+mod queued_admission;
+mod queued_spend_retry;
+mod refuse_spend_limit;
+pub(crate) use queued_admission::scope_continues;
+mod selected_turn;
+mod service_waits;
+mod session_hold;
+mod step_spend;
+pub use account_wait::AccountWaitState;
 pub use harness_freeze::{HarnessExport, HarnessFreeze};
+pub use service_waits::ServiceWaits;
+pub use session_hold::SessionHoldState;
 
 /// Why the ledger can't be folded.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +63,8 @@ pub enum FoldError {
     Enrollment(&'static str),
     /// An adoption's opening facts contradict the ledger.
     SessionOpening(&'static str),
+    /// A named writer opening didn't come from the first record of an unopened session.
+    OpeningAgentId(&'static str),
     /// A freeze was recorded while a freeze was already active.
     HarnessAlreadyFrozen,
     /// A thaw was recorded with no active freeze.
@@ -65,6 +81,30 @@ pub enum FoldError {
     HarnessHeldResult(&'static str),
     /// A restore boundary arrived while the latest run was unfinished or sends were queued.
     RestoreBoundary(&'static str),
+    /// A saved question or its predecessor does not fit the pending send.
+    QueuedAdmission(&'static str),
+    /// The saved question or predecessor cannot belong to this submission.
+    InvalidQueuedAdmission,
+    /// Binding the retry would lose or contradict evidence about the pending send.
+    QueuedSpendRetry(&'static str),
+    /// An in-memory record has a spending refusal mode that cannot be encoded on disk.
+    InvalidRefuseSpendLimit(crate::codec::DecodeError),
+    /// The record changes the spending refusal mode of an existing pending submission.
+    RefuseSpendLimitMismatch(&'static str),
+    /// A record would change or obscure a selected turn's place in the queue.
+    SelectedTurnQueue(&'static str),
+    /// An in-memory selected turn did not carry valid selection evidence.
+    InvalidSelectedTurn(crate::codec::DecodeError),
+    /// A marked attempt contradicts the current run or its frozen selection.
+    PrepaidRefusal(&'static str),
+    /// A run transition contradicts its spending refusal mode or pending prepaid evidence.
+    PrepaidRefusalTransition(&'static str),
+    /// A billing binding is invalid or does not fit the session's recorded identity.
+    BillingBinding(&'static str),
+    /// An answer-check start did not follow an eligible end of its run.
+    InvalidAnswerCheckStart(&'static str),
+    /// A step spending question or a transition that would invalidate it contradicts the run.
+    StepSpendQuestion(&'static str),
 }
 
 /// The ledger events that change a run's state but aren't folded yet.
@@ -459,9 +499,21 @@ state! {
     }
 }
 
+crate::message! {
+    /// Checkpoint evidence naming the refused attempt and its original admission and decision ids.
+    #[derive(Clone, PartialEq)]
+    pub(crate) struct PendingPrepaidRefusal {
+        1 present step_id: u64,
+        2 present attempt_seq: u64,
+        3 req refusal: crate::record::PrepaidRefusal,
+        4 present refused_admission_id: String,
+        5 present refused_decision_id: String,
+    }
+}
+
 state! {
     /// The latest run.
-    #[derive(Debug, Clone, PartialEq)]
+    #[derive(Clone, PartialEq)]
     pub struct Run {
         1 req pub run_id: String => { owner: "admission", reset: "run_start", bound: Bound::Fixed },
         2 opt pub finished: RunFinishReason => {
@@ -661,6 +713,24 @@ state! {
             reset: "run_start or refresh_applied",
             bound: Bound::PerRun("tools removed by plan applies"),
         },
+        /// A refusal still pending on the run, with the original admission and decision ids.
+        /// Stored in the checkpoint, not exposed in diagnostics.
+        37 opt pub(crate) [must] pending_prepaid_refusal: Box<PendingPrepaidRefusal> => {
+            owner: "run loop",
+            reset: "run_end or a matching auth_refrozen",
+            bound: Bound::OpenWork("one prepaid refusal per run"),
+        },
+        /// The step started with this run's one answer-check reminder, even if retried later.
+        41 opt pub [must] answer_check_step: u64 => {
+            owner: "run loop",
+            reset: "run_start",
+            bound: Bound::Fixed,
+        },
+        42 opt pub(crate) [must] step_spend_question: Box<crate::record::StepSpendQuestion> => {
+            owner: "provider step spending check",
+            reset: "completed step_end, run_end or run_start",
+            bound: Bound::OpenWork("one provider step's latest spending question"),
+        },
     }
     runtime {
         /// The run's last step asked for calls and met a stop condition: none of the calls is
@@ -682,8 +752,56 @@ state! {
     } => validate_run
 }
 
-fn validate_run(run: &Run) -> Result<(), crate::codec::DecodeError> {
+impl std::fmt::Debug for Run {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Run")
+            .field("run_id", &self.run_id)
+            .field("finished", &self.finished)
+            .field("paused", &self.paused)
+            .field("seeded", &self.seeded)
+            .field("completed_steps", &self.completed_steps)
+            .field("tool_call_count", &self.tool_call_count)
+            .field("usage", &self.usage)
+            .field("retries_used", &self.retries_used)
+            .field("last_finish_reason", &self.last_finish_reason)
+            .field("natural_end", &self.natural_end)
+            .field("open_batch", &self.open_batch)
+            .field("unknown", &self.unknown)
+            .field("hard_stopped", &self.hard_stopped)
+            .field("pending_steers", &self.pending_steers)
+            .field("cancel", &self.cancel)
+            .field("budget", &self.budget)
+            .field("last_step_usage", &self.last_step_usage)
+            .field("provider_call_started", &self.provider_call_started)
+            .field("account_limit_pause", &self.account_limit_pause)
+            .field("keep_warm", &self.keep_warm)
+            .field("on_restart", &self.on_restart)
+            .field("start", &self.start)
+            .field("context_ceiling", &self.context_ceiling)
+            .field("output_cap", &self.output_cap)
+            .field("structured_downgraded", &self.structured_downgraded)
+            .field("warms", &self.warms)
+            .field("refrozen_render", &self.refrozen_render)
+            .field("refrozen_auth", &self.refrozen_auth)
+            .field("refused_step", &self.refused_step)
+            .field("step_request", &self.step_request)
+            .field("step_attempt", &self.step_attempt)
+            .field("end_error", &self.end_error)
+            .field("end_usage", &self.end_usage)
+            .field("step_mid", &self.step_mid)
+            .field("client_step", &self.client_step)
+            .field("removals", &self.removals)
+            .field("stop_met", &self.stop_met)
+            .field("scope_given_up", &self.scope_given_up)
+            .finish()
+    }
+}
+
+fn validate_run(run: &mut Run) -> Result<(), crate::codec::DecodeError> {
     crate::record::validate_removals(&run.removals, "Run.removals")?;
+    run.validate_prepaid_refusal_state()?;
+    answer_check::validate_checkpoint(run)?;
+    run.validate_step_spend_checkpoint()?;
     run.validate_saved_held_results()
 }
 
@@ -797,6 +915,9 @@ impl Run {
             step_mid: None,
             client_step: None,
             removals: Vec::new(),
+            pending_prepaid_refusal: None,
+            answer_check_step: None,
+            step_spend_question: None,
             warms: Vec::new(),
             keep_warm: start.keep_warm.clone(),
             on_restart: start.on_restart.clone(),
@@ -828,13 +949,16 @@ impl Run {
     }
 
     /// Whether the messages in `pending_steers` stay there when the next `StepStart` is applied.
-    /// They do while the newest pause is for an account limit, or for a spending limit after a
-    /// step of the run started. Every other start clears them, so whoever writes it has to place
+    /// They do while the newest pause is for an account limit, or for a spending check or limit
+    /// after a step started. Every other start clears them, so whoever writes it has to place
     /// them in the same batch, or they are lost; and whoever writes a start that keeps them must
     /// not place them, or they are placed twice.
     pub fn next_start_keeps_waiting(&self) -> bool {
         self.account_limit_pause.is_some()
-            || (self.paused == Some(PauseReason::SpendLimit) && self.provider_call_started)
+            || (matches!(
+                self.paused,
+                Some(PauseReason::SpendLimit | PauseReason::SpendCheck)
+            ) && self.provider_call_started)
     }
 
     /// What a resume must do. The order matters: the first rule that applies decides.
@@ -917,7 +1041,7 @@ crate::message! {
 
 crate::message! {
     /// One send waiting in the queue.
-    #[derive(Debug, Clone, PartialEq, Eq)]
+    #[derive(Clone, PartialEq, Eq)]
     pub struct Pending {
         1 req submission_id: String,
         /// Queued by an interrupting send: it drains ahead of every plain send.
@@ -967,7 +1091,24 @@ crate::message! {
         /// Which modules changed the send's messages before they were stored, as
         /// `PendingInput::changed_by` says it.
         15 opt changed_by: serde_json::Value,
-    }
+        /// Whether the send opted in when it was queued.
+        16 opt [must] wait_for_account: bool,
+        /// The send's current account wait, separate from a vault wait.
+        17 opt [must] account_wait: Box<AccountWaitState>,
+        /// The current admission question, independent of why the send is waiting.
+        18 opt [must] account_question: Box<AccountQuestion>,
+        /// When the Spending Tracker first did not answer this send's spending check.
+        19 opt [must] first_spend_check_ms: u64,
+        /// True, and present, while the send waits for the Spending Tracker to answer.
+        20 opt [must] waits_for_spend_check: bool,
+        /// A private retry that must not become an ordinary runnable send on an older reader.
+        21 opt [must] spend_retry: Box<QueuedSpendRetry>,
+        /// True while the send waits to start its own turn with the model, variant and service
+        /// tier stored in its queued record.
+        22 opt [must] selected_turn: bool,
+        /// The mode from the current QueuedSend, to be carried into its consuming RunStart.
+        23 opt [must] refuse_spend_limit: bool,
+    } => Pending::validate
 }
 
 impl Pending {
@@ -997,6 +1138,12 @@ impl Pending {
     pub fn vault_wait(&self) -> Option<u64> {
         self.first_refused_ms
             .filter(|_| self.waits_for_vault == Some(true))
+    }
+
+    /// While a spending check is unanswered: when the send first tried that check.
+    pub fn spend_check_wait(&self) -> Option<u64> {
+        self.first_spend_check_ms
+            .filter(|_| self.waits_for_spend_check == Some(true))
     }
 
     /// An expired ordered send can no longer be delivered, even before a drain ends it.
@@ -1332,8 +1479,23 @@ state! {
             reset: "never",
             bound: Bound::Fixed,
         },
+        /// The last hold revision, including an off revision that fences older requests.
+        40 opt pub [must] hold: Box<SessionHoldState> => {
+            owner: "session hold",
+            reset: "retention release",
+            bound: Bound::Fixed,
+        },
     }
     runtime {
+        /// Whether the fold has already covered ledger history. A checkpoint restores this from
+        /// its coverage, not from whether the opening has a name: even an unnamed opening starts
+        /// the ledger.
+        #[doc(hidden)]
+        pub ledger_started: bool => {
+            owner: "storage",
+            reset: "never",
+            bound: Bound::Fixed,
+        },
         /// A credited retry is only pending until its matching step commits. Reopening before
         /// that commit sends the source step again, whose own refusal will carry a fresh time.
         pub pending_refusal_time: Option<(u64, u64)> => {
@@ -1341,7 +1503,27 @@ state! {
             reset: "step start or end",
             bound: Bound::Fixed,
         },
-    }
+        /// Count of bound entries, rebuilt from the queue when opening a checkpoint.
+        #[doc(hidden)]
+        pub spend_retry_count: usize => {
+            owner: "queue",
+            reset: "queue removal",
+            bound: Bound::Fixed,
+        },
+        /// Count of marked sends, rebuilt from the queue when opening a checkpoint.
+        #[doc(hidden)]
+        pub marked_send_count: usize => {
+            owner: "queue",
+            reset: "queue removal",
+            bound: Bound::Fixed,
+        },
+        /// Changes when a send is enqueued, even when it replaces an identical queue entry.
+        pub queue_occurrences: u64 => {
+            owner: "queue",
+            reset: "checkpoint load",
+            bound: Bound::Fixed,
+        },
+    } => Operations::restore
 }
 
 state! {
@@ -1967,10 +2149,28 @@ state! {
             reset: "never",
             bound: Bound::Declared,
         },
+        /// The recorded billing identity, retained independently of the run owner facts.
+        9 opt pub(crate) [must] billing_binding: Box<BillingBinding> => {
+            owner: "admission",
+            reset: "never",
+            bound: Bound::Fixed,
+        },
+        /// The first writer opening's verified name, if it had one.
+        10 opt pub [must] opening_agent_id: OpeningAgentId => {
+            owner: "storage",
+            reset: "never",
+            bound: Bound::Fixed,
+        },
     }
 }
 
 impl Owner {
+    /// The stored billing binding. `None` means no record, not an ordinary unlinked binding.
+    /// If `changed()` is true the binding is permanently locked; check it before comparing IDs.
+    pub fn billing_binding(&self) -> Option<&BillingBinding> {
+        self.billing_binding.as_deref()
+    }
+
     /// The import seed carries retention and ownership but isn't a real model run. Keep it
     /// until the first such run replaces it, even if an adoption supplied the plan first.
     pub fn has_import_seed(&self) -> bool {
@@ -2203,7 +2403,7 @@ impl Operations {
 
     /// A queued send joins the queue; a run that consumes it, a retraction, an ended send or a
     /// delivery into a running run removes it.
-    fn apply_queue(&mut self, record: &Record) {
+    pub(crate) fn apply_queue(&mut self, record: &Record) {
         let removed = match record {
             Record::DeliveryOrdered(ordered) => {
                 self.ordered_next = Some(ordered.submission_id.clone());
@@ -2228,14 +2428,14 @@ impl Operations {
                 let waits_for_run = self.ordered_next_waits_for_run.take().filter(|_| ordered);
                 let expires_at_ms = self.ordered_next_expires_at_ms.take().filter(|_| ordered);
                 let receipt = send.receipt.as_ref().map(broca_protocol::json::Json::parse);
+                let selected = send.is_selected_turn();
                 let pending = Pending {
                     // An unkeyed send that started its run at once was answered without its
                     // submission id (when that start failed and the answer was Pending instead,
                     // the log can't tell, so the id stays unserved there too).
-                    send_id: send
-                        .send_id
-                        .clone()
-                        .or_else(|| (!started_at_once).then(|| send.submission_id.clone())),
+                    send_id: send.send_id.clone().or_else(|| {
+                        (!selected && !started_at_once).then(|| send.submission_id.clone())
+                    }),
                     submission_id: send.submission_id.clone(),
                     interrupt: send.delivery.as_deref() == Some("interrupt"),
                     ordered,
@@ -2257,6 +2457,14 @@ impl Operations {
                     first_refused_ms: None,
                     waits_for_vault: None,
                     changed_by: receipt_changed_by(receipt.as_ref()),
+                    wait_for_account: send.wait_for_account,
+                    account_wait: None,
+                    account_question: None,
+                    first_spend_check_ms: None,
+                    waits_for_spend_check: None,
+                    spend_retry: None,
+                    selected_turn: selected.then_some(true),
+                    refuse_spend_limit: send.refuse_spend_limit,
                 };
                 let at = if pending.interrupt {
                     self.queue
@@ -2266,6 +2474,8 @@ impl Operations {
                 } else {
                     self.queue.len()
                 };
+                self.marked_send_count += usize::from(pending.refuse_spend_limit.is_some());
+                self.queue_occurrences = self.queue_occurrences.wrapping_add(1);
                 self.queue.insert(at, pending);
                 return;
             }
@@ -2286,16 +2496,11 @@ impl Operations {
                 None
             }
             Record::SendWaiting(wait) => {
-                if let Some(pending) = self
-                    .queue
-                    .iter_mut()
-                    .find(|pending| pending.submission_id == wait.submission_id)
-                {
-                    pending
-                        .first_refused_ms
-                        .get_or_insert(wait.first_refused_ms);
-                    pending.waits_for_vault = wait.waiting.then_some(true);
-                }
+                self.apply_send_wait(wait);
+                None
+            }
+            Record::AccountWait(wait) => {
+                self.apply_account_wait(wait);
                 None
             }
             Record::Retraction(retraction) => Some(retraction.submission_id.as_str()),
@@ -2304,14 +2509,61 @@ impl Operations {
             _ => None,
         };
         if let Some(id) = removed {
-            self.queue.retain(|pending| pending.submission_id != id);
+            self.remove_queued_submission(id);
+        }
+    }
+
+    fn remove_queued_submission(&mut self, id: &str) {
+        self.queue.retain(|pending| {
+            if pending.submission_id == id {
+                self.spend_retry_count -= usize::from(pending.spend_retry.is_some());
+                self.marked_send_count -= usize::from(pending.refuse_spend_limit.is_some());
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    /// The spending check identifies a send by its submission, not by its caller's id. A replay
+    /// cannot safely choose one of two matches. An account wait owns new retries, but a spending
+    /// wait that was already active can still end.
+    pub(crate) fn spend_check_wait_entry(
+        &self,
+        wait: &crate::record::SendWaiting,
+    ) -> Option<usize> {
+        let mut matching = self
+            .queue
+            .iter()
+            .enumerate()
+            .filter(|(_, pending)| pending.submission_id == wait.submission_id);
+        let (index, pending) = matching.next()?;
+        (matching.next().is_none() && (!wait.waiting || pending.account_wait.is_none()))
+            .then_some(index)
+    }
+
+    fn apply_send_wait(&mut self, wait: &crate::record::SendWaiting) {
+        use crate::record::SendWaitReason;
+
+        let index = match wait.reason {
+            SendWaitReason::CredentialVaultUnavailable => self
+                .queue
+                .iter()
+                .position(|pending| pending.submission_id == wait.submission_id),
+            SendWaitReason::SpendCheck => self.spend_check_wait_entry(wait),
+        };
+        if let Some(index) = index {
+            let pending = &mut self.queue[index];
+            let mut clocks = ServiceWaits::from(&*pending);
+            clocks.apply(wait);
+            clocks.write_to(pending);
         }
     }
 
     /// A promoted send joins the run it was promoted into, or starts one itself once that run has
     /// ended, and keeps its place in the queue. What only its own list said no longer holds: that it
-    /// can't start a run, and when it expires. It no longer waits for the credential vault either:
-    /// the run it joins has its sign-in.
+    /// can't start a run, and when it expires. Joining the run also ends its active vault or
+    /// spending-check wait, without resetting either clock.
     fn apply_promotion(&mut self, promoted: &crate::record::SendPromoted) {
         if promoted.outcome != crate::record::PromoteOutcome::Promoted {
             return;
@@ -2325,6 +2577,7 @@ impl Operations {
             pending.waits_for_run = None;
             pending.expires_at_ms = None;
             pending.waits_for_vault = None;
+            pending.waits_for_spend_check = None;
         }
     }
 
@@ -2550,15 +2803,76 @@ impl Operations {
         }
     }
 
+    pub(crate) fn check_opening_agent_id(&self, seq: Option<u64>) -> Result<(), FoldError> {
+        if self.owner.opening_agent_id.is_some() {
+            return Err(FoldError::OpeningAgentId("the opening already has a name"));
+        }
+        match seq {
+            None => Err(FoldError::OpeningAgentId("no ledger sequence")),
+            Some(1) if !self.ledger_started && self.open_change.is_none() => Ok(()),
+            Some(_) => Err(FoldError::OpeningAgentId("not the first opening")),
+        }
+    }
+
     /// Folds `record`, which has `seq` in its log. A pending input remembers the seq of the
     /// record that accepted it, so the copy a boundary places can name it.
     pub fn apply_at(&mut self, seq: Option<u64>, record: &Record) -> Result<(), FoldError> {
+        self.apply_ledger(seq, record, false)
+    }
+
+    /// Only damaged-log repair may fold a record whose missing predecessor can explain a refusal.
+    pub(crate) fn apply_after_ledger_gap(&mut self, record: &Record) -> Result<(), FoldError> {
+        assert!(matches!(
+            record,
+            Record::RunStart(_) | Record::Attempt(_) | Record::QueuedSend(_)
+        ));
+        self.apply_ledger(None, record, true)
+    }
+
+    fn apply_ledger(
+        &mut self,
+        seq: Option<u64>,
+        record: &Record,
+        lost_predecessor: bool,
+    ) -> Result<(), FoldError> {
         if record.stream() != Stream::Ledger {
             return Err(FoldError::TranscriptRecord(record.name()));
+        }
+        let opening_agent_id = match record {
+            Record::WriterOpened(opened) => opened.opening_agent_id.as_ref(),
+            _ => None,
+        };
+        if opening_agent_id.is_some() {
+            self.check_opening_agent_id(seq)?;
         }
         // Checked before any state changes so a refused boundary leaves the fold untouched.
         if matches!(record, Record::RestoreBoundary(_)) {
             self.check_restore_boundary()?;
+        }
+        self.check_selected_turn_queue(record)?;
+        self.check_spend_retry_conflicts(record)?;
+        let superseded_submission = match self.check_spend_mode(record) {
+            Ok(()) => None,
+            Err(FoldError::RefuseSpendLimitMismatch(_)) if lost_predecessor => match record {
+                Record::QueuedSend(send) => Some(send.submission_id.as_str()),
+                Record::RunStart(_) => None,
+                _ => unreachable!("only a queued send or run start can disagree with the queue"),
+            },
+            Err(error) => return Err(error),
+        };
+        let pending_prepaid_refusal = if lost_predecessor {
+            None
+        } else {
+            self.check_prepaid_run_transitions(record)?;
+            self.check_prepaid_refusal(seq, record)?
+        };
+        if let Record::StepStart(start) = record {
+            self.check_answer_check_start(start)
+                .map_err(FoldError::InvalidAnswerCheckStart)?;
+        }
+        self.check_step_spend_transition(record)?;
+        if let Record::StepSpendQuestion(question) = record {
+            return self.apply_step_spend_question(question);
         }
         // A delivery takes its send out of the queue; the messages it delivers keep who sent it,
         // and the send's marks.
@@ -2578,6 +2892,15 @@ impl Operations {
                 }),
             _ => None,
         };
+        if self.open_change.is_none() {
+            self.fold_hold(record);
+        }
+        if let Some(id) = superseded_submission {
+            // A lost removal can explain the requeue. The spending retry check above has
+            // already ruled out replacing a bound entry.
+            self.remove_queued_submission(id);
+        }
+        self.ledger_started = true;
         self.apply_queue(record);
         match (record, self.open_change) {
             (Record::ChangeAborted(aborted), Some(open)) if aborted.change == open => {
@@ -2593,6 +2916,20 @@ impl Operations {
             _ => {}
         }
         match record {
+            Record::QueuedAdmission(admission) => return self.apply_queued_admission(admission),
+            Record::QueuedSpendRetry(retry) => return self.apply_spend_retry(retry),
+            Record::BillingBinding(binding) => {
+                binding
+                    .check_transition(self.owner.billing_binding(), self.owner.episodes)
+                    .map_err(FoldError::BillingBinding)?;
+                self.owner.billing_binding = Some(Box::new(binding.clone()));
+                return Ok(());
+            }
+            Record::WriterOpened(_) => {
+                if let Some(id) = opening_agent_id {
+                    self.owner.opening_agent_id = Some(id.clone());
+                }
+            }
             Record::SessionAdopted(adopted) => {
                 if let Some(opening) = &adopted.opening {
                     let eligible = match opening.import_generation {
@@ -2811,6 +3148,9 @@ impl Operations {
             run.removals.clone_from(&applied.removals);
         }
         if let Record::Attempt(attempt) = record {
+            if let Some(pending) = pending_prepaid_refusal {
+                run.pending_prepaid_refusal = Some(pending);
+            }
             if attempt.run_id == run.run_id {
                 if let Some(usage) = attempt.stopped_usage {
                     run.usage.accumulate(&usage);
@@ -2875,7 +3215,12 @@ impl Operations {
                 }
             }
             Record::StepStart(start) => {
+                if start.answer_check == Some(true) {
+                    run.answer_check_step = Some(start.step_id);
+                }
                 let keeps_waiting = run.next_start_keeps_waiting();
+                let replaying_reminder = run.answer_check_step == Some(start.step_id)
+                    && run.completed_steps.checked_add(1) == Some(start.step_id);
                 run.step_request = None;
                 run.step_attempt = None;
                 run.step_mid = start.mid.clone();
@@ -2884,7 +3229,9 @@ impl Operations {
                 run.provider_call_started = true;
                 // A quota replay restarts the attempt but leaves pending input for the next new
                 // step. Older readers clear that input on every start, even this replay's.
-                if !keeps_waiting {
+                // A reminder goes out unchanged; a steer that arrived meanwhile waits for the
+                // next ordinary step so it is never placed with an optional request.
+                if !keeps_waiting && !replaying_reminder {
                     run.pending_steers.clear();
                 }
                 run.account_limit_pause = None;
@@ -2924,6 +3271,7 @@ impl Operations {
                         extendable: step.limiting_stop_met != Some(true),
                     });
                 }
+                run.step_spend_question = None;
             }
             Record::BatchStart(batch) => {
                 if run
@@ -3074,6 +3422,13 @@ impl Operations {
                 }
             }
             Record::AuthRefrozen(refrozen) if refrozen.run_id == run.run_id => {
+                if run
+                    .pending_prepaid_refusal
+                    .as_ref()
+                    .is_some_and(|pending| pending.matches_refreeze(&refrozen.auth_selection))
+                {
+                    run.pending_prepaid_refusal = None;
+                }
                 run.refrozen_auth = Some(refrozen.auth_selection.clone());
             }
             Record::Warmed(warmed)
@@ -3169,7 +3524,9 @@ impl Operations {
                 }
             },
             Record::RunEnd(end) => {
+                run.step_spend_question = None;
                 run.account_limit_pause = None;
+                run.pending_prepaid_refusal = None;
                 run.finished = Some(end.reason);
                 run.retries_used = end.retries_used;
                 run.pending_steers.clear();

@@ -434,6 +434,8 @@ pub use connection::serve_connection_with_llm_tools;
 #[path = "serve_live_upgrade.rs"]
 mod live_upgrade;
 pub use live_upgrade::serve_supervised;
+mod startup_block;
+pub use startup_block::{serve_blocked, StartupBlock};
 #[path = "serve_health_reasons.rs"]
 mod health_reasons;
 #[path = "serve_route_request.rs"]
@@ -442,6 +444,8 @@ mod route_request;
 mod serve_adopt;
 #[path = "serve_promote.rs"]
 mod serve_promote;
+#[path = "serve_stop_all.rs"]
+mod serve_stop_all;
 #[cfg(test)]
 pub(crate) use health_reasons::{note_catalog_absence, Faults};
 use route_request::execute_route_request_inner;
@@ -449,6 +453,7 @@ use route_request::execute_route_request_inner;
 #[path = "serve_accepting_drain.rs"]
 mod accepting_drain;
 mod awaited_account;
+mod bind_payer;
 #[path = "serve/block_order.rs"]
 mod block_order;
 mod dispatch_lane;
@@ -460,7 +465,7 @@ mod request_terminal;
 #[path = "serve_run_ids.rs"]
 mod run_ids;
 use request_access::{
-    authorize_route_request, check_access, is_session_read, only_reads, promotes,
+    authorize_route_request, check_access, is_session_read, only_reads, promotes, stops_everything,
 };
 mod send_plan;
 use run_ids::{mint_run_id, run_id_for_import};
@@ -484,9 +489,7 @@ use request_terminal::{
     REQUEST_TERMINAL,
 };
 
-/// What a `route.bind` said about its caller beyond the session identity. Both values are
-/// recorded on the `RunStarted` of every send or import made over the route, and neither keys
-/// anything: the same session bound with different observations is still one lineage.
+/// What a `route.bind` said about its caller beyond the session address.
 #[derive(Debug, Clone, Default, PartialEq)]
 struct BindObservation {
     /// Actual route target, independent of a role declaration on a management route.
@@ -505,6 +508,8 @@ struct BindObservation {
     /// The daemon's scope stamp on the bind, or why there is none. Every send over the route
     /// carries it to admission, which decides the owner check and the scope to freeze.
     scope: broca_protocol::SendScope,
+    /// Proof for replacement receipt lookup only. It never becomes frozen scope or payer data.
+    opening_agent_id: Option<broca_session_store::OpeningAgentId>,
     /// The session folder and project id on the bind's scope stamp, `None` on an unstamped
     /// bind. New scoped pairs take its workdir as their storage root; existing pairs keep
     /// their inventory root. Project id remains attribution only.
@@ -517,92 +522,16 @@ struct BindObservation {
     call_mode: Option<subc_protocol::call_mode::CallMode>,
 }
 
-/// Preserve the scope identity, including the agent and run identifiers of an agent-run scope
-/// and its opener. The scoped bind establishes that the daemon allowed
-/// this opener to use the scope, either as its owner or as another module allowed to open
-/// routes under it. `owner_authorized` describes the scope owner's authority, not the opener's;
-/// that flag alone grants no permission, nor do agent delegation attributes.
-fn to_bind_scope(
-    stamp: &subc_protocol::scope::ScopeStamp,
-    principal: Option<&subc_protocol::Principal>,
-) -> broca_protocol::BindScope {
-    let flow_id = stamp.attributes.flow_id.clone();
-    let run_id = stamp.attributes.run_id.clone();
-    let agent_id = run_id
-        .as_ref()
-        .or(flow_id.as_ref())
-        .and(stamp.attributes.agent_id.as_ref())
-        .cloned();
-    let sender = flow_id
-        .as_ref()
-        .or(run_id.as_ref())
-        .and(principal)
-        .map(to_bind_principal);
-    broca_protocol::BindScope {
-        scope: broca_protocol::SessionScope {
-            owner: to_bind_principal(&stamp.owner),
-            agent_id_frozen: false,
-            scope_ref: stamp.scope_ref.clone(),
-            scope_epoch: stamp.scope_epoch,
-            flow_id,
-            sender,
-            agent_id,
-            run_id,
-        },
-        kind: match stamp.kind {
-            subc_protocol::scope::ScopeKind::Head => broca_protocol::ScopeKind::Head,
-            subc_protocol::scope::ScopeKind::Worker => broca_protocol::ScopeKind::Worker,
-            subc_protocol::scope::ScopeKind::Ephemeral => broca_protocol::ScopeKind::Ephemeral,
-            _ => broca_protocol::ScopeKind::Other,
-        },
-        parent: stamp.parent.as_ref().map(|parent| {
-            Box::new(broca_protocol::ScopeParent {
-                owner: to_bind_principal(&parent.owner),
-                scope_ref: parent.scope_ref.clone(),
-                scope_epoch: parent.scope_epoch,
-            })
-        }),
-        parent_state: stamp.parent_state.map(|state| match state {
-            subc_protocol::scope::ParentState::Linked => broca_protocol::ParentState::Linked,
-            subc_protocol::scope::ParentState::Pending => broca_protocol::ParentState::Pending,
-            subc_protocol::scope::ParentState::Ended => broca_protocol::ParentState::Ended,
-        }),
-        owner_authorized: stamp.owner_authorized,
-    }
-}
-
-/// What a bind says about scopes, given whether the daemon advertises `scopes/v1`. A stamp is
-/// kept whatever the advertisement says: only a daemon that admits scoped routes can stamp one.
-fn bind_send_scope(
-    stamp: Option<&subc_protocol::scope::ScopeStamp>,
-    daemon_scopes: bool,
-    principal: Option<&subc_protocol::Principal>,
-) -> broca_protocol::SendScope {
-    match stamp {
-        Some(stamp) => broca_protocol::SendScope::Stamped(to_bind_scope(stamp, principal)),
-        None if daemon_scopes => broca_protocol::SendScope::Unstamped,
-        None => broca_protocol::SendScope::DaemonWithoutScopes,
-    }
-}
-
-/// Carry the daemon's principal into broca's own type. The match is exhaustive on purpose: a
-/// principal kind added to subc fails to compile here until someone decides how to record it.
-fn to_bind_principal(principal: &subc_protocol::Principal) -> broca_protocol::BindPrincipal {
-    match principal {
-        subc_protocol::Principal::Reserved { module_id } => {
-            broca_protocol::BindPrincipal::Reserved {
-                module_id: module_id.clone(),
-            }
-        }
-        subc_protocol::Principal::Direct => broca_protocol::BindPrincipal::Direct,
-        subc_protocol::Principal::Unverified => broca_protocol::BindPrincipal::Unverified,
-    }
-}
+mod bind_scope;
+#[cfg(test)]
+use bind_scope::to_bind_scope;
+use bind_scope::{attested_opening_name, bind_send_scope, to_bind_principal};
 
 /// Per-route binding state: which session a route channel is bound to, plus a per-channel
 /// cancel for a live subscribe stream on that channel (cancelled on the route's GOODBYE so
 /// an explicit unsubscribe tears the forward task down promptly).
 struct Routes {
+    startup_block: Option<StartupBlock>,
     drain: accepting_drain::Drain,
     /// The settings gate, when broca registered through it (`settings::gate`).
     gate: Option<Arc<crate::settings::gate::Gate>>,
@@ -617,6 +546,7 @@ struct Routes {
     by_channel: std::collections::HashMap<u16, (u32, BrocaBindIdentity, BindObservation)>,
     pending_binds: std::collections::HashMap<u16, (u32, CancellationToken)>,
     bind_tasks: JoinSet<BindCompletion>,
+    bind_payer: bind_payer::Registration,
     subscribe_cancel: std::collections::HashMap<u16, Arc<SubscriptionSlot>>,
     agent_data_cancel: std::collections::HashMap<u16, CancellationToken>,
     dispatch_lanes: std::collections::HashMap<BrocaBindIdentity, Arc<DispatchLane>>,
@@ -635,6 +565,7 @@ struct Routes {
 impl Routes {
     fn new(daemon_scopes: bool) -> Self {
         Self {
+            startup_block: None,
             drain: accepting_drain::Drain::default(),
             gate: None,
             agent_data: None,
@@ -644,6 +575,7 @@ impl Routes {
             by_channel: std::collections::HashMap::new(),
             pending_binds: std::collections::HashMap::new(),
             bind_tasks: JoinSet::new(),
+            bind_payer: bind_payer::Registration::default(),
             subscribe_cancel: std::collections::HashMap::new(),
             agent_data_cancel: std::collections::HashMap::new(),
             dispatch_lanes: std::collections::HashMap::new(),
@@ -766,6 +698,7 @@ struct BindCompletion {
     /// A `compaction-runner/v1` route's `bind` refusal (its encoded error body). The route is
     /// acknowledged only after the runner accepts the caller as the session's provider.
     role_refusal: Option<Vec<u8>>,
+    payer: bind_payer::Completion,
 }
 
 impl SubscriptionSlot {
@@ -1683,6 +1616,20 @@ async fn handle_control_request(
             ..
         } => {
             stall::method_context(1);
+            // Refuse the bind itself, including sessionless tools and agent moves. There is
+            // no caller or request mode that may open a partly restored store.
+            if let Some(reason) = routes.startup_block {
+                return send_error(
+                    writer,
+                    frame.header.ver,
+                    0,
+                    0,
+                    frame.header.corr,
+                    reason.code,
+                    reason.summary,
+                )
+                .await;
+            }
             let role = match bind_target_role(
                 &target,
                 role_versions.as_ref(),
@@ -1731,6 +1678,7 @@ async fn handle_control_request(
                 )),
                 principal: principal_observation,
                 scope: bind_send_scope(scope.as_ref(), routes.daemon_scopes, principal.as_ref()),
+                opening_agent_id: scope.as_ref().and_then(attested_opening_name),
                 stamped_project: scope
                     .as_ref()
                     .map(crate::scope_workdir::StampedProject::from_stamp),
@@ -1778,6 +1726,9 @@ async fn handle_control_request(
                 .await;
             }
             let cancel = CancellationToken::new();
+            let payer = routes
+                .bind_payer
+                .candidate(&target, role, &identity, &bind, scope);
             if let Some((_, previous)) = routes
                 .pending_binds
                 .insert(route_channel, (epoch, cancel.clone()))
@@ -1794,6 +1745,7 @@ async fn handle_control_request(
                 cancel,
                 refusal: Ok(None),
                 role_refusal: None,
+                payer: bind_payer::Completion::new(payer.is_some()),
             };
             // Keep the bind unacknowledged until its history authorizes the stamp. The read
             // runs off ingress so a slow session log/store cannot hide health probes or GOODBYE.
@@ -1801,10 +1753,10 @@ async fn handle_control_request(
                 let registry = health_registry.clone();
                 routes
                     .bind_tasks
-                    .spawn(async move { authorize_bind(completed, registry).await });
+                    .spawn(async move { authorize_bind(completed, registry, payer).await });
                 return Ok(());
             }
-            finish_bind(completed, writer, routes).await
+            finish_bind(completed, writer, routes, health_registry).await
         }
         // Health probes read only in-memory gauges stamped by normal dependency calls. A probe
         // must never add catalog, vault, log, lease, or store IO to an already degraded daemon.
@@ -1845,7 +1797,15 @@ async fn handle_control_request(
             let catalog_health = reasons.catalog;
             let retention_unreadable = reasons.retention_unreadable;
             let held_runtime = reasons.held_runtime;
-            let (status, detail, summary) = reasons.faults.report(reasons.catalog_info);
+            let (status, detail, summary) = if let Some(reason) = routes.startup_block {
+                (
+                    subc_protocol::session::HealthStatus::Failing,
+                    Some(reason.code.into()),
+                    Some(reason.summary.into()),
+                )
+            } else {
+                reasons.faults.report(reasons.catalog_info)
+            };
             let (stale_epoch_drops, unmatched_terminal_drops) = broca_subc::FRAME_DROPS.counts();
             // EVERY FIGURE BELOW IS THIS PROCESS DESCRIBING ITSELF: in-memory counters and
             // gauges this same process wrote. That is what makes the probe cheap, and it bounds
@@ -1965,6 +1925,12 @@ async fn handle_control_request(
             // Which deployment key the session store is opened with, and whether it has
             // loaded: while it hasn't, sessions kept there are refused `key_unavailable`.
             metrics["store"] = crate::store_key::health();
+            if let Some(health) = health_registry
+                .spending_card_startup()
+                .and_then(|startup| startup.health())
+            {
+                metrics["ended_cards"] = health;
+            }
             // The daemon's settings broca runs on, and the changed fields that wait for its next
             // start; null when broca read its settings file.
             metrics["settings"] =
@@ -2118,8 +2084,32 @@ where
 }
 
 async fn authorize_bind(
-    mut completed: BindCompletion,
+    completed: BindCompletion,
     registry: LineageRegistry,
+    payer: Option<bind_payer::Candidate>,
+) -> BindCompletion {
+    let deadline = payer.as_ref().map(bind_payer::Candidate::start_window);
+    #[cfg(test)]
+    let before_result = payer
+        .as_ref()
+        .and_then(bind_payer::Candidate::before_result);
+    let completed = authorize_bind_inner(completed, &registry, payer.zip(deadline)).await;
+    #[cfg(test)]
+    {
+        let mut completed = completed;
+        if let Some(pause) = before_result {
+            completed.payer.result_pause = pause.wait().await.then_some(pause);
+        }
+        completed
+    }
+    #[cfg(not(test))]
+    completed
+}
+
+async fn authorize_bind_inner(
+    mut completed: BindCompletion,
+    registry: &LineageRegistry,
+    payer: Option<(bind_payer::Candidate, tokio::time::Instant)>,
 ) -> BindCompletion {
     // A scoped bind that reserves a new session address records its scope's owner and ref with
     // it, so until the session's first send is admitted only that scope can start it.
@@ -2151,10 +2141,20 @@ async fn authorize_bind(
         }
     }
     if let broca_protocol::SendScope::Stamped(stamp) = &completed.bind.scope {
-        let check = registry.bind_adoption_refusal(
+        let captured = if let Some((candidate, _)) = &payer {
+            if completed.cancel.is_cancelled() {
+                return completed;
+            }
+            Some(candidate.capture(registry, &completed.identity).await)
+        } else {
+            None
+        };
+        let check = bind_payer::check_adoption(
+            registry,
             &completed.identity,
             completed.bind.principal.as_ref(),
             stamp,
+            captured,
         );
         // A panic in the check refuses this bind as transient, through the same reply as an
         // unreadable history, instead of leaving the bind unanswered.
@@ -2169,7 +2169,15 @@ async fn authorize_bind(
                 Err(ServeError::Transient(REQUEST_PANICKED_MESSAGE.into()))
             }
         };
-        completed.refusal = refusal;
+        completed.refusal = match refusal {
+            Ok((None, Some(checked))) => {
+                let (candidate, deadline) = payer.expect("owner check requires a candidate");
+                candidate
+                    .observe(registry, &mut completed, checked, deadline)
+                    .await
+            }
+            other => other.map(|(refusal, _)| refusal),
+        };
     }
     if completed.bind.role == RouteRole::CompactionRunner && matches!(completed.refusal, Ok(None)) {
         // The runner checks that the attested caller is this session's compaction provider
@@ -2191,8 +2199,15 @@ async fn finish_bind(
     completed: BindCompletion,
     writer: &EgressSender<Frame>,
     routes: &mut Routes,
+    registry: &LineageRegistry,
 ) -> Result<(), ServeIoError> {
-    if completed.cancel.is_cancelled() {
+    if completed.cancel.is_cancelled()
+        || (completed.payer.is_candidate()
+            && !routes
+                .pending_binds
+                .get(&completed.channel)
+                .is_some_and(|(epoch, _)| *epoch == completed.epoch))
+    {
         return Ok(());
     }
     routes.pending_binds.remove(&completed.channel);
@@ -2253,26 +2268,26 @@ async fn finish_bind(
         )
         .await;
     }
-    // The whole bind triple, not only the session: a caller that reads back under the wrong
-    // harness or root addresses a different (often empty) log, and only this line shows it.
-    tracing::debug!(target: "wire.ingress", stage = "bound", channel = completed.channel,
-        epoch = completed.epoch, session = %completed.identity.session,
-        harness = %completed.identity.harness, project_root = %completed.identity.project_root.display(),
-        "module route bound");
-    if let Some(cancel) = routes.agent_data_cancel.remove(&completed.channel) {
-        cancel.cancel();
+    if let Err(error) = completed
+        .payer
+        .publish(
+            registry,
+            routes,
+            completed.channel,
+            (completed.epoch, completed.identity, completed.bind),
+        )
+        .await
+    {
+        return send_serve_error(
+            writer,
+            completed.header.ver,
+            0,
+            0,
+            completed.header.corr,
+            &error,
+        )
+        .await;
     }
-    // Any subscription slot on this channel belongs to the generation being replaced: a stream
-    // for the new generation can open only after this publication. The old generation's GOODBYE
-    // is ignored once the new one is published, so retiring its stream here is the only point
-    // where it ends before the replacement route itself closes.
-    if let Some(slot) = routes.subscribe_cancel.remove(&completed.channel) {
-        slot.route.cancel();
-    }
-    routes.by_channel.insert(
-        completed.channel,
-        (completed.epoch, completed.identity, completed.bind),
-    );
     let body = serde_json::to_vec(&ModuleControlResponse::RouteBindAck {})
         .map_err(|e| ServeIoError(e.to_string()))?;
     let response = Frame::build_with_version(
@@ -2639,13 +2654,15 @@ where
             if method == OP_RETRACT {
                 log_refused_retract(&session, retract_submission_id(params), &refused_send_code(&error));
             }
-            return send_serve_error(&writer, ver, channel, epoch, corr, &error).await;
+            return Box::pin(serve_stop_all::refuse_early(
+                &writer, (ver, channel, epoch, corr), &session, handler.as_ref(), (method, params), error,
+            )).await;
         }
         let write = matches!(
             method,
             OP_SEND | OP_WARM | OP_IMPORT | OP_INSTALL_VIEW | OP_CANCEL | OP_RETRACT | OP_ADOPT | OP_REFRESH | OP_REFRESH_POLICY | OP_FLUSH_PREFIX | OP_RELEASE
         );
-        let write = write || matches!(method, "session.upload_begin" | "session.upload_append" | "session.upload_commit") || promotes(method);
+        let write = write || matches!(method, "session.upload_begin" | "session.upload_append" | "session.upload_commit") || promotes(method) || stops_everything(method);
         let session_read = is_session_read(method);
         if write || session_read {
             let migration = {
@@ -2660,7 +2677,9 @@ where
                 if method == OP_RETRACT {
                     log_refused_retract(&session, retract_submission_id(params), &refused_send_code(&error));
                 }
-                return send_serve_error(&writer, ver, channel, epoch, corr, &error).await;
+                return Box::pin(serve_stop_all::refuse_early(
+                    &writer, (ver, channel, epoch, corr), &session, handler.as_ref(), (method, params), error,
+                )).await;
             }
         }
         count_management_operation(method);
@@ -3433,6 +3452,8 @@ const CONTEXT_CEILING_REFUSAL: (&str, broca_protocol::ErrorClass) = (
     cortexkit_role_llm_runner::errors::CONTEXT_CEILING,
     broca_protocol::ErrorClass::ContextOverflow,
 );
+const REPLACED_CHAT_OUTCOME_UNKNOWN_REFUSAL: (&str, broca_protocol::ErrorClass) =
+    ("outcome_unknown", broca_protocol::ErrorClass::Permanent);
 
 fn refused_send_code(error: &ServeError) -> String {
     match error {
@@ -3442,6 +3463,7 @@ fn refused_send_code(error: &ServeError) -> String {
         ServeError::Upload(error) => error.code.into(),
         ServeError::ContextCeiling(_) => CONTEXT_CEILING_REFUSAL.0.into(),
         ServeError::UnknownSend => cortexkit_role_llm_runner::errors::UNKNOWN_SEND.into(),
+        ServeError::ReplacedChatOutcomeUnknown => REPLACED_CHAT_OUTCOME_UNKNOWN_REFUSAL.0.into(),
         ServeError::UnknownSession => cortexkit_role_llm_runner::errors::UNKNOWN_SESSION.into(),
         ServeError::HarnessFrozen | ServeError::SessionMoving { .. } => "session_moving".into(),
         ServeError::SessionMoved { .. } | ServeError::SessionArchived { .. } => {
@@ -3530,6 +3552,9 @@ fn refused_send_class(error: &ServeError) -> &'static str {
     match error {
         ServeError::HistoryRewriting => shared_class_name(HISTORY_REWRITING_REFUSAL.1),
         ServeError::ContextCeiling(_) => shared_class_name(CONTEXT_CEILING_REFUSAL.1),
+        ServeError::ReplacedChatOutcomeUnknown => {
+            shared_class_name(REPLACED_CHAT_OUTCOME_UNKNOWN_REFUSAL.1)
+        }
         ServeError::Upload(error) => shared_class_name(error.error_class()),
         ServeError::Open(_, Some(class)) => shared_class_name(*class),
         ServeError::SessionAddress(error) => session_address_error_class(error),
@@ -3882,6 +3907,12 @@ async fn send_serve_error(
             return send_error_body(writer, ver, channel, epoch, corr, body).await;
         }
         ServeError::UnknownSend => cortexkit_role_llm_runner::errors::UNKNOWN_SEND,
+        ServeError::ReplacedChatOutcomeUnknown => {
+            let (code, class) = REPLACED_CHAT_OUTCOME_UNKNOWN_REFUSAL;
+            let body = ErrorBody::new(code, err.to_string())
+                .with_detail(serde_json::json!({"class": class}));
+            return send_error_body(writer, ver, channel, epoch, corr, body).await;
+        }
         ServeError::UnknownSession => cortexkit_role_llm_runner::errors::UNKNOWN_SESSION,
         ServeError::UnknownRun(_) => broca_wire::UNKNOWN_RUN,
         ServeError::TagReadRefused { code, .. } => code,
@@ -4851,6 +4882,12 @@ mod queued_admission_tests;
 #[cfg(test)]
 #[path = "serve_tests.rs"]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::ReplacedChatRig;
+
+#[cfg(test)]
+#[path = "serve_subscription_history_tests.rs"]
+mod subscription_history_tests;
 
 #[cfg(test)]
 #[path = "serve_bus_health_tests.rs"]

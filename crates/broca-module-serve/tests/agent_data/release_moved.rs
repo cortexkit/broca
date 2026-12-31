@@ -107,6 +107,7 @@ async fn refusals(
             json!({"sha256": "0", "offset": 0, "length": 0}),
         ),
         ("session.promote", json!({"submission_id": "s1"})),
+        ("session.stop_all", json!({"request_id": "stop"})),
         (
             "session.refresh_policy",
             json!({"generation": 1, "policy": "next_view", "send_id": "p1"}),

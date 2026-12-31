@@ -289,6 +289,7 @@ pub(super) async fn crash_attempt<W: Writer>(
         }),
         estimated: vec!["input_tokens".into()],
         stopped_after_start: Some(true),
+        prepaid_refusal: None,
     }))))
 }
 

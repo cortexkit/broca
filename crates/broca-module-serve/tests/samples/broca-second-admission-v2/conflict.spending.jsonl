@@ -1,0 +1,1 @@
+{"request":{"method":"budget.verdict","params":{"credential_id":"apikey:deepseek","est_cost_nanos":2256000,"hold_id":"example-hold-2","kind":"model","request_id":"example-run:step-1"}},"reply":{"result":{"decision":"allow","hold_expires_at_ms":1800000000000,"hold_id":"example-hold-2"}}}

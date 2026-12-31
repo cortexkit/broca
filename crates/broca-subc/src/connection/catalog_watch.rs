@@ -17,8 +17,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use subc_control::{
-    CatalogEntry, CatalogWatchRequest, CatalogWatchResponse, ClientControlRequest,
-    ClientControlResponse,
+    CatalogEntry, CatalogListReply, CatalogWatchRequest, CatalogWatchResponse, ClientControlRequest,
 };
 use subc_protocol::{ErrorBody, Flags, Frame, FrameType, Priority, FLAG_SUBSCRIPTION};
 use tokio::sync::mpsc;
@@ -123,6 +122,38 @@ impl SubcConnection {
             self.read_catalog_entries()
                 .await
                 .map(|(_, _, entries)| entries)
+        })
+        .await
+    }
+
+    /// Read the installation facts from the same unfiltered reply as the owner
+    /// lookup. A restarting process may inherit the previous process's routing
+    /// declarations, but those do not say what is now installed or enabled.
+    /// The last value says whether this list can establish absence of the
+    /// capability. `None` identifies older services that don't report completeness.
+    pub async fn catalog_installation(
+        &self,
+        capability: &str,
+    ) -> ConnResult<(Vec<CatalogEntry>, bool, Option<bool>)> {
+        let deadline = tokio::time::Instant::now() + super::RESPONSE_TIMEOUT;
+        self.read_during_upgrade(deadline, "catalog.list", || async {
+            let (on, mut reply) = self.read_catalog_frame().await?;
+            let mut unknown = false;
+            let installed = reply.modules.iter().any(|entry| {
+                if entry.configured_enabled == Some(false) {
+                    return false;
+                }
+                // Only startup can still supply a missing declaration. An unrelated
+                // failed or stopped module must not delay every spending check.
+                unknown |=
+                    super::catalog_history::is_transitioning(entry) && entry.capabilities.is_none();
+                crate::catalog_entry_provides(entry, capability)
+            });
+            let complete = reply
+                .catalog_complete
+                .map(|all| all && (installed || !unknown));
+            self.observe_roster(on, &mut reply, true)?;
+            Ok((reply.modules, installed, complete))
         })
         .await
     }
@@ -266,6 +297,35 @@ impl SubcConnection {
     }
 
     async fn read_catalog_entries(&self) -> ConnResult<(ConnToken, u64, Vec<CatalogEntry>)> {
+        let (on, mut reply) = self.read_catalog_frame().await?;
+        self.observe_roster(on, &mut reply, false)?;
+        Ok((on, reply.generation, reply.modules))
+    }
+
+    fn observe_roster(
+        &self,
+        on: ConnToken,
+        reply: &mut CatalogListReply,
+        require_current: bool,
+    ) -> ConnResult<()> {
+        let mut current = self.shared.current.lock().unwrap();
+        if current.runtime.conn != on || !current.active {
+            return Err(ConnError::Transport(
+                "catalog.list reply arrived on a disconnected socket".into(),
+            ));
+        }
+        if require_current && reply.generation < current.catalog_history.generation() {
+            return Err(ConnError::Transport(
+                "a newer catalog.list reply arrived first".into(),
+            ));
+        }
+        current
+            .catalog_history
+            .observe(reply.generation, &mut reply.modules);
+        Ok(())
+    }
+
+    async fn read_catalog_frame(&self) -> ConnResult<(ConnToken, CatalogListReply)> {
         let body = serde_json::to_vec(&ClientControlRequest::CatalogList { module_id: None })
             .map_err(|e| ConnError::Transport(e.to_string()))?;
         let corr = self.next_corr();
@@ -281,26 +341,9 @@ impl SubcConnection {
                 super::RESPONSE_TIMEOUT,
             )
             .await?;
-        match serde_json::from_slice::<ClientControlResponse>(&frame.body) {
-            Ok(ClientControlResponse::CatalogList {
-                generation,
-                mut modules,
-                ..
-            }) => {
-                let mut current = self.shared.current.lock().unwrap();
-                if current.runtime.conn != runtime.conn || !current.active {
-                    return Err(ConnError::Transport(
-                        "catalog.list reply arrived on a disconnected socket".into(),
-                    ));
-                }
-                current.catalog_history.observe(generation, &mut modules);
-                Ok((runtime.conn, generation, modules))
-            }
-            Ok(other) => Err(ConnError::Protocol(format!(
-                "unexpected catalog.list reply: {other:?}"
-            ))),
-            Err(e) => Err(ConnError::Protocol(format!("decode catalog.list: {e}"))),
-        }
+        let reply = serde_json::from_slice::<CatalogListReply>(&frame.body)
+            .map_err(|error| ConnError::Protocol(format!("decode catalog.list: {error}")))?;
+        Ok((runtime.conn, reply))
     }
 
     /// The newest catalog read on the socket new requests go to now.

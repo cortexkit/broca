@@ -26,7 +26,7 @@ use broca_protocol::{
 use broca_session_loop::account_move::{AccountContinue, Answer, Move, Refusal, Wall};
 use broca_session_loop::parts::MemoryParts;
 use broca_session_loop::run::{AccountReports, Seams};
-use broca_session_loop::writer::Writer;
+use broca_session_loop::writer::{SendRecords, Writer};
 use broca_session_store::backend::{MemoryBackend, SessionAddr};
 use broca_session_store::fold::conversation::Conversation;
 use broca_session_store::fold::operations::Operations;
@@ -708,7 +708,22 @@ impl Writer for Logging<'_, '_> {
         Writer::caught_up(&mut *self.session).await
     }
 
-    async fn send_records(&mut self, submission_id: &str) -> Result<Vec<Record>, SessionError> {
+    fn names_selected_turn(&self) -> bool {
+        Writer::names_selected_turn(&*self.session)
+    }
+
+    fn names_refusal_mode(&self) -> bool {
+        Writer::names_refusal_mode(&*self.session)
+    }
+
+    fn watch_queue_boundary(
+        &self,
+        submission_ids: &[&str],
+    ) -> broca_session_loop::writer::QueueBoundary {
+        Writer::watch_queue_boundary(&*self.session, submission_ids)
+    }
+
+    async fn send_records(&mut self, submission_id: &str) -> Result<SendRecords, SessionError> {
         Writer::send_records(&mut *self.session, submission_id).await
     }
 
@@ -758,6 +773,10 @@ impl Writer for Logging<'_, '_> {
 
     fn session_id(&self) -> String {
         Writer::session_id(&*self.session)
+    }
+
+    fn account_history(&self) -> broca_session_store::codec::Id128 {
+        Writer::account_history(&*self.session)
     }
 
     fn next_seq(&self) -> u64 {

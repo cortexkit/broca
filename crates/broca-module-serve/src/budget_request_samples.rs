@@ -31,6 +31,14 @@ use subc_protocol::{Frame, FrameType, RouteTarget};
 use subc_transport::connection_file::{ConnectionInfo, Endpoint, SCHEMA_VERSION};
 use tokio::sync::{mpsc, oneshot};
 
+#[path = "checked_spend_tests.rs"]
+mod checked_spend_tests;
+#[path = "late_grant_tests.rs"]
+mod late_grant_tests;
+
+#[path = "ended_cards/tests.rs"]
+mod ended_cards_tests;
+
 const RUN: &str = "example-budget-run";
 const FIRST_EXTENSION: &str = "example-budget-run:step-1";
 const EXTENSION: &str = "example-budget-run:step-2";
@@ -448,6 +456,7 @@ mod spending {
         budget: Accounts,
         offer: Mutex<Option<Model>>,
         adopted: Mutex<Vec<AuthSelection>>,
+        admission_id: String,
     }
 
     #[async_trait::async_trait]
@@ -456,9 +465,14 @@ mod spending {
             assert_eq!(wall.step_id, 1);
             assert_eq!(wall.account, "first-account");
             assert_eq!(wall.selection.auth_method.as_deref(), Some("apikey"));
+            let request = broca_module_serve::account_routing::continue_request(wall).unwrap();
+            assert_eq!(request.admission_id, self.admission_id);
             if let Some(provider) = self.offer.lock().unwrap().take() {
+                let mut selection = routed("next-account");
+                selection.account_decision.as_mut().unwrap().admission_id =
+                    Some(self.admission_id.clone());
                 Answer::Move(Box::new(Move {
-                    selection: routed("next-account"),
+                    selection,
                     account: "next-account".into(),
                     valid_until_ms: NOW + 60_000,
                     render: None,
@@ -1103,7 +1117,7 @@ mod spending {
             ] {
                 facts[key] = value;
             }
-            owner.install(facts);
+            owner.install(facts.clone());
             *owner.deny.lock().unwrap() = Some(EXTENSION);
             let model = Model {
                 render: json!({"speed":"fast"}),
@@ -1143,6 +1157,20 @@ mod spending {
                 assert_eq!(run.records().await, before);
                 assert_eq!(*model.sent.lock().unwrap(), [StepId(1)]);
             }
+            // A repeat needs a complete price for the saved mode and context. Take
+            // away the reasoning price after the first quote, leaving the other bands.
+            let mut missing = facts.clone();
+            let rates = missing.as_object_mut().unwrap();
+            rates.remove("rate.reasoning.mode.fast");
+            rates.remove("rate.reasoning.above_context.10.mode.fast");
+            owner.install(missing);
+            let before = run.records().await;
+            let waiting = run.resume(&model, &accounts).await;
+            assert_eq!(waiting.paused, Some(PauseReason::SpendLimit));
+            assert_eq!(owner.requests().len(), 3);
+            assert_eq!(run.records().await, before);
+            assert_eq!(*model.sent.lock().unwrap(), [StepId(1)]);
+            owner.install(facts);
             let finished = run.resume(&model, &accounts).await;
             assert!(finished.paused.is_none());
             assert_eq!(*model.sent.lock().unwrap(), [StepId(1), StepId(2)]);
@@ -1341,14 +1369,13 @@ mod spending {
         }
     }
 
-    /// A step that was refused is asked about again in the form of its first question, whatever
-    /// the catalog or the owner says by then, in this process and after a restart.
+    /// Keep the first question's form across a refusal and a restart. A priced question
+    /// waits for a complete price, even when the first attempt required a zero estimate.
     #[tokio::test]
     async fn spend_limit_a_repeated_question_keeps_its_form() {
         for cold in [false, true] {
             // Asked without an estimate, and then the catalog learns the price.
-            // Asked with one because the owner took no other form, and then the
-            // catalog learns the price and the owner starts taking both forms.
+            // Asked with a price, or with a zero estimate because the owner rejects unpriced questions.
             for (takes, before, after, first, again) in [
                 (
                     true,
@@ -1356,6 +1383,13 @@ mod spending {
                     catalog_facts(),
                     question(FIRST_UNPRICED, None),
                     question(FIRST_UNPRICED, None),
+                ),
+                (
+                    true,
+                    catalog_facts(),
+                    catalog_facts(),
+                    question(FIRST_EXTENSION, Some(50_000)),
+                    question(FIRST_EXTENSION, Some(50_000)),
                 ),
                 (
                     false,
@@ -1385,24 +1419,44 @@ mod spending {
                 let mut expected = vec![question(RUN, Some(0)), first];
                 assert_eq!(owner.asked(), expected, "{label}");
 
-                owner.install(after);
                 owner.takes_unpriced.store(true, SeqCst);
                 if cold {
                     run.reload().await;
                     accounts = run.accounts();
-                    expected.push(question(RUN, Some(0)));
                 }
                 *owner.deny.lock().unwrap() = None;
-                if takes {
+                if again.1.is_none() {
                     // An older Spending Tracker may not understand the original
                     // unpriced question. Never change its id to get an answer.
+                    // A cold resume sends a zero-cost question to recover the existing hold.
+                    if cold {
+                        expected.push(question(RUN, Some(0)));
+                    }
                     owner.takes_unpriced.store(false, SeqCst);
                     let waiting = run.resume(&model, &accounts).await;
                     assert_eq!(waiting.paused, Some(PauseReason::SpendLimit), "{label}");
                     assert_eq!(owner.asked(), expected, "{label}");
                     assert!(model.sent.lock().unwrap().is_empty());
                     owner.takes_unpriced.store(true, SeqCst);
+                } else {
+                    let evidence = run.records().await;
+                    for missing in [
+                        unpriced_facts(),
+                        facts_without(&["rate.input"]),
+                        facts_without(&["rate.output"]),
+                    ] {
+                        owner.install(missing);
+                        let waiting = run.resume(&model, &accounts).await;
+                        assert_eq!(waiting.paused, Some(PauseReason::SpendLimit), "{label}");
+                        assert!(model.sent.lock().unwrap().is_empty(), "{label}");
+                        assert_eq!(owner.asked(), expected, "{label}");
+                        assert_eq!(run.records().await, evidence, "{label}");
+                    }
+                    if cold {
+                        expected.push(question(RUN, Some(0)));
+                    }
                 }
+                owner.install(after);
                 let finished = run.resume(&model, &accounts).await;
                 assert!(finished.paused.is_none(), "{label}");
                 assert_eq!(*model.sent.lock().unwrap(), [StepId(1)], "{label}");
@@ -2105,7 +2159,7 @@ mod spending {
     async fn spend_limit_cold_routing_move_revalidates_price_without_reauthorizing() {
         use broca_session_store::record::SpendLimitQuestion;
 
-        for priced in [false, true] {
+        for (priced, legacy_id) in [(false, false), (true, false), (true, true)] {
             let owner = Arc::new(Owner::new());
             let mut run = Run::new(owner.clone()).await;
             let model = Model {
@@ -2114,11 +2168,19 @@ mod spending {
                 ..Model::default()
             };
             let mut admission = run.admission(ALIAS, Some(VENDOR), "apikey", &model);
-            admission.auth_selection = Some(routed("first-account"));
+            let admission_id = broca_records::admission_id::second_admission_id(RUN, 1);
+            let selection = |account| {
+                let mut selection = routed(account);
+                selection.account_decision.as_mut().unwrap().admission_id =
+                    Some(admission_id.clone());
+                selection
+            };
+            admission.auth_selection = Some(selection("first-account"));
             let accounts = Continuation {
                 budget: run.accounts(),
                 offer: Mutex::default(),
                 adopted: Mutex::default(),
+                admission_id: admission_id.clone(),
             };
             let result = run.start(&model, &accounts, admission).await;
             assert_eq!(result.paused, Some(PauseReason::SpendLimit));
@@ -2127,14 +2189,33 @@ mod spending {
                 .iter()
                 .find_map(|(seq, record)| matches!(record, Record::Attempt(_)).then_some(*seq))
                 .unwrap();
-            assert!(records.iter().any(|(_, record)| matches!(record, Record::Pause(pause)
-                if pause.spend_limit.as_ref().is_some_and(|evidence|
-                    evidence.question == SpendLimitQuestion::RoutingContinuation { wall_attempt_seq: wall_seq }))));
+            let mut pause = records
+                .into_iter()
+                .find_map(|(_, record)| match record {
+                    Record::Pause(pause) => Some(pause),
+                    _ => None,
+                })
+                .unwrap();
+            let evidence = pause.spend_limit.as_mut().unwrap();
+            assert_eq!(
+                evidence.question,
+                SpendLimitQuestion::RoutingContinuation {
+                    wall_attempt_seq: wall_seq
+                }
+            );
+            assert_eq!(evidence.request_id, admission_id);
             assert_eq!(*model.sent.lock().unwrap(), [StepId(1)]);
             let requests = owner.requests();
             assert_eq!(requests.len(), 2);
             assert_extension(&requests[1], FIRST_EXTENSION, 290_000);
 
+            if legacy_id {
+                evidence.request_id = RUN.into();
+                run.session
+                    .append(&[Record::Pause(pause)], true)
+                    .await
+                    .unwrap();
+            }
             run.reload().await;
             if !priced {
                 let mut facts = catalog_facts();
@@ -2152,10 +2233,11 @@ mod spending {
                 budget: run.accounts(),
                 offer: Mutex::new(Some(moved)),
                 adopted: Mutex::default(),
+                admission_id: admission_id.clone(),
             };
             let result = run.resume(&model, &cold).await;
             assert!(result.paused.is_none());
-            assert_eq!(*cold.adopted.lock().unwrap(), [routed("next-account")]);
+            assert_eq!(*cold.adopted.lock().unwrap(), [selection("next-account")]);
             assert_eq!(
                 owner.requests(),
                 requests,
@@ -2170,6 +2252,154 @@ mod spending {
                     if end.error.as_ref().is_some_and(|error| error.parse()["provider_code"] == "service_tier_unavailable"))));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_saved_limit_blocks_the_first_paid_step_while_the_tracker_is_stopped() {
+        use broca_protocol::spend_budget::{Kind, LIMITS_KNOWN_CAPABILITY};
+        if !super::super::run_catalog_drift_child(
+            "budget_request_samples::spending::a_saved_limit_blocks_the_first_paid_step_while_the_tracker_is_stopped",
+        ) {
+            return;
+        }
+        let catalog = CatalogCache::empty();
+        catalog
+            .install_for_test(
+                serde_json::from_value(json!({
+                    "source": "test", "resolved_at_ms": 0, "catalog_version": 1,
+                    "models": {format!("{VENDOR}/{MODEL}"): catalog_facts()}
+                }))
+                .unwrap(),
+                broca_catalog::CatalogSource::Fusiform,
+            )
+            .unwrap();
+        let _catalog = super::super::install_catalog(Arc::new(catalog));
+        let mut observations = Vec::new();
+        for limited in [false, true] {
+            let root = fresh_vault_root("outage-first-model");
+            let make_client = |conn| {
+                Arc::new(
+                    Client::new(
+                        conn,
+                        BindIdentity::new(&root, "broca", "budget"),
+                        Arc::new(DaemonScopes(vec![])),
+                        Arc::default(),
+                    )
+                    .patient()
+                    .observe_limits(&root),
+                )
+            };
+            let (socket, exchanges, serving) = super::budget_socket_scripted(
+                &root,
+                1,
+                Some("running"),
+                &[LIMITS_KNOWN_CAPABILITY],
+                Arc::new(AtomicBool::new(limited)),
+                Arc::default(),
+            )
+            .await;
+            let first = make_client(socket);
+            let deadline = tokio::time::Instant::now() + first.bound();
+            let response = first
+                .batch_verdict(
+                    VerdictRequest::new("earlier:step-1", Kind::Model, 50_000),
+                    deadline,
+                )
+                .await;
+            let BudgetReply::Answer(answer) = response else {
+                panic!("expected a real budget reply")
+            };
+            assert_eq!(matches!(*answer, Verdict::Refuse { .. }), limited);
+            assert_eq!(first.must_wait(), limited);
+            if !limited {
+                assert!(first.release("earlier", HOLD.into()).await);
+            }
+            first.close_observer();
+            drop(first);
+            serving.await.unwrap();
+            assert_eq!(exchanges.lock().unwrap().len(), if limited { 1 } else { 2 });
+
+            let rosters = Arc::new(AtomicUsize::new(0));
+            let (socket, exchanges, serving) = super::budget_socket_scripted(
+                &root,
+                0,
+                Some("stopped"),
+                &[LIMITS_KNOWN_CAPABILITY],
+                Arc::default(),
+                rosters.clone(),
+            )
+            .await;
+            let stopped = make_client(socket);
+            let model = Model {
+                render: json!({}),
+                ..Model::default()
+            };
+            let mut run = Run::new(Arc::new(Owner::new())).await;
+            let admission = run.admission(ALIAS, Some(VENDOR), "apikey", &model);
+            let accounts = Accounts(Arc::new(RunBudget::new(
+                stopped.clone(),
+                run.identity.clone(),
+            )));
+            assert_eq!(stopped.must_wait(), limited);
+            let finished = run.start(&model, &accounts, admission).await;
+            assert_eq!(finished.paused, limited.then_some(PauseReason::SpendCheck));
+            if limited {
+                run.reload().await;
+                let paused = run.session.operations.run.as_ref().unwrap();
+                assert_eq!(paused.paused, Some(PauseReason::SpendCheck));
+                assert!(paused.finished.is_none());
+                let before = run.session.next_seq();
+                let waiting = run.resume(&model, &accounts).await;
+                assert_eq!(waiting.paused, Some(PauseReason::SpendCheck));
+                assert_eq!(
+                    run.session.next_seq(),
+                    before,
+                    "a lost reply renewed the wait"
+                );
+                assert!(model.sent.lock().unwrap().is_empty());
+            }
+            assert_eq!(stopped.must_wait(), limited);
+            assert!(exchanges.lock().unwrap().is_empty());
+            assert!(rosters.load(SeqCst) > 0);
+            observations.push((limited, model.sent.lock().unwrap().clone()));
+            drop(accounts);
+            stopped.close_observer();
+            drop(stopped);
+            serving.await.unwrap();
+            if limited {
+                let (socket, replies, serving) = super::budget_socket_scripted(
+                    &root,
+                    1,
+                    Some("running"),
+                    &[LIMITS_KNOWN_CAPABILITY],
+                    Arc::default(),
+                    Arc::default(),
+                )
+                .await;
+                let active = make_client(socket);
+                let accounts = Accounts(Arc::new(RunBudget::new(
+                    active.clone(),
+                    run.identity.clone(),
+                )));
+                run.reload().await;
+                let finished = run.resume(&model, &accounts).await;
+                assert_eq!(finished.paused, None);
+                assert_eq!(*model.sent.lock().unwrap(), [StepId(1)]);
+                let requests: Vec<Value> = replies
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|exchange| serde_json::from_slice(&exchange.request).unwrap())
+                    .collect();
+                assert_eq!(requests.len(), 2);
+                assert_eq!(requests[0]["params"]["request_id"], RUN);
+                assert_eq!(requests[1]["params"]["request_id"], format!("{RUN}:step-1"));
+                assert!(active.release(RUN, HOLD.into()).await);
+                serving.await.unwrap();
+                active.close_observer();
+            }
+        }
+        assert_eq!(observations, [(false, vec![StepId(1)]), (true, vec![])]);
     }
 
     /// An account move under the vault's own answer for each key, through the real spending
@@ -2237,6 +2467,7 @@ mod spending {
                 ))),
                 offer: Mutex::new(Some(moved)),
                 adopted: Mutex::default(),
+                admission_id: RUN.into(),
             };
             let finished = run.start(&model, &accounts, admission).await;
             assert!(finished.paused.is_none(), "{first_covered}");
@@ -2291,6 +2522,89 @@ async fn budget_socket_for_runs(
 }
 
 #[tokio::test]
+async fn spend_limit_lookup_after_an_account_change_keeps_the_placement_id() {
+    use broca_protocol::spend_budget::{CardPolicy, BUDGET_RUN_ESTIMATE_CAPABILITY};
+    use broca_session_loop::spend_limit::{BudgetOwner, BudgetReply, Question};
+
+    for declares in [&[BUDGET_RUN_ESTIMATE_CAPABILITY][..], &[]] {
+        let root = fresh_vault_root("release-without-key");
+        let (connection, exchanges, owner) = budget_socket_scripted(
+            &root,
+            1,
+            Some("running"),
+            declares,
+            Arc::default(),
+            Arc::default(),
+        )
+        .await;
+        let identity = BindIdentity::new(&root, "broca", "budget");
+        let client = Client::new(
+            connection,
+            identity.clone(),
+            Arc::new(DaemonScopes(vec![])),
+            Arc::default(),
+        )
+        .patient();
+        for (question, key) in [
+            (Question::Dispatch, CREDENTIAL),
+            (Question::Paused, "next-key"),
+        ] {
+            let request = VerdictRequest::new(RUN, broca_protocol::spend_budget::Kind::Model, 0)
+                .with_credential_id(key);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            let answer = client
+                .verdict(&identity, None, request, question, deadline)
+                .await;
+            assert!(matches!(answer, BudgetReply::Answer(_)));
+        }
+        let current = !declares.is_empty();
+        let lost = VerdictRequest::new(RUN, broca_protocol::spend_budget::Kind::Model, 0)
+            .with_credential_id("next-key");
+        let lookup = client
+            .lookup_for_release(
+                &identity,
+                None,
+                lost,
+                tokio::time::Instant::now() + Duration::from_secs(5),
+            )
+            .await;
+        if current {
+            assert!(matches!(lookup, Some(BudgetReply::Answer(_))));
+        } else {
+            assert!(lookup.is_none(), "no safe lookup on this owner");
+        }
+        let requests: Vec<VerdictRequest> = exchanges
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|exchange| {
+                let body: Value = serde_json::from_slice(&exchange.request).unwrap();
+                assert_eq!(body["method"], "budget.verdict");
+                serde_json::from_value(body["params"].clone()).unwrap()
+            })
+            .collect();
+        assert_eq!(requests.len(), if current { 3 } else { 2 });
+        let original = VerdictRequest::new(RUN, broca_protocol::spend_budget::Kind::Model, 1234)
+            .with_credential_id(CREDENTIAL)
+            .with_est_covers(broca_protocol::spend_budget::EstCovers::Run);
+        for (index, request) in requests.iter().enumerate() {
+            let cleanup = index == 2 && current;
+            let key = if index == 0 { CREDENTIAL } else { "next-key" };
+            assert_eq!(request.request_id, RUN);
+            assert_eq!(request.credential_id.as_deref(), (!cleanup).then_some(key));
+            assert_eq!(request.card, cleanup.then_some(CardPolicy::Never));
+            assert_eq!(request.first_repeat_difference(&original), None);
+            assert_eq!(request.est_cost_nanos, 0);
+            assert!(request.hold_id.is_none());
+        }
+        assert!(client.release(RUN, HOLD.into()).await);
+        owner.await.unwrap();
+        drop(client);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[tokio::test]
 async fn spend_limit_only_an_empty_roster_proves_the_owner_was_removed() {
     use broca_session_loop::spend_limit::BudgetOwner;
 
@@ -2312,6 +2626,309 @@ async fn spend_limit_only_an_empty_roster_proves_the_owner_was_removed() {
         .unwrap();
         assert!(exchanges.lock().unwrap().is_empty());
     }
+}
+
+/// A tool completion cannot wait on a spending card. Its session, not the shared
+/// connection or the availability of a price, determines the policy on every call.
+#[tokio::test]
+async fn spend_limit_completion_asks_for_no_card_even_without_a_price() {
+    use broca_protocol::spend_budget::Kind;
+    use broca_session_loop::spend_limit::{BudgetOwner, BudgetReply, Question};
+
+    let root = fresh_vault_root("completion-card");
+    let (connection, exchanges, owner) = budget_socket_scripted(
+        &root,
+        1,
+        Some("running"),
+        &["budget-unpriced/v1"],
+        Arc::default(),
+        Arc::default(),
+    )
+    .await;
+    let chat = BindIdentity::new(&root, "broca", "budget");
+    let completion = broca_module::completion_session::completion_session("sample", 12, 1);
+    let client = Client::new(
+        connection,
+        chat.clone(),
+        Arc::new(DaemonScopes(vec![])),
+        Arc::default(),
+    )
+    .patient();
+    let deadline = || tokio::time::Instant::now() + client.bound();
+    for (session, id) in [(&completion, "completion"), (&chat, "chat")] {
+        let priced = VerdictRequest::new(id, Kind::Model, 42).with_credential_id(CREDENTIAL);
+        let reply = client
+            .verdict(session, None, priced, Question::Dispatch, deadline())
+            .await;
+        assert!(matches!(reply, BudgetReply::Answer(_)));
+        let unknown = UnpricedVerdictRequest::new(format!("{id}:step-2"), Kind::Model)
+            .with_credential_id(CREDENTIAL);
+        let reply = client
+            .unpriced_verdict(session, None, unknown, Question::Dispatch, deadline())
+            .await;
+        assert!(matches!(reply, Some(BudgetReply::Answer(_))));
+    }
+    let requests: Vec<Value> = exchanges
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|exchange| serde_json::from_slice(&exchange.request).unwrap())
+        .collect();
+    assert_eq!(requests.len(), 4);
+    for (index, request) in requests.iter().enumerate() {
+        assert_eq!(request["method"], "budget.verdict");
+        let params = &request["params"];
+        assert_eq!(params["credential_id"], CREDENTIAL);
+        assert_eq!(params.get("card"), (index < 2).then_some(&json!("never")));
+        assert_eq!(
+            params.get("est_cost_nanos"),
+            (index % 2 == 0).then_some(&json!(42))
+        );
+    }
+    assert!(client.release(RUN, HOLD.into()).await);
+    owner.await.unwrap();
+    drop(client);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn spend_check_switched_off_keeps_the_legacy_route_request_and_root() {
+    use broca_protocol::spend_budget::{Kind, LIMITS_KNOWN_CAPABILITY};
+    use broca_session_loop::spend_limit::{BudgetOwner, BudgetReply, Question};
+
+    let root = fresh_vault_root("disabled-spend-check");
+    let (conn, exchanges, owner) = budget_socket_with_replies(
+        &root,
+        1,
+        &[LIMITS_KNOWN_CAPABILITY],
+        Arc::default(),
+        Arc::default(),
+        BudgetSocketReplies::default(),
+    )
+    .await;
+    let identity = BindIdentity::new(&root, "broca", "budget");
+    let client = Client::new(
+        conn,
+        identity.clone(),
+        Arc::new(DaemonScopes(vec![])),
+        Arc::default(),
+    )
+    .patient();
+    assert!(!client.must_wait_for_verdict());
+    let answer = client
+        .verdict(
+            &identity,
+            None,
+            VerdictRequest::new("unchanged", Kind::Model, 42),
+            Question::Dispatch,
+            tokio::time::Instant::now() + client.bound(),
+        )
+        .await;
+    assert!(matches!(answer, BudgetReply::Answer(_)));
+    assert_eq!(
+        exchanges.lock().unwrap()[0].request,
+        br#"{"method":"budget.verdict","params":{"est_cost_nanos":42,"kind":"model","request_id":"unchanged"}}"#,
+    );
+    assert!(client.release(RUN, HOLD.into()).await);
+    owner.await.unwrap();
+    drop(client);
+    assert!(!root.join("model-spending-v1.json").exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn spend_check_replay_requires_proof_of_removal_without_learned_facts() {
+    use broca_protocol::spend_budget::{Kind, LIMITS_KNOWN_CAPABILITY};
+    use broca_session_loop::spend_limit::{BudgetOwner, BudgetReply, RecheckGuard, RecheckRequest};
+
+    let root = fresh_vault_root("spend-check-removal-proof");
+    let (conn, exchanges, owner) = budget_socket_with_replies(
+        &root,
+        0,
+        &[LIMITS_KNOWN_CAPABILITY],
+        Arc::default(),
+        Arc::default(),
+        BudgetSocketReplies {
+            roster_states: [Some("undeclared"), Some("stopped"), None].into(),
+            ..BudgetSocketReplies::default()
+        },
+    )
+    .await;
+    let identity = BindIdentity::new(&root, "broca", "budget");
+    let client = Client::new(
+        conn,
+        identity.clone(),
+        Arc::new(DaemonScopes(vec![])),
+        Arc::default(),
+    )
+    .patient();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    for (state, removed) in [("undeclared", false), ("stopped", false), ("absent", true)] {
+        let answer = client
+            .recheck_verdict(
+                &identity,
+                None,
+                RecheckRequest::Priced(VerdictRequest::new("paused", Kind::Model, 0)),
+                RecheckGuard {
+                    cancel: &cancel,
+                    known_hold: None,
+                    confirm_removal: true,
+                },
+                tokio::time::Instant::now() + client.bound(),
+            )
+            .await;
+        assert!(
+            match answer {
+                Some(BudgetReply::Removed) => removed,
+                Some(BudgetReply::Unavailable) => !removed,
+                _ => false,
+            },
+            "unexpected answer for {state}"
+        );
+    }
+    assert!(exchanges.lock().unwrap().is_empty());
+    drop(client);
+    broca_test_support::wait_for("roster socket closed", owner, || "socket still open".into())
+        .await
+        .unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A stopped Tracker stays installed. A chat and a decision batch share its
+/// latest statement, and a release is never a statement about current limits.
+#[tokio::test]
+async fn spend_check_uses_one_roster_and_learns_from_all_model_verdicts() {
+    use broca_protocol::spend_budget::{Kind, LIMITS_KNOWN_CAPABILITY};
+    use broca_session_loop::spend_limit::{BudgetOwner, BudgetReply, Question};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let root = fresh_vault_root("learned-model-limits");
+    let declares = &[
+        LIMITS_KNOWN_CAPABILITY,
+        "budget-unpriced/v1",
+        "budget-unpriced-extend/v1",
+    ];
+    let identity = BindIdentity::new(&root, "broca", "budget");
+    let client = |conn| {
+        Client::new(
+            conn,
+            identity.clone(),
+            Arc::new(DaemonScopes(vec![])),
+            Arc::default(),
+        )
+        .patient()
+        .observe_limits(&root)
+    };
+    let rosters = Arc::new(AtomicUsize::new(0));
+    let refuse = Arc::new(AtomicBool::new(false));
+    let (conn, exchanges, owner) = budget_socket_scripted(
+        &root,
+        1,
+        Some("running"),
+        declares,
+        refuse.clone(),
+        rosters.clone(),
+    )
+    .await;
+    let active = client(conn);
+    assert!(active.must_wait());
+    let deadline = || tokio::time::Instant::now() + active.bound();
+    let priced = |i| VerdictRequest::new(format!("{RUN}:step-{i}"), Kind::Model, 40_000);
+    let unpriced = |i| UnpricedVerdictRequest::new(format!("{RUN}:step-{i}"), Kind::Model);
+    let got = |answer: BudgetReply| match answer {
+        BudgetReply::Answer(answer) => *answer,
+        _ => panic!("the Tracker should have answered"),
+    };
+    assert!(matches!(
+        got(active
+            .verdict(&identity, None, priced(1), Question::Dispatch, deadline())
+            .await),
+        Verdict::Allow { .. }
+    ));
+    assert!(!active.must_wait());
+    refuse.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        got(active
+            .batch_unpriced_verdict(unpriced(2), deadline())
+            .await
+            .unwrap()),
+        Verdict::Refuse { .. }
+    ));
+    assert!(active.must_wait());
+    refuse.store(false, Ordering::SeqCst);
+    assert!(matches!(
+        got(active
+            .unpriced_verdict(&identity, None, unpriced(3), Question::Dispatch, deadline())
+            .await
+            .unwrap()),
+        Verdict::Allow { .. }
+    ));
+    assert!(!active.must_wait());
+    refuse.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        got(active.batch_verdict(priced(4), deadline()).await),
+        Verdict::Refuse { .. }
+    ));
+    assert!(active.must_wait());
+    assert!(active.release(RUN, HOLD.into()).await);
+    assert!(active.must_wait());
+    owner.await.unwrap();
+    assert_eq!(rosters.load(Ordering::SeqCst), 5);
+    assert_eq!(exchanges.lock().unwrap().len(), 5);
+    active.close_observer();
+    drop(active);
+
+    // At the next service start the list can be complete before this
+    // installation's declaration is available. That is not removal.
+    let (conn, exchanges, owner) = budget_socket_scripted(
+        &root,
+        0,
+        Some("undeclared"),
+        declares,
+        refuse.clone(),
+        rosters.clone(),
+    )
+    .await;
+    let starting = client(conn);
+    assert!(starting.must_wait());
+    assert!(!starting.removed().await);
+    assert!(starting.must_wait());
+    assert!(matches!(
+        starting
+            .batch_verdict(priced(5), tokio::time::Instant::now() + starting.bound())
+            .await,
+        BudgetReply::Unavailable
+    ));
+    assert!(starting.must_wait());
+    starting.close_observer();
+    drop(starting);
+    broca_test_support::wait_for("undeclared roster closed", owner, || {
+        "the client still owns the connection".into()
+    })
+    .await
+    .unwrap();
+    assert_eq!(rosters.load(Ordering::SeqCst), 7);
+    assert!(exchanges.lock().unwrap().is_empty());
+
+    let (conn, exchanges, owner) =
+        budget_socket_scripted(&root, 0, Some("stopped"), declares, refuse, rosters.clone()).await;
+    let stopped = client(conn);
+    assert!(stopped.must_wait());
+    assert!(matches!(
+        stopped
+            .batch_verdict(priced(5), tokio::time::Instant::now() + stopped.bound())
+            .await,
+        BudgetReply::Unavailable
+    ));
+    assert!(stopped.must_wait());
+    assert_eq!(rosters.load(Ordering::SeqCst), 8);
+    assert!(exchanges.lock().unwrap().is_empty());
+    drop(stopped);
+    broca_test_support::wait_for("roster socket closed", owner, || {
+        "the client still owns the connection".into()
+    })
+    .await
+    .unwrap();
 }
 
 /// The client sends a question without an estimate only to an owner whose listing declares it.
@@ -2383,6 +3000,114 @@ async fn spend_limit_an_unpriced_question_goes_only_to_an_owner_that_declares_it
     }
 }
 
+#[tokio::test]
+async fn ended_card_requires_a_readable_budget_answer() {
+    use broca_protocol::spend_budget::BUDGET_CARD_WAIT_CAPABILITY;
+    let replies = BudgetSocketReplies {
+        roster_states: [None, Some("stopped"), Some("running")].into(),
+        capabilities: [&[] as &[&str]; 3].into(),
+        withdrawals: [json!("bad"), json!(false), json!(true)].into(),
+        ..Default::default()
+    };
+    let root = fresh_vault_root("withdraw-replies");
+    let (connection, exchanges, owner) = budget_socket_with_replies(
+        &root,
+        3,
+        &[BUDGET_CARD_WAIT_CAPABILITY],
+        Arc::default(),
+        Arc::default(),
+        replies,
+    )
+    .await;
+    let client = Client::new(
+        connection,
+        BindIdentity::new(&root, "broca", "budget"),
+        Arc::new(DaemonScopes(vec![])),
+        Arc::default(),
+    )
+    .patient();
+    let mut results = vec![];
+    for _ in 0..3 {
+        results.push(client.withdraw(OWNER_MODULE, FIRST_EXTENSION).await);
+    }
+    assert!(!client.withdraw("different-owner", FIRST_EXTENSION).await);
+    assert!(exchanges.lock().unwrap().is_empty());
+    for _ in 0..3 {
+        results.push(client.withdraw(OWNER_MODULE, FIRST_EXTENSION).await);
+    }
+    owner.await.unwrap();
+    let sent: Vec<Value> = exchanges
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|exchange| serde_json::from_slice(&exchange.request).unwrap())
+        .collect();
+    assert_eq!(
+        sent,
+        vec![json!({"method":"budget.withdraw","params":{"request_id":FIRST_EXTENSION}}); 3]
+    );
+    assert_eq!(results, [false, false, false, false, true, true]);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn spending_card_withdraws_only_with_the_owners_capability() {
+    use broca_protocol::spend_budget::BUDGET_CARD_WAIT_CAPABILITY;
+    use broca_session_loop::spend_limit::BudgetOwner as _;
+    use broca_session_store::record::{SpendLimitPause, SpendLimitQuestion};
+
+    for declares in [&[BUDGET_CARD_WAIT_CAPABILITY][..], &[]] {
+        let root = fresh_vault_root("budget-withdraw");
+        let (connection, exchanges, owner) = budget_socket_scripted(
+            &root,
+            1 + declares.len(),
+            Some("running"),
+            declares,
+            Arc::default(),
+            Arc::default(),
+        )
+        .await;
+        let client = Client::new(
+            connection,
+            BindIdentity::new(&root, "broca", "budget"),
+            Arc::new(DaemonScopes(vec![])),
+            Arc::default(),
+        )
+        .patient();
+        let pause = SpendLimitPause {
+            detail: broca_protocol::SpendLimitReached::new(
+                broca_protocol::spend_budget::SpendLimit::new(
+                    broca_protocol::spend_budget::Scope::Overall,
+                    broca_protocol::spend_budget::Period::Day,
+                    1,
+                    1,
+                    NOW,
+                ),
+            ),
+            question: SpendLimitQuestion::BudgetOwner,
+            request_id: FIRST_EXTENSION.into(),
+        };
+        crate::spend_budget::withdraw_pause(Some(&client), None, OWNER_MODULE, &pause).await;
+        let sent: Vec<Value> = exchanges
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|exchange| serde_json::from_slice(&exchange.request).unwrap())
+            .collect();
+        if declares.is_empty() {
+            assert!(sent.is_empty());
+        } else {
+            assert_eq!(
+                sent,
+                [json!({"method": "budget.withdraw", "params": {"request_id": FIRST_EXTENSION}})]
+            );
+        }
+        assert!(client.release(RUN, HOLD.into()).await);
+        owner.await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
 async fn budget_socket_with_roster(
     root: &Path,
     releases: usize,
@@ -2397,11 +3122,117 @@ async fn budget_socket_with_roster(
 /// The daemon lists the owner with the capabilities in `declares` beside `budget/v1`.
 async fn budget_socket_scripted(
     root: &Path,
-    mut releases: usize,
+    releases: usize,
     state: Option<&'static str>,
     declares: &'static [&'static str],
     refuse_steps: Arc<std::sync::atomic::AtomicBool>,
     rosters: Arc<std::sync::atomic::AtomicUsize>,
+) -> (Arc<SubcConnection>, Exchanges, tokio::task::JoinHandle<()>) {
+    budget_socket_with_open_refusal(
+        root,
+        releases,
+        state,
+        declares,
+        refuse_steps,
+        rosters,
+        false,
+    )
+    .await
+}
+
+async fn budget_socket_with_open_refusal(
+    root: &Path,
+    releases: usize,
+    state: Option<&'static str>,
+    declares: &'static [&'static str],
+    refuse_steps: Arc<std::sync::atomic::AtomicBool>,
+    rosters: Arc<std::sync::atomic::AtomicUsize>,
+    refuse_open: bool,
+) -> (Arc<SubcConnection>, Exchanges, tokio::task::JoinHandle<()>) {
+    budget_socket_with_replies(
+        root,
+        releases,
+        declares,
+        refuse_steps,
+        rosters,
+        BudgetSocketReplies {
+            state,
+            refuse_open,
+            expects_limits_consumer: declares.contains(&"budget-limits-known/v1"),
+            ..BudgetSocketReplies::default()
+        },
+    )
+    .await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BudgetSocketStep {
+    Discover,
+    Open,
+    Verdict,
+}
+
+struct BudgetSocketGate {
+    step: BudgetSocketStep,
+    skip: usize,
+    arrived: oneshot::Sender<oneshot::Sender<()>>,
+}
+
+struct BudgetSocketReplies {
+    state: Option<&'static str>,
+    refuse_open: bool,
+    expects_limits_consumer: bool,
+    gate: Option<BudgetSocketGate>,
+    verdicts: std::collections::VecDeque<Verdict>,
+    withdrawals: std::collections::VecDeque<Value>,
+    capabilities: std::collections::VecDeque<&'static [&'static str]>,
+    roster_states: std::collections::VecDeque<Option<&'static str>>,
+    refuse_open_on_rosters: Vec<usize>,
+    release_hold: &'static str,
+}
+
+impl Default for BudgetSocketReplies {
+    fn default() -> Self {
+        Self {
+            state: Some("running"),
+            refuse_open: false,
+            expects_limits_consumer: false,
+            gate: None,
+            verdicts: Default::default(),
+            withdrawals: Default::default(),
+            capabilities: Default::default(),
+            roster_states: Default::default(),
+            refuse_open_on_rosters: Default::default(),
+            release_hold: HOLD,
+        }
+    }
+}
+
+impl BudgetSocketReplies {
+    async fn before_reply(&mut self, step: BudgetSocketStep) {
+        let Some(gate) = &mut self.gate else {
+            return;
+        };
+        if gate.step != step {
+            return;
+        }
+        if gate.skip > 0 {
+            gate.skip -= 1;
+        } else {
+            let (release, wait) = oneshot::channel();
+            self.gate.take().unwrap().arrived.send(release).unwrap();
+            wait.await.unwrap();
+        }
+    }
+}
+
+async fn budget_socket_with_replies(
+    root: &Path,
+    mut releases: usize,
+    declares: &'static [&'static str],
+    refuse_steps: Arc<std::sync::atomic::AtomicBool>,
+    rosters: Arc<std::sync::atomic::AtomicUsize>,
+    mut replies: BudgetSocketReplies,
 ) -> (Arc<SubcConnection>, Exchanges, tokio::task::JoinHandle<()>) {
     let path = root.join("budget-connection.json");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2438,16 +3269,39 @@ async fn budget_socket_scripted(
         .await
         .unwrap();
         let mut channel = 10;
+        let mut route_open = false;
+        let mut refuse_open = replies.refuse_open;
         while let Some(frame) = read_frame(&mut socket).await.unwrap() {
             let (ty, response, done) = match (frame.header.channel, frame.header.ty) {
                 (0, FrameType::Ping) => (FrameType::Pong, Vec::new(), false),
                 (0, FrameType::Request) => {
                     let control: ClientControlRequest =
                         serde_json::from_slice(&frame.body).unwrap();
+                    let mut ty = FrameType::Response;
                     let response = match control {
                         ClientControlRequest::CatalogList { module_id } => {
                             assert!(module_id.is_none());
-                            rosters.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            let read =
+                                rosters.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                            refuse_open = replies.refuse_open
+                                || replies.refuse_open_on_rosters.contains(&read);
+                            if refuse_open && route_open {
+                                // The client reuses an open route. Deliver its Goodbye before the
+                                // roster answer so this question must attempt a fresh route open.
+                                let goodbye = Frame::build(
+                                    FrameType::Goodbye,
+                                    frame.header.flags,
+                                    channel,
+                                    1,
+                                    0,
+                                    Vec::new(),
+                                )
+                                .unwrap();
+                                write_frame(&mut socket, &goodbye).await.unwrap();
+                                route_open = false;
+                            }
+                            replies.before_reply(BudgetSocketStep::Discover).await;
+                            let declares = replies.capabilities.pop_front().unwrap_or(declares);
                             let module = CatalogEntry::new(OWNER_MODULE, vec![], vec![])
                                 .with_capabilities(Some(CapabilityDeclarations {
                                     provides: std::iter::once(&"budget/v1")
@@ -2461,7 +3315,17 @@ async fn budget_socket_scripted(
                                 "op": "catalog.list", "generation": 1,
                                 "modules": [module], "subc_ops": [],
                             });
-                            if let Some(state) = state {
+                            if declares.contains(&"budget-limits-known/v1") {
+                                answer["catalog_complete"] = json!(true);
+                            }
+                            let state = replies.roster_states.pop_front().unwrap_or(replies.state);
+                            if state == Some("undeclared") {
+                                answer["modules"][0]["state"] = json!("starting");
+                                answer["modules"][0]
+                                    .as_object_mut()
+                                    .unwrap()
+                                    .remove("capabilities");
+                            } else if let Some(state) = state {
                                 answer["modules"][0]["state"] = json!(state);
                             } else {
                                 answer["modules"] = json!([]);
@@ -2475,10 +3339,11 @@ async fn budget_socket_scripted(
                             consumer_capabilities,
                             ..
                         } => {
-                            assert_eq!(
-                                consumer_capabilities,
-                                Some(vec!["open-spend-limit/v1".into()])
-                            );
+                            let mut capabilities = vec!["open-spend-limit/v1".into()];
+                            if replies.expects_limits_consumer {
+                                capabilities.push("limits-known/v1".into());
+                            }
+                            assert_eq!(consumer_capabilities, Some(capabilities));
                             assert_eq!(
                                 target,
                                 RouteTarget::ManagementSurface {
@@ -2487,31 +3352,55 @@ async fn budget_socket_scripted(
                             );
                             assert!(scope.is_none(), "the runner opens its own management route");
                             assert_eq!(consumer_identity, supervised_broca_identity());
-                            channel += 1;
-                            serde_json::to_value(ClientControlResponse::RouteOpen {
-                                route_channel: channel,
-                                route_epoch: 1,
-                                request_window: None,
-                                watch_window: None,
-                            })
-                            .unwrap()
+                            replies.before_reply(BudgetSocketStep::Open).await;
+                            if refuse_open {
+                                ty = FrameType::Error;
+                                // Scripted reopen failures apply to one attempt. The route opener
+                                // caches a temporary module outage, which would block the next open.
+                                let code = if replies.refuse_open {
+                                    "target_unavailable"
+                                } else {
+                                    "permission_denied"
+                                };
+                                json!({"code": code, "message": "fixture refused route"})
+                            } else {
+                                channel += 1;
+                                route_open = true;
+                                serde_json::to_value(ClientControlResponse::RouteOpen {
+                                    route_channel: channel,
+                                    route_epoch: 1,
+                                    request_window: None,
+                                    watch_window: None,
+                                })
+                                .unwrap()
+                            }
                         }
                         other => panic!("unexpected daemon operation: {other:?}"),
                     };
-                    (
-                        FrameType::Response,
-                        serde_json::to_vec(&response).unwrap(),
-                        false,
-                    )
+                    (ty, serde_json::to_vec(&response).unwrap(), false)
                 }
                 (_, FrameType::Goodbye) => continue,
                 (routed, FrameType::Request) if routed == channel => {
                     let refuse = refuse_steps.load(std::sync::atomic::Ordering::SeqCst);
-                    let (reply, released) = owner_reply(&frame.body, refuse);
+                    let (mut reply, released) = owner_reply(&frame.body, refuse, &mut replies);
+                    if replies.expects_limits_consumer && !released {
+                        let answer =
+                            broca_protocol::spend_budget::decode_verdict_reply(&reply).unwrap();
+                        if matches!(answer, Verdict::Allow { .. }) {
+                            reply = broca_protocol::spend_budget::encode_verdict_reply_with_limits(
+                                &answer,
+                                Some(&broca_protocol::spend_budget::Limits::None),
+                            )
+                            .unwrap();
+                        }
+                    }
                     seen.lock().unwrap().push(Exchange {
                         request: frame.body,
                         reply: reply.clone(),
                     });
+                    if !released {
+                        replies.before_reply(BudgetSocketStep::Verdict).await;
+                    }
                     releases -= usize::from(released);
                     (FrameType::Response, reply, releases == 0)
                 }
@@ -2634,7 +3523,11 @@ impl AdmissionBudget {
     }
 }
 
-fn owner_reply(body: &[u8], refuse_steps: bool) -> (Vec<u8>, bool) {
+fn owner_reply(
+    body: &[u8],
+    refuse_steps: bool,
+    replies: &mut BudgetSocketReplies,
+) -> (Vec<u8>, bool) {
     use broca_protocol::spend_budget::{Period, Scope, SpendLimit};
     let request: Value = serde_json::from_slice(body).unwrap();
     let params = request["params"].clone();
@@ -2645,19 +3538,31 @@ fn owner_reply(body: &[u8], refuse_steps: bool) -> (Vec<u8>, bool) {
                 VerdictAsk::Unpriced(request) => request.request_id,
                 other => panic!("unexpected question: {other:?}"),
             };
-            let answer = if refuse_steps && request_id.contains(":step-") {
-                Verdict::Refuse {
-                    limit: SpendLimit::new(Scope::Overall, Period::Day, 10, 10, NOW + 600_000),
+            let answer = replies.verdicts.pop_front().unwrap_or_else(|| {
+                if refuse_steps && request_id.contains(":step-") {
+                    Verdict::Refuse {
+                        limit: SpendLimit::new(Scope::Overall, Period::Day, 10, 10, NOW + 600_000),
+                    }
+                } else {
+                    Verdict::allow_with_hold(HOLD, NOW + 600_000)
                 }
-            } else {
-                Verdict::allow_with_hold(HOLD, NOW + 600_000)
-            };
+            });
             (json!({"result": answer}), false)
         }
         "budget.release" => {
             let release: ReleaseRequest = serde_json::from_value(params).unwrap();
-            assert_eq!(release.hold_id, HOLD);
+            assert_eq!(release.hold_id, replies.release_hold);
             (json!({"result": ReleaseReply::new(true)}), true)
+        }
+        "budget.withdraw" => {
+            use broca_protocol::spend_budget::{WithdrawReply, WithdrawRequest};
+            let withdraw: WithdrawRequest = serde_json::from_value(params).unwrap();
+            assert_eq!(withdraw.request_id, FIRST_EXTENSION);
+            let reply = match replies.withdrawals.pop_front() {
+                Some(value) => json!({"result": {"withdrawn":value}}),
+                None => json!({"result": WithdrawReply::new(false)}),
+            };
+            (reply, true)
         }
         method => panic!("unexpected budget method: {method}"),
     };
@@ -2970,7 +3875,10 @@ fn validate_and_write(exchanges: &[Exchange]) {
         assert_eq!(request.agent_id.as_deref(), Some(ALFONSO));
         assert_eq!(request.project_id.as_deref(), Some(PROJECT));
         assert_eq!(request.credential_id.as_deref(), Some(CREDENTIAL));
+        assert!(request.est_covers.is_none());
         if hold.is_none() {
+            assert!(request.max_cost_nanos.is_none());
+            assert!(request.media.is_none());
             assert_eq!(
                 request.est_cost_nanos, 0,
                 "opening or recovering a hold doesn't add a reservation"

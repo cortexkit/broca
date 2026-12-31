@@ -815,8 +815,19 @@ async fn prepare_admission(
         .as_object_mut()
         .expect("account params")
         .remove("caller");
-    cortexkit_role_routing::account::parse_account_for_request(&params)
-        .map_err(|error| contract_error(format!("invalid account admission: {error:?}")))?;
+    // A classifier batch returns a spending refusal to its caller instead of waiting for
+    // approval. Save the choice with the request so a retry sends the same bytes.
+    if choice
+        .describe
+        .serves(cortexkit_role_routing::capabilities::ACCOUNT_FOR_CARD)
+    {
+        params["card"] = json!(cortexkit_role_routing::account::AccountCard::Never);
+    }
+    cortexkit_role_routing::account::parse_account_for_request_serving(
+        &params,
+        &choice.describe.capabilities,
+    )
+    .map_err(|error| contract_error(format!("invalid account admission: {error:?}")))?;
     Ok(PendingAdmission {
         id: id.into(),
         choice: choice.clone(),
@@ -3545,6 +3556,13 @@ async fn renew(
     {
         request = request.with_pool(pool);
     }
+    if run
+        .choice
+        .describe
+        .serves(cortexkit_role_routing::capabilities::ACCOUNT_FOR_CARD)
+    {
+        request = request.with_card(cortexkit_role_routing::account::AccountCard::Never);
+    }
     journal.runs[index].renewing = true;
     save(service, batch_id, journal).await?;
     let client = &service
@@ -3552,9 +3570,10 @@ async fn renew(
         .as_ref()
         .ok_or_else(|| unavailable("routing is not configured"))?
         .client;
-    let mut answer = client.renew_account(&request).await;
+    let capabilities = &journal.runs[index].choice.describe.capabilities;
+    let mut answer = client.renew_account(&request, capabilities).await;
     if matches!(answer, Err(RoutingCallError::Unavailable(_))) {
-        answer = client.renew_account(&request).await;
+        answer = client.renew_account(&request, capabilities).await;
     }
     let run = &mut journal.runs[index];
     let previous = run.choice.account.as_ref().expect("admitted");

@@ -5,7 +5,7 @@ use super::{
     Conversation, Delivered, EntryState, Episode, HighMarks, OpenSources, PersistentDeadline,
     ToolRepetitionState, ToolTurn, WindowChanges,
 };
-use crate::fuzzing::gen::fields;
+use crate::fuzzing::gen::{fields, plain_notice};
 
 /// A fold's own record of its changes, which no checkpoint carries: a new one.
 impl crate::fuzzing::gen::Gen for WindowChanges {
@@ -33,6 +33,9 @@ fields!(Delivered {
     text,
     send_id,
     ride
+} then |mut delivered: Delivered| {
+    plain_notice(&mut delivered.notice);
+    delivered
 });
 fields!(EntryState {
     facts,

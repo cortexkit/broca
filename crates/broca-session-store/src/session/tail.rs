@@ -178,10 +178,7 @@ impl<B: SessionBackend> StoredLedger<B> {
                 }
             }
         }
-        state.operational.history_version = state
-            .operational
-            .history_version
-            .max(ledger.head.history_version);
+        super::stored::apply_head_floors(&ledger.head, &mut state.operational);
         Ok(Some(ProjectedLedger {
             next_seq: replay_next_seq(&ledger.head, state.next_seq, last_seq),
             ledger,
@@ -421,13 +418,16 @@ fn read_ledger(
             if let Some(state) = checkpoint.as_mut().filter(|_| failure.is_none()) {
                 // A seal can copy already folded ledger records into this log for history.
                 if !ledger || seq > state.covers_through {
-                    if let Err(error) = super::apply(
+                    if let Err(error) = super::apply_checked(
                         &mut state.conversation,
                         &mut state.operational,
                         seq,
                         &record,
                     ) {
-                        failure = Some(SessionError::Fold(error));
+                        failure = Some(match error {
+                            SessionError::StepSpendQuestionFold(_) => error,
+                            other => SessionError::Fold(super::fold_reason(other)),
+                        });
                     }
                     if project.is_some() && !ledger {
                         state.conversation.discard_placed();
@@ -541,6 +541,37 @@ impl<B: SessionBackend> ProjectedLedger<B> {
         self.ledger
             .tail_from_open(self.records, self.covers_through, stop, self.project)
             .await
+    }
+
+    /// Walk the projected ledger backwards from a sequence, without visiting later runs.
+    /// A seal's copies in the open log still belong to the sealed ledger.
+    pub async fn visit_ledger_back_from(
+        &self,
+        sequence: u64,
+        mut stop: impl FnMut(u64, &Record) -> bool,
+    ) -> Result<(), SessionError> {
+        let last = self.records.partition_point(|(seq, _)| *seq <= sequence);
+        for (seq, record) in self.records[..last].iter().rev() {
+            if *seq <= self.covers_through {
+                break;
+            }
+            if record.stream() == Stream::Ledger && stop(*seq, record) {
+                return Ok(());
+            }
+        }
+        self.ledger
+            .place()
+            .visit_sealed_ledger_back_from(
+                sequence.min(self.covers_through),
+                &mut Default::default(),
+                |seq, record| (self.project)(record).is_some_and(|record| stop(seq, &record)),
+            )
+            .await
+    }
+
+    /// Where to sync a record appended to the open log, rather than published by a seal.
+    pub fn open_ledger_position(&self, sequence: u64) -> Option<Position> {
+        (sequence > self.covers_through).then(|| self.position())
     }
 
     /// Every ledger record, sealed or open, without reading a sealed transcript segment.
@@ -889,6 +920,24 @@ impl<B: SessionBackend> Place<'_, B> {
         mut stop: impl FnMut(u64, &Record) -> bool,
         mut project: impl FnMut(Record) -> Option<Record>,
     ) -> Result<(), SessionError> {
+        let mut seen = out.iter().map(|(seq, _)| *seq).collect();
+        self.visit_sealed_ledger_back_from(u64::MAX, &mut seen, |seq, record| {
+            let Some(record) = project(record) else {
+                return false;
+            };
+            let done = stop(seq, &record);
+            out.push((seq, record));
+            done
+        })
+        .await
+    }
+
+    async fn visit_sealed_ledger_back_from(
+        &self,
+        through: u64,
+        seen: &mut std::collections::BTreeSet<u64>,
+        mut stop: impl FnMut(u64, Record) -> bool,
+    ) -> Result<(), SessionError> {
         let Some(root) = self.head.ledger_dir.as_ref() else {
             return Ok(());
         };
@@ -900,8 +949,7 @@ impl<B: SessionBackend> Place<'_, B> {
             key: &key,
             fanout: crate::directory::FANOUT,
         };
-        let mut seen: std::collections::BTreeSet<_> = out.iter().map(|(seq, _)| *seq).collect();
-        let mut cursor = root.last_seq;
+        let mut cursor = root.last_seq.min(through);
         while let Some(entry) = pages
             .last_at_or_before(Some(root), cursor)
             .await
@@ -936,12 +984,7 @@ impl<B: SessionBackend> Place<'_, B> {
                     if !seen.insert(seq) {
                         continue;
                     }
-                    let Some(record) = project(record) else {
-                        continue;
-                    };
-                    let done = stop(seq, &record);
-                    out.push((seq, record));
-                    if done {
+                    if stop(seq, record) {
                         return Ok(());
                     }
                 }

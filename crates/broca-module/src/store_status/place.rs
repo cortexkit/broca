@@ -13,26 +13,38 @@ pub(crate) enum SendPlace {
 }
 
 impl Reader<'_> {
-    /// Where the send `send_id` of `principal` stands. The send is found as `session.send_status`
-    /// finds it, so another sender's send reads as a missing one.
-    pub(crate) async fn send_place<B: SessionBackend>(
+    /// Resolve the caller's send as `session.send_status` does, without deciding its fate.
+    pub(crate) async fn own_send_run<B: SessionBackend>(
         &self,
         session: &Session<B>,
         send_id: &str,
         principal: Option<&broca_protocol::BindPrincipal>,
         deletion_generation: u64,
-    ) -> Result<SendPlace, crate::serve::ServeError> {
-        use broca_core::delivery_order::QueuedSendFate;
+    ) -> Result<Option<RunId>, crate::serve::ServeError> {
         let source = StatusSource::session(session).with_deletion_generation(deletion_generation);
         let lookup = SendLookup { source: &source };
-        let own_run = match self.own_run_of(&lookup, None, send_id, principal).await {
-            Ok(own_run) => own_run,
-            Err(crate::serve::ServeError::UnknownSend) => return Ok(SendPlace::Gone(None)),
-            Err(error) => return Err(error),
-        };
+        match self
+            .own_run_of(&lookup, None, send_id, principal, None)
+            .await
+        {
+            Ok(own_run) => Ok(Some(own_run)),
+            Err(crate::serve::ServeError::UnknownSend) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Where a send already resolved to the caller's own run stands in the settled history.
+    pub(crate) async fn send_place<B: SessionBackend>(
+        session: &Session<B>,
+        own_run: &RunId,
+        send_id: &str,
+    ) -> Result<SendPlace, crate::serve::ServeError> {
+        use broca_core::delivery_order::QueuedSendFate;
+        let source = StatusSource::session(session);
+        let lookup = SendLookup { source: &source };
         let refused = |error: StatusError| error.serve(&session.head().triple, Some(&own_run.0));
         if lookup
-            .legacy_steers_allowed(&own_run)
+            .legacy_steers_allowed(own_run)
             .await
             .map_err(refused)?
             && lookup.steer(send_id).await.map_err(refused)?.is_some()

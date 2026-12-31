@@ -49,8 +49,11 @@ paths rather than begin an empty history (`crates/broca-module-serve/src/state_r
   request-dumps/            request bodies written by the operator's request dump
   logs/                     daily log files
   state-format              format marker, when present; naming the removed broca-state/2 refuses startup
-  feature-floor             storage formats this root's sessions use; placement checks it
+  feature-floor             storage features this root needs; placement checks it
   format-floor.json         the same as one number, for `ck upgrade --undo`       (below)
+  restore-sends.json        the newest store exchange's time, ID and send checkpoint, when present
+  restore-sends/            lists of send fingerprints from displaced stores
+  restore-kept/<exchange>/  chats kept after an Undo: original/, displaced/ and record.json
   broca.lock                held by the one ck-broca serving this root   (below)
 ```
 
@@ -74,6 +77,23 @@ builds that don't know `record-fields/v21`, and `ck upgrade --undo` refuses rele
 `release-manifest.json` declares a `sessions` format below 26. Release 0.4.285 already declares 26
 and reads the format, so rollback to it stays allowed. The SQLite databases have no floor here, because
 `ck` copies them before an upgrade that changes their schema number.
+
+A store replacement (Place or Undo) raises `restore-sends/v1` before committing the exchange.
+It is a root-wide requirement, even if the installed store is empty. The pointer in
+`restore-sends.json` dates the exchange with `exchanged_at_ms`. Under the state lock, before opening
+chat state, startup reads only the checkpoint named by that pointer, in `restore-sends/<exchange>.bin`,
+and verifies it. If the pointer is absent, startup reads no checkpoint. If the pointer or named
+checkpoint cannot be read or verified, health and Doctor report that chat storage is blocked; startup
+does not fall back to an older checkpoint. The checkpoint preserves accepted sends so retries do not
+run them twice.
+
+After 30 days, an hourly full retention pass replaces the pointer with a short form and removes the
+list. The short form retains the exchange ID so a fresh chat created at a reused address does not
+share the old chat's history identity, but no longer answers for any sends. That pass also reclaims
+the chats kept after Undo from `restore-kept/<exchange>/`, after 30 days from the exchange date saved
+in its own `record.json`. Retention never does this at startup or when it does not trust the clock. Doctor
+reports the kept folders, their size and, when known, their keep-until date. The pointer, lists and
+kept folders belong only to this computer and are never backed up.
 
 One folder lies outside the state root: `<data home>/cortexkit/tool-outputs/broca/` holds the whole
 text of tool results that were cut for the model, one folder for each session, for at most seven
@@ -217,6 +237,7 @@ opens it (`CREATE TABLE IF NOT EXISTS`).
 | `bus_event_outbox`, `send_state_outbox` | Bus publications waiting to be sent, recorded once the records they describe are durable. |
 | `route_fact_outbox` | The `run_finished` report each run routing admitted owes routing, stored with the run's end. Settled when the run's own report reaches routing; otherwise published as a `route_fact.v1` event after two minutes. |
 | `export_facts`, `export_meta`, `export_imported_runs` | The usage export (below). |
+| `stop_all_reply` | One row per `session.stop_all` request that was admitted: the session's address, the `request_id`, the session's latest turn when it came (`turn`), its answer as JSON (`reply`, empty until there is one) and when it came. A repeat gets the stored answer; without one it goes on only while that turn is still the latest. Deleted after 30 days, or with the session. |
 
 None of these holds a session's records. Where a table is derived from them, the records win.
 

@@ -22,8 +22,8 @@ pub struct Medium {
 /// Reads the bytes with the lowercase hex SHA-256 digest it is given.
 pub type Fetch = Arc<dyn Fn(&str) -> io::Result<Vec<u8>> + Send + Sync>;
 
-/// Bytes in memory, or the name by which they are fetched. Two are equal when they stand for the
-/// same bytes.
+/// Bytes in memory, the name by which they are fetched, or only the name of bytes that are gone.
+/// Two are equal when they stand for the same bytes.
 #[derive(Clone)]
 pub struct MediumBytes(Bytes);
 
@@ -34,6 +34,10 @@ enum Bytes {
         sha256: Arc<str>,
         size: u64,
         fetch: Fetch,
+    },
+    Gone {
+        sha256: Arc<str>,
+        size: u64,
     },
 }
 
@@ -55,10 +59,26 @@ impl MediumBytes {
         })
     }
 
+    /// The `size` bytes with the lowercase hex digest `sha256`, which nobody has any more, for
+    /// example because somebody deleted the harness's own file. The message keeps the reference and
+    /// is stored without them. For bytes that can't be read right now, use
+    /// [`MediumBytes::fetched`], whose error stops the conversion: a message stored without its
+    /// picture never gets it back.
+    pub fn gone(sha256: impl Into<Arc<str>>, size: u64) -> Self {
+        Self(Bytes::Gone {
+            sha256: sha256.into(),
+            size,
+        })
+    }
+
+    pub fn is_gone(&self) -> bool {
+        matches!(self.0, Bytes::Gone { .. })
+    }
+
     pub fn size(&self) -> u64 {
         match &self.0 {
             Bytes::Held(bytes) => bytes.len() as u64,
-            Bytes::Named { size, .. } => *size,
+            Bytes::Named { size, .. } | Bytes::Gone { size, .. } => *size,
         }
     }
 
@@ -66,7 +86,7 @@ impl MediumBytes {
     pub fn sha256(&self) -> String {
         match &self.0 {
             Bytes::Held(bytes) => hex(&Sha256::digest(bytes.as_slice())),
-            Bytes::Named { sha256, .. } => sha256.to_string(),
+            Bytes::Named { sha256, .. } | Bytes::Gone { sha256, .. } => sha256.to_string(),
         }
     }
 
@@ -88,6 +108,10 @@ impl MediumBytes {
                 }
                 Ok(Arc::new(bytes))
             }
+            Bytes::Gone { .. } => Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "nobody has the bytes any more",
+            )),
         }
     }
 }

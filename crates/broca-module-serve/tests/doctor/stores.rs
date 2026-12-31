@@ -13,6 +13,9 @@ use super::{snapshot, Fixture};
 #[path = "../common/interrupted_sqlite.rs"]
 mod interrupted_sqlite;
 
+#[path = "restore.rs"]
+mod restore;
+
 fn new(name: &str) -> (Fixture, PathBuf) {
     let fixture = Fixture::new(name);
     let state = fixture.state();

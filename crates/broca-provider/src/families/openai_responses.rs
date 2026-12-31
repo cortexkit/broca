@@ -2677,6 +2677,7 @@ fn response_stream_error(
                 affordable_max_tokens: None,
                 account_continue: None,
                 media_failure: None,
+                pool_reset: None,
             };
         }
     }
@@ -2706,6 +2707,7 @@ fn response_stream_error(
         affordable_max_tokens: None,
         account_continue: None,
         media_failure: None,
+        pool_reset: None,
     }
 }
 

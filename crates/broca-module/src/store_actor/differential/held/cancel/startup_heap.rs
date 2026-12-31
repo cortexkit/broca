@@ -120,6 +120,7 @@ async fn measure(group: &'static Group) {
             .route_submission(
                 &key,
                 crate::session_cmd::ActorSend {
+                    opening_agent_id: None,
                     list_wait: Default::default(),
                     session_class: Some("head".into()),
                     retention: None,
@@ -394,6 +395,7 @@ async fn seed_restart_pause(dir: &Path, key: &BindIdentity, config: &FrozenRende
         seed.route_submission(
             key,
             crate::session_cmd::ActorSend {
+                opening_agent_id: None,
                 list_wait: Default::default(),
                 session_class: None,
                 retention: None,

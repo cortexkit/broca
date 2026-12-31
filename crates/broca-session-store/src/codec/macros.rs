@@ -4,12 +4,16 @@
 //! `message!` declares a struct. Each field is `<number> <cardinality> [must]? <name>: <type>`:
 //! - `req`: the field has type `T`; omitted when it holds `T`'s default, refused when absent and
 //!   `T` has no default, and refused when written holding the default, which no writer does.
+//! - `present`: the field has type `T`; always written, even for the default, and refused when
+//!   absent. Use this when absence is not evidence of a default value.
 //! - `opt`: the field has type `Option<T>`; written whenever `Some`.
 //! - `rep`: the field has type `Vec<T>`; one occurrence per element.
 //! - `map`: the field's type is a `BTreeMap<K, V>`, written in full; one entry per pair.
 //!
 //! `[must]` sets the must-understand bit (see the `codec` module). Numbers must ascend, which a
 //! compile-time assertion checks. An optional `=> validator` checks the decoded fields together.
+//! `@closed` refuses unknown fields even without the must-understand bit.
+//! `private fields;` gives the message's defining module exclusive access to its fields.
 //! Give a new `[must]` field the next `record-fields/vN` in `codec/floor_tests.rs`. Add the name to
 //! `KNOWN_FEATURES` at least one release before any writer uses the field, so rollback can reach
 //! a reader that understands it.
@@ -37,6 +41,7 @@ macro_rules! __codec_must {
 #[macro_export]
 macro_rules! __codec_field_ty {
     (req $ty:ty) => { $ty };
+    (present $ty:ty) => { $ty };
     (opt $ty:ty) => { ::std::option::Option<$ty> };
     (rep $ty:ty) => { ::std::vec::Vec<$ty> };
     (map $ty:ty) => { $ty };
@@ -46,6 +51,7 @@ macro_rules! __codec_field_ty {
 #[macro_export]
 macro_rules! __codec_slot_ty {
     (req $ty:ty) => { ::std::option::Option<$ty> };
+    (present $ty:ty) => { ::std::option::Option<$ty> };
     (opt $ty:ty) => { ::std::option::Option<$ty> };
     (rep $ty:ty) => { ::std::vec::Vec<$ty> };
     (map $ty:ty) => { $ty };
@@ -56,6 +62,9 @@ macro_rules! __codec_slot_ty {
 macro_rules! __codec_put {
     (req, $out:expr, $num:expr, $must:expr, $value:expr) => {
         $crate::codec::put_req($out, $num, $must, $value)
+    };
+    (present, $out:expr, $num:expr, $must:expr, $value:expr) => {
+        $crate::codec::put_one($out, $num, $must, $value)
     };
     (opt, $out:expr, $num:expr, $must:expr, $value:expr) => {
         $crate::codec::put_opt($out, $num, $must, $value)
@@ -74,6 +83,9 @@ macro_rules! __codec_take {
     (req, $slot:expr, $field:expr, $at:expr) => {
         $crate::codec::take_req($slot, $field, $at)
     };
+    (present, $slot:expr, $field:expr, $at:expr) => {
+        $crate::codec::take_one($slot, $field, $at)
+    };
     (opt, $slot:expr, $field:expr, $at:expr) => {
         $crate::codec::take_one($slot, $field, $at)
     };
@@ -90,6 +102,11 @@ macro_rules! __codec_take {
 macro_rules! __codec_finish {
     (req, $slot:expr, $at:expr) => {
         $crate::codec::finish_req($slot, $at)?
+    };
+    (present, $slot:expr, $at:expr) => {
+        $slot.ok_or_else(|| {
+            $crate::codec::DecodeError::new($at, $crate::codec::DecodeErrorKind::Missing)
+        })?
     };
     (opt, $slot:expr, $at:expr) => {
         $slot
@@ -117,6 +134,9 @@ macro_rules! __codec_places {
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __codec_floor_test {
+    ($name:ident, [closed], [$($must:ident,)*]) => {
+        $crate::__codec_floor_test!($name, [], [$($must,)*]);
+    };
     ($name:ident, [], [must, $($more:ident,)*]) => {
         #[cfg(test)]
         #[test]
@@ -132,9 +152,31 @@ macro_rules! __codec_floor_test {
     };
 }
 
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __codec_unknown {
+    ($field:expr, $at:expr, [closed]) => {{
+        if $field.must {
+            $crate::codec::skip_unknown($field, $at)
+        } else {
+            Err($crate::codec::DecodeError::new(
+                $at,
+                $crate::codec::DecodeErrorKind::BadValue("unknown member"),
+            ))
+        }
+    }};
+    ($field:expr, $at:expr, [$($mode:ident)?]) => {
+        $crate::codec::skip_unknown($field, $at)
+    };
+}
+
 #[macro_export]
 macro_rules! message {
+    (private fields; $($declaration:tt)*) => {
+        $crate::message!(@fields visibility $($declaration)*);
+    };
     (
+        @fields $field_vis:vis visibility
         $(@$fixture:ident)?
         $(#[$attr:meta])*
         $vis:vis struct $name:ident {
@@ -148,7 +190,7 @@ macro_rules! message {
         $vis struct $name {
             $(
                 $(#[$fattr])*
-                pub $field: $crate::__codec_field_ty!($card $ty),
+                $field_vis $field: $crate::__codec_field_ty!($card $ty),
             )*
         }
 
@@ -195,7 +237,7 @@ macro_rules! message {
                                 concat!(stringify!($name), ".", stringify!($field))
                             )?,
                         )*
-                        _ => $crate::codec::skip_unknown(field, at)?,
+                        _ => $crate::__codec_unknown!(field, at, [$($fixture)?])?,
                     }
                 }
                 let decoded = Self {
@@ -241,6 +283,12 @@ macro_rules! message {
                 0 $(+ $crate::held::HeldBytes::heap_bytes(&self.$field))*
             }
         }
+    };
+    (@fields $($invalid:tt)*) => {
+        compile_error!("invalid codec message declaration");
+    };
+    ($($declaration:tt)*) => {
+        $crate::message!(@fields pub visibility $($declaration)*);
     };
 }
 

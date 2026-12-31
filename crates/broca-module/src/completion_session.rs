@@ -18,7 +18,9 @@ pub fn completion_session(key: &str, admitted_at: i64, turn: u64) -> BindIdentit
     )
 }
 
-pub(crate) fn is_completion_session(session: &BindIdentity) -> bool {
+/// A tool completion has a caller waiting for the result, but cannot wait for a spending card.
+/// A one-shot worker in an ordinary session can, so its lifetime is not enough to decide this.
+pub fn is_completion_session(session: &BindIdentity) -> bool {
     session.project_root.as_os_str() == std::ffi::OsStr::new(UNSCOPED_SESSION_ROOT)
         && session.harness == HARNESS
         && session.session.starts_with(NAME)

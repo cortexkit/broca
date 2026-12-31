@@ -8,7 +8,7 @@ use std::sync::Arc;
 use broca_protocol::content::ContentBlock;
 use broca_protocol::{BindPrincipal, SessionScope};
 use broca_session_loop::parts::{MemoryParts, SharedParts};
-use broca_session_loop::writer::Writer;
+use broca_session_loop::writer::{SendRecords, Writer};
 use broca_session_store::backend::{MemoryBackend, SessionAddr};
 use broca_session_store::head::SessionTriple;
 use broca_session_store::keys::DeploymentKey;
@@ -30,7 +30,7 @@ use crate::store_import::{
 #[path = "import_border_tests.rs"]
 mod border;
 #[path = "import_inline_tests.rs"]
-mod inline;
+pub(super) mod inline;
 
 mod cut_back;
 // Imports staged and published on the session store's class roots.
@@ -1242,7 +1242,22 @@ impl Writer for Unsealed<'_> {
         Writer::caught_up(&mut *self.0).await
     }
 
-    async fn send_records(&mut self, submission_id: &str) -> Result<Vec<Record>, SessionError> {
+    fn names_selected_turn(&self) -> bool {
+        Writer::names_selected_turn(&*self.0)
+    }
+
+    fn names_refusal_mode(&self) -> bool {
+        Writer::names_refusal_mode(&*self.0)
+    }
+
+    fn watch_queue_boundary(
+        &self,
+        submission_ids: &[&str],
+    ) -> broca_session_loop::writer::QueueBoundary {
+        Writer::watch_queue_boundary(&*self.0, submission_ids)
+    }
+
+    async fn send_records(&mut self, submission_id: &str) -> Result<SendRecords, SessionError> {
         Writer::send_records(&mut *self.0, submission_id).await
     }
 
@@ -1269,6 +1284,10 @@ impl Writer for Unsealed<'_> {
 
     fn session_id(&self) -> String {
         Writer::session_id(&*self.0)
+    }
+
+    fn account_history(&self) -> broca_session_store::codec::Id128 {
+        Writer::account_history(&*self.0)
     }
 
     fn next_seq(&self) -> u64 {

@@ -267,6 +267,7 @@ async fn send(
         .route_submission(
             &side.key,
             crate::session_cmd::ActorSend {
+                opening_agent_id: None,
                 list_wait: Default::default(),
                 session_class: None,
                 retention: None,
@@ -306,7 +307,7 @@ fn scratch(what: &str) -> PathBuf {
 }
 
 /// A copy of a state root, removed when dropped.
-struct Snapshot(PathBuf);
+pub(super) struct Snapshot(pub(super) PathBuf);
 
 impl Drop for Snapshot {
     fn drop(&mut self) {
@@ -316,7 +317,7 @@ impl Drop for Snapshot {
 
 /// Copies the state root `from` as a crash leaves it: every file but the leases, which name a
 /// process that no longer runs.
-fn snapshot(from: &Path) -> Snapshot {
+pub(super) fn snapshot(from: &Path) -> Snapshot {
     let to = scratch("snapshot");
     for entry in std::fs::read_dir(from).unwrap() {
         let entry = entry.unwrap();
@@ -512,7 +513,7 @@ async fn expected(dir: &Path, key: &BindIdentity, cipher: Cipher) -> Expected {
     match run.filter(|run| run.finished.is_none()) {
         Some(run) => {
             let resolution = run.resolution();
-            let mode = crate::store_actor::recovery_mode(run, false);
+            let mode = crate::store_actor::recovery_mode(&view.operations);
             let decision = format!(
                 "run {} after {} steps: {resolution:?}, recovered by {mode:?}{}",
                 run.run_id,

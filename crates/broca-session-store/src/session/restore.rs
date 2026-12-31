@@ -39,12 +39,19 @@ use std::{
     sync::Mutex,
 };
 
-use broca_records::floor::ROUTING_ADMISSION_FEATURE;
+use broca_records::floor::{
+    BILLING_BINDING_FEATURE, PREPAID_REFUSAL_FEATURE, ROUTING_ADMISSION_FEATURE,
+    STEP_SPEND_QUESTION_FEATURE,
+};
 use sha2::{Digest as _, Sha256};
 
 use super::{
-    chain_base, log_bind, media, store_features::record_has_routing_admission, Position, Session,
-    SessionError,
+    chain_base, log_bind, media,
+    store_features::{
+        record_has_routing_admission, record_has_step_spend_question, record_needs_prepaid_refusal,
+        state_has_step_spend_question, state_needs_prepaid_refusal,
+    },
+    Position, Session, SessionError,
 };
 use crate::backend::{BackendError, LocalBackend, SessionAddr, SessionBackend, Version};
 use crate::checkpoint::Checkpoint;
@@ -136,6 +143,12 @@ pub enum Finding {
 enum Stop {
     Found(Finding),
     Error(RestoreError),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RestoreMode {
+    Ordinary,
+    Replacement,
 }
 
 impl From<BackendError> for Stop {
@@ -299,27 +312,21 @@ impl<B: SessionBackend> SessionBackend for Pinned<'_, B> {
         Err(read_only())
     }
     async fn get_setup(&self, name: &str) -> Result<Option<Vec<u8>>, BackendError> {
-        let path = match name.strip_prefix(crate::setup::PLAIN_PREFIX) {
-            Some(hex) => format!("setup-plain/{hex}"),
-            None => format!("setup/{name}"),
-        };
-        // When checking a durable move, use its original setup names. A second copy of a
-        // part may have become readable since the stream was built, without changing the cut.
-        if self
-            .capture
-            .and_then(|capture| capture.setup_from)
-            .is_some_and(|files| !files.contains_key(&path))
-        {
-            return Ok(None);
-        }
         let bytes = self.store.get_setup(name).await?;
         if let Some(bytes) = &bytes {
-            self.capture(path, bytes);
+            self.capture(setup_path(name), bytes);
         }
         Ok(bytes)
     }
     async fn list_setup(&self) -> Result<Vec<String>, BackendError> {
         self.store.list_setup().await
+    }
+}
+
+fn setup_path(name: &str) -> String {
+    match name.strip_prefix(crate::setup::PLAIN_PREFIX) {
+        Some(hex) => format!("setup-plain/{hex}"),
+        None => format!("setup/{name}"),
     }
 }
 
@@ -420,6 +427,29 @@ struct Objects<'a, B: SessionBackend> {
     addr: &'a SessionAddr,
     key: &'a DataKey,
     setup: SetupReader<'a, B>,
+    setup_from: Option<&'a BTreeMap<String, Vec<u8>>>,
+    mode: RestoreMode,
+}
+
+fn setup_lacking(
+    part: &PartRef,
+    error: LookupError,
+    mode: RestoreMode,
+) -> Result<Option<String>, Stop> {
+    match error {
+        LookupError::Store(
+            SetupError::Missing(_) | SetupError::Corrupt(_) | SetupError::CorruptStored(_),
+        ) => {
+            // A replacement may repair other missing objects, but must never choose a shorter
+            // history because the backup did not supply the setup it needs.
+            if mode == RestoreMode::Replacement {
+                return Err(BackendError::Corrupt("a required setup part is unavailable").into());
+            }
+            Ok(Some(format!("setup part {}", hex(&part.digest.0))))
+        }
+        LookupError::Store(SetupError::Backend(error)) => Err(error.into()),
+        LookupError::KeyUnavailable => Err(Stop::Error(RestoreError::KeyUnavailable)),
+    }
 }
 
 impl<B: SessionBackend> Objects<'_, B> {
@@ -450,17 +480,19 @@ impl<B: SessionBackend> Objects<'_, B> {
                     .is_some_and(|bytes| hex(&Sha256::digest(bytes)) == *sha256);
                 Ok((!whole).then(|| format!("medium {name}")))
             }
-            Named::Setup(part) => match self.setup.get(part).await {
-                Ok(_) => Ok(None),
-                Err(LookupError::Store(SetupError::Missing(_) | SetupError::Corrupt(_))) => {
-                    Ok(Some(format!("setup part {}", hex(&part.digest.0))))
+            Named::Setup(part) => {
+                let result = match self.setup_from {
+                    Some(files) => {
+                        let pinned = |name: &str| files.contains_key(&setup_path(name));
+                        self.setup.get_preferring(part, Some(&pinned)).await
+                    }
+                    None => self.setup.get(part).await,
+                };
+                match result {
+                    Ok(_) => Ok(None),
+                    Err(error) => setup_lacking(part, error, self.mode),
                 }
-                Err(LookupError::Store(SetupError::Backend(error))) => Err(error.into()),
-                Err(LookupError::Store(SetupError::CorruptStored(_))) => {
-                    Ok(Some(format!("setup part {}", hex(&part.digest.0))))
-                }
-                Err(LookupError::KeyUnavailable) => Err(Stop::Error(RestoreError::KeyUnavailable)),
-            },
+            }
             Named::Import { ids, map } => {
                 if *map {
                     let name = super::import::id_map_name(ids);
@@ -537,7 +569,7 @@ impl<B: SessionBackend> Objects<'_, B> {
 struct Complete {
     head: Head,
     key: DataKey,
-    retained_routing_admission: bool,
+    retained_spending_formats: BTreeSet<&'static str>,
     /// Its open log, as read: `None` for a head still creating its session, which names no log
     /// that must exist.
     log: Option<OpenLogRead>,
@@ -545,6 +577,7 @@ struct Complete {
 
 struct OpenLogRead {
     id: Id128,
+    end: u64,
     read: ReadLog,
     /// The first record naming a file the backup lacks: its index in `read.records`, and that
     /// file.
@@ -559,23 +592,42 @@ impl Complete {
             .map(|(_, what)| what.as_str())
     }
 
-    fn has_admission_feature(&self) -> bool {
+    fn missing_spending_formats(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.retained_spending_formats
+            .iter()
+            .copied()
+            .filter(|name| !self.head.names(name))
+    }
+
+    fn requires_spending_formats(&self) -> impl Iterator<Item = &'static str> + '_ {
+        [ROUTING_ADMISSION_FEATURE, STEP_SPEND_QUESTION_FEATURE]
+            .into_iter()
+            .filter(|name| self.retained_spending_formats.contains(name) || self.head.names(name))
+    }
+
+    fn add_formats(&mut self, names: &[&'static str]) {
         self.head
             .features
-            .iter()
-            .any(|name| name == ROUTING_ADMISSION_FEATURE)
+            .extend(names.iter().map(|name| (*name).to_owned()));
+        self.head.features.sort_unstable();
     }
 
-    fn needs_admission_head_fence(&self) -> bool {
-        self.retained_routing_admission && !self.has_admission_feature()
+    fn needs_spending_root_fence(&self, store: &LocalBackend) -> Result<bool, BackendError> {
+        for name in self.requires_spending_formats() {
+            if !store.has_feature(name)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
+}
 
-    fn requires_admission_feature(&self) -> bool {
-        self.retained_routing_admission || self.has_admission_feature()
+fn note_spending_format(formats: &mut BTreeSet<&'static str>, record: &Record) {
+    if record_has_routing_admission(record) {
+        formats.insert(ROUTING_ADMISSION_FEATURE);
     }
-
-    fn needs_admission_root_fence(&self, store: &LocalBackend) -> Result<bool, BackendError> {
-        Ok(self.requires_admission_feature() && !store.has_feature(ROUTING_ADMISSION_FEATURE)?)
+    if record_has_step_spend_question(record) {
+        formats.insert(STEP_SPEND_QUESTION_FEATURE);
     }
 }
 
@@ -590,6 +642,7 @@ async fn check_version<B: SessionBackend>(
     bytes: &[u8],
     position: (Version, bool),
     capture: Option<Capture<'_>>,
+    mode: RestoreMode,
 ) -> Result<Complete, Stop> {
     let (version, current) = position;
     let (head, key) = match head::open(bytes, deployment) {
@@ -607,7 +660,7 @@ async fn check_version<B: SessionBackend>(
             return Ok(Complete {
                 head,
                 key,
-                retained_routing_admission: false,
+                retained_spending_formats: BTreeSet::new(),
                 log: None,
             })
         }
@@ -665,11 +718,20 @@ async fn check_version<B: SessionBackend>(
     };
     let checkpoint = Checkpoint::decode(&read.checkpoint)
         .map_err(|error| refused(format!("its checkpoint doesn't decode: {error:?}")))?;
+    let prepaid_refusal_unfenced = !head.names(PREPAID_REFUSAL_FEATURE);
+    let unfenced_prepaid_refusal = || {
+        refused("the pinned head lacks format protection for a spending refusal mode or billing evidence")
+    };
+    if prepaid_refusal_unfenced && state_needs_prepaid_refusal(&checkpoint.operational) {
+        return Err(unfenced_prepaid_refusal());
+    }
     let objects = Objects {
         store,
         addr,
         key: &key,
         setup: SetupReader::new(store, deployment, head.cipher()),
+        setup_from: capture.and_then(|capture| capture.setup_from),
+        mode,
     };
     // What the checkpoint's state names was written before the change that wrote the
     // checkpoint.
@@ -688,7 +750,10 @@ async fn check_version<B: SessionBackend>(
         key: &frame_key,
         fanout: FANOUT,
     };
-    let mut retained_routing_admission = false;
+    let mut retained_spending_formats = BTreeSet::new();
+    if state_has_step_spend_question(&checkpoint.operational) {
+        retained_spending_formats.insert(STEP_SPEND_QUESTION_FEATURE);
+    }
     for root in [&head.transcript_dir, &head.ledger_dir] {
         let entries = pages
             .entries_from(root.as_ref(), 0)
@@ -705,7 +770,10 @@ async fn check_version<B: SessionBackend>(
             for position in 0..opened.index.blocks.len() {
                 let records = opened.block(position).map_err(|_| lacks(segment.clone()))?;
                 for (_, record) in records.iter().filter(|(seq, _)| entry.keeps(*seq)) {
-                    retained_routing_admission |= record_has_routing_admission(record);
+                    if prepaid_refusal_unfenced && record_needs_prepaid_refusal(record) {
+                        return Err(unfenced_prepaid_refusal());
+                    }
+                    note_spending_format(&mut retained_spending_formats, record);
                     let named = named_by_sealed(record, head.start.is_some());
                     if let Some(what) = objects.first_lacking(named).await? {
                         return Err(lacks(what));
@@ -753,15 +821,19 @@ async fn check_version<B: SessionBackend>(
             .expect("every record read is in a complete batch")
             .start
     });
-    retained_routing_admission |= read.records[..keep_through]
-        .iter()
-        .any(|(_, record)| record_has_routing_admission(record));
+    for (_, record) in &read.records[..keep_through] {
+        if prepaid_refusal_unfenced && record_needs_prepaid_refusal(record) {
+            return Err(unfenced_prepaid_refusal());
+        }
+        note_spending_format(&mut retained_spending_formats, record);
+    }
     Ok(Complete {
         head,
         key,
-        retained_routing_admission,
+        retained_spending_formats,
         log: Some(OpenLogRead {
             id: open.change,
+            end,
             read,
             lacking,
         }),
@@ -794,7 +866,7 @@ pub async fn check(
     addr: &SessionAddr,
     deployment: &DeploymentKey,
 ) -> Result<Option<Finding>, RestoreError> {
-    check_local(store, addr, deployment, false).await
+    check_local(store, addr, deployment, false, RestoreMode::Ordinary).await
 }
 
 /// Staging is private. Activation records required reader features in the destination state root.
@@ -803,7 +875,7 @@ pub(super) async fn check_staged(
     addr: &SessionAddr,
     deployment: &DeploymentKey,
 ) -> Result<Option<Finding>, RestoreError> {
-    check_local(store, addr, deployment, true).await
+    check_local(store, addr, deployment, true, RestoreMode::Ordinary).await
 }
 
 async fn check_local(
@@ -811,21 +883,22 @@ async fn check_local(
     addr: &SessionAddr,
     deployment: &DeploymentKey,
     staged: bool,
+    mode: RestoreMode,
 ) -> Result<Option<Finding>, RestoreError> {
     let Some((bytes, version)) = store.read_stored_head(addr)? else {
         return Ok(Some(Finding::Refused("the session has no head".into())));
     };
-    match check_version(store, addr, deployment, &bytes, (version, true), None).await {
+    match check_version(store, addr, deployment, &bytes, (version, true), None, mode).await {
         Ok(complete) => {
-            if staged && complete.needs_admission_head_fence() {
+            if staged && complete.missing_spending_formats().next().is_some() {
                 return Ok(Some(unfenced_export()));
             }
             if let Some(what) = complete.lacking() {
                 return Ok(Some(Finding::Lacks(what.into())));
             }
             if !staged
-                && (complete.needs_admission_head_fence()
-                    || complete.needs_admission_root_fence(store)?)
+                && (complete.missing_spending_formats().next().is_some()
+                    || complete.needs_spending_root_fence(store)?)
             {
                 return Ok(Some(Finding::Lacks(
                     "format protection for a saved spending request".into(),
@@ -863,10 +936,13 @@ pub(super) async fn reachable<B: SessionBackend>(
             files: &files,
             setup_from,
         }),
+        RestoreMode::Ordinary,
     )
     .await
     {
-        Ok(complete) if complete.needs_admission_head_fence() => Some(unfenced_export()),
+        Ok(complete) if complete.missing_spending_formats().next().is_some() => {
+            Some(unfenced_export())
+        }
         Ok(complete) => complete.lacking().map(|what| Finding::Lacks(what.into())),
         Err(Stop::Found(finding)) => Some(finding),
         Err(Stop::Error(error)) => return Err(error),
@@ -883,7 +959,44 @@ pub async fn restore(
     deployment: &DeploymentKey,
     now_ms: u64,
 ) -> Result<Restored, RestoreError> {
-    restore_with(store, addr, deployment, now_ms, true).await
+    restore_with(store, addr, deployment, now_ms, true, RestoreMode::Ordinary)
+        .await
+        .map(|(restored, _)| restored)
+}
+
+/// Internal evidence for checking a repaired private copy, not for a public restore report.
+pub struct ReplacementEvidence {
+    /// The authenticated head of the selected version before repair, including its wrapped keys.
+    pub head: Head,
+    /// The selected open log's file length before repair, including any torn tail.
+    pub open_log_len: u64,
+}
+
+/// Repairs a detached replacement copy, considering only the current head and older versions.
+/// The caller must exclusively own the copy, check that its current head is local, and supply
+/// the complete deployment key grant set. Evidence is returned only for [`Restored::Repaired`].
+pub async fn restore_for_replacement(
+    store: &LocalBackend,
+    addr: &SessionAddr,
+    deployment: &DeploymentKey,
+    now_ms: u64,
+) -> Result<(Restored, Option<ReplacementEvidence>), RestoreError> {
+    restore_with(
+        store,
+        addr,
+        deployment,
+        now_ms,
+        true,
+        RestoreMode::Replacement,
+    )
+    .await
+}
+
+mod trial;
+pub use trial::{trial_for_replacement, MoveTrialEvidence, ReplacementTrial};
+
+fn replacement_publishes(current: Version, max_version: Version, changes_head: bool) -> bool {
+    changes_head || max_version > current
 }
 
 /// Authenticated frame headers show which sequences a discarded log used, even if a record
@@ -914,9 +1027,10 @@ async fn repair_floors(
     current: (Version, &[u8]),
     kept: &[Version],
     chosen: &Complete,
-) -> Result<(u64, u64), RestoreError> {
+) -> Result<(u64, u64, bool), RestoreError> {
     let mut next_seq = chosen.head.next_seq;
     let mut history_version = chosen.head.history_version;
+    let mut could_lose_binding = chosen.head.names(BILLING_BINDING_FEATURE);
     let mut seen_logs = BTreeSet::new();
     if let Some(seq) = chosen.log.as_ref().and_then(|log| log.read.last_seq) {
         next_seq = next_seq.max(seq.saturating_add(1));
@@ -946,6 +1060,7 @@ async fn repair_floors(
         if head.session_id != chosen.head.session_id {
             continue;
         }
+        could_lose_binding |= head.names(BILLING_BINDING_FEATURE);
         next_seq = next_seq.max(head.next_seq);
         let Some(open) = &head.open_log else {
             continue;
@@ -978,7 +1093,7 @@ async fn repair_floors(
     let history_version = history_version.checked_add(1).ok_or(BackendError::Corrupt(
         "the restore history version is exhausted",
     ))?;
-    Ok((next_seq, history_version))
+    Ok((next_seq, history_version, could_lose_binding))
 }
 
 /// [`restore`], cutting a version's open log only with `cut_logs`. Without it a version whose
@@ -990,15 +1105,21 @@ async fn restore_with(
     deployment: &DeploymentKey,
     now_ms: u64,
     cut_logs: bool,
-) -> Result<Restored, RestoreError> {
+    mode: RestoreMode,
+) -> Result<(Restored, Option<ReplacementEvidence>), RestoreError> {
+    let replacement = mode == RestoreMode::Replacement;
     let Some((current_bytes, current)) = store.read_stored_head(addr)? else {
-        return Ok(Restored::Refused {
-            reason: "the session has no head".into(),
-        });
+        return Ok((
+            Restored::Refused {
+                reason: "the session has no head".into(),
+            },
+            None,
+        ));
     };
     let lacking_in = |complete: &Complete| complete.lacking().unwrap_or_default().to_owned();
     let mut lacking = Vec::new();
     let mut chosen = None;
+    let mut kept = None;
     match check_version(
         store,
         addr,
@@ -1006,14 +1127,21 @@ async fn restore_with(
         &current_bytes,
         (current, true),
         None,
+        mode,
     )
     .await
     {
         Ok(complete) if complete.lacking().is_none() => {
-            if !complete.needs_admission_head_fence()
-                && !complete.needs_admission_root_fence(store)?
-            {
-                return Ok(Restored::Kept { version: current });
+            let needs_fence = complete.missing_spending_formats().next().is_some()
+                || complete.needs_spending_root_fence(store)?;
+            if replacement {
+                // A backup can hold a version file newer than its published head. Look only at
+                // the numbers here: a healthy current head does not need any kept head's data.
+                kept = Some(store.head_versions(addr)?);
+            }
+            let newer = kept.as_ref().and_then(|versions| versions.last());
+            if !needs_fence && newer.is_none_or(|&version| version <= current) {
+                return Ok((Restored::Kept { version: current }, None));
             }
             chosen = Some((current, current_bytes.clone(), complete));
         }
@@ -1021,12 +1149,22 @@ async fn restore_with(
         Ok(complete) => lacking.push((current, lacking_in(&complete))),
         Err(Stop::Found(Finding::Lacks(what))) => lacking.push((current, what)),
         // Only a session that lacks a file is restore's to repair.
-        Err(Stop::Found(Finding::Refused(reason))) => return Ok(Restored::Refused { reason }),
+        Err(Stop::Found(Finding::Refused(reason))) => {
+            return Ok((Restored::Refused { reason }, None))
+        }
         Err(Stop::Error(error)) => return Err(error),
     }
-    let kept = store.head_versions(addr)?;
+    let kept = match kept {
+        Some(kept) => kept,
+        None => store.head_versions(addr)?,
+    };
     if chosen.is_none() {
-        for version in kept.iter().rev().copied().filter(|v| *v != current) {
+        for version in kept
+            .iter()
+            .rev()
+            .copied()
+            .filter(|&v| v < current || (!replacement && v > current))
+        {
             let bytes = match store.read_head_version(addr, version) {
                 Ok(Some(bytes)) => bytes,
                 Ok(None) => continue,
@@ -1036,7 +1174,17 @@ async fn restore_with(
                 }
                 Err(error) => return Err(error.into()),
             };
-            match check_version(store, addr, deployment, &bytes, (version, false), None).await {
+            match check_version(
+                store,
+                addr,
+                deployment,
+                &bytes,
+                (version, false),
+                None,
+                mode,
+            )
+            .await
+            {
                 Ok(complete) if cut_logs || complete.lacking().is_none() => {
                     chosen = Some((version, bytes, complete));
                     break;
@@ -1050,15 +1198,17 @@ async fn restore_with(
         }
     }
     let Some(chosen) = chosen else {
-        return Ok(Restored::Unrecoverable { lacking });
+        return Ok((Restored::Unrecoverable { lacking }, None));
     };
     let (version, bytes, mut complete) = chosen;
-    let reseal = complete.needs_admission_head_fence();
+    let missing: Vec<_> = complete.missing_spending_formats().collect();
+    let reseal = !missing.is_empty();
     let prefix = match &complete.log {
         Some(OpenLogRead {
             id,
             read,
             lacking: Some((index, what)),
+            ..
         }) => {
             let batch = read
                 .batches
@@ -1087,9 +1237,14 @@ async fn restore_with(
             )
             .await
             {
-                return Ok(Restored::Refused {
-                    reason: format!("its open log cut back to {at} bytes doesn't load: {error:?}"),
-                });
+                return Ok((
+                    Restored::Refused {
+                        reason: format!(
+                            "its open log cut back to {at} bytes doesn't load: {error:?}"
+                        ),
+                    },
+                    None,
+                ));
             }
             Some((
                 *id,
@@ -1103,8 +1258,36 @@ async fn restore_with(
         _ => None,
     };
     let replaces_history = version != current || prefix.is_some();
+    let max_version = kept.last().copied().unwrap_or(current).max(current);
+    let changes_head = replaces_history || reseal;
+    let publish = if replacement {
+        replacement_publishes(current, max_version, changes_head)
+    } else {
+        changes_head
+    };
+    let replacement_version = if replacement && publish {
+        Some(max_version.checked_add(1).ok_or(BackendError::Corrupt(
+            "the restore head version is exhausted",
+        ))?)
+    } else {
+        None
+    };
+    let evidence = if replacement {
+        Some(ReplacementEvidence {
+            head: complete.head.clone(),
+            open_log_len: complete
+                .log
+                .as_ref()
+                .ok_or(BackendError::Corrupt(
+                    "the selected replacement head has no open log",
+                ))?
+                .end,
+        })
+    } else {
+        None
+    };
     if replaces_history {
-        let (next_seq, history_version) = repair_floors(
+        let (next_seq, history_version, could_lose_binding) = repair_floors(
             store,
             addr,
             deployment,
@@ -1116,13 +1299,30 @@ async fn restore_with(
         complete.head.next_seq = next_seq;
         complete.head.history_version = history_version;
         complete.head.incarnation = random_id();
+        if could_lose_binding {
+            // Even a pre-binding head can be the newest complete one. Publish
+            // the restriction in the same head that makes the old prefix live.
+            store.require_features(&[BILLING_BINDING_FEATURE])?;
+            if !store.has_feature(BILLING_BINDING_FEATURE)? {
+                return Err(BackendError::Corrupt("missing billing recovery format marker").into());
+            }
+            if !complete.head.names(BILLING_BINDING_FEATURE) {
+                complete
+                    .head
+                    .features
+                    .push(BILLING_BINDING_FEATURE.to_owned());
+                complete.head.features.sort_unstable();
+            }
+            complete.head.billing_uncertain = Some(true);
+        }
+        complete.head.history_identity = None;
     }
-    if complete.requires_admission_feature() {
+    for name in complete.requires_spending_formats() {
         // A readable marker may have been renamed without a successful directory sync.
-        store.require_features(&[ROUTING_ADMISSION_FEATURE])?;
+        store.require_features(&[name])?;
         // A prior successful floor write may be cached, but restore must verify that
         // the state root now contains the marker before publishing a repaired head.
-        if !store.has_feature(ROUTING_ADMISSION_FEATURE)? {
+        if !store.has_feature(name)? {
             return Err(BackendError::Corrupt(
                 "the saved spending request format marker was not installed",
             )
@@ -1130,16 +1330,12 @@ async fn restore_with(
         }
     }
     if reseal {
-        complete
-            .head
-            .features
-            .push(ROUTING_ADMISSION_FEATURE.to_owned());
-        complete.head.features.sort_unstable();
+        complete.add_formats(&missing);
     }
-    let written = if replaces_history || reseal {
+    let written = if publish {
         // Commit the floor before truncating, so a failed restore cannot erase the only upper
         // bound on the sequences already issued. A retry can still inspect the uncut log.
-        let next = kept.iter().copied().fold(current, Version::max) + 1;
+        let next = replacement_version.unwrap_or_else(|| max_version + 1);
         let bytes = head::seal(&complete.head, &complete.key);
         store.write_head(addr, &bytes, Some(current), next).await?;
         Some(next)
@@ -1160,18 +1356,27 @@ async fn restore_with(
     } else {
         None
     };
-    if let Some(finding) = check(store, addr, deployment).await? {
+    // When replacement only installed a floor, the walk of the unchanged files stands.
+    let finding = if !replacement || written.is_some() || cut.is_some() {
+        check_local(store, addr, deployment, false, mode).await?
+    } else {
+        None
+    };
+    if let Some(finding) = finding {
         let what = match finding {
             Finding::Lacks(what) | Finding::Refused(what) => what,
         };
         return Err(RestoreError::StillLacking(what));
     }
-    Ok(Restored::Repaired {
-        from: current,
-        to: version,
-        written,
-        cut,
-    })
+    Ok((
+        Restored::Repaired {
+            from: current,
+            to: version,
+            written,
+            cut,
+        },
+        evidence,
+    ))
 }
 
 #[cfg(test)]

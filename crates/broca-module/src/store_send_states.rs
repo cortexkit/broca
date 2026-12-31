@@ -8,8 +8,10 @@
 //!
 //! Which records change a send, and the state each moves it to:
 //! - `QueuedSend`: queued, `pending`; a status re-read can see a restart wait in the receipt;
-//! - `SendWaiting`: still `pending`, but the queued send began or stopped waiting for the
-//!   credential vault, which a status re-read names;
+//! - `SendWaiting`, `AccountWait`, `SendPromoted`: still `pending`, if the wait a status re-read
+//!   names changes;
+//! - a hold revision, release, or going/paused run boundary: still `pending` for each queued
+//!   send whose wait changes, all at the position of that record;
 //! - `RunStart` naming the send, or a `Delivery` of it into a running run: `active`;
 //! - `SendEnded`: `superseded` or `expired`, `finished` when a damaged log leaves unknown whether
 //!   the send was delivered (`not_delivered` for a reason this build can't read);
@@ -30,9 +32,13 @@ use std::sync::Arc;
 use broca_protocol::send_states::SendStateNotice;
 use broca_protocol::{BindIdentity, BindPrincipal};
 use broca_session_store::backend::SessionBackend;
+use broca_session_store::fold::operations::Operations;
 use broca_session_store::idindex::IdKind;
 use broca_session_store::record::Record;
 use broca_session_store::session::{AppendWait, AppendWaits, Appended, Session, SessionError};
+
+mod queue;
+use queue::WaitQueue;
 
 /// One notice and the module it is for.
 #[derive(Debug, Clone, PartialEq)]
@@ -43,7 +49,8 @@ pub struct SendStateChange {
 
 /// Where the send state notices of a store session go once their records are durable.
 pub trait SendStateSink: Send + Sync {
-    /// The notices of records a barrier just made durable, in seq order. Called on the
+    /// The notices of records a barrier just made durable, in seq order. Notices of separate
+    /// sends changed by one record have the same seq. Called on the
     /// session's writer, on a thread that other sessions share, so it writes nothing itself. It
     /// returns what the append waits for before it returns: the end of the write, but never the
     /// bus.
@@ -73,18 +80,8 @@ pub async fn observe<B: SessionBackend>(
 ) {
     let mut projector = Projector::new(key.clone(), sink);
     projector.waits = session.append_waits();
+    projector.queued = WaitQueue::restore(session).await;
     let operations = &session.operations;
-    for pending in &operations.queue {
-        if let (Some(send_id), Some(sender)) = (&pending.send_id, &pending.sender) {
-            projector.queued.insert(
-                pending.submission_id.clone(),
-                Sent {
-                    send_id: send_id.clone(),
-                    sender: sender.clone(),
-                },
-            );
-        }
-    }
     if let Some(run) = operations.run.as_ref().filter(|run| run.finished.is_none()) {
         if let Some(start) = run
             .start
@@ -104,7 +101,9 @@ pub async fn observe<B: SessionBackend>(
             projector.runs.insert(run.run_id.clone(), sends);
         }
     }
-    session.add_append_observer(Box::new(move |appended| projector.appended(appended)));
+    session.add_folded_append_observer(Box::new(move |appended, _, operations| {
+        projector.appended(appended, operations);
+    }));
 }
 
 /// Adds to `sends` the keyed sends delivered into the session's open run `run_id`, in the order
@@ -140,14 +139,14 @@ async fn restore_joined<B: SessionBackend>(
         let Record::Delivery(delivery) = record else {
             continue;
         };
-        sends.extend(queued_as(session, &delivery.submission_id).await?);
+        sends.extend(read_sent(session, &delivery.submission_id).await?);
     }
     Ok(())
 }
 
 /// The keyed send that was queued as `submission_id` and the module that sent it, if both are
 /// known.
-async fn queued_as<B: SessionBackend>(
+async fn read_sent<B: SessionBackend>(
     session: &Session<B>,
     submission_id: &str,
 ) -> Result<Option<Sent>, SessionError> {
@@ -172,8 +171,10 @@ pub(crate) async fn tell_repaired<B: SessionBackend>(
     for (seq, record) in ended {
         match record {
             Record::SendEnded(send) => {
-                if let Some(sent) = queued_as(session, &send.submission_id).await? {
-                    projector.queued.insert(send.submission_id.clone(), sent);
+                if let Some(sent) = read_sent(session, &send.submission_id).await? {
+                    projector
+                        .queued
+                        .remember_repaired(&send.submission_id, sent);
                 }
             }
             Record::RunEnd(end) => {
@@ -186,7 +187,7 @@ pub(crate) async fn tell_repaired<B: SessionBackend>(
                     continue;
                 };
                 let queued = match &start.submission_id {
-                    Some(submission_id) => queued_as(session, submission_id).await?,
+                    Some(submission_id) => read_sent(session, submission_id).await?,
                     None => None,
                 };
                 let mut sends = Vec::from_iter(queued.or_else(|| run_start_send(start)));
@@ -251,8 +252,7 @@ struct Projector {
     /// Notices of records appended without a barrier, released when a barrier makes them
     /// durable.
     unsynced: Vec<SendStateChange>,
-    /// Queued keyed sends not yet started, delivered or ended, by submission id.
-    queued: HashMap<String, Sent>,
+    queued: WaitQueue,
     /// The keyed sends each open run started with or took delivery of, by run id.
     runs: HashMap<String, Vec<Sent>>,
 }
@@ -265,12 +265,12 @@ impl Projector {
             sink,
             waits: AppendWaits::default(),
             unsynced: Vec::new(),
-            queued: HashMap::new(),
+            queued: WaitQueue::default(),
             runs: HashMap::new(),
         }
     }
 
-    fn appended(&mut self, appended: Appended<'_>) {
+    fn appended(&mut self, appended: Appended<'_>, operations: &Operations) {
         match appended {
             Appended::Records {
                 first,
@@ -285,12 +285,11 @@ impl Projector {
                 }
             }
             Appended::Synced => self.release(),
-            // A revert took back records told before. Their notices go with them if not yet
-            // released; the sends and runs they named are re-read by readers on their next
-            // notice or read, so nothing remembered from them is needed.
+            // Discard notices that haven't been released. Rebuild the wait projection from
+            // the replacement's queue, which is what later status reads see.
             Appended::Replaced => {
                 self.unsynced.clear();
-                self.queued.clear();
+                self.queued.replaced(operations);
                 self.runs.clear();
             }
         }
@@ -329,27 +328,30 @@ impl Projector {
     fn project(&mut self, seq: u64, record: &Record) {
         match record {
             Record::QueuedSend(send) => {
-                if let Some(sent) = queued_send(send) {
-                    self.notice(&sent, seq, "pending");
-                    self.queued.insert(send.submission_id.clone(), sent);
-                }
-            }
-            Record::SendWaiting(wait) => {
-                if let Some(sent) = self.queued.get(&wait.submission_id).cloned() {
+                if let Some(sent) = self.queued.push(send) {
                     self.notice(&sent, seq, "pending");
                 }
             }
+            Record::AccountWait(_)
+            | Record::SendWaiting(_)
+            | Record::SendPromoted(_)
+            | Record::QueuedSpendRetry(_) => {
+                let now = crate::store_awaits::now_ms();
+                if let Some(sent) = self.queued.update_wait(record, now) {
+                    self.notice(&sent, seq, "pending");
+                }
+            }
+            Record::StepSpendQuestion(_) => {}
             Record::RunStart(start) => {
-                if start.seeded == Some(true) {
-                    return;
-                }
                 let queued = start
                     .submission_id
                     .as_ref()
                     .and_then(|submission| self.queued.remove(submission));
-                if let Some(sent) = queued.or_else(|| run_start_send(start)) {
-                    self.notice(&sent, seq, "active");
-                    self.joins_run(&start.run_id, sent);
+                if start.seeded != Some(true) {
+                    if let Some(sent) = queued.or_else(|| run_start_send(start)) {
+                        self.notice(&sent, seq, "active");
+                        self.joins_run(&start.run_id, sent);
+                    }
                 }
             }
             Record::Delivery(delivery) => {
@@ -385,11 +387,18 @@ impl Projector {
             }
             _ => {}
         }
+        // A run start has already taken its own send out of the queue, so that send gets the
+        // active notice but no pending hint at the same position.
+        for sent in self.queued.update_context(record) {
+            self.notice(&sent, seq, "pending");
+        }
     }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
+    mod waits;
+
     use std::sync::Mutex;
 
     use broca_protocol::{PauseReason, RunFinishReason};
@@ -420,6 +429,9 @@ pub(crate) mod tests {
 
     fn queued(submission: &str, send_id: Option<&str>, sent_by: serde_json::Value) -> Record {
         Record::QueuedSend(QueuedSend {
+            wait_for_account: None,
+            replaces_send_id: None,
+            refuse_spend_limit: None,
             named_speaker: None,
             kept_notice: None,
             media: Vec::new(),
@@ -446,6 +458,8 @@ pub(crate) mod tests {
         Record::RunStart(Box::new(RunStart {
             imported_ids: None,
             render_identity: None,
+            model_follow: None,
+            refuse_spend_limit: None,
             message_marks: None,
             named_speaker: None,
             kept_notice: None,
@@ -523,12 +537,16 @@ pub(crate) mod tests {
     fn project(records: Vec<Record>) -> Vec<(String, String, u64, &'static str)> {
         let sink = Arc::new(Recorded::default());
         let mut projector = projector(Arc::clone(&sink));
+        let operations = Operations::default();
         for (index, record) in records.into_iter().enumerate() {
-            projector.appended(Appended::Records {
-                first: index as u64 + 1,
-                records: &[record],
-                durable: true,
-            });
+            projector.appended(
+                Appended::Records {
+                    first: index as u64 + 1,
+                    records: &[record],
+                    durable: true,
+                },
+                &operations,
+            );
         }
         let batches = std::mem::take(&mut *sink.0.lock().unwrap());
         batches
@@ -821,21 +839,28 @@ pub(crate) mod tests {
     fn notices_wait_for_their_barrier_and_go_with_a_revert() {
         let sink = Arc::new(Recorded::default());
         let mut projector = projector(Arc::clone(&sink));
-        projector.appended(Appended::Records {
-            first: 1,
-            records: &[queued("sub-1", Some("a"), module("aft"))],
-            durable: false,
-        });
+        let operations = Operations::default();
+        projector.appended(
+            Appended::Records {
+                first: 1,
+                records: &[queued("sub-1", Some("a"), module("aft"))],
+                durable: false,
+            },
+            &operations,
+        );
         assert!(sink.0.lock().unwrap().is_empty());
-        projector.appended(Appended::Synced);
+        projector.appended(Appended::Synced, &operations);
         assert_eq!(sink.0.lock().unwrap().len(), 1);
-        projector.appended(Appended::Records {
-            first: 2,
-            records: &[queued("sub-2", Some("b"), module("aft"))],
-            durable: false,
-        });
-        projector.appended(Appended::Replaced);
-        projector.appended(Appended::Synced);
+        projector.appended(
+            Appended::Records {
+                first: 2,
+                records: &[queued("sub-2", Some("b"), module("aft"))],
+                durable: false,
+            },
+            &operations,
+        );
+        projector.appended(Appended::Replaced, &operations);
+        projector.appended(Appended::Synced, &operations);
         assert_eq!(
             sink.0.lock().unwrap().len(),
             1,

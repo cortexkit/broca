@@ -38,6 +38,7 @@ pub(super) fn account_changed_error(frozen: &str, served: &str) -> ProviderError
         affordable_max_tokens: None,
         account_continue: None,
         media_failure: None,
+        pool_reset: None,
     }
 }
 

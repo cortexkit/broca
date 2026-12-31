@@ -108,6 +108,22 @@ pub fn promote_request_key(caller: &str, request_id: &str) -> String {
     format!("{caller}\u{1f}{request_id}")
 }
 
+/// A new send on a replaced history cannot derive its original run ID after a second
+/// replacement. Index even its explicitly empty key. Other histories keep their original
+/// index and use the generation or lineage encoded in the run ID for empty keys.
+pub const REPLACEMENT_RUN_PREFIX: &str = "run-rid-";
+
+fn indexes_empty_send(record: &Record) -> bool {
+    match record {
+        Record::RunStart(start) => start.run_id.starts_with(REPLACEMENT_RUN_PREFIX),
+        Record::QueuedSend(send) => send
+            .submission_id
+            .strip_prefix("sub-")
+            .is_some_and(|run| run.starts_with(REPLACEMENT_RUN_PREFIX)),
+        _ => false,
+    }
+}
+
 /// The ids `record` names. Only ledger records name one here: every id a transcript record names
 /// is also named by a ledger record of the same run or send. An imported call is the exception,
 /// since no run of this session dispatched it; an archive files its key with
@@ -118,7 +134,9 @@ pub fn promote_request_key(caller: &str, request_id: &str) -> String {
 pub fn record_ids(record: &Record) -> Vec<(IdKind, String)> {
     let mut ids = Vec::new();
     let mut push = |kind: IdKind, id: Option<&str>| {
-        if let Some(id) = id.filter(|id| !id.is_empty()) {
+        if let Some(id) =
+            id.filter(|id| !id.is_empty() || (kind == IdKind::SendId && indexes_empty_send(record)))
+        {
             ids.push((kind, id.to_owned()));
         }
     };
@@ -156,11 +174,12 @@ pub fn record_ids(record: &Record) -> Vec<(IdKind, String)> {
         | Record::Warmed(_)
         | Record::ConfigRefrozen(_)
         | Record::AuthRefrozen(_)
+        | Record::StepSpendQuestion(_)
         | Record::StepRefused(_) => {}
         // Whether a run is billed is read from the operational fold's owed set, never looked up.
         Record::Billed(_) => {}
-        // A restore boundary retires state in place and names no id to look records up by.
-        Record::RestoreBoundary(_) => {}
+        // These session-wide facts have no record lookup key.
+        Record::RestoreBoundary(_) | Record::SessionHold(_) | Record::BillingBinding(_) => {}
         Record::ToolIntent(intent) => push(IdKind::CallKey, intent.call_key.as_deref()),
         Record::ToolHeld(held) => push(IdKind::CallKey, Some(&held.call_key)),
         Record::QueuedSend(send) => {
@@ -176,6 +195,11 @@ pub fn record_ids(record: &Record) -> Vec<(IdKind, String)> {
             push(IdKind::SubmissionId, Some(&ordered.submission_id));
         }
         Record::SendWaiting(wait) => push(IdKind::SubmissionId, Some(&wait.submission_id)),
+        Record::AccountWait(wait) => push(IdKind::SubmissionId, Some(&wait.submission_id)),
+        Record::QueuedAdmission(question) => {
+            push(IdKind::SubmissionId, Some(&question.submission_id))
+        }
+        Record::QueuedSpendRetry(retry) => push(IdKind::SubmissionId, Some(retry.submission_id())),
         Record::SendPromoted(promoted) => {
             push(IdKind::SubmissionId, promoted.submission_id.as_deref());
             let request = promote_request_key(&promoted.caller, &promoted.request_id);

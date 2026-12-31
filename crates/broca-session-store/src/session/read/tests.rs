@@ -855,6 +855,7 @@ fn an_id_a_steps_start_announced_resolves_in_the_window_and_sealed_history(ciphe
         let step_start = |mid: &String| {
             Record::StepStart(StepStart {
                 run_id: "r".into(),
+                answer_check: None,
                 step_id: 9,
                 mid: Some(mid.clone()),
                 started_at_ms: None,
@@ -977,6 +978,7 @@ fn records_from_a_seq_read_both_streams_sealed_and_open(cipher: Cipher) {
                     0,
                     Record::StepStart(StepStart {
                         run_id: "r".into(),
+                        answer_check: None,
                         step_id: (4 * n + part) as u64,
                         mid: None,
                         started_at_ms: None,

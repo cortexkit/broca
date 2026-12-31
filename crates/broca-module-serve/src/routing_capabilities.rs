@@ -46,7 +46,7 @@ impl RoutingClient {
 const KNOWN_MAX_AGE: Duration = Duration::from_secs(60);
 // Discovery failures need a shorter lifetime than declarations, so a transient failure does
 // not keep refusing tier-aware sends after the router has recovered.
-const UNKNOWN_MAX_AGE: Duration = Duration::from_secs(5);
+pub(crate) const UNKNOWN_MAX_AGE: Duration = Duration::from_secs(5);
 
 struct Cached {
     route: Option<broca_subc::RouteHandle>,

@@ -176,6 +176,7 @@ async fn pause_handoff_stop_now() {
         PauseReason::Restart,
         PauseReason::ToolHeld,
         PauseReason::SpendLimit,
+        PauseReason::SpendCheck,
     ] {
         check(reason, Some(RunCancelAt::Now)).await;
     }
@@ -195,12 +196,13 @@ async fn pause_handoff_interrupting_send() {
     }
 }
 
-const PAUSES: [PauseReason; 5] = [
+const PAUSES: [PauseReason; 6] = [
     PauseReason::AuthRequired,
     PauseReason::AccountLimit,
     PauseReason::Restart,
     PauseReason::ToolHeld,
     PauseReason::SpendLimit,
+    PauseReason::SpendCheck,
 ];
 
 fn lane(reason: PauseReason) -> Lane {
@@ -210,14 +212,20 @@ fn lane(reason: PauseReason) -> Lane {
         PauseReason::Restart => Lane::Restart,
         PauseReason::ToolHeld => Lane::ToolHeld,
         PauseReason::SpendLimit => Lane::Admission,
+        PauseReason::SpendCheck => Lane::SpendCheck,
     }
 }
 
 async fn check(reason: PauseReason, stop: Option<RunCancelAt>) {
+    let replacement = if reason == PauseReason::SpendCheck && stop.is_none() {
+        vec![BudgetReply::answer(Verdict::allow())]
+    } else {
+        vec![]
+    };
     let mut f = Fixture::new(
         &format!("handoff-{reason:?}-{stop:?}"),
         lane(reason),
-        vec![],
+        replacement,
     )
     .await;
     let release = f.pause_before_handoff(reason).await;

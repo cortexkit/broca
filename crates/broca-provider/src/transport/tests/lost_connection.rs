@@ -18,7 +18,7 @@ pub(in crate::transport) struct Away {
     since: std::sync::OnceLock<Instant>,
     clock_stands: AtomicBool,
     /// How many connections were tried.
-    asked: Arc<AtomicUsize>,
+    pub(in crate::transport) asked: Arc<AtomicUsize>,
 }
 
 impl Away {

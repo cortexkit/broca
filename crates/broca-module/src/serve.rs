@@ -17,7 +17,11 @@
 //! shape, kept separate so the wire contract and the internal command enums can evolve
 //! independently.
 
+mod absent_send;
 pub mod admission_refusal;
+#[cfg(all(test, feature = "test-clock"))]
+pub(crate) use absent_send::AFTER_ABSENT_STATUS_HIT;
+pub(crate) use absent_send::{displaced_first_send, AbsentSendGuard};
 mod run_tool_calls;
 
 use async_trait::async_trait;
@@ -247,6 +251,8 @@ pub struct SessionImportResponse {
 /// A `session.send` request: start a run now (idle lineage) or durably queue new work.
 #[derive(Clone)]
 pub struct SendRequest {
+    /// Request-local daemon evidence; it does not establish ownership or change the payload.
+    pub opening_agent_id: Option<broca_session_store::OpeningAgentId>,
     /// What the send has waited for its model list so far, and its place among the session's
     /// waiting sends.
     pub list_wait: crate::SendListWait,
@@ -1099,6 +1105,7 @@ pub(crate) fn run_status_response_with_reader_policy(
                             | broca_protocol::PauseReason::AccountLimit
                             | broca_protocol::PauseReason::ToolHeld
                             | broca_protocol::PauseReason::SpendLimit
+                            | broca_protocol::PauseReason::SpendCheck
                     )
                 })
                 .map(Into::into),
@@ -1255,6 +1262,8 @@ pub enum ServeError {
     MediaTooLarge(cortexkit_role_llm_runner::errors::MediaTooLargeDetail),
     ContextCeiling(broca_protocol::ContextCeilingDetail),
     UnknownSend,
+    /// Replacing the chat left no authoritative answer about whether the message ran.
+    ReplacedChatOutcomeUnknown,
     HarnessFrozen,
     SessionMoving {
         cut_id: String,
@@ -1422,11 +1431,13 @@ impl ServeError {
     /// Whether this answers a keyed send of which nobody can tell whether it was delivered. Its
     /// words may have run, so they must never be sent again.
     pub fn delivery_unknown(&self) -> bool {
-        matches!(
-            self,
-            Self::SendEnded { outcome, .. }
-                if *outcome == cortexkit_role_llm_runner::send::states::FINISHED
-        )
+        match self {
+            Self::ReplacedChatOutcomeUnknown => true,
+            Self::SendEnded { outcome, .. } => {
+                *outcome == cortexkit_role_llm_runner::send::states::FINISHED
+            }
+            _ => false,
+        }
     }
 
     /// The answer to a keyed send that ended undelivered for `reason`.
@@ -1463,6 +1474,9 @@ impl ServeError {
                 SendEndReason::SpendLimitReached => Some("spend_limit_reached"),
                 SendEndReason::CredentialVaultUnavailable => {
                     Some(cortexkit_role_llm_runner::send::REASON_CREDENTIAL_VAULT_UNAVAILABLE)
+                }
+                SendEndReason::SelectionChanged => {
+                    Some(cortexkit_role_llm_runner::send::REASON_SELECTION_CHANGED)
                 }
             },
         }
@@ -1513,6 +1527,9 @@ impl std::fmt::Display for ServeError {
             Self::Upload(error) => f.write_str(&admission_refusal::upload_message(error)),
             Self::MediaTooLarge(_) => f.write_str("committed image exceeds a reported image limit"),
             ServeError::UnknownSend => write!(f, "send_id is not recorded for this caller"),
+            Self::ReplacedChatOutcomeUnknown => {
+                f.write_str("This chat was replaced. The message may already have run.")
+            }
             ServeError::HarnessFrozen => write!(f, "the session is frozen for a harness move"),
             ServeError::SessionMoving { cut_id } => write!(f, "session is moving under cut {cut_id}"),
             ServeError::SessionMoved { .. } => {
@@ -1543,8 +1560,8 @@ impl std::fmt::Display for ServeError {
             }
             ServeError::SendEnded { submission_id, .. } if self.delivery_unknown() => write!(
                 f,
-                "the session's storage was damaged, so it isn't known whether submission \
-                 '{submission_id}' was delivered"
+                "it isn't known whether submission '{submission_id}' was delivered, because the \
+                 session's storage was damaged or came from a backup"
             ),
             ServeError::SendEnded {
                 submission_id,
@@ -1909,6 +1926,17 @@ pub trait ServeHandler: Send + Sync {
         Err(ServeError::UnknownSend)
     }
 
+    /// A route's send-status read with optional daemon evidence for replacement receipt lookup.
+    async fn send_status_with_opening_name(
+        &self,
+        session: &LineageKey,
+        send_id: &str,
+        principal: Option<&broca_protocol::BindPrincipal>,
+        _opening_agent_id: Option<&broca_session_store::OpeningAgentId>,
+    ) -> Result<broca_wire::SendReplyWire, ServeError> {
+        self.send_status(session, send_id, principal).await
+    }
+
     /// The adoption check a stamped `route.bind` gets before it is acknowledged: `Ok(Some)` when
     /// the bound session was recorded without a scope and its history refuses the stamp. Only
     /// adoption is decided here, plus the reservation of a session with no episode yet: a stamp
@@ -2036,6 +2064,28 @@ pub trait ServeHandler: Send + Sync {
         session: &LineageKey,
         submission_id: broca_protocol::SubmissionId,
     ) -> Result<RetractResponse, ServeError>;
+
+    /// The refusal of a `session.stop_all` request that failed with `error` while its caller or the
+    /// chat was checked, before [`Self::stop_all`] was asked.
+    async fn refuse_stop_all(
+        &self,
+        _session: &LineageKey,
+        _request_id: &str,
+        error: ServeError,
+    ) -> crate::stop_all::StopAllError {
+        crate::stop_all::refuse_unrecorded(error)
+    }
+
+    /// `session.stop_all`: see [`crate::stop_all`]. The answer is the stored one, as JSON.
+    async fn stop_all(
+        &self,
+        _session: &LineageKey,
+        _request: cortexkit_role_llm_runner::stop_all::StopAllRequest,
+        _principal: Option<&broca_protocol::BindPrincipal>,
+        _scope: &broca_protocol::SendScope,
+    ) -> Result<serde_json::Value, crate::stop_all::StopAllError> {
+        Err(ServeError::Transient("this runner can't stop a session's work".into()).into())
+    }
 
     /// `session.promote`: see [`crate::promote`].
     async fn promote(&self, _: &LineageKey, _: crate::promote::Ask) -> crate::promote::Answer {
@@ -2447,6 +2497,10 @@ pub trait ServeHandler: Send + Sync {
         false
     }
 
+    fn card_withdrawal_supported(&self) -> bool {
+        false
+    }
+
     /// A send can omit its plan after admission; a reader must still refuse the session's
     /// frozen transforms without opening the actor or advancing its in-flight run.
     async fn frozen_plan_requires_hooks(&self, _session: &LineageKey) -> bool {
@@ -2530,6 +2584,58 @@ pub trait ServeHandler: Send + Sync {
 }
 
 impl crate::LineageRegistry {
+    /// Reads live delivery facts. Only a caller's status request can also consult a displaced
+    /// copy's evidence; the send-list precheck has not reached the send's own access checks.
+    pub(crate) async fn read_send_status(
+        &self,
+        session: &LineageKey,
+        send_id: &str,
+        principal: Option<&broca_protocol::BindPrincipal>,
+        caller_status: bool,
+    ) -> Result<broca_wire::SendReplyWire, ServeError> {
+        if caller_status {
+            return self
+                .read_caller_send_status(session, send_id, principal, None)
+                .await;
+        }
+        self.read_send_status_once(session, send_id, principal, None, false, false)
+            .await?
+            .ok_or(ServeError::UnknownSend)
+    }
+
+    async fn read_send_status_once(
+        &self,
+        session: &LineageKey,
+        send_id: &str,
+        principal: Option<&broca_protocol::BindPrincipal>,
+        opening_agent_id: Option<&broca_session_store::OpeningAgentId>,
+        caller_status: bool,
+        recheck_access: bool,
+    ) -> Result<Option<broca_wire::SendReplyWire>, ServeError> {
+        if let Some(store) = self.read_store_holding(session)? {
+            // Asked before the read: what is still queued in a session that was left stays so,
+            // while a queue read before the leave may have been delivered since.
+            let addr = broca_session_store::backend::SessionAddr(broca_core::session_addr(session));
+            let left = store.left_mark(&addr);
+            let reply = crate::store_status::StoreRead::new(&store, session, self)
+                .read_send_status(
+                    None,
+                    send_id,
+                    principal,
+                    opening_agent_id,
+                    caller_status,
+                    recheck_access,
+                )
+                .await
+                .map_err(|error| self.read_error_after_retention(session, error))?;
+            return reply
+                .map(|reply| crate::registry::leaving::send_status_when_left(reply, left))
+                .transpose();
+        }
+        self.check_move_for_fate(session)?;
+        Ok(None)
+    }
+
     /// The answer of a read's move check, except that a session without a head has none to
     /// check. The read then answers for an absent session: a media read, for example, refuses
     /// unknown_media rather than unknown_session.
@@ -2725,6 +2831,7 @@ fn send_response(outcome: crate::actor::SendOutcome) -> Result<SendResponse, Ser
         SendOutcome::Retracted { submission_id } => Err(ServeError::SendRetracted {
             submission_id: submission_id.0,
         }),
+        SendOutcome::ReplacedChatOutcomeUnknown => Err(ServeError::ReplacedChatOutcomeUnknown),
         SendOutcome::SendEnded {
             submission_id,
             reason,
@@ -2806,6 +2913,16 @@ fn send_response(outcome: crate::actor::SendOutcome) -> Result<SendResponse, Ser
             Err(ServeError::PreUserUnavailable { provider })
         }
     }
+}
+
+#[test]
+fn replaced_chat_outcome_unknown_is_a_delivery_unknown_error() {
+    let response = send_response(crate::actor::SendOutcome::ReplacedChatOutcomeUnknown);
+    let Err(error @ ServeError::ReplacedChatOutcomeUnknown) = response else {
+        panic!("a displaced send must be refused without a run or submission id");
+    };
+    assert!(error.delivery_unknown());
+    assert!(!ServeError::UnknownSend.delivery_unknown());
 }
 
 #[async_trait]
@@ -3227,130 +3344,97 @@ impl ServeHandler for crate::LineageRegistry {
         // reserved its address. Refuse anyone else's first send here, before staging media or
         // creating the session. Once the store holds it, its actor applies the reservation while
         // it has no run (`StoreActor::send_scope`).
-        if req.request.scope != broca_protocol::SendScope::Internal
-            && self.store_holding(&req.session)?.is_none()
-        {
-            self.check_first_send_scope(
-                &req.session,
-                req.request.principal.as_ref(),
-                &req.request.scope,
-            )
-            .await?;
-        }
-        if !req.request.content.is_empty() && !self.session_written(&req.session)? {
-            crate::send_list::check_before_creating(self, &req.session, &req.list_wait).await?;
-            let mut request = (*req.request).clone();
-            crate::person_media::stage(self.upload_store().as_ref(), &req.session, &mut request)
-                .map_err(media_preflight_error)?;
-            let profile = self
-                .media_profile(&request)
-                .await
-                .map_err(media_preflight_error)?;
-            let model = format!(
-                "{}/{}",
-                request.model.provider_module_id, request.model.model_id
-            );
-            crate::person_media::check(profile.as_deref(), &model, &request.input)
-                .map_err(media_preflight_error)?;
-            if let Some(held) = &mut request.staged_uploads {
-                std::sync::Arc::make_mut(held).profile = profile
-                    .as_ref()
-                    .map(|profile| serde_json::to_value(profile).expect("media profile JSON"));
+        let internal = req.request.scope == SendScope::Internal;
+        let has_content = !req.request.content.is_empty();
+        let mut checked_absent = if internal {
+            // Internal sends without attachments have not checked whether the session exists.
+            has_content && !self.session_written(&req.session)?
+        } else {
+            let absent = self.store_holding(&req.session)?.is_none();
+            if absent {
+                self.check_first_send_scope(
+                    &req.session,
+                    req.request.principal.as_ref(),
+                    &req.request.scope,
+                )
+                .await?;
             }
-            req.request.staged_uploads = request.staged_uploads;
-        }
-        // Opening an actor writes the session log's first frame. A session first sent to under an
-        // agent run's scope has no frozen ownership to check against yet, so a send that carries
-        // tools (which agent-run sends may not) or comes from a principal the scope doesn't admit
-        // is refused here, before any log exists. A session with earlier runs is checked by its
-        // actor against the ownership it froze.
-        if broca_core::scope_admission::AGENT_RUN_SCOPES_WRITER_ENABLED
-            && matches!(&req.request.scope, broca_protocol::SendScope::Stamped(bind) if bind.scope.run_id.is_some())
-        {
-            if let Some(checks) = self.optional_bind_checks(&req.session).await {
-                let ownership = checks.owner;
-                if ownership.episodes == 0 {
-                    if let Some(field) = broca_core::scope_admission::model_only_scope_tool_field(
-                        &req.request.scope,
-                        req.request
-                            .tools
-                            .as_ref()
-                            .is_some_and(|tools| !tools.is_empty()),
-                        req.plan
-                            .as_ref()
-                            .and_then(|plan| plan.manifest.as_ref())
-                            .is_some_and(|manifest| !manifest.tools.is_empty()),
-                    ) {
-                        return Err(ServeError::InvalidParams {
-                            field: field.to_owned(),
-                            message: format!("agent-run sends cannot carry {field}"),
-                        });
-                    }
-                    broca_core::decide_scope(
-                        &ownership,
+            absent
+        };
+        let send_key = req
+            .send_id
+            .take()
+            .map_or(crate::actor::SendKey::Minted, crate::actor::SendKey::SendId);
+        let mut guard = send_key.send_id().map(|_| AbsentSendGuard {
+            preliminary: checked_absent
+                .then(|| self.store_runtime())
+                .flatten()
+                .map(|store| {
+                    displaced_first_send(
+                        &store,
+                        &req.session,
+                        &send_key,
                         req.request.principal.as_ref(),
-                        &req.request.scope,
+                        req.plan.as_ref(),
+                        req.opening_agent_id.as_ref(),
                     )
-                    .map_err(ServeError::ScopeRefused)?;
-                }
-            }
-        }
-        // Opening a fresh actor writes the session log's first frame, so refuse a scoped send with
-        // tools before opening it. A session that already has episodes goes to the actor,
-        // so a resent `send_id` of an admitted run gets its recorded answer before the tool
-        // check runs.
-        if req.plan.is_none()
-            && req
-                .request
-                .tools
+                }),
+        });
+        loop {
+            if guard
                 .as_ref()
-                .is_some_and(|tools| !tools.is_empty())
-        {
-            if let Some(checks) = self.optional_bind_checks(&req.session).await {
-                let ownership = checks.owner;
-                if ownership.episodes == 0 {
-                    let decision = broca_core::decide_scope(
-                        &ownership,
-                        req.request.principal.as_ref(),
-                        &req.request.scope,
-                    )
-                    .map_err(ServeError::ScopeRefused)?;
-                    if decision.scope().is_some() {
-                        return Err(ServeError::PlanRefused(
-                            broca_fetch_plan::Refusal::ScopedToolsRequirePlan,
-                        ));
-                    }
-                }
+                .is_some_and(|guard| guard.preliminary == Some(true))
+            {
+                absent_send::disclose(self, &req).await?;
+                // A concurrent creator won. Start again at staging, without the absent decision.
+                checked_absent = false;
+                guard = Some(AbsentSendGuard { preliminary: None });
             }
-        }
-        crate::send_list::check_before_creating(self, &req.session, &req.list_wait).await?;
-        let uploads = crate::uploads::NamedUploads::of(self, &req);
-        let outcome = self
-            .route_submission(
-                &req.session,
-                crate::session_cmd::ActorSend {
-                    list_wait: req.list_wait,
-                    session_class: req.session_class,
-                    retention: req.retention,
-                    stop_sequences_named: req.stop_sequences_named,
-                    conversation_key: req.conversation_key,
-                    title: req.title,
-                    run_id: req.run_id,
-                    request: req.request,
-                    kind: req.kind,
-                    key: match req.send_id {
-                        Some(send_id) => crate::actor::SendKey::SendId(send_id),
-                        None => crate::actor::SendKey::Minted,
+            if has_content
+                && if internal {
+                    checked_absent
+                } else {
+                    !self.session_written(&req.session)?
+                }
+            {
+                absent_send::stage(self, &mut req).await?;
+            }
+            absent_send::check_first_send_tools(self, &req).await?;
+            crate::send_list::check_before_creating(self, &req.session, &req.list_wait).await?;
+            let uploads = crate::uploads::NamedUploads::of(self, &req);
+            let outcome = self
+                .route_waiting_submission(
+                    &req.session,
+                    &crate::session_cmd::ActorSend {
+                        list_wait: req.list_wait.clone(),
+                        session_class: req.session_class.clone(),
+                        retention: req.retention,
+                        stop_sequences_named: req.stop_sequences_named,
+                        conversation_key: req.conversation_key.clone(),
+                        title: req.title.clone(),
+                        run_id: req.run_id.clone(),
+                        request: req.request.clone(),
+                        opening_agent_id: req.opening_agent_id.clone(),
+                        kind: req.kind,
+                        key: send_key.clone(),
+                        skip_materialization: req.skip_materialization,
+                        delivery: req.delivery,
+                        plan: req.plan.clone().map(Box::new),
+                        order: req.order.clone().map(Box::new),
                     },
-                    skip_materialization: req.skip_materialization,
-                    delivery: req.delivery,
-                    plan: req.plan.map(Box::new),
-                    order: req.order.map(Box::new),
-                },
-            )
-            .await?;
-        uploads.note(&outcome).await;
-        send_response(outcome)
+                    guard,
+                )
+                .await?;
+            if let Some(outcome) = outcome {
+                uploads.note(&outcome).await;
+                return send_response(outcome);
+            }
+            // The head disappeared after preflight. No actor checked the first-send scope, and
+            // the lease check already stopped creation. Disclose only after authorization.
+            absent_send::disclose(self, &req).await?;
+            checked_absent = false;
+            guard = Some(AbsentSendGuard { preliminary: None });
+        }
     }
 
     async fn send_status(
@@ -3359,19 +3443,19 @@ impl ServeHandler for crate::LineageRegistry {
         send_id: &str,
         principal: Option<&broca_protocol::BindPrincipal>,
     ) -> Result<broca_wire::SendReplyWire, ServeError> {
-        if let Some(store) = self.read_store_holding(session)? {
-            // Asked before the read: what is still queued in a session that was left stays so,
-            // while a queue read before the leave may have been delivered since.
-            let addr = broca_session_store::backend::SessionAddr(broca_core::session_addr(session));
-            let left = store.left_mark(&addr);
-            let reply = crate::store_status::StoreRead::new(&store, session, self)
-                .send_status(None, send_id, principal)
-                .await
-                .map_err(|error| self.read_error_after_retention(session, error))?;
-            return crate::registry::leaving::send_status_when_left(reply, left);
-        }
-        self.check_move_for_fate(session)?;
-        Err(ServeError::UnknownSend)
+        self.read_send_status(session, send_id, principal, true)
+            .await
+    }
+
+    async fn send_status_with_opening_name(
+        &self,
+        session: &LineageKey,
+        send_id: &str,
+        principal: Option<&broca_protocol::BindPrincipal>,
+        opening_agent_id: Option<&broca_session_store::OpeningAgentId>,
+    ) -> Result<broca_wire::SendReplyWire, ServeError> {
+        self.read_caller_send_status(session, send_id, principal, opening_agent_id)
+            .await
     }
 
     async fn adopt_open_scope(
@@ -3422,6 +3506,12 @@ impl ServeHandler for crate::LineageRegistry {
         crate::LineageRegistry::hook_plane_available(self)
     }
 
+    fn card_withdrawal_supported(&self) -> bool {
+        self.spending_card_startup()
+            .and_then(|startup| startup.controller())
+            .is_some()
+    }
+
     async fn frozen_plan_requires_hooks(&self, session: &LineageKey) -> bool {
         self.optional_bind_checks(session)
             .await
@@ -3440,26 +3530,7 @@ impl ServeHandler for crate::LineageRegistry {
         principal: Option<&broca_protocol::BindPrincipal>,
         scope: &broca_protocol::BindScope,
     ) -> Result<Option<broca_core::AdoptionRefusal>, ServeError> {
-        let ownership = match self.bind_checks(session).await {
-            Ok(checks) => checks.owner,
-            // Unknown history must not read as "nothing refuses the stamp": that would let a
-            // bind adopt a scope its history forbids whenever the history could not be read.
-            Err(reason) => {
-                return Err(ServeError::Open(
-                    format!("route.bind adoption check: session history unreadable: {reason}"),
-                    Some(broca_protocol::ErrorClass::Transient),
-                ));
-            }
-        };
-        // A stamp of another scope meets the refusal its first send would get, so the route is
-        // never acknowledged for a session whose address another scope's bind reserved.
-        let stamped = broca_protocol::SendScope::Stamped(scope.clone());
-        broca_core::scope_admission::check_scope_reservation(&ownership, principal, &stamped)
-            .map_err(ServeError::ScopeRefused)?;
-        match broca_core::decide_scope(&ownership, principal, &stamped) {
-            Err(broca_core::ScopeRefusal::AdoptionRefused(refusal)) => Ok(Some(refusal)),
-            _ => Ok(None),
-        }
+        self.check_bind_adoption(session, principal, scope).await
     }
 
     async fn store_command(
@@ -3573,6 +3644,15 @@ impl ServeHandler for crate::LineageRegistry {
                     None => answer.with_host(true),
                 };
             }
+        } else {
+            answer = crate::store_read::answer_check::tag_answer(
+                answer,
+                &message,
+                resolved.part,
+                &view,
+                Some(&store),
+            )
+            .await?;
         }
         Ok(Some(answer))
     }
@@ -3702,6 +3782,25 @@ impl ServeHandler for crate::LineageRegistry {
             // This string combines log reads and writes; the original cause is unavailable.
             RetractOutcome::Error(e) => Err(ServeError::Open(e, None)),
         }
+    }
+
+    async fn refuse_stop_all(
+        &self,
+        session: &LineageKey,
+        request_id: &str,
+        error: ServeError,
+    ) -> crate::stop_all::StopAllError {
+        crate::stop_all::refuse_early(self, session, request_id, error).await
+    }
+
+    async fn stop_all(
+        &self,
+        session: &LineageKey,
+        request: cortexkit_role_llm_runner::stop_all::StopAllRequest,
+        principal: Option<&broca_protocol::BindPrincipal>,
+        scope: &broca_protocol::SendScope,
+    ) -> Result<serde_json::Value, crate::stop_all::StopAllError> {
+        crate::stop_all::serve(self, session, request, principal, scope).await
     }
 
     async fn promote(&self, key: &LineageKey, ask: crate::promote::Ask) -> crate::promote::Answer {

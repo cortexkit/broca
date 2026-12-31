@@ -276,8 +276,12 @@ async fn tierless_account_request_does_not_probe_router_discovery() {
 
 /// A router that declares service levels or doesn't, whose every admission answers `chosen` as
 /// its level, or leaves the level out when `chosen` is null.
-fn answering_level(tiers: bool, chosen: &Value) -> Arc<FakeRouting> {
+fn answering_level(tiers: bool, chosen: &Value, decided: bool) -> Arc<FakeRouting> {
     let mut result = json!({"account":{"account_id":"acct-a","credential_id":"opaque-a"}});
+    if decided {
+        result["admission"] = json!({"id":"example-admission"});
+        result["reason"] = json!({"decision_id":"example-decision"});
+    }
     if !chosen.is_null() {
         result["service_tier_chosen"] = chosen.clone();
     }
@@ -295,7 +299,7 @@ fn answering_level(tiers: bool, chosen: &Value) -> Arc<FakeRouting> {
 #[tokio::test]
 async fn a_router_without_service_tiers_refuses_every_named_level_unasked() {
     for asked in ["standard", "fast", "ultrafast", "priority", "flex", "spot"] {
-        let routing = answering_level(false, &json!(asked));
+        let routing = answering_level(false, &json!(asked), false);
         let outcome = client(&routing)
             .account_for(
                 json!({"service_tier":asked}),
@@ -352,9 +356,10 @@ async fn an_answered_service_tier_is_accepted_only_where_the_request_allows_it()
                     params["service_tier"] = asked.into();
                 }
                 if decided {
+                    params["admission_id"] = "example-admission".into();
                     params["decision_id"] = "example-decision".into();
                 }
-                let routing = answering_level(true, answer);
+                let routing = answering_level(true, answer, decided);
                 let outcome = client(&routing)
                     .account_for(
                         params.clone(),
@@ -471,6 +476,23 @@ async fn choose(
     caller_named_account: bool,
     listing: Option<Arc<ScopedList>>,
 ) -> Result<AccountChoice, ChoiceRefusal> {
+    choose_for_session(
+        client,
+        static_credential,
+        caller_named_account,
+        listing,
+        &session(),
+    )
+    .await
+}
+
+async fn choose_for_session(
+    client: &RoutingClient,
+    static_credential: &str,
+    caller_named_account: bool,
+    listing: Option<Arc<ScopedList>>,
+    session: &BindIdentity,
+) -> Result<AccountChoice, ChoiceRefusal> {
     let static_credential = CredentialId::parse(static_credential).unwrap();
     choose_account(
         client,
@@ -487,7 +509,7 @@ async fn choose(
             static_credential: &static_credential,
             caller_named_account,
             model: "claude-opus-5-5",
-            session: &session(),
+            session,
             send_id: None,
             run_id: "run-1",
             initial_input_bytes: 42,
@@ -502,6 +524,48 @@ async fn choose(
 
 fn path_of(choice: &AccountChoice) -> &str {
     choice.decision().map(|d| d.path.as_str()).unwrap_or("none")
+}
+
+#[tokio::test]
+async fn only_a_completion_and_a_side_question_ask_routing_to_skip_the_spending_card() {
+    use cortexkit_role_routing::account::parse_account_for_request_serving;
+    use cortexkit_role_routing::capabilities::ACCOUNT_FOR_CARD;
+    let completion = broca_module::completion_session::completion_session("sample", 12, 1);
+    for declared in [Some(vec![ACCOUNT_FOR_CARD]), Some(vec![]), None] {
+        let expected = declared
+            .as_ref()
+            .is_some_and(|caps| caps.contains(&ACCOUNT_FOR_CARD));
+        let chosen = FakeRouting::choosing("acct-a", "oauth:anthropic");
+        let routing = Arc::new(FakeRouting {
+            reply: Mutex::new(chosen.reply.lock().unwrap().clone()),
+            declared,
+            ..Default::default()
+        });
+        let client = client(&routing);
+        for key in [&session(), &completion] {
+            choose_for_session(&client, "oauth:anthropic", false, Some(two_accounts()), key)
+                .await
+                .unwrap();
+        }
+        client
+            .account_for_pinned(
+                head_turn_params(false),
+                tokio::time::Instant::now() + ADMISSION_BUDGET,
+            )
+            .await;
+        let requests = routing.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        for (request, never) in requests.iter().zip([false, expected, expected]) {
+            let params = &request["params"];
+            assert_eq!(
+                params.get("card"),
+                never.then_some(&json!("never")),
+                "{params}"
+            );
+            let capabilities = routing.declared.as_deref().unwrap_or_default();
+            parse_account_for_request_serving(params, capabilities).unwrap();
+        }
+    }
 }
 
 // ---- admission ------------------------------------------------------------------------------
@@ -1067,7 +1131,14 @@ async fn a_gateway_run_offers_its_gateways_keys_and_takes_only_a_gateway_answer(
 /// routing the pool's keys: the provider the request names, not the one the run's model names.
 #[tokio::test]
 async fn an_account_route_offers_the_keys_of_the_provider_it_names() {
-    let routing = api_key_router("apikey", "apikey:anthropic:acct1");
+    let routing = decision_router(
+        "run-1",
+        "acd_1",
+        "anthropic-platform",
+        "apikey",
+        "apikey:anthropic:acct1",
+        "apikey:anthropic:acct1",
+    );
     let pool_key = |id: &str| {
         let mut key = row(id, None, "anthropic-platform", "apikey");
         key.serves = vec!["anthropic".into()];
@@ -1280,7 +1351,14 @@ async fn apikey_vault_account_identity_is_offered_and_checked_with_the_key() {
 
 #[tokio::test]
 async fn apikey_decision_without_hints_still_requires_routing() {
-    let routing = api_key_router("apikey", "key-a");
+    let routing = decision_router(
+        "run-1",
+        "route-decision",
+        "anthropic",
+        "apikey",
+        "key-a",
+        "key-a",
+    );
     assert!(matches!(
         choose_api_key_with_decision(
             &client(&routing),
@@ -1608,11 +1686,27 @@ struct RepeatingRouting {
 
 #[async_trait::async_trait]
 impl RoutingTransport for RepeatingRouting {
+    async fn capability(&self, name: &str) -> crate::routing_capabilities::CapabilitySupport {
+        use crate::routing_capabilities::CapabilitySupport;
+        if name == cortexkit_role_routing::capabilities::ACCOUNT_RELEASE {
+            CapabilitySupport::Declared
+        } else {
+            CapabilitySupport::Unknown
+        }
+    }
+
     async fn request(&self, body: Vec<u8>) -> RoutingReply {
         let request: Value = serde_json::from_slice(&body).unwrap();
         self.requests.lock().unwrap().push(request.clone());
         let mut result = json!({});
-        if request["method"] == ACCOUNT_FOR_OP {
+        if request["method"] == cortexkit_role_routing::ops::ROUTE_ACCOUNT_RELEASE {
+            let id = request["params"]["admission_id"].as_str().unwrap();
+            result = json!(
+                cortexkit_role_routing::account_release::AccountReleaseAnswer::new(id)
+                    .with_state("released")
+                    .with_lease_ended()
+            );
+        } else if request["method"] == ACCOUNT_FOR_OP {
             let params = &request["params"];
             let id = params["admission_id"].as_str().unwrap().to_owned();
             let offered = params["candidates"]["accounts"][0].clone();
@@ -1641,7 +1735,7 @@ async fn an_unusable_grant_is_given_back_and_the_next_try_asks_afresh() {
         let requests = routing.requests.lock().unwrap();
         let reports = requests
             .iter()
-            .filter(|request| request["method"] == ACCOUNT_OBSERVE_OP);
+            .filter(|request| request["method"] != ACCOUNT_FOR_OP);
         reports.map(|request| request["params"].clone()).collect()
     };
     // The answer to this ask is the one that was lost.
@@ -1688,9 +1782,7 @@ async fn an_unusable_grant_is_given_back_and_the_next_try_asks_afresh() {
     .await;
     let reports = observed(&routing);
     assert_eq!(reports.len(), 1, "{reports:?}");
-    assert_eq!(reports[0]["kind"], "run_finished");
-    assert_eq!(reports[0]["admission_id"], "run-1");
-    assert_eq!(reports[0]["run_id"], "run-1");
+    assert_eq!(reports[0], json!({"admission_id": "run-1"}));
 }
 
 /// An offered credential under another account than the one routing names is not a pick broca
@@ -2450,13 +2542,21 @@ async fn account_pool_reserve_limited_is_refused_transient() {
 
 #[tokio::test]
 async fn outage_no_eligible_account_is_an_account_limit_not_unreachable() {
+    let now_ms = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    };
+    let deadline = 4_000_000_000_000_u64;
     let detail = json!({
         "code": "no_eligible_account", "retry_after_s": 1260,
-        "reset_at_ms": 4_000_000_000_000_u64, "decision_id": "acd-reserve",
+        "reset_at_ms": deadline, "decision_id": "acd-reserve",
         "exclusions": [{"account_id": "acct-a", "reason": "weekly_reserve"}],
     });
     let routing = FakeRouting::refusing("no_eligible_account", detail.clone());
     let client = client(&routing);
+    let before = now_ms();
     let (result, events) = broca_test_support::capture_logs(choose(
         &client,
         "oauth:anthropic",
@@ -2464,6 +2564,7 @@ async fn outage_no_eligible_account_is_an_account_limit_not_unreachable() {
         Some(two_accounts()),
     ))
     .await;
+    let after = now_ms();
     let ChoiceRefusal::Refused(refusal) = result.unwrap_err() else {
         panic!("routing answered, so it is not unavailable")
     };
@@ -2480,8 +2581,16 @@ async fn outage_no_eligible_account_is_an_account_limit_not_unreachable() {
     assert_eq!(wire["detail"]["class"], "transient");
     assert_eq!(wire["detail"]["routing_code"], "no_eligible_account");
     assert_eq!(wire["detail"]["routing_detail"], detail);
-    assert_eq!(wire["detail"]["resets_at_ms"], 4_000_000_000_000_u64);
-    assert_eq!(wire["detail"]["retry_after_secs"], 1260.0);
+    assert_eq!(
+        wire["detail"]["routing_detail"]["reset_at_ms"],
+        4_000_000_000_000_u64
+    );
+    assert!(wire["detail"].get("resets_at_ms").is_none());
+    let wait = wire["detail"]["retry_after_s"].as_u64().unwrap();
+    assert!((deadline.saturating_sub(after).div_ceil(1000)
+        ..=deadline.saturating_sub(before).div_ceil(1000))
+        .contains(&wait));
+    assert_eq!(wire["detail"]["retry_after_secs"], wait as f64);
     assert!(!wire.to_string().contains("unreachable"));
     assert!(!wire.to_string().contains("could not be reached"));
     assert!(
@@ -2631,7 +2740,9 @@ fn assert_hold_timing(detail: Value, reset: Option<u64>, wait: Option<u64>) {
     )
     .with_routing_detail(refusal.routing_detail.clone(), refusal.resets_at_ms);
     assert_eq!(body.code, "account_limit_exhausted");
-    assert_eq!(body.detail.resets_at_ms, reset);
+    assert_eq!(body.detail.resets_at_ms, None);
+    assert_eq!(body.detail.retry_after_s, wait);
+    assert_eq!(body.detail.routing_detail.as_deref(), Some(&detail));
     assert_eq!(body.detail.retry_after_secs, wait.map(|s| s as f64));
     assert_eq!(*refusal.routing_detail.unwrap(), detail);
 }
@@ -2689,6 +2800,51 @@ fn account_hold_without_timing_remains_an_untimed_account_limit() {
     assert_hold_timing(json!({"reset_at": "2026-10-28T12:00:00Z"}), None, None);
 }
 
+/// A relative hint can include an extra minute that the router did not put in
+/// its recheck deadline. Convert the deadline once, when we receive the reply.
+#[test]
+fn pool_rechecks_use_the_deadline_even_when_the_legacy_delay_differs() {
+    let now = NOW as u64;
+    for (detail, wait) in [
+        (
+            json!({"reset_at_ms":now+90_000,"retry_after_s":150}),
+            Some(90),
+        ),
+        (
+            json!({"reset_at_ms":now+120_000,"retry_after_s":180}),
+            Some(120),
+        ),
+        (
+            json!({"reset_at_ms":now+120_001,"retry_after_s":181}),
+            Some(121),
+        ),
+        (
+            json!({"reset_at_ms":now+120_001,"retry_after_s":30}),
+            Some(121),
+        ),
+        (
+            json!({"reset_at_ms":now+1,"retry_after_ms":90_000}),
+            Some(1),
+        ),
+        (json!({"reset_at_ms":now-1,"retry_after_s":60}), Some(0)),
+        (json!({"retry_after_s":180}), Some(180)),
+        (json!({"retry_after_ms":1001}), Some(2)),
+        (json!({}), None),
+    ] {
+        for code in ["account_pool_exhausted", "account_pool_reserve_limited"] {
+            let reply = json!({"code":code, "detail":detail});
+            let AccountForOutcome::Refused(refusal) =
+                classify_account_for_reply_at(Err(serde_json::to_vec(&reply).unwrap()), now)
+            else {
+                panic!("expected a refusal for {reply}")
+            };
+            assert_eq!(refusal.retry_after_s, wait, "{reply}");
+            assert_eq!(refusal.resets_at_ms, detail["reset_at_ms"].as_u64());
+            assert_eq!(refusal.routing_detail.as_deref(), Some(&detail));
+        }
+    }
+}
+
 #[test]
 fn a_reset_time_without_a_wait_produces_a_retry_hint() {
     let reset = std::time::SystemTime::now()
@@ -2719,8 +2875,13 @@ fn a_reset_time_without_a_wait_produces_a_retry_hint() {
         )
         .with_routing_detail(refusal.routing_detail, refusal.resets_at_ms);
         assert_eq!(body.code, "account_limit_exhausted");
-        assert_eq!(body.detail.resets_at_ms, Some(reset));
-        assert!(body.detail.retry_after_secs.is_some());
+        assert_eq!(body.detail.resets_at_ms, None);
+        assert_eq!(body.detail.routing_detail.unwrap()[field], reset);
+        assert_eq!(body.detail.retry_after_s, refusal.retry_after_s);
+        assert_eq!(
+            body.detail.retry_after_secs,
+            refusal.retry_after_s.map(|seconds| seconds as f64)
+        );
     }
 }
 
@@ -4038,9 +4199,155 @@ async fn a_scoped_not_found_is_reported_and_a_still_listed_credential_alarms() {
     assert_eq!(client.counters.get("scoped_not_found_still_listed"), 1);
 }
 
+fn decision_router(
+    run: &str,
+    decision: &str,
+    provider: &str,
+    method: &str,
+    account: &str,
+    credential: &str,
+) -> Arc<FakeRouting> {
+    let reply = decision_reply(run, decision, provider, method, account, credential);
+    FakeRouting::answering(Ok(Ok(serde_json::to_vec(&reply).unwrap())))
+}
+
+fn decision_reply(
+    run: &str,
+    decision: &str,
+    provider: &str,
+    method: &str,
+    account: &str,
+    credential: &str,
+) -> Value {
+    json!({"result": {
+        "admission":{"id": admission_id(run), "state":"reserved"},
+        "account":{"provider":provider,"account_id":account,"credential_id":credential,"method":method},
+        "pin":{"id":"pin-1","generation":1,"mode":"admit","admission_valid_until_ms":1800000060000u64,"lease_valid_until_ms":1800000120000u64,"affinity_expires_at_ms":1800604800000u64},
+        "reason":{"code":"decision","decision_id":decision,"policy_version":"2","quota_age_band":"full"}
+    }})
+}
+
+#[tokio::test]
+async fn restricted_admission_controls() {
+    let credential = CredentialId::parse("oauth:anthropic").unwrap();
+    let session = session();
+    for name in [
+        "ordinary-disabled",
+        "unknown",
+        "exact",
+        "disabled",
+        "different",
+        "missing",
+        "other-run",
+        "missing-admission",
+    ] {
+        let caller = (name != "ordinary-disabled").then_some("selected");
+        let routing = match name {
+            "ordinary-disabled" | "disabled" => {
+                FakeRouting::refusing(SELECTION_DISABLED, json!({}))
+            }
+            "unknown" => FakeRouting::refusing("unknown_decision", json!({})),
+            _ => {
+                let mut answer = decision_reply(
+                    "run-1",
+                    "selected",
+                    "anthropic",
+                    "oauth",
+                    "acct-b",
+                    "oauth:anthropic:acct-b",
+                );
+                if name == "different" {
+                    answer["result"]["reason"]["decision_id"] = json!("other");
+                }
+                if name == "missing" {
+                    answer["result"]["reason"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("decision_id");
+                }
+                if name == "other-run" {
+                    answer["result"]["admission"]["id"] = json!("unrelated");
+                }
+                if name == "missing-admission" {
+                    answer["result"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("admission");
+                }
+                FakeRouting::answering(Ok(Ok(serde_json::to_vec(&answer).unwrap())))
+            }
+        };
+        let choice = choose_account(
+            &client(&routing),
+            ChoiceInputs {
+                catalog_serves: &|_: &str| true,
+                account_route: None,
+                pool: None,
+                credential_id: None,
+                service_tier: None,
+                decision_id: caller,
+                hold_cap: Default::default(),
+                conversation_key: None,
+                inherited_conversation_key: None,
+                static_credential: &credential,
+                caller_named_account: false,
+                model: "claude-opus-5-5",
+                session: &session,
+                send_id: None,
+                run_id: "run-1",
+                initial_input_bytes: 42,
+                head_turn: false,
+                warm_credential: None,
+            },
+            async { Some(two_accounts()) },
+            tokio::time::Instant::now() + ADMISSION_BUDGET,
+        )
+        .await;
+        match name {
+            "ordinary-disabled" => assert!(matches!(choice, Ok(AccountChoice::Static(_)))),
+            "unknown" | "disabled" => {
+                let expected = if name == "unknown" {
+                    "unknown_decision"
+                } else {
+                    SELECTION_DISABLED
+                };
+                assert!(
+                    matches!(choice, Err(ChoiceRefusal::Refused(r)) if r.routing_code == expected)
+                );
+            }
+            "exact" => assert!(
+                matches!(choice, Ok(AccountChoice::Routed { decision, .. }) if decision.decision_id.as_deref() == caller)
+            ),
+            _ => assert!(
+                matches!(choice, Err(ChoiceRefusal::Unavailable(_))),
+                "{name}"
+            ),
+        }
+        let requests = routing.requests.lock().unwrap();
+        let admissions: Vec<_> = requests
+            .iter()
+            .filter(|r| r["method"] == "route.account_for")
+            .collect();
+        assert_eq!(admissions.len(), 1);
+        assert_eq!(admissions[0]["params"]["decision_id"].as_str(), caller);
+        assert_eq!(
+            admissions[0]["params"]["admission_id"],
+            admission_id("run-1")
+        );
+        assert!(admissions[0]["params"].get("cost").is_none());
+    }
+}
+
 #[tokio::test]
 async fn a_caller_decision_is_forwarded_even_with_a_pin_and_its_admission_is_reported() {
-    let routing = FakeRouting::choosing("acct-b", "oauth:anthropic:acct-b");
+    let routing = decision_router(
+        "run-caller",
+        "caller-decision",
+        "anthropic",
+        "oauth",
+        "acct-b",
+        "oauth:anthropic:acct-b",
+    );
     let client = client(&routing);
     let credential = CredentialId::parse("oauth:anthropic").unwrap();
     let session = session();
@@ -4076,7 +4383,7 @@ async fn a_caller_decision_is_forwarded_even_with_a_pin_and_its_admission_is_rep
         "caller-decision"
     );
     let decision = choice.decision().unwrap();
-    assert_eq!(decision.decision_id.as_deref(), Some("acd-7"));
+    assert_eq!(decision.decision_id.as_deref(), Some("caller-decision"));
     // Routing reserves the admission broca's `account_for` named, decision or not, and counts
     // the run only once broca reports it started; so the run holds that admission and reports.
     let sent = routing.requests.lock().unwrap()[0]["params"]["admission_id"].clone();

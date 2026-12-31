@@ -1198,6 +1198,50 @@ pub(crate) mod tests {
         );
     }
 
+    #[test]
+    fn queued_placement_changes_only_the_admission_id_in_exported_json() {
+        let run = RunId("fresh".into());
+        let id = "fresh:0123456789abcdef";
+        let store = SqliteStore::open_in_memory().unwrap();
+        let emit = |marker: Option<&str>| {
+            let (mut frames, attempts) = records_with_attempts(&run.0);
+            let BillingEvent::RunStarted {
+                config,
+                queued_placement_id,
+                ..
+            } = &mut frames[0].event
+            else {
+                unreachable!();
+            };
+            config.auth_selection = None;
+            *queued_placement_id = marker.map(str::to_owned);
+            store
+                .emit_export_run_with_attempts(&frames, &run, &attempts)
+                .unwrap();
+            let rows = export_fact_rows(&store.conn.lock().unwrap());
+            rows.into_iter()
+                .map(|(_, _, _, bytes)| String::from_utf8(bytes).unwrap())
+                .collect::<Vec<_>>()
+        };
+
+        let direct = emit(None);
+        // Keep the source instance id fixed but export each case into an empty index.
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM export_facts", [])
+            .unwrap();
+        let queued = emit(Some(id));
+        assert_eq!(direct.len(), 4);
+        assert_eq!(queued.len(), direct.len());
+        let member = format!(r#""run_id":"fresh","admission_id":"{id}","#);
+        for (fact, direct) in queued.iter().zip(direct) {
+            assert!(fact.contains(&member));
+            assert_eq!(fact.replacen(&member, r#""run_id":"fresh","#, 1), direct);
+        }
+    }
+
     /// A run's facts are derived again each time its spend is written. A field added since an
     /// attempt fact shipped is expected and stays quiet; a changed value is told apart and
     /// names its field.
@@ -1381,6 +1425,7 @@ pub(crate) mod tests {
             seq: 1,
             event: BillingEvent::RunStarted {
                 run_id: RunId(run_id.into()),
+                queued_placement_id: None,
                 session,
                 config: Box::new(config(usage_policy)),
                 ts_ms: Some(100),

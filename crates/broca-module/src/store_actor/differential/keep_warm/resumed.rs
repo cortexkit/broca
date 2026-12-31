@@ -34,6 +34,7 @@ mod idle;
 #[derive(Default)]
 struct Warming {
     sent: Arc<Mutex<Vec<Vec<u8>>>>,
+    warm_cost_checks: std::sync::atomic::AtomicUsize,
     warm_configs: Mutex<Vec<broca_records::record::RunConfig>>,
     quota_configs: Mutex<Vec<broca_records::record::RunConfig>>,
     clock: Option<Arc<std::sync::atomic::AtomicU64>>,
@@ -68,6 +69,8 @@ impl RunExecutor for Warming {
         _: u64,
         _: u64,
     ) -> Result<broca_core::keep_warm::WarmCosts, String> {
+        self.warm_cost_checks
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         // Two warms reach one rewrite's cost, so `auto` stops after the second.
         Ok(broca_core::keep_warm::WarmCosts {
             warm: 0.5,
@@ -148,8 +151,7 @@ struct Converted {
 /// - `moved-account`: `finished-head` whose second step moved from account A to B after a
 ///   usage limit; `bodies` are the requests its three attempts sent.
 ///
-/// Times are moved forward by the age of the fixture, so its last request is as recent as when
-/// it was written and a cache it warmed is still alive.
+/// Move the run and request times forward so the cache is still warm.
 fn converted(name: &str) -> Converted {
     converted_at(name, crate::actor::epoch_ms())
 }
@@ -176,28 +178,36 @@ fn converted_at(name: &str, now_ms: u64) -> Converted {
             .map(|at| u8::from_str_radix(&text[at..at + 2], 16).unwrap())
             .collect()
     };
-    let age = now_ms - fixture["generated_at_ms"].as_u64().unwrap();
-    let records = fixture["records"]
+    let mut records: Vec<_> = fixture["records"]
         .as_array()
         .unwrap()
         .iter()
         .map(|record| {
             let kind = u32::try_from(record["kind"].as_u64().unwrap()).unwrap();
-            let mut record = Record::decode(kind, &bytes(&record["body"])).unwrap();
-            match &mut record {
-                Record::RunStart(start) => {
-                    start.ts_ms = start.ts_ms.map(|ts| ts + age);
-                    start.written_at_ms = start.written_at_ms.map(|ts| ts + age);
-                }
-                Record::Attempt(attempt) => {
-                    attempt.ts_ms += age;
-                    attempt.sent_at_ms = attempt.sent_at_ms.map(|ts| ts + age);
-                }
-                _ => {}
-            }
-            record
+            Record::decode(kind, &bytes(&record["body"])).unwrap()
         })
         .collect();
+    // The generator stamped the file before recording the requests. Shifting that stamp to
+    // now puts the last request in the future, delaying expiry on a fast test machine.
+    let last = records
+        .iter()
+        .filter_map(Record::activity_ms)
+        .max()
+        .unwrap();
+    let age = now_ms - last;
+    for record in &mut records {
+        match record {
+            Record::RunStart(start) => {
+                start.ts_ms = start.ts_ms.map(|ts| ts + age);
+                start.written_at_ms = start.written_at_ms.map(|ts| ts + age);
+            }
+            Record::Attempt(attempt) => {
+                attempt.ts_ms += age;
+                attempt.sent_at_ms = attempt.sent_at_ms.map(|ts| ts + age);
+            }
+            _ => {}
+        }
+    }
     let parts = fixture["parts"]
         .as_array()
         .unwrap()

@@ -80,6 +80,7 @@ async fn retry_send(side: &Side) -> SendOutcome {
         .route_submission(
             &side.key,
             crate::session_cmd::ActorSend {
+                opening_agent_id: None,
                 list_wait: Default::default(),
                 session_class: None,
                 retention: None,

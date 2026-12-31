@@ -158,6 +158,9 @@ pub struct HeadResponse {
     pub head: Option<CursorWire>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_run_state: Option<LastRunState>,
+    /// The first queued send visibly waiting for an account to take it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_send: Option<Box<cortexkit_role_llm_runner::wait_for_account::WaitingSend>>,
     /// The budget evidence of the latest run while its state is paused for `spend_limit`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_run_spend_limit: Option<broca_protocol::SpendLimitReached>,
@@ -225,6 +228,7 @@ impl Default for HeadResponse {
             history_version: 0,
             head: None,
             last_run_state: None,
+            waiting_send: None,
             last_run_spend_limit: None,
             updated_at: None,
             cache: None,
@@ -445,6 +449,7 @@ pub fn broca_role_describe_with_writers(
         OP_SEND_STATUS,
         OP_SESSION_SEND_STATUS,
         cortexkit_role_llm_runner::ops::SESSION_PROMOTE,
+        cortexkit_role_llm_runner::ops::SESSION_STOP_ALL,
     ]
     .map(String::from)
     .to_vec();
@@ -488,6 +493,7 @@ pub fn broca_role_describe_with_writers(
         cortexkit_role_llm_runner::capabilities::CALL_OUTCOMES,
         "steer",
         cortexkit_role_llm_runner::capabilities::SEND_PROMOTE,
+        cortexkit_role_llm_runner::capabilities::STOP_ALL,
         "queue",
         "interrupt",
         cortexkit_role_llm_runner::capabilities::INTERRUPT_REASON,
@@ -564,6 +570,16 @@ pub fn broca_role_describe_with_writers(
         capabilities.insert(
             at + 1,
             cortexkit_role_llm_runner::capabilities::TURN_END_STAMP.into(),
+        );
+    }
+    if broca_protocol::answer_check_served() {
+        let at = capabilities
+            .iter()
+            .position(|name| name == cortexkit_role_llm_runner::capabilities::TURN_END_WORD)
+            .unwrap();
+        capabilities.insert(
+            at + 1,
+            cortexkit_role_llm_runner::capabilities::ANSWER_CHECK.into(),
         );
     }
     if broca_protocol::tool_routes_served() {
@@ -1089,6 +1105,7 @@ mod pinned_reply_bytes {
                     reason: None,
                     resume_not_before_ms: None,
                 }),
+                waiting_send: None,
                 updated_at: Some(1_790_000_000_000),
                 cache: None,
                 input: None,
@@ -1134,6 +1151,7 @@ mod pinned_reply_bytes {
                     reason: None,
                     resume_not_before_ms: None,
                 }),
+                waiting_send: None,
                 updated_at: Some(1_790_000_000_000),
                 cache: None,
                 input: None,
@@ -1216,6 +1234,7 @@ mod pinned_reply_bytes {
                 reason: None,
                 resume_not_before_ms: None,
             }),
+            waiting_send: None,
             updated_at: Some(1_790_000_000_000),
             cache: None,
             input: Some(head_input()),
@@ -1239,6 +1258,47 @@ mod pinned_reply_bytes {
             meta.input.and_then(|input| input.carries_attachments()),
             Some(false)
         );
+    }
+
+    #[test]
+    fn session_head_waiting_send_round_trips_with_head_meta() {
+        use cortexkit_role_llm_runner::{
+            awaits::{AwaitParty, RunAwaits},
+            read::HeadMeta,
+            run::RunReason,
+            wait_for_account::WaitingSend,
+        };
+
+        let older = golden("session_head.lineage.json");
+        let mut head: HeadResponse = serde_json::from_slice(&older).unwrap();
+        assert!(head.waiting_send.is_none());
+        assert_eq!(serde_json::to_vec(&head).unwrap(), older);
+        head.title = Some("A native title".into());
+        let mut awaits = RunAwaits::new(AwaitParty::Runner, 30);
+        awaits.reason = Some(RunReason::AccountLimit);
+        awaits.next_ms = Some(60);
+        head.waiting_send = Some(Box::new(WaitingSend::new("caller-key", 20, awaits)));
+
+        let bytes = serde_json::to_vec(&head).unwrap();
+        assert_eq!(bytes, concat!(
+            r#"{"last_ordinal":4,"first_ordinal":1,"history_version":1,"head":{"wal_seq":12,"sub_index":0},"#,
+            r#""last_run_state":{"run_id":"run-1","state":"completed"},"#,
+            r#""waiting_send":{"send_id":"caller-key","since_ms":20,"awaits":{"party":"runner","reason":"account_limit","since_ms":30,"next_ms":60}},"#,
+            r#""updated_at":1790000000000,"title":"A native title","input":{"attachments":"no"},"#,
+            r#""incarnation":"00112233445566778899aabbccddeeff"}"#,
+        ).as_bytes());
+        assert_eq!(
+            serde_json::from_slice::<HeadResponse>(&bytes).unwrap(),
+            head
+        );
+        let meta: HeadMeta = serde_json::from_slice(&bytes).unwrap();
+        assert!(meta.snapshot_consistent());
+        let mut shared: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            shared.as_object_mut().unwrap().remove("title"),
+            Some(serde_json::json!("A native title"))
+        );
+        assert_eq!(serde_json::to_value(meta).unwrap(), shared);
     }
 
     fn sample_rungs() -> cortexkit_role_llm_runner::baseline::Rungs {
@@ -1701,7 +1761,8 @@ mod pinned_reply_bytes {
                 checked.declares(cortexkit_role_llm_runner::capabilities::CALL_YIELD),
                 broca_core::delivery_order::RIDES_V2_WRITER_ENABLED
             );
-            for group in ["stop_all", "history_intake", "restart_survival"] {
+            assert!(checked.declares(cortexkit_role_llm_runner::capabilities::STOP_ALL));
+            for group in ["history_intake", "restart_survival"] {
                 assert!(!checked.declares(group), "{group}");
             }
         }
@@ -1848,7 +1909,7 @@ mod pinned_reply_bytes {
         assert_golden(
             broca_role_describe("0.0.0-reader-golden"),
             "role_describe_reader.json",
-            "309a59eeaeb98f1bcf689ad3d58046c87637027eaacec1d0f44993c5ba8f2395",
+            "86449bca84ca260ad394f0e08eef58b2ef909d7a505278f542458f983c1f00d0",
         );
     }
 
@@ -2017,6 +2078,7 @@ mod pinned_reply_bytes {
                     prefix_tokens: None,
                     expiry_basis: crate::EXPIRY_BASIS_ESTIMATED.into(),
                 }),
+                waiting_send: None,
                 input: None,
                 last_run_error: None,
                 retention_policy: None,
@@ -2061,7 +2123,7 @@ mod pinned_reply_bytes {
     const SEND_REPLY_PENDING_SHA256: &str =
         "64757351eb175035f70b80cb349f0ecc17f83549bd912d17a739a5351f628772";
     const ROLE_DESCRIBE_SHA256: &str =
-        "08ca629bf83a862b850017f465a00c302a997b7086e92c26614805883a41d522";
+        "e7fc6850838dcd9d5a730361b5cdc4a2b282444fceebfed3590fbcc87f5d9d53";
     const RUN_TOOL_CALLS_PAGE_SHA256: &str =
         "6978763bd48c30edffbf61a4b4a0966d7efdfc146b94023f4a36cca4bda0881d";
     const DELIVERED_STEP_SHA256: &str =

@@ -512,6 +512,14 @@ pub(crate) fn management_operations() -> Vec<ManagementOperation> {
         kind: ManagementOperationKind::Mutate,
         description: Some("Move the caller's queued send into the running turn.".into()),
     });
+    operations.push(ManagementOperation {
+        name: cortexkit_role_llm_runner::ops::SESSION_STOP_ALL.into(),
+        kind: ManagementOperationKind::Mutate,
+        description: Some(
+            "End the running turn, then stop the background work its tool modules run for the session and its open side questions."
+                .into(),
+        ),
+    });
     operations
 }
 

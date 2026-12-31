@@ -825,10 +825,80 @@ pub struct StagedUploads {
     pub profile: Option<Value>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+/// A checked upload ID binding, lookup tag and original MIME declaration. This is
+/// server-side evidence, not part of the request or the media reference on the wire.
+#[derive(Clone, PartialEq)]
+pub struct StagedUploadProof {
+    upload_id: String,
+    tag: String,
+    declared_mime: String,
+}
+
+impl StagedUploadProof {
+    pub fn matches_id(&self, upload_id: &str) -> bool {
+        self.upload_id == upload_id
+    }
+
+    pub fn tag(&self) -> &str {
+        &self.tag
+    }
+
+    pub fn declared_mime(&self) -> &str {
+        &self.declared_mime
+    }
+}
+
+impl std::fmt::Debug for StagedUploadProof {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StagedUploadProof").finish_non_exhaustive()
+    }
+}
+
+/// The immutable result of inspecting a verified upload. The reference binds the
+/// proof to the inspected digest and byte length, even when two IDs share bytes.
+#[derive(Clone, PartialEq)]
 pub struct StagedUpload {
-    pub reference: crate::MediaRef,
-    pub bytes: Arc<Vec<u8>>,
+    reference: crate::MediaRef,
+    bytes: Arc<Vec<u8>>,
+    proof: StagedUploadProof,
+}
+
+impl StagedUpload {
+    pub fn from_verified(
+        reference: crate::MediaRef,
+        bytes: Vec<u8>,
+        upload_id: String,
+        tag: String,
+        declared_mime: String,
+    ) -> Self {
+        Self {
+            reference,
+            bytes: Arc::new(bytes),
+            proof: StagedUploadProof {
+                upload_id,
+                tag,
+                declared_mime,
+            },
+        }
+    }
+
+    pub fn reference(&self) -> &crate::MediaRef {
+        &self.reference
+    }
+
+    pub fn bytes(&self) -> &Arc<Vec<u8>> {
+        &self.bytes
+    }
+
+    pub fn proof(&self) -> &StagedUploadProof {
+        &self.proof
+    }
+}
+
+impl std::fmt::Debug for StagedUpload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StagedUpload").finish_non_exhaustive()
+    }
 }
 
 /// A runner parameter a send may leave to the session's frozen value; see

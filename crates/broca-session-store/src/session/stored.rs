@@ -156,9 +156,17 @@ impl<B: SessionBackend> Place<'_, B> {
     /// damage analyser, which may have to look past the first damaged frame to classify it.
     pub(super) async fn visit_open_batches(
         &self,
+        visit: impl FnMut(ReadBatch),
+    ) -> Result<ReadLog, SessionError> {
+        self.visit_open_batches_at_len(None, visit).await
+    }
+
+    pub(super) async fn visit_open_batches_at_len(
+        &self,
+        expected_len: Option<u64>,
         mut visit: impl FnMut(ReadBatch),
     ) -> Result<ReadLog, SessionError> {
-        self.visit_open_batches_to(None, |_, batch| {
+        self.visit_open_batches_to(None, expected_len, |_, batch| {
             visit(batch);
             Ok(())
         })
@@ -168,6 +176,7 @@ impl<B: SessionBackend> Place<'_, B> {
     async fn visit_open_batches_to(
         &self,
         through: Option<u64>,
+        expected_len: Option<u64>,
         mut visit: impl FnMut(&[u8], ReadBatch) -> Result<(), SessionError>,
     ) -> Result<ReadLog, SessionError> {
         let open =
@@ -178,6 +187,11 @@ impl<B: SessionBackend> Place<'_, B> {
                     "local head without a log",
                 )))?;
         let end = self.backend.log_end(self.addr, self.log).await?;
+        if expected_len.is_some_and(|len| len != end) {
+            return Err(SessionError::Fold(
+                "the outgoing chat log changed length".into(),
+            ));
+        }
         let bytes = self.backend.read_log(self.addr, self.log, 0..end).await?;
         let bind = log_bind(&self.head.session_id, self.log);
         let key = self.key.frame_key();
@@ -257,7 +271,7 @@ impl<B: SessionBackend> Place<'_, B> {
             map.last_seq
         } else {
             let read = self
-                .visit_open_batches_to(Some(through), |_, batch| {
+                .visit_open_batches_to(Some(through), None, |_, batch| {
                     for (seq, record) in batch.records {
                         if (first..=through).contains(&seq) && select(record.kind()) {
                             visit(seq, record);
@@ -359,7 +373,7 @@ impl<B: SessionBackend> Place<'_, B> {
         let mut batches = Vec::new();
         let mut records = Vec::new();
         let read = self
-            .visit_open_batches_to(through, |body, batch| {
+            .visit_open_batches_to(through, None, |body, batch| {
                 if checkpoint.is_none() {
                     let start =
                         decode_checkpoint(self.head, body).map_err(SessionError::Checkpoint)?;
@@ -881,11 +895,27 @@ pub(super) fn starting_conversation(head: &Head) -> Conversation {
     conversation
 }
 
+/// Apply these after replay: the retained prefix may itself establish the
+/// original payer, and the repair must not change the meaning of that record.
+pub(super) fn apply_head_floors(head: &Head, operations: &mut Operations) {
+    operations.history_version = operations.history_version.max(head.history_version);
+    if head.billing_uncertain == Some(true) {
+        crate::record::BillingBinding::block_after_loss(&mut operations.owner.billing_binding);
+    }
+}
+
 /// The checkpoint in `body` of a log of `head`'s session, ready to fold the log's records from:
 /// every fold of a stored log starts from one read here, so none misses what the checkpoint
 /// itself doesn't say of the session.
 pub(super) fn decode_checkpoint(head: &Head, body: &[u8]) -> Result<Checkpoint, DecodeError> {
     let mut checkpoint = Checkpoint::decode(body)?;
+    if checkpoint.covers_through == 0 && checkpoint.operational.owner.opening_agent_id.is_some() {
+        return Err(DecodeError::new(
+            "Checkpoint",
+            DecodeErrorKind::BadValue("opening agent ID without checkpoint coverage"),
+        ));
+    }
+    checkpoint.operational.ledger_started = checkpoint.covers_through != 0;
     let kept = [
         checkpoint.conversation.high_marks.is_some(),
         checkpoint.operational.native_run.is_some(),

@@ -1140,6 +1140,7 @@ pub(crate) fn seed_with_source_map(
                 notice: Some(Notice {
                     sender: ride.sender.clone(),
                     template: ride.template.clone(),
+                    answer_check: None,
                 }),
                 written_at_ms: None,
                 send_id: Some(ride.send_id.clone()),
@@ -1328,6 +1329,7 @@ fn notice_of(message: &HeadMessage, owner: Option<&str>) -> Option<Notice> {
     Some(Notice {
         sender: send.sender.clone(),
         template: send.template.clone(),
+        answer_check: None,
     })
 }
 
@@ -1417,6 +1419,8 @@ pub(crate) fn seed_start(
         refusal_schedule: None,
         imported_ids: None,
         render_identity: None,
+        model_follow: None,
+        refuse_spend_limit: None,
         message_marks: None,
         named_speaker: None,
         kept_notice: None,

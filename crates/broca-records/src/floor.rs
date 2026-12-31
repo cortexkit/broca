@@ -160,6 +160,41 @@ pub const ADOPT_IMPORT_FEATURE: &str = "record-fields/v23";
 /// show and resend different text, so the stored rule cannot be skipped.
 pub const REPLY_CLEANING_FEATURE: &str = "record-fields/v38";
 
+/// A session may contain a hold record (kind 118) or a checkpoint with hold state
+/// (Operations field 40). An older reader cannot decode either.
+pub const SESSION_HOLD_FEATURE: &str = "record-fields/v24";
+
+/// Queued sends can opt in to an account wait and keep the latest wait in their checkpoint.
+pub const ACCOUNT_WAIT_FEATURE: &str = "record-fields/v25";
+
+/// A session may keep a queued send's admission question in the ledger and checkpoint.
+pub const QUEUED_ADMISSION_FEATURE: &str = "record-fields/v26";
+
+/// A queued send's spending-check wait, in `SendWaiting` and in the checkpoint's `Pending`.
+pub const SPEND_CHECK_WAIT_FEATURE: &str = "record-fields/v27";
+
+/// A pending message's saved routing choice and deadline while earlier charges are counted.
+pub const SPEND_RETRY_FEATURE: &str = "record-fields/v28";
+
+/// A run's inherited model choice and the timing of an accepted session model refresh.
+pub const MODEL_CHOICE_FEATURE: &str = "record-fields/v29";
+
+/// A session may record a send's refuse-spend-limit mode or a run's evidence of a prepaid refusal.
+pub const PREPAID_REFUSAL_FEATURE: &str = "record-fields/v30";
+
+/// A queued send that must start its own turn with a stored model and service-tier choice.
+pub const SELECTED_TURN_FEATURE: &str = "record-fields/v32";
+
+/// A session may keep a private spending question for a provider step.
+pub const STEP_SPEND_QUESTION_FEATURE: &str = "record-fields/v36";
+/// A session head can give reads and cursors a new incarnation after a history replacement
+/// while keeping the stored incarnation that identifies sealed parts and past work.
+/// A reader that drops the field can accept a cursor from the displaced history.
+pub const REPLACED_HISTORY_FEATURE: &str = "record-fields/v33";
+/// A session's opening record or a checkpoint can carry its verified opening agent ID.
+/// An older reader cannot distinguish that history from an unnamed session.
+pub const OPENING_AGENT_ID_FEATURE: &str = "record-fields/v34";
+
 /// State roots that may hold an archive: a session made from another runner's messages. It can
 /// start at a later message than the first, answer a call on the row that made it, and carry
 /// display facts and part numbers of its own. An older reader would count its messages from 1
@@ -179,6 +214,17 @@ pub const SEALED_IMPORT_FEATURE: &str = "sealed-import/v1";
 /// The store adds this name, always together with [`SEALED_IMPORT_FEATURE`], before the first byte
 /// of an import with such a message, so an archive without one stays readable for older builds.
 pub const SEALED_IMPORT_FEATURE_V2: &str = "sealed-import/v2";
+
+/// Marks logs and checkpoints that may contain a billing binding. It is not part of the floor
+/// raised for every new session.
+pub const BILLING_BINDING_FEATURE: &str = "record-fields/v31";
+
+/// A session may record whether a spending-pause resume and its end were one append.
+pub const SPEND_RESUME_FEATURE: &str = "record-fields/v37";
+
+/// A session may hold a runner's answer-check reminder. An older reader cannot decode its
+/// placement or distinguish it from a person's message.
+pub const ANSWER_CHECK_FEATURE: &str = "record-fields/v35";
 
 /// Feature names this build accepts from session logs, store cuts and session moves. A name
 /// added here also goes to the end of [`FORMAT_FEATURES`].
@@ -211,10 +257,28 @@ pub const KNOWN_FEATURES: &[&str] = &[
     TOOL_ROUTES_FEATURE,
     RESTORE_BOUNDARY_FEATURE,
     ADOPT_IMPORT_FEATURE,
+    SESSION_HOLD_FEATURE,
+    ACCOUNT_WAIT_FEATURE,
+    QUEUED_ADMISSION_FEATURE,
+    SPEND_CHECK_WAIT_FEATURE,
+    SPEND_RETRY_FEATURE,
+    MODEL_CHOICE_FEATURE,
+    PREPAID_REFUSAL_FEATURE,
+    SELECTED_TURN_FEATURE,
+    BILLING_BINDING_FEATURE,
+    SPEND_RESUME_FEATURE,
+    ANSWER_CHECK_FEATURE,
+    STEP_SPEND_QUESTION_FEATURE,
+    REPLACED_HISTORY_FEATURE,
+    OPENING_AGENT_ID_FEATURE,
 ];
 
 /// State-root-only floor for usage facts that omit the charge basis group.
 pub const USAGE_FACTS_FEATURE: &str = "usage-facts/v1";
+
+/// A state root may have a send checkpoint that startup must load after a store replacement.
+/// An older build could accept a repeated send as new, even when the exchange left no chats.
+pub const RESTORE_SENDS_FEATURE: &str = "restore-sends/v1";
 
 /// Everything `ck-broca --known-features` advertises for release placement, including
 /// state-root-only formats that are not valid in a session. The first generation reads both
@@ -222,7 +286,10 @@ pub const USAGE_FACTS_FEATURE: &str = "usage-facts/v1";
 /// raise the state-root floor before writing unstamped facts, so rollback can reach the first
 /// generation but cannot place a build that only reads stamped facts.
 pub fn placement_features() -> impl Iterator<Item = &'static str> {
-    KNOWN_FEATURES.iter().copied().chain([USAGE_FACTS_FEATURE])
+    KNOWN_FEATURES
+        .iter()
+        .copied()
+        .chain([USAGE_FACTS_FEATURE, RESTORE_SENDS_FEATURE])
 }
 
 /// The file beside the feature floor that tells `ck` the same thing as one number:
@@ -267,6 +334,21 @@ pub const FORMAT_FEATURES: &[&str] = &[
     RESTORE_BOUNDARY_FEATURE,
     ADOPT_IMPORT_FEATURE,
     REPLY_CLEANING_FEATURE,
+    SESSION_HOLD_FEATURE,
+    ACCOUNT_WAIT_FEATURE,
+    QUEUED_ADMISSION_FEATURE,
+    SPEND_CHECK_WAIT_FEATURE,
+    SPEND_RETRY_FEATURE,
+    MODEL_CHOICE_FEATURE,
+    PREPAID_REFUSAL_FEATURE,
+    SELECTED_TURN_FEATURE,
+    BILLING_BINDING_FEATURE,
+    SPEND_RESUME_FEATURE,
+    ANSWER_CHECK_FEATURE,
+    STEP_SPEND_QUESTION_FEATURE,
+    REPLACED_HISTORY_FEATURE,
+    OPENING_AGENT_ID_FEATURE,
+    RESTORE_SENDS_FEATURE,
 ];
 
 /// The `sessions` format number this build reads, which `release-manifest.json` declares.

@@ -8,10 +8,12 @@ use broca_protocol::spend_budget::{ReleaseReply, ReleaseRequest, Verdict, Verdic
 use broca_session_loop::spend_limit::{BudgetOwner, BudgetReply, Question};
 use cortexkit_role_routing::account::AccountForAnswer;
 use cortexkit_role_routing::account_continue::ContinueAnswer;
+use cortexkit_role_routing::account_release::AccountReleaseAnswer;
+use cortexkit_role_routing::ops::ROUTE_ACCOUNT_RELEASE;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
-const SET: &str = "tests/samples/broca-second-admission-v1";
+const SET: &str = "tests/samples/broca-second-admission-v2";
 const RUN: &str = "example-run";
 /// What every recorded second admission is called.
 const SECOND: &str = "example-run:00000000000000a1";
@@ -125,6 +127,7 @@ struct Desk {
     /// gave routing no hold at the admission, so the first hold is placed at the move.
     hold_at_admission: bool,
     granted: Mutex<BTreeMap<String, (Value, Value)>>,
+    released: Mutex<BTreeSet<String>>,
     log: Mutex<Vec<(String, String)>>,
     /// A conflict it answered, until it has heard the end of that admission.
     conflict: Mutex<Option<String>>,
@@ -146,6 +149,7 @@ impl Desk {
             moves_to,
             hold_at_admission,
             granted: Mutex::default(),
+            released: Mutex::default(),
             log: Mutex::default(),
             conflict: Mutex::default(),
             heard: Default::default(),
@@ -219,12 +223,15 @@ impl Desk {
         id
     }
 
-    /// Waits until routing has heard of the end of both admissions.
+    /// Waits for the first admission's release and the started run's end.
     async fn heard_both_ends(&self) {
         broca_test_support::wait_until("both admissions are reported as ended", || async {
             let log = self.log_of(RUN);
-            let ends = log.iter().filter(|line| line.contains("\"run_finished\""));
-            (ends.count() == 2).then_some(()).ok_or(format!("{log:#?}"))
+            let finished = log.iter().filter(|line| line.contains("\"run_finished\""));
+            let released = log.iter().any(|line| line.contains(ROUTE_ACCOUNT_RELEASE));
+            (released && finished.count() == 1)
+                .then_some(())
+                .ok_or(format!("{log:#?}"))
         })
         .await;
     }
@@ -251,12 +258,23 @@ impl RoutingTransport for Desk {
                 self.answer(params).map(|answer| json!({"result": answer}))
             }
             "route.account_observe" => Ok(json!({"result": {}})),
+            ROUTE_ACCOUNT_RELEASE => {
+                let mut answer = AccountReleaseAnswer::new(&id);
+                if self.granted.lock().unwrap().contains_key(&id) {
+                    answer = if self.released.lock().unwrap().insert(id.clone()) {
+                        answer.with_state("released").with_lease_ended()
+                    } else {
+                        answer.with_state("released")
+                    };
+                }
+                Ok(json!({"result": answer}))
+            }
             other => panic!("{other}"),
         };
         let reply = answer.clone().unwrap_or_else(|refusal| refusal);
         let line = exchange(&text, &reply.to_string());
         self.log.lock().unwrap().push((id.clone(), line));
-        if params["kind"] == "run_finished" {
+        if request["method"] == ROUTE_ACCOUNT_RELEASE {
             self.conflict.lock().unwrap().take_if(|known| *known == id);
             self.heard.notify_one();
         }
@@ -569,8 +587,9 @@ async fn record_moved() {
     stop(broca).await;
 }
 
-/// Routing's first answer gets lost, so the send is refused for the moment. A member that routing
-/// compares changes before the same send comes again: its service level, which was omitted first
+/// Routing's first answer gets lost, so the send is refused for the moment. The runner restarts,
+/// losing the fresh id it would have used. A member that routing compares changes before the
+/// same send comes again: its service level, which was omitted first
 /// and is `standard` now. Routing refuses that id `admission_conflict`, not a second grant. A
 /// changed `candidates` or `view_digest` alone would get the first grant again.
 async fn record_conflict() {
@@ -584,6 +603,18 @@ async fn record_conflict() {
     desk.loses_an_answer.store(true, Ordering::SeqCst);
     let lost = refused(ask(&broca, RUN, "hello", QUEUE).await);
     assert_eq!(lost["code"], "routing_unavailable", "{lost}");
+    broca_test_support::wait_until("both releases of the unanswered question", || async {
+        let log = desk.log_of(RUN);
+        (log.iter()
+            .filter(|line| line.contains(ROUTE_ACCOUNT_RELEASE))
+            .count()
+            == 2)
+            .then_some(())
+            .ok_or(format!("{log:#?}"))
+    })
+    .await;
+    stop(broca).await;
+    let broca = started_with(&computer, &model, verified(A), &desk).await;
     let sent = ask_for(&broca, RUN, at_level("hello", Some("standard")), QUEUE).await;
     assert!(is_active(&sent, RUN), "{sent:?}");
     model.next().await.answering().await.finish().await;

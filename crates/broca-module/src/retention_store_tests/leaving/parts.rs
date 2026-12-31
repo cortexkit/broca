@@ -465,6 +465,39 @@ async fn a_restored_store_knows_what_its_sessions_need() {
     assert_eq!(rig.release_part(&part).await, Ok(true));
 }
 
+#[tokio::test]
+async fn release_keeps_a_left_current_history_until_part_names_are_complete_and_unused() {
+    let rig = Rig::new("history-part-release", Duration::from_secs(600)).await;
+    let (first, second) = (rig.key("first"), rig.key("second"));
+    let part = seed_chat(&rig, &first, &[freeze()]).await;
+    let history = replace_identity(&rig, &first).await;
+    rig.leave(&first).await.unwrap();
+    let address = addr(&first);
+    let current = left::history_path(&rig.root, &address.0, Some(&history));
+    let mark = left::read_history(&rig.root, &address.0, Some(&history))
+        .unwrap()
+        .unwrap();
+    let old = left::left_path(&rig.root, &address.0);
+    left::write_left(&rig.root, &address.0, &mark.with_history(None)).unwrap();
+    part_names::invalidate(&rig.root).unwrap();
+    assert_eq!(rig.release_part(&part).await, Err("sealed_part_in_use"));
+    seed_continuing(&rig, &second, &part).await;
+    rig.registry.complete_part_names().await;
+    assert_eq!(rig.release_part(&part).await, Err("sealed_part_in_use"));
+    rig.service
+        .sweep_store(&rig.runtime, DEADLINE_MS, true)
+        .await;
+    assert!(rig.stored(&first));
+    rig.service
+        .delete_store_session_for_operator(&rig.runtime, &second, DEADLINE_MS, false)
+        .await
+        .unwrap();
+    assert_eq!(rig.release_part(&part).await, Ok(true));
+    assert!(!rig.stored(&first));
+    assert!(!current.exists());
+    assert!(old.exists());
+}
+
 /// A session may begin to need a part while the names aren't complete, as when another session's
 /// head can't be read. Its name is kept until they are.
 #[tokio::test]

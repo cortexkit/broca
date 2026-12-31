@@ -30,6 +30,7 @@ pub(super) async fn send(
     let (reply, outcome) = oneshot::channel();
     let command = LineageCmd::Send {
         send: crate::session_cmd::ActorSend {
+            opening_agent_id: None,
             list_wait: Default::default(),
             session_class: None,
             retention: None,

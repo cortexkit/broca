@@ -16,6 +16,7 @@
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
+use broca_session_store::session::ImportMedia;
 
 use super::own_rows::own_rows;
 use super::*;
@@ -65,7 +66,7 @@ fn message(sample: &Value) -> NeutralMessage {
 
 /// A row in the form of `rows.json`.
 fn sampled(row: &Row) -> Value {
-    let (mut records, mut media) = (Vec::new(), Vec::new());
+    let (mut records, mut media) = (Vec::new(), ImportMedia::default());
     row.clone()
         .into_records("sample", &mut records, &mut media)
         .unwrap();

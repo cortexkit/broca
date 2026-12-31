@@ -96,6 +96,7 @@ pub fn oversized_item_error(kind: &str, bytes: usize) -> broca_protocol::error::
         affordable_max_tokens: None,
         account_continue: None,
         media_failure: None,
+        pool_reset: None,
     }
 }
 

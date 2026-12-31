@@ -120,6 +120,7 @@ fn not_renewed() -> ProviderError {
         provider_details: None,
         account_continue: None,
         media_failure: None,
+        pool_reset: None,
     }
 }
 

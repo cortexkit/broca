@@ -226,6 +226,15 @@ impl Router {
 
 #[async_trait]
 impl RoutingTransport for Router {
+    async fn capability(&self, name: &str) -> crate::routing_capabilities::CapabilitySupport {
+        use crate::routing_capabilities::CapabilitySupport;
+        if self.describe.lock().unwrap().serves(name) {
+            CapabilitySupport::Declared
+        } else {
+            CapabilitySupport::NotDeclared
+        }
+    }
+
     async fn request(&self, body: Vec<u8>) -> Result<Result<Vec<u8>, Vec<u8>>, String> {
         let decoded: Value = serde_json::from_slice(&body).unwrap();
         if decoded["method"] == "route.select" {
@@ -316,7 +325,11 @@ impl RoutingTransport for Router {
                         Ordering::SeqCst,
                     );
                 }
-                cortexkit_role_routing::account::parse_account_for_request(params).unwrap();
+                cortexkit_role_routing::account::parse_account_for_request_serving(
+                    params,
+                    &self.describe.lock().unwrap().capabilities,
+                )
+                .unwrap();
                 let admission_id = params["admission_id"].as_str().unwrap();
                 let replay = self.admissions.lock().unwrap().get(admission_id).cloned();
                 if let Some(answer) = replay {
@@ -2243,8 +2256,16 @@ async fn routed_restart_retries_identical_report_after_lost_ack() {
 #[tokio::test(start_paused = true)]
 async fn routed_lease_renews_on_schedule_with_frozen_pin_and_stable_retry_id() {
     let _clock = ManualClock::new();
-    for lease_ms in [12_000, 600_000] {
+    for (lease_ms, declares_card) in [(12_000, false), (600_000, false), (12_000, true)] {
         let rig = routed_rig(true, true);
+        if declares_card {
+            rig.router
+                .describe
+                .lock()
+                .unwrap()
+                .capabilities
+                .push(cortexkit_role_routing::capabilities::ACCOUNT_FOR_CARD.into());
+        }
         rig.router.lease_ms.store(lease_ms, Ordering::SeqCst);
         rig.router
             .renew_transport_failures
@@ -2291,6 +2312,13 @@ async fn routed_lease_renews_on_schedule_with_frozen_pin_and_stable_retry_id() {
             3,
             "one admit and two identical renewal transport attempts"
         );
+        for request in &admissions {
+            assert_eq!(
+                request.get("card"),
+                declares_card.then_some(&json!("never")),
+                "{request}"
+            );
+        }
         assert_eq!(admissions[1], admissions[2]);
         assert_eq!(
             admissions[1]["admission_id"],

@@ -172,6 +172,7 @@ async fn send(
     let registry = &rig.registry;
     registry.authorize_session_send(key, Some(from)).await?;
     let request = SendRequest {
+        opening_agent_id: None,
         list_wait: Default::default(),
         session_class: None,
         retention: None,
@@ -663,6 +664,270 @@ async fn a_session_whose_owner_was_lost_is_released_by_nobody() {
     assert!(rig.registry.stop_and_seal().await);
 }
 
+#[cfg(feature = "test-clock")]
+#[tokio::test]
+async fn closed_bind_reads_lost_owner_only_after_the_opener_repairs() {
+    use super::closed_bind::{bind, stamped};
+    use crate::registry::{ClosedOwnerRead, ClosedOwnerUnavailable};
+
+    let rig = Rig::new("closed-bind-lost-owner", Duration::from_secs(600)).await;
+    let stamp = stamped("owner");
+    let mut unsynced = vec![started(&stamp.scope.owner, None, now_ms())];
+    unsynced.extend(said(1));
+    let key = seed(&rig, CLASS, "lost", &[], &unsynced, true).await;
+    let before = bind_log_bytes(&rig, CLASS, &key);
+    let first = bind(&rig.registry, &key, &stamp).await;
+    assert_eq!(
+        first.read(),
+        ClosedOwnerRead::Unavailable(ClosedOwnerUnavailable::RepairDependent)
+    );
+    assert_eq!(bind_log_bytes(&rig, CLASS, &key), before);
+    assert_eq!(rig.registry.repairs_started(), 0);
+    let target = rig.registry.reopen_for_owner_payer(first).await.unwrap();
+    assert!(matches!(
+        target
+            .check_reopened_adoption(&rig.registry, Some(&stamp.scope.owner), &stamp)
+            .await
+            .unwrap(),
+        Some((None, crate::registry::StoredScopeOwner::NoScope))
+    ));
+    assert_eq!(
+        observe_reopened_payer(&rig, &target, &stamp).await,
+        crate::session_cmd::OwnerPayerReply::Refused
+    );
+    assert_eq!(repairs(&rig, &key).await, 1);
+    assert!(rig.registry.stop_and_seal().await);
+    closed(&rig, &key).await;
+    for _ in 0..2 {
+        let next = bind(&rig.registry, &key, &stamp).await;
+        assert_eq!(
+            next.read(),
+            ClosedOwnerRead::Unavailable(ClosedOwnerUnavailable::Inconclusive)
+        );
+        let stored = next.stored().unwrap();
+        assert!(stored.owner_lost());
+        assert_eq!(stored.episodes(), 0);
+        assert!(!stored.frozen() && !stored.awaiting_admission());
+    }
+    assert_eq!(repairs(&rig, &key).await, 1);
+    assert_eq!(rig.registry.slot_state(&key), None);
+}
+
+#[cfg(feature = "test-clock")]
+fn bind_log_bytes(
+    rig: &Rig,
+    class: StorageClass,
+    key: &BindIdentity,
+) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+    let mut logs: Vec<_> =
+        std::fs::read_dir(class.store_root(&rig.root).join("logs").join(addr(key).0))
+            .unwrap()
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                let bytes = std::fs::read(&path).unwrap();
+                (path, bytes)
+            })
+            .collect();
+    logs.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+    logs
+}
+
+#[cfg(feature = "test-clock")]
+async fn check_reopened_payer(
+    rig: &Rig,
+    target: crate::registry::OwnerPayerTarget,
+    stamp: &BindScope,
+) {
+    use crate::session_cmd::OwnerPayerReply;
+
+    assert!(matches!(
+        target
+            .check_reopened_adoption(&rig.registry, Some(&stamp.scope.owner), stamp)
+            .await
+            .unwrap(),
+        Some((None, crate::registry::StoredScopeOwner::Same))
+    ));
+    assert_eq!(
+        observe_reopened_payer(rig, &target, stamp).await,
+        OwnerPayerReply::Locked
+    );
+}
+
+#[cfg(feature = "test-clock")]
+async fn observe_reopened_payer(
+    rig: &Rig,
+    target: &crate::registry::OwnerPayerTarget,
+    stamp: &BindScope,
+) -> crate::session_cmd::OwnerPayerReply {
+    use broca_core::payer_observation::{ObservedPayer, PayerObservation, PayerObservationKind};
+    use cortexkit_role_llm_runner::BillingOwner;
+
+    let evidence = PayerObservation::from_service(
+        stamp.scope.clone(),
+        tokio::time::Instant::now() + broca_test_support::EVENT_HANG_GUARD,
+        PayerObservationKind::Live {
+            epoch: stamp.scope.scope_epoch,
+            payer: ObservedPayer::Linked(BillingOwner::from_stamp(
+                Some("fixture-agent"),
+                None,
+                Some("fixture-project"),
+                true,
+            )),
+        },
+    );
+    let answer = target
+        .try_observe_owner_payer(
+            &rig.registry,
+            stamp.scope.owner.clone(),
+            stamp.clone(),
+            evidence,
+        )
+        .unwrap();
+    tokio::time::timeout(broca_test_support::EVENT_HANG_GUARD, answer)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[cfg(feature = "test-clock")]
+#[tokio::test]
+async fn closed_bind_defers_repairs_from_both_expiry_checks_to_the_opener() {
+    use super::closed_bind::{bind, stamped};
+    use crate::registry::{ClosedOwnerRead, ClosedOwnerUnavailable};
+    use crate::store_open::next_head_probe_for_test;
+
+    let rig = Rig::new("closed-bind-expiry-repair", Duration::from_secs(600)).await;
+    let stamp = stamped("owner");
+    let class = StorageClass::Ephemeral;
+    let mut records = finished(&stamp.scope.owner, Some(&stamp.scope), now_ms());
+    records.push(kept(Keep::days(1)));
+    for (name, during_later_check) in [("precheck", false), ("later", true)] {
+        let key = rig.key(name);
+        let store = rig.ephemeral();
+        let backend = LocalBackend::for_state_root(&store, &rig.root);
+        let mut writer = Session::create(backend, addr(&key), triple(&key), &deployment(), false)
+            .await
+            .unwrap();
+        writer.append(&records, true).await.unwrap();
+        let (log, complete) = writer.open_log();
+        writer
+            .append(&message(3, now_ms(), 10), false)
+            .await
+            .unwrap();
+        drop(writer);
+        damage(&store, &key, &log, complete);
+        let before = bind_log_bytes(&rig, class, &key);
+        let started = rig.registry.repairs_started();
+        if during_later_check {
+            let log = store
+                .join("logs")
+                .join(addr(&key).0)
+                .join(broca_session_store::codec::hex(&log.0));
+            let damaged = std::fs::read(&log).unwrap();
+            std::fs::write(&log, &damaged[..complete as usize]).unwrap();
+            let head = broca_records::session_storage::session_storage_head(
+                &rig.root,
+                class,
+                &addr(&key).0,
+            );
+            next_head_probe_for_test(head.clone(), move || {
+                // The first metadata probe selects the root for the pre-check. Restore the
+                // damaged suffix on the next one, when ordinary bind selects the store.
+                next_head_probe_for_test(head, move || {
+                    std::fs::write(log, damaged).unwrap();
+                    Ok(true)
+                });
+                Ok(true)
+            });
+        }
+        let first = bind(&rig.registry, &key, &stamp).await;
+        assert_eq!(
+            first.read(),
+            ClosedOwnerRead::Unavailable(ClosedOwnerUnavailable::RepairDependent),
+            "{name}"
+        );
+        assert_eq!(bind_log_bytes(&rig, class, &key), before);
+        assert_eq!(rig.registry.repairs_started(), started);
+        assert_eq!(rig.registry.slot_state(&key), None);
+        let target = rig.registry.reopen_for_owner_payer(first).await.unwrap();
+        check_reopened_payer(&rig, target, &stamp).await;
+        assert_eq!(repairs(&rig, &key).await, 1);
+        let view = rig.runtime.current_view(&key).await.unwrap().unwrap();
+        let kept = view.records_from(0).await.unwrap();
+        assert!(kept
+            .iter()
+            .any(|(_, record)| matches!(record, Record::RunEnd(end) if end.run_id == "r1")));
+        assert!(
+            kept.iter()
+                .filter(|(_, record)| matches!(record, Record::Input(_)))
+                .count()
+                >= 2
+        );
+    }
+}
+
+#[cfg(feature = "test-clock")]
+#[tokio::test]
+async fn closed_bind_read_leaves_a_held_lease_untouched_until_an_opener_can_repair() {
+    use super::closed_bind::{bind, stamped};
+    use crate::registry::{ClosedOwnerRead, ClosedOwnerUnavailable};
+
+    let rig = Rig::new("closed-bind-repair-wait", Duration::from_secs(600)).await;
+    let stamp = stamped("owner");
+    let key = rig.key("waiting");
+    let store = rig.ephemeral();
+    let backend = LocalBackend::for_state_root(&store, &rig.root);
+    let mut writer = Session::create(backend, addr(&key), triple(&key), &deployment(), false)
+        .await
+        .unwrap();
+    let records = finished(&stamp.scope.owner, Some(&stamp.scope), now_ms());
+    writer.append(&records, true).await.unwrap();
+    let (log, complete) = writer.open_log();
+    writer
+        .append(&message(3, now_ms(), 10), false)
+        .await
+        .unwrap();
+    drop(writer);
+    damage(&store, &key, &log, complete);
+    let before = bind_log_bytes(&rig, StorageClass::Ephemeral, &key);
+    let lease = rig.service.lease(&key).unwrap();
+    let answer = bind(&rig.registry, &key, &stamp).await;
+    assert_eq!(
+        answer.read(),
+        ClosedOwnerRead::Unavailable(ClosedOwnerUnavailable::RepairDependent)
+    );
+    assert!(!rig.registry.repair_in_flight(&key));
+    assert_eq!(rig.registry.repairs_started(), 0);
+    assert_eq!(bind_log_bytes(&rig, StorageClass::Ephemeral, &key), before);
+    assert!(matches!(
+        rig.registry.reopen_for_owner_payer(answer).await,
+        Err(crate::registry::OpenError::LeaseHeld(_))
+    ));
+    assert_eq!(bind_log_bytes(&rig, StorageClass::Ephemeral, &key), before);
+    drop(lease);
+    let answer = bind(&rig.registry, &key, &stamp).await;
+    assert_eq!(
+        answer.read(),
+        ClosedOwnerRead::Unavailable(ClosedOwnerUnavailable::RepairDependent)
+    );
+    let late = bind(&rig.registry, &key, &stamp).await;
+    let target = rig.registry.reopen_for_owner_payer(answer).await.unwrap();
+    // It was read before the chat opened, so it says nothing about the chat that is open now.
+    assert!(matches!(
+        rig.registry.reopen_for_owner_payer(late).await,
+        Err(crate::registry::OpenError::UnknownSession)
+    ));
+    check_reopened_payer(&rig, target, &stamp).await;
+    assert_eq!(repairs(&rig, &key).await, 1);
+    let view = rig.runtime.current_view(&key).await.unwrap().unwrap();
+    assert!(view
+        .records_from(0)
+        .await
+        .unwrap()
+        .iter()
+        .any(|(_, record)| matches!(record, Record::RunEnd(end) if end.run_id == "r1")));
+}
+
 /// A chat that was opened with a plan or imported has an owner without any message of a run, and
 /// a repair that lost records of it changes nothing about who reads it.
 #[tokio::test]
@@ -872,6 +1137,7 @@ pub(super) fn answered(step_id: u64, ordinal: u64, at_ms: u64) -> Vec<Record> {
             stopped_usage: None,
             estimated: Vec::new(),
             stopped_after_start: None,
+            prepaid_refusal: None,
         })),
         Record::Assistant(Assistant {
             run_id: "r1".into(),
@@ -916,6 +1182,7 @@ pub(super) fn answered(step_id: u64, ordinal: u64, at_ms: u64) -> Vec<Record> {
 
 fn step(step_id: u64) -> Record {
     Record::StepStart(broca_session_store::record::StepStart {
+        answer_check: None,
         run_id: "r1".into(),
         step_id,
         mid: None,

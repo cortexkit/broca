@@ -69,6 +69,7 @@ async fn inline_import_normalization_retry_reuse_and_nonempty_refusal_match_toda
                 .route_submission(
                     &module.key,
                     crate::session_cmd::ActorSend {
+                        opening_agent_id: None,
                         list_wait: Default::default(),
                         session_class: None,
                         retention: None,
@@ -205,6 +206,7 @@ async fn queued_conversation_keys_and_key_reuse_are_served_alike() {
         commands
             .send(LineageCmd::Send {
                 send: crate::session_cmd::ActorSend {
+                    opening_agent_id: None,
                     list_wait: Default::default(),
                     session_class: None,
                     retention: None,
@@ -274,6 +276,7 @@ async fn referencing(module: &Module) {
         .route_submission(
             &module.key,
             crate::session_cmd::ActorSend {
+                opening_agent_id: None,
                 list_wait: Default::default(),
                 session_class: None,
                 retention: None,
@@ -414,6 +417,78 @@ async fn output_reference_list_and_byte_reads_match_today() {
             .is_err(),
         "another session's reference cannot name this session's output"
     );
+}
+
+#[tokio::test]
+async fn display_history_keeps_physical_output_references_on_a_marked_fork() {
+    use broca_session_store::codec::hex;
+    use serde_json::json;
+
+    let original = module(reference_script()).await;
+    referencing(&original).await;
+    let dir = scratch_dir();
+    super::super::tests::copy_state_without_leases(&original.dir, &dir);
+    let executor: Arc<dyn RunExecutor> = Arc::new(executor(Vec::new(), None));
+    let runtime = crate::store_open::StoreRuntime::open(
+        &dir,
+        broca_session_store::keys::DeploymentKey::new(1, &[7; 32]),
+        executor.clone(),
+        IDLE,
+    )
+    .await
+    .unwrap();
+    let marked = Module {
+        registry: LineageRegistry::new(Arc::new(crate::opener::DefaultOpener::new(
+            Arc::new(FileLeaseStore::new(dir.join("leases"))),
+            executor,
+            Arc::new(crate::store_open::StoreSlot::loaded(Arc::new(runtime))),
+        ))),
+        key: original.key.clone(),
+        caller: Default::default(),
+        dir,
+    };
+
+    async fn display(module: &Module) -> serde_json::Value {
+        let request = serde_json::from_value(serde_json::json!({"form":"display"})).unwrap();
+        crate::history::read(&module.registry, &module.key, &request)
+            .await
+            .unwrap()
+    }
+
+    let before = display(&original).await;
+    let physical = hex(&original.load().await.head().incarnation.0);
+    assert_eq!(before["incarnation"], physical);
+    let rows = before["messages"].as_array().unwrap();
+    let reply_set = rows.last().unwrap()["row"]["output_refs"]["set_id"]
+        .as_str()
+        .expect("the display page carries the reply's output references");
+    let refs = listed(&original, reply_set).await;
+    let output = &refs["records"][0];
+    assert_eq!(output["state"], "resolved");
+    assert!(output["call_key"].is_string());
+    let old_id = output["ref_id"].as_str().unwrap();
+    let bytes = json!({"data":"ZmlsZSBjb250ZW50cw==","size":13,"format":"text"});
+    assert_eq!(read_ref(&original, old_id, 0, 100).await, bytes);
+
+    let served =
+        crate::store_actor::history_identity_tests::mark(&marked.registry, &marked.key).await;
+    assert_ne!(physical, served);
+    assert_eq!(hex(&marked.load().await.head().incarnation.0), physical);
+    assert_eq!(
+        marked
+            .registry
+            .output_ref_namespace(&marked.key, &served)
+            .await
+            .unwrap(),
+        physical
+    );
+    let after = display(&marked).await;
+    assert_eq!(after["incarnation"], served);
+    assert_eq!(after["history_version"], before["history_version"]);
+    assert_eq!(after["messages"], before["messages"]);
+    assert_eq!(listed(&marked, reply_set).await, refs);
+    assert_eq!(read_ref(&marked, old_id, 0, 100).await, bytes);
+    assert_eq!(display(&original).await, before);
 }
 
 /// An output-reference set id on a session created in the session store names the history version

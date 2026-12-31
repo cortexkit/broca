@@ -249,6 +249,7 @@ async fn a_steer_into_a_run_paused_for_a_restart_is_stamped_by_the_retention_clo
     commands
         .send(crate::actor::LineageCmd::Send {
             send: crate::session_cmd::ActorSend {
+                opening_agent_id: None,
                 list_wait: Default::default(),
                 session_class: None,
                 retention: Some(3_600),

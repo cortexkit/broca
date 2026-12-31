@@ -36,10 +36,23 @@ use crate::codec::{
 use crate::interned::{Interned, SharedJson};
 use crate::{message, values};
 
+mod account_wait;
+mod billing_binding;
 mod harness_move;
+mod model_choice;
+mod opening_agent_id;
 mod outcome_display;
+mod queued_admission;
+mod queued_spend_retry;
+mod refuse_spend_limit;
+mod selected_turn;
+mod session_hold;
 mod setup_refs;
+mod step_spend;
 mod tool_removals;
+pub(crate) use account_wait::validate_account_opt_in;
+pub use account_wait::{AccountWait, AccountWaitParty, AccountWaitReason};
+pub use billing_binding::BillingBinding;
 use broca_protocol::session_change::ToolRemoval;
 pub(crate) use harness_move::validate_held_result;
 pub(crate) use harness_move::{validate_exported, validate_move_keys};
@@ -47,7 +60,16 @@ pub use harness_move::{
     HarnessExported, HarnessFrozen, HarnessHeldResult, HarnessPackage, HarnessThawed,
     HookedHeldResult,
 };
+pub use model_choice::{ModelFollow, ModelMoment, ModelTiming};
+pub use opening_agent_id::{InvalidOpeningAgentId, OpeningAgentId};
+pub use queued_admission::QueuedAdmission;
+pub use queued_spend_retry::QueuedSpendRetry;
+pub(crate) use refuse_spend_limit::{record_spend_mode, validate_spend_mode};
+pub use selected_turn::{IDLE_SERVICE_TIER_LEVEL, SERVICE_TIER_LEVEL};
+pub(crate) use session_hold::validate_hold_reason;
+pub use session_hold::SessionHold;
 pub use setup_refs::{SetupParts, HOOKS_MANIFEST};
+pub use step_spend::{StepSpendPhase, StepSpendQuestion, StepSpendQuestionInput, StepSpendTerms};
 use tool_removals::{moved_subject, validate_refresh_applied};
 pub(crate) use tool_removals::{validate_plan_notes, validate_removals};
 
@@ -116,8 +138,12 @@ values! {
         /// Written by a recovery that may have lost records (see `session::recover`): storage
         /// damage removed records, and actions near the end may have run unrecorded.
         7 DamageNotice,
+        /// The runner's answer-check reminder, placed within the same run as its last reply.
+        8 AnswerCheck,
     }
 }
+
+pub(crate) mod answer_check;
 
 message! {
     /// Who delivered an entry a person didn't type: a module or the runner, and the plan template
@@ -126,7 +152,10 @@ message! {
     pub struct Notice {
         1 req sender: String,
         2 opt template: String,
-    }
+        /// Present only on the runner's stored answer-check reminder.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        3 opt [must] answer_check: bool,
+    } => answer_check::decode_notice
 }
 
 message! {
@@ -155,7 +184,7 @@ message! {
         /// that renders the message needs them, so a record carrying any is refused by a reader
         /// that doesn't know the field.
         10 rep [must] media: InputMedia,
-    }
+    } => answer_check::decode_input
 }
 
 message! {
@@ -284,7 +313,7 @@ message! {
         /// before envelopes existed and keeps its historical rendering. A reader that doesn't
         /// know the field would render a ride the old way, so it is must-understand.
         7 opt [must] ride: RideEnvelope,
-    }
+    } => answer_check::decode_result_append
 }
 
 values! {
@@ -504,7 +533,7 @@ message! {
         /// original rule. Skipping a different rule could change the bytes sent to the model.
         #[serde(skip_serializing_if = "Option::is_none")]
         31 opt [must] reply_cleaning: ReplyCleaning,
-    }
+    } => answer_check::decode_facts
 }
 
 impl Value for ReplyCleaning {
@@ -802,7 +831,21 @@ message! {
         /// A reader that skipped it would render without the run's identity, so it is
         /// must-understand.
         32 opt [must] render_identity: serde_json::Value,
-    }
+        /// Present when the run follows the session's model selection. An older reader must
+        /// refuse rather than treat the run as pinned. Boxed because a session retains
+        /// both its first and its current start even when neither follows the selection.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        33 opt [must] model_follow: Box<ModelFollow>,
+        /// A run with this mode cannot pause for spending.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        34 opt [must] refuse_spend_limit: bool,
+    } => validate_run_start
+}
+
+fn validate_run_start(start: &RunStart) -> Result<(), DecodeError> {
+    start.queued_placement_id()?;
+    start.validate_model_follow()?;
+    start.validate_spend_mode()
 }
 
 /// A run start's render config that can't be built from its part and its `render_identity`.
@@ -820,6 +863,64 @@ impl std::fmt::Display for RenderConfigUnjoinable {
 }
 
 impl RunStart {
+    /// The second admission id of a queued send that started in a spending pause. Absence is
+    /// distinct from an invalid claim. The caller still has to match the saved question to the
+    /// run or its pause: the routing id can contain only a shortened run prefix.
+    pub fn queued_placement_id(&self) -> Result<Option<&str>, DecodeError> {
+        let Some(choices) = self.run_choices.as_ref() else {
+            return Ok(None);
+        };
+        let Some(marker) = choices
+            .get("record")
+            .and_then(|v| v.get("queued_placement_id"))
+        else {
+            return Ok(None);
+        };
+        let invalid = |why| {
+            DecodeError::new(
+                "RunStart.run_choices.record.queued_placement_id",
+                DecodeErrorKind::BadValue(why),
+            )
+        };
+        let id = marker
+            .as_str()
+            .ok_or_else(|| invalid("expected a string"))?;
+        let submission = self
+            .submission_id
+            .as_deref()
+            .filter(|s| s.strip_prefix("sub-") == Some(self.run_id.as_str()))
+            .ok_or_else(|| invalid("expected the run's submission"))?;
+        if id == self.run_id || !routing_admission::is_queued_admission_id(submission, id) {
+            return Err(invalid("expected a second admission id for the run"));
+        }
+        if self.send_id.as_deref().is_none_or(str::is_empty) {
+            return Err(invalid("expected a nonempty send id"));
+        }
+        if self.seeded == Some(true) || self.auth_selection.is_some() {
+            return Err(invalid("a seeded or granted start cannot carry a marker"));
+        }
+        if choices.get("config").is_some_and(|config| {
+            config.get("auth_selection").is_some() || config.get("route_decision_id").is_some()
+        }) {
+            return Err(invalid(
+                "the run config cannot supply an account or route decision",
+            ));
+        }
+        Ok(Some(id))
+    }
+
+    /// Routing had already asked for approval when this run ended in its opening batch.
+    /// The caller must also verify the matching end in that batch. A start by itself
+    /// never authorizes withdrawal, nor does the absence of a start after a crash.
+    pub fn abandoned_routing_admission(&self) -> Option<&str> {
+        if self.origin.as_ref()?["kind"] != "fresh" || self.run_id.is_empty() {
+            return None;
+        }
+        self.run_choices.as_ref()?["record"]["abandoned_routing_admission"]
+            .as_str()
+            .filter(|id| broca_records::admission_id::is_of_run(id, &self.run_id))
+    }
+
     /// Account admission supplied limits; the renderer cap is also the compaction reserve.
     pub fn has_routed_limits(&self) -> bool {
         self.run_choices
@@ -1025,7 +1126,10 @@ message! {
         /// answers that older form.
         #[serde(skip_serializing_if = "Vec::is_empty")]
         6 rep steers: SteerPlace,
-    }
+        /// This step started with the run's answer-check reminder.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        7 opt [must] answer_check: bool,
+    } => answer_check::decode_step_start
 }
 
 message! {
@@ -1095,8 +1199,24 @@ message! {
 }
 
 message! {
+    /// Private billing evidence from the provider's refusal of the granted prepaid key.
+    #[derive(Clone, PartialEq)]
+    pub struct PrepaidRefusal {
+        /// The granted credential's id, never the key or bearer secret.
+        1 present credential_id: String,
+        /// The exact account from the Routing grant, even when the vendor supplies no account id.
+        2 present routed_account: String,
+        /// Unix milliseconds when the refusal was first observed.
+        3 present observed_at_ms: u64,
+        4 req error: broca_protocol::json::Json,
+    } => PrepaidRefusal::validated_http_status
+}
+
+mod prepaid_refusal;
+
+message! {
     /// One HTTP attempt of a model step.
-    #[derive(Debug, Clone, PartialEq, Serialize)]
+    #[derive(Clone, PartialEq, Serialize)]
     pub struct Attempt {
         1 req run_id: String,
         2 req step_id: u64,
@@ -1156,6 +1276,43 @@ message! {
         /// request as sent but doesn't know whether a stream event arrived.
         #[serde(skip_serializing_if = "Option::is_none")]
         27 opt [must] stopped_after_start: bool,
+        /// Billing evidence belongs only in storage, not in diagnostic output.
+        #[serde(skip_serializing)]
+        28 opt [must] prepaid_refusal: Box<PrepaidRefusal>,
+    } => Attempt::validate_prepaid_refusal
+}
+
+impl std::fmt::Debug for Attempt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Attempt")
+            .field("run_id", &self.run_id)
+            .field("step_id", &self.step_id)
+            .field("attempt", &self.attempt)
+            .field("attempt_id", &self.attempt_id)
+            .field("outcome", &self.outcome)
+            .field("http_status", &self.http_status)
+            .field("request_body_len", &self.request_body_len)
+            .field("request_body_sha256", &self.request_body_sha256)
+            .field("response_body_len", &self.response_body_len)
+            .field("response_body_sha256", &self.response_body_sha256)
+            .field("ts_ms", &self.ts_ms)
+            .field("sent_at_ms", &self.sent_at_ms)
+            .field("first_content_at_ms", &self.first_content_at_ms)
+            .field("last_content_at_ms", &self.last_content_at_ms)
+            .field("transport", &self.transport)
+            .field("served_account_ref", &self.served_account_ref)
+            .field("billing", &self.billing)
+            .field("telemetry", &self.telemetry)
+            .field("reached_cache", &self.reached_cache)
+            .field("requested_cache_ttl_ms", &self.requested_cache_ttl_ms)
+            .field("tools_digest", &self.tools_digest)
+            .field("system_digest", &self.system_digest)
+            .field("signed_floor", &self.signed_floor)
+            .field("removed_reasoning", &self.removed_reasoning)
+            .field("stopped_usage", &self.stopped_usage)
+            .field("estimated", &self.estimated)
+            .field("stopped_after_start", &self.stopped_after_start)
+            .finish()
     }
 }
 
@@ -1464,7 +1621,17 @@ message! {
         /// True, and present, exactly when `message_marks` keeps the notice, as
         /// `EntryFacts::kept_notice` says.
         13 opt [must] kept_notice: bool,
-    }
+        /// The sender opted in to staying queued when no account can take the send.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        14 opt [must] wait_for_account: bool,
+        /// The preceding send this selected turn replaces. A reader must not start this send
+        /// as an ordinary turn that could use a different model, variant or service tier.
+        #[serde(skip_serializing)]
+        15 opt [must] replaces_send_id: String,
+        /// The spending refusal mode to carry into the run that consumes this send.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        16 opt [must] refuse_spend_limit: bool,
+    } => QueuedSend::validate
 }
 
 message! {
@@ -1533,7 +1700,10 @@ message! {
         /// six hours after its acceptance, if no flush, model change or lost prompt cache applied
         /// it sooner; a reader without the field waits for one of those.
         10 opt accepted_at_ms: u64,
-    }
+        /// The recorded timing of an accepted model choice. A repeat must not decide it again.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        11 opt [must] model_timing: ModelTiming,
+    } => SessionRefresh::validate_model_timing
 }
 
 message! {
@@ -1708,6 +1878,52 @@ message! {
 }
 
 impl Record {
+    /// Whether this record ended the named submission's current place in the queue.
+    pub fn removes_queued_send(&self, submission_id: &str) -> bool {
+        self.removed_queued_submission() == Some(submission_id)
+    }
+
+    pub(crate) fn removed_queued_submission(&self) -> Option<&str> {
+        match self {
+            Self::RunStart(start) => start.submission_id.as_deref(),
+            Self::Delivery(delivery) => Some(&delivery.submission_id),
+            Self::Retraction(retraction) => Some(&retraction.submission_id),
+            Self::SendEnded(ended) => Some(&ended.submission_id),
+            _ => None,
+        }
+    }
+
+    /// The indexed records that can describe the current queue entry, not earlier uses of its id.
+    pub fn current_queued_records<'a>(
+        records: &'a [(u64, Self)],
+        submission_id: &str,
+    ) -> &'a [(u64, Self)] {
+        let first =
+            Self::current_queued_offset(records.iter().map(|(_, record)| record), submission_id);
+        &records[first..]
+    }
+
+    /// The start of the current occurrence in records ordered from oldest to newest.
+    pub fn current_queued_offset<'a>(
+        mut records: impl DoubleEndedIterator<Item = &'a Self> + ExactSizeIterator,
+        submission_id: &str,
+    ) -> usize {
+        records
+            .rposition(|record| record.removes_queued_send(submission_id))
+            .map_or(0, |at| at + 1)
+    }
+
+    /// Inspect only records already looked up by submission id, including ended occurrences.
+    pub fn queued_records_have_mode<'a>(
+        records: impl IntoIterator<Item = &'a Self>,
+        submission_id: &str,
+    ) -> bool {
+        records.into_iter().any(|record| {
+            matches!(record, Self::QueuedSend(send)
+                if send.submission_id == submission_id && send.refuse_spend_limit.is_some())
+        })
+    }
+
     pub(crate) fn validate_tool_removal_facts(&self) -> Result<(), DecodeError> {
         match self {
             Self::PlanNotes(notes) => validate_plan_notes(notes),
@@ -1946,7 +2162,7 @@ message! {
         /// Who delivered it, where the session's records show a module other than the owner
         /// sent it.
         5 opt notice: Notice,
-    }
+    } => answer_check::decode_enrolled_entry
 }
 
 message! {
@@ -1978,6 +2194,7 @@ impl Value for PauseReason {
             PauseReason::AccountLimit => 3,
             PauseReason::ToolHeld => 4,
             PauseReason::SpendLimit => 5,
+            PauseReason::SpendCheck => 6,
         };
         put_varint(out, n);
     }
@@ -1989,6 +2206,7 @@ impl Value for PauseReason {
             3 => PauseReason::AccountLimit,
             4 => PauseReason::ToolHeld,
             5 => PauseReason::SpendLimit,
+            6 => PauseReason::SpendCheck,
             other => {
                 return Err(DecodeError::new(
                     Self::NAME,
@@ -2016,6 +2234,10 @@ message! {
         5 req tool_results: u64,
         6 rep redone: Redo,
         7 rep indeterminate: ToolCallId,
+        /// Whether this batch also ended the run after a saved spending pause.
+        /// Absent for legacy resumes and resumes outside that scope.
+        #[serde(skip)]
+        8 opt [must] terminal_batch: bool,
     }
 }
 
@@ -2096,10 +2318,14 @@ impl crate::held::HeldBytes for SpendLimitPause {
     }
 }
 
+mod account_question;
 mod routing_admission;
+pub use account_question::{
+    AccountQuestion, AccountQuestionInput, InvalidAccountQuestion, ValidatedAccountQuestion,
+};
 pub use routing_admission::{
-    AdmissionCandidate, AdmissionCandidates, AdmissionParams, InvalidRoutingAdmission,
-    RoutingAdmission, ValidatedRoutingAdmission,
+    moved_at_a_wall, AdmissionCandidate, AdmissionCandidates, AdmissionParams,
+    InvalidRoutingAdmission, RoutingAdmission, ValidatedRoutingAdmission,
 };
 
 message! {
@@ -2374,13 +2600,15 @@ message! {
 }
 
 crate::values! {
-    /// What a queued send whose run was refused before its start waits for.
+    /// What a queued send is waiting for before it can run.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
     #[serde(rename_all = "snake_case")]
     pub enum SendWaitReason {
         /// The credential vault was restarting, so the request for the run's sign-in never
         /// reached it.
         1 CredentialVaultUnavailable,
+        /// The Spending Tracker did not answer the send's spending check.
+        2 SpendCheck,
     }
 }
 
@@ -2393,12 +2621,12 @@ message! {
     pub struct SendWaiting {
         1 req submission_id: String,
         2 req reason: SendWaitReason,
-        /// When this first refused the send's run. The wait's deadline counts from here, whatever
-        /// else the send waited for since, so every record of a send repeats the first one's time.
+        /// When this reason first blocked the send. Its wait counts from this time, even if the
+        /// send has since waited for another reason.
         3 req first_refused_ms: u64,
-        /// False when something else refused the run after that. The send then goes on by that
-        /// refusal's own rule, and the deadline doesn't end it.
+        /// False when the send is no longer waiting for this reason.
         4 req waiting: bool,
+        /// When the send started or stopped waiting, not the origin of its clock.
         5 req at_ms: u64,
     }
 }
@@ -2726,6 +2954,9 @@ message! {
     #[derive(Debug, Clone, PartialEq, Serialize)]
     pub struct WriterOpened {
         1 req generation: crate::codec::Id128,
+        /// Only the first opening may carry a verified name. It is not part of record JSON.
+        #[serde(skip)]
+        2 opt [must] opening_agent_id: OpeningAgentId,
     }
 }
 
@@ -2831,8 +3062,8 @@ message! {
 
 impl Record {
     /// The time this record says something happened in the session, from whichever time field
-    /// its kind carries. `None` for kinds that carry none, which includes `WriterOpened`: opening
-    /// a writer isn't activity.
+    /// its kind carries. `None` for kinds that don't count as chat activity, even if they carry a
+    /// timestamp (for example `SessionHold` or `AccountWait`).
     pub fn activity_ms(&self) -> Option<u64> {
         match self {
             Record::Input(r) => r.written_at_ms,
@@ -2851,6 +3082,10 @@ impl Record {
             Record::Moved(r) => Some(r.source_activity_ms),
             Record::Fork(r) => Some(r.at_ms),
             Record::SessionAdopted(r) => r.at_ms,
+            Record::AccountWait(_)
+            | Record::QueuedAdmission(_)
+            | Record::QueuedSpendRetry(_)
+            | Record::StepSpendQuestion(_) => None,
             _ => None,
         }
     }
@@ -2926,6 +3161,12 @@ records! {
         115 SendPromoted,
         116 SendWaiting,
         117 RestoreBoundary,
+        118 SessionHold,
+        119 AccountWait,
+        120 QueuedAdmission,
+        121 QueuedSpendRetry,
+        122 BillingBinding,
+        123 StepSpendQuestion boxed,
     }
 }
 
@@ -2955,6 +3196,8 @@ pub fn marks_kept_notice(marks: Option<&serde_json::Value>) -> Option<bool> {
 
 #[cfg(test)]
 mod promotion_tests;
+#[cfg(test)]
+pub(crate) mod queued_placement_tests;
 #[cfg(test)]
 mod render_identity_tests;
 #[cfg(test)]

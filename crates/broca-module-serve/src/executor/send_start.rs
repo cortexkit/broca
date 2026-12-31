@@ -6,13 +6,17 @@
 //! no more time for routing and the vault than a send gets once.
 
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use broca_core::run::{CatalogWithdrawn, RunError};
+use broca_module::executor::StoreRunError;
 use broca_module::{AccountTime, SendListWait};
-use broca_module_serve::account_routing::{AccountChoice, RoutingClient, ADMISSION_BUDGET};
+use broca_module_serve::account_routing::{RoutingClient, UnstartedQuestion, ADMISSION_BUDGET};
 use broca_module_serve::catalog_trust::SendList;
+use broca_protocol::caller::RunFinishReason;
+use broca_session_loop::shared::ActorWriter;
+use broca_session_loop::writer::Writer as _;
 use broca_subc::VaultError;
 use cortexkit_role_llm_runner::errors::causes;
 use tokio::time::{timeout, Instant};
@@ -27,8 +31,7 @@ pub(super) struct SendStart {
     run_id: String,
     wait: SendListWait,
     lists: Arc<SendList>,
-    /// The admission that routing granted, until the run starts with it.
-    admitted: Mutex<Option<String>>,
+    question: Arc<UnstartedQuestion>,
 }
 
 impl SendStart {
@@ -37,7 +40,7 @@ impl SendStart {
             run_id: run_id.to_owned(),
             wait,
             lists,
-            admitted: Mutex::default(),
+            question: Arc::default(),
         })
     }
 
@@ -79,19 +82,29 @@ impl SendStart {
         ADMISSION_BUDGET.saturating_sub(self.wait.account_time().routing)
     }
 
-    /// Counts the time since `began` as spent on routing, and notes the admission it granted.
-    pub(super) fn routing_answered(
+    pub(super) fn routing_for_send(&self, routing: &RoutingClient) -> RoutingClient {
+        routing.for_unstarted_question(self.question.clone())
+    }
+
+    /// Once the send ends it cannot use routing's answer. Keep the question it asked so
+    /// the pre-start refusal can take it back even when no answer has arrived.
+    pub(super) async fn wait_for_routing<T>(
         &self,
-        began: Instant,
-        chosen: &Result<AccountChoice, RunError>,
-    ) {
-        self.add_time(began.elapsed(), Duration::ZERO);
-        if let Ok(AccountChoice::Routed { decision, .. }) = chosen {
-            self.admitted
-                .lock()
-                .unwrap()
-                .clone_from(&decision.admission_id);
+        answer: impl Future<Output = T>,
+    ) -> Result<T, RunError> {
+        tokio::select! {
+            biased;
+            () = self.wait.ended() => Err(ended()),
+            answer = answer => Ok(answer),
         }
+    }
+
+    pub(super) fn routing_answered(&self, began: Instant) {
+        self.add_time(began.elapsed(), Duration::ZERO);
+    }
+
+    fn abandon_question(&self, routing: &RoutingClient) -> Option<tokio::task::JoinHandle<()>> {
+        self.question.abandon(routing, &self.run_id)
     }
 
     fn add_time(&self, routing: Duration, vault: Duration) {
@@ -130,7 +143,7 @@ impl SendStart {
     pub(super) async fn refused(
         &self,
         list: &AdmissionList,
-        routing: Option<&Arc<RoutingClient>>,
+        routing: Option<&RoutingClient>,
     ) -> Option<RunError> {
         let answer = match list.pinned() {
             // Nobody waits for the answer of a send that has ended.
@@ -139,14 +152,36 @@ impl SendStart {
             }
             _ => None,
         };
-        let admitted = self.admitted.lock().unwrap().take();
-        if let (Some(routing), Some(admission_id)) = (routing, admitted) {
-            let began = Instant::now();
-            let released = routing.release_unstarted(&self.run_id, &admission_id);
+        let began = Instant::now();
+        if let Some(released) = routing.and_then(|routing| self.abandon_question(routing)) {
             let _ = timeout(self.routing_left(), released).await;
             self.add_time(began.elapsed(), Duration::ZERO);
         }
         answer
+    }
+
+    pub(super) async fn finish(
+        &self,
+        list: &AdmissionList,
+        routing: Option<&RoutingClient>,
+        writer: &ActorWriter,
+        result: &mut Result<broca_session_loop::Finished, StoreRunError>,
+    ) {
+        let Err(error) = result else { return };
+        if writer
+            .operations()
+            .run
+            .as_ref()
+            .is_some_and(|run| run.run_id == self.run_id)
+        {
+            return;
+        }
+        // A failed append can leave the writer's view of the session behind the durable log. Only a
+        // pre-start refusal establishes that neither a run nor a pause took the question.
+        let routing = routing.filter(|_| matches!(error, StoreRunError::Admission(_)));
+        if let Some(answer) = self.refused(list, routing).await {
+            *result = Err(StoreRunError::Admission(answer));
+        }
     }
 
     /// Has the send decided again, unless the list `id` that its run was refused under may still
@@ -175,6 +210,32 @@ impl SendStart {
         }
         self.wait.decide_again();
         None
+    }
+}
+
+/// A cancellation or a refused input can end the run in its opening batch. If a pause
+/// committed instead, the actor owns its withdrawal, not this send.
+pub(super) fn withdraw_unused_admission(
+    list: &AdmissionList,
+    routing: Option<&RoutingClient>,
+    writer: &ActorWriter,
+) {
+    let (Some(send), Some(routing), Some(run)) =
+        (list.send(), routing, writer.operations().run.as_ref())
+    else {
+        return;
+    };
+    if run.run_id == send.run_id
+        && matches!(
+            run.finished,
+            Some(RunFinishReason::Cancelled | RunFinishReason::Error)
+        )
+        && run
+            .start
+            .as_ref()
+            .is_some_and(|start| start.abandoned_routing_admission().is_some())
+    {
+        let _ = send.abandon_question(routing);
     }
 }
 

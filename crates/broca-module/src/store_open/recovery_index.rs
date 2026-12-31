@@ -9,7 +9,10 @@
 //! delete `recovery-candidates/complete` under `session-store`, `session-store-durable`, and
 //! `session-store-ephemeral` to force a background rebuild.
 
-use std::{io, path::Path};
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
 
 use broca_session_store::backend::SessionAddr;
 
@@ -58,6 +61,12 @@ pub(crate) fn members_for_test(root: &Path) -> io::Result<Option<Vec<SessionAddr
 #[cfg(test)]
 pub(crate) fn registered_for_test(root: &Path, addr: &SessionAddr) -> bool {
     root.join(DIRECTORY).join(&addr.0).exists()
+}
+
+/// The marker that the inventory after every program start writes, also when there is no session
+/// yet. It is the only file in the root of a storage class that never had one.
+pub fn complete_marker(root: &Path) -> PathBuf {
+    root.join(DIRECTORY).join(COMPLETE)
 }
 
 pub(super) fn prepare(root: &Path) -> io::Result<()> {

@@ -1,6 +1,11 @@
+#[derive(Default)]
 struct CancelAdmissionProbe {
     unreadable: bool,
     pending_release: bool,
+    /// Whether the check of a move fails for the moment.
+    move_unreadable: bool,
+    /// Whether a request to stop everything has its turn on record.
+    recorded: bool,
     migration_reads: std::sync::atomic::AtomicUsize,
 }
 
@@ -30,7 +35,9 @@ impl ServeHandler for CancelAdmissionProbe {
     }
     async fn check_migration(&self, _: &BrocaBindIdentity, _: bool) -> Result<(), ServeError> {
         self.migration_reads.fetch_add(1, Ordering::SeqCst);
-        if self.pending_release {
+        if self.move_unreadable {
+            Err(ServeError::Transient("the fence is unreadable".into()))
+        } else if self.pending_release {
             Err(ServeError::SessionMoving {
                 cut_id: "cut-a".into(),
             })
@@ -38,6 +45,19 @@ impl ServeHandler for CancelAdmissionProbe {
             Err(ServeError::SessionMoved {
                 holder: Some("0123456789abcdef0123456789abcdef".into()),
             })
+        }
+    }
+    async fn refuse_stop_all(
+        &self,
+        _: &BrocaBindIdentity,
+        request_id: &str,
+        error: ServeError,
+    ) -> broca_module::stop_all::StopAllError {
+        assert_eq!(request_id, "stop");
+        if self.recorded {
+            broca_module::stop_all::StopAllError::Serve(error)
+        } else {
+            broca_module::stop_all::refuse_unrecorded(error)
         }
     }
     async fn send(&self, _: SendRequest) -> Result<SendResponse, ServeError> {
@@ -85,11 +105,23 @@ async fn cancel_admission_probe(
     pending_release: bool,
     owner: bool,
 ) -> (serde_json::Value, usize) {
-    let handler = Arc::new(CancelAdmissionProbe {
+    let probe = CancelAdmissionProbe {
         unreadable,
         pending_release,
-        migration_reads: std::sync::atomic::AtomicUsize::new(0),
-    });
+        ..Default::default()
+    };
+    let request = serde_json::json!({"method":"run.cancel","params":{"unknown":true}});
+    admission_probe(probe, owner, request).await
+}
+
+/// How the serve layer answers `request`, which its checks refuse, and how often it asked whether the
+/// chat is moving.
+async fn admission_probe(
+    probe: CancelAdmissionProbe,
+    owner: bool,
+    request: serde_json::Value,
+) -> (serde_json::Value, usize) {
+    let handler = Arc::new(probe);
     let (mut daemon, mut written, serve) =
         bound_frame_loop(handler.clone(), "cancel-admission").await;
     let bind = ModuleControlRequest::RouteBind {
@@ -134,10 +166,7 @@ async fn cancel_admission_probe(
             7,
             2,
             21,
-            serde_json::to_vec(
-                &serde_json::json!({"method":"run.cancel","params":{"unknown":true}}),
-            )
-            .unwrap(),
+            serde_json::to_vec(&request).unwrap(),
         )
         .unwrap(),
     )
@@ -192,5 +221,49 @@ async fn cancel_authorized_owner_retains_moved_and_moving_fences() {
             "{body}"
         );
         assert_eq!(reads, 1);
+    }
+}
+
+fn stop_everything(request_id: &str) -> serde_json::Value {
+    serde_json::json!({"method": "session.stop_all", "params": {"request_id": request_id}})
+}
+
+/// Either check before the handler can fail for the moment. The caller is told to send its request
+/// again only when the request's turn is on record.
+#[tokio::test]
+async fn stop_all_refused_before_its_handler_invites_a_repeat_only_for_a_recorded_turn() {
+    for (unreadable, code, reads) in [(true, "open_failed", 0), (false, "transient", 1)] {
+        for recorded in [false, true] {
+            let probe = CancelAdmissionProbe {
+                unreadable,
+                move_unreadable: true,
+                recorded,
+                ..Default::default()
+            };
+            let (body, asked) = admission_probe(probe, true, stop_everything("stop")).await;
+            assert_eq!(asked, reads, "the checks keep their order");
+            if recorded {
+                assert_eq!(body["code"], code, "{body}");
+            } else {
+                assert_eq!(body["code"], "stop_all_superseded", "{body}");
+                assert_eq!(body["detail"]["class"], "permanent", "{body}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn stop_all_keeps_the_certain_refusals_of_the_checks() {
+    for (pending_release, owner, code) in [
+        (true, false, "scope_owner_mismatch"),
+        (true, true, "session_moving"),
+        (false, true, "session_held_elsewhere"),
+    ] {
+        let probe = CancelAdmissionProbe {
+            pending_release,
+            ..Default::default()
+        };
+        let (body, _) = admission_probe(probe, owner, stop_everything("stop")).await;
+        assert_eq!(body["code"], code, "{body}");
     }
 }

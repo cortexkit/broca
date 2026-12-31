@@ -4,10 +4,11 @@ use broca_module::held_slots::HeldWithdrawal;
 use broca_module::held_withdrawals::{HeldWithdrawals, WithdrawTransport, Withdrawal};
 use broca_module::late_results_store::LateResultsStore;
 use broca_module::store_open::{triple, StoreRuntime};
+use broca_protocol::request::ModelHandle;
 use broca_protocol::{RunFinishReason, ToolCallId};
 use broca_records::session_storage::StorageClass;
 use broca_session_store::backend::{LocalBackend, SessionAddr};
-use broca_session_store::codec::Digest;
+use broca_session_store::codec::{put_one, put_req, Digest, Message as _};
 use broca_session_store::keys::DeploymentKey;
 use broca_session_store::record::{
     BatchEnd, BatchStart, CallOutcome, Record, RunEnd, RunStart, ToolHeld, ToolIntent, ToolOutcome,
@@ -37,6 +38,26 @@ enum Closed {
     ByScopeEnd,
 }
 
+fn run_start(run: &str, call: &LateResultRegistration) -> Record {
+    let mut body = Vec::new();
+    put_req(&mut body, 1, false, &run.to_owned());
+    put_req(&mut body, 2, false, &ModelHandle::new("p", "m"));
+    put_req(&mut body, 4, false, &1u32);
+    put_one(&mut body, 8, false, &1u64); // ts_ms
+    put_one(&mut body, 9, false, &1u64); // written_at_ms
+    put_one(&mut body, 22, false, &json!(call.scope.as_ref().unwrap()));
+    let record = Record::RunStart(Box::new(RunStart::decode(&body).unwrap()));
+
+    // The original fixture's encoded body, including the scope frozen into the run.
+    assert_eq!(
+        record.encode_body().as_slice(),
+        b"\x12\x03run\x22\x06\x12\x01p\x22\x01m\x40\x01\x80\x01\x01\x90\x01\x01\xe2\x02\x8b\x01\
+          {\"agent_id\":\"agent-a\",\"agent_id_frozen\":true,\"owner\":{\"kind\":\"reserved\",\"module_id\":\"owner\"},\
+          \"ref\":\"head\",\"run_id\":\"run-1\",\"scope_epoch\":3}"
+    );
+    record
+}
+
 async fn seed_closed_hold(
     root: &Path,
     call: &LateResultRegistration,
@@ -64,40 +85,7 @@ async fn seed_closed_hold(
     let batch = "batch";
     let id = ToolCallId("ask".into());
     let records = [
-        Record::RunStart(Box::new(RunStart {
-            run_id: run.into(),
-            model: serde_json::from_value(json!({"provider_module_id":"p","model_id":"m"}))
-                .unwrap(),
-            scope: Some(json!(call.scope.as_ref().unwrap())),
-            renderer_version: 1,
-            imported_ids: None,
-            render_identity: None,
-            message_marks: None,
-            named_speaker: None,
-            kept_notice: None,
-            setup: Vec::new(),
-            submission_id: None,
-            send_id: None,
-            request_identity_digest: None,
-            ts_ms: Some(1),
-            written_at_ms: Some(1),
-            session_class: None,
-            retention_secs: None,
-            title: None,
-            context_limit: None,
-            service_tier: None,
-            route_decision_id: None,
-            compaction_plan_version: None,
-            auth_selection: None,
-            run_choices: None,
-            origin: None,
-            principal: None,
-            hooks: None,
-            keep_warm: None,
-            on_restart: None,
-            seeded: None,
-            refusal_schedule: None,
-        })),
+        run_start(run, call),
         Record::BatchStart(BatchStart {
             run_id: run.into(),
             batch_id: batch.into(),

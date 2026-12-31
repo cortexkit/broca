@@ -161,6 +161,12 @@ impl Gen for String {
     }
 }
 
+impl Gen for crate::OpeningAgentId {
+    fn gen(g: &mut G<'_>) -> Self {
+        Self::new(&String::gen(g)).unwrap_or_else(|_| Self::new("a").unwrap())
+    }
+}
+
 impl Gen for ByteBuf {
     fn gen(g: &mut G<'_>) -> Self {
         ByteBuf(g.bytes())
@@ -276,18 +282,27 @@ macro_rules! variants {
 
 /// A generated value of a struct, field by field, every field generated for its own type.
 macro_rules! fields {
-    ($ty:ident { $($field:ident),* $(,)? } $(runtime { $($runtime:ident),* $(,)? })?) => {
+    ($ty:ident { $($field:ident),* $(,)? } $(runtime { $($runtime:ident),* $(,)? })? $(then $adjust:expr)? $(=> $finish:path)?) => {
         impl $crate::fuzzing::gen::Gen for $ty {
             fn gen(g: &mut $crate::fuzzing::gen::G<'_>) -> Self {
-                $ty {
+                let value = $ty {
                     $($field: $crate::fuzzing::gen::gen(g),)*
                     $($($runtime: Default::default(),)*)?
-                }
+                };
+                $(let value = $finish(value, g);)?
+                $(let value = ($adjust)(value);)?
+                value
             }
         }
     };
 }
 pub(crate) use fields;
+
+pub(crate) fn plain_notice(notice: &mut Option<crate::record::Notice>) {
+    if let Some(notice) = notice {
+        notice.answer_check = None;
+    }
+}
 
 variants!(Role: Role::System, Role::User, Role::Assistant, Role::Tool);
 variants!(MediaKind: MediaKind::Image, MediaKind::Document, MediaKind::Audio, MediaKind::Video);
@@ -498,7 +513,7 @@ impl<K: Gen + Ord, V: Gen> Gen for BTreeMap<K, V> {
 // The records of a session log.
 
 mod records {
-    use super::{gen, Gen, ToolResult, G};
+    use super::{gen, plain_notice, Gen, ToolResult, G};
     use crate::prune::{OpaqueField, PrunedOpaque};
     use crate::record::*;
 
@@ -510,6 +525,7 @@ mod records {
         Placement::Imported,
         Placement::DeliveredTurnSystem,
         Placement::DamageNotice,
+        Placement::AnswerCheck,
     );
     variants!(
         PartKind: PartKind::Tools,
@@ -577,7 +593,23 @@ mod records {
         size,
         digest
     });
-    crate::fuzzing::gen::fields!(Notice { sender, template });
+    impl Gen for Notice {
+        fn gen(g: &mut G<'_>) -> Self {
+            if g.flag() {
+                Self {
+                    sender: "broca".into(),
+                    template: None,
+                    answer_check: Some(true),
+                }
+            } else {
+                Self {
+                    sender: gen(g),
+                    template: gen(g),
+                    answer_check: None,
+                }
+            }
+        }
+    }
     crate::fuzzing::gen::fields!(Input {
         run_id,
         placement,
@@ -589,6 +621,9 @@ mod records {
         receipt_seq,
         pruned,
         media,
+    } then |mut input: Input| {
+        plain_notice(&mut input.notice);
+        input
     });
     crate::fuzzing::gen::fields!(Assistant {
         run_id,
@@ -691,6 +726,9 @@ mod records {
         written_at_ms,
         send_id,
         ride,
+    } then |mut append: ResultAppend| {
+        plain_notice(&mut append.notice);
+        append
     });
     variants!(RideForm: RideForm::Append);
     crate::fuzzing::gen::fields!(RideEnvelope {
@@ -739,7 +777,24 @@ mod records {
         kept_notice,
         changed_by,
         turn_end_word,
-    } runtime { imported_display, reply_cleaning });
+    } runtime { imported_display, reply_cleaning } then |mut facts: EntryFacts| {
+        if facts.has_answer_check_notice() {
+            facts.native = true;
+            if facts.run_id.as_deref().is_none_or(str::is_empty) {
+                facts.run_id = Some("run".into());
+            }
+            facts.sender = None;
+            facts.marks = None;
+            facts.named_speaker = None;
+            facts.kept_notice = None;
+            facts.client_message_id = None;
+            facts.send_id = None;
+            facts.delivery_mode = None;
+            facts.delivery_tool_call_id = None;
+            facts.notices.clear();
+        }
+        facts
+    });
     crate::fuzzing::gen::fields!(RideNotice {
         part,
         send_id,
@@ -793,7 +848,7 @@ mod records {
         named_speaker,
         kept_notice,
         render_identity,
-    });
+    } runtime { model_follow, refuse_spend_limit });
     crate::fuzzing::gen::fields!(RunEnd {
         run_id,
         reason,
@@ -810,6 +865,10 @@ mod records {
         started_at_ms,
         account_ref,
         steers,
+        answer_check,
+    } then |mut start: StepStart| {
+        start.answer_check = start.answer_check.map(|_| true);
+        start
     });
     crate::fuzzing::gen::fields!(SteerPlace { seq, mid });
     crate::fuzzing::gen::fields!(StepEnd {
@@ -865,7 +924,7 @@ mod records {
         stopped_usage,
         estimated,
         stopped_after_start,
-    });
+    } runtime { prepaid_refusal });
     crate::fuzzing::gen::fields!(RemovedReasoning { mid, part });
     crate::fuzzing::gen::fields!(BatchStart {
         run_id,
@@ -954,7 +1013,24 @@ mod records {
         message_marks,
         named_speaker,
         kept_notice,
-    });
+    } runtime { wait_for_account, replaces_send_id, refuse_spend_limit } => queued_send_evidence);
+
+    fn queued_send_evidence(mut send: QueuedSend, g: &mut G<'_>) -> QueuedSend {
+        if send.send_id.as_deref().is_some_and(|s| !s.is_empty()) && g.flag() {
+            send.wait_for_account = Some(true);
+        }
+        if !send.submission_id.is_empty() && g.flag() {
+            if let Some(id) = send.send_id.as_deref().filter(|id| !id.is_empty()) {
+                send.delivery = Some("selected_turn".into());
+                send.replaces_send_id = Some(format!("previous-{id}"));
+                send.request = Some(serde_json::json!({
+                    "model": { "model_id": "fixture", "provider_module_id": "fixture-provider" },
+                    "service_tier_level": null,
+                }).into());
+            }
+        }
+        send
+    }
     crate::fuzzing::gen::fields!(SessionRefresh {
         generation,
         policy,
@@ -966,7 +1042,7 @@ mod records {
         refetch,
         system_note,
         accepted_at_ms,
-    });
+    } runtime { model_timing });
     crate::fuzzing::gen::fields!(StructuredResult { run_id, result });
     crate::fuzzing::gen::fields!(Resumed {
         run_id,
@@ -976,6 +1052,7 @@ mod records {
         tool_results,
         redone,
         indeterminate,
+        terminal_batch,
     });
     crate::fuzzing::gen::fields!(Redo {
         step_id,
@@ -1074,8 +1151,135 @@ mod records {
         waiting,
         at_ms
     });
-    variants!(SendWaitReason: SendWaitReason::CredentialVaultUnavailable,);
+    variants!(SendWaitReason: SendWaitReason::CredentialVaultUnavailable, SendWaitReason::SpendCheck,);
+    variants!(AccountWaitReason:
+        AccountWaitReason::AccountLimit,
+        AccountWaitReason::AccountFree,
+        AccountWaitReason::ConcurrencyFull,
+        AccountWaitReason::RoutingHold,
+        AccountWaitReason::AuthRequired,
+    );
+    impl Gen for AccountWait {
+        fn gen(g: &mut G<'_>) -> Self {
+            let reason = AccountWaitReason::gen(g);
+            Self {
+                submission_id: gen(g),
+                since_ms: gen(g),
+                cause_since_ms: gen(g),
+                reason,
+                next_ms: account_next_ms(reason, g),
+                pool_reset: gen(g),
+            }
+        }
+    }
+
+    pub(super) fn account_question(admission_id: &str) -> AccountQuestion {
+        let mut question: serde_json::Value = serde_json::from_str(include_str!(
+            "../record/account_question/account_question.golden.json"
+        ))
+        .unwrap();
+        question["admission"]["params"]["admission_id"] = admission_id.into();
+        <AccountQuestion as crate::codec::Value>::read(crate::codec::Raw::Len(
+            question.to_string().as_bytes(),
+        ))
+        .unwrap()
+    }
+
+    impl Gen for QueuedAdmission {
+        fn gen(g: &mut G<'_>) -> Self {
+            let run = format!("fixture-{}", u64::gen(g));
+            let admission_id = broca_records::admission_id::second_admission_id(&run, u64::gen(g));
+            Self {
+                submission_id: format!("sub-{run}"),
+                previous_id: g.flag().then_some(run),
+                question: Box::new(account_question(&admission_id)),
+            }
+        }
+    }
+
+    impl Gen for QueuedSpendRetry {
+        fn gen(g: &mut G<'_>) -> Self {
+            let run = format!("fixture-{}", u64::gen(g));
+            let first = u64::gen(g);
+            let deadline = first.saturating_add(u16::gen(g) as u64 % 30_001);
+            QueuedSpendRetry::new(
+                format!("sub-{run}"),
+                account_question(&run),
+                format!("fixture choice {}", u64::gen(g)),
+                first,
+                deadline,
+                deadline,
+            )
+            .unwrap()
+        }
+    }
+
+    impl Gen for BillingBinding {
+        fn gen(g: &mut G<'_>) -> Self {
+            let id = |g: &mut G<'_>| g.flag().then(|| format!("fixture-{}", u64::gen(g)));
+            BillingBinding::new_unchecked(g.flag(), id(g), id(g), g.flag())
+        }
+    }
+
+    impl Gen for StepSpendQuestion {
+        fn gen(g: &mut G<'_>) -> Self {
+            let phase = match u16::gen(g) % 3 {
+                0 => StepSpendPhase::Lookup,
+                1 => StepSpendPhase::Extension,
+                _ => StepSpendPhase::Placement,
+            };
+            let mut terms = serde_json::json!({"kind": "model"});
+            if g.flag() {
+                terms["est_cost_nanos"] = u16::gen(g).into();
+            }
+            if phase == StepSpendPhase::Extension {
+                terms["hold_id"] = format!("fixture-hold-{}", u64::gen(g)).into();
+                terms["request_id"] = format!("fixture-extension-{}", u64::gen(g)).into();
+            }
+            StepSpendQuestion::new(
+                StepSpendQuestionInput {
+                    run_id: format!("fixture-run-{}", u64::gen(g)),
+                    step_id: u64::gen(g).max(1),
+                    placement_id: format!("fixture-placement-{}", u64::gen(g)),
+                    issuer: "fixture-issuer".into(),
+                    started_at_ms: u64::gen(g),
+                    credential_id: "fixture-credential".into(),
+                    phase,
+                },
+                &terms.to_string(),
+            )
+            .unwrap()
+        }
+    }
+
+    pub(super) fn account_next_ms(reason: AccountWaitReason, g: &mut G<'_>) -> Option<u64> {
+        if reason == AccountWaitReason::AuthRequired {
+            None
+        } else {
+            gen(g)
+        }
+    }
+
     crate::fuzzing::gen::fields!(RestoreBoundary { at_ms });
+    impl Gen for SessionHold {
+        fn gen(g: &mut G<'_>) -> Self {
+            Self {
+                on: gen(g),
+                rev: gen(g),
+                reason: hold_reason(g),
+                at_ms: gen(g),
+            }
+        }
+    }
+
+    pub(super) fn hold_reason(g: &mut G<'_>) -> Option<String> {
+        const CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789_";
+        g.flag().then(|| {
+            (0..=g.byte() % 64)
+                .map(|_| char::from(CHARS[usize::from(g.byte()) % CHARS.len()]))
+                .collect()
+        })
+    }
     crate::fuzzing::gen::fields!(CeilingDecided { step_id, detail });
     crate::fuzzing::gen::fields!(OutputCapLowered {
         step_id,
@@ -1085,7 +1289,10 @@ mod records {
     });
     crate::fuzzing::gen::fields!(CancelRequest { run_id, at });
     crate::fuzzing::gen::fields!(Event { name, run_id, body });
-    crate::fuzzing::gen::fields!(WriterOpened { generation });
+    crate::fuzzing::gen::fields!(WriterOpened {
+        generation,
+        opening_agent_id,
+    });
     crate::fuzzing::gen::fields!(ChangeIntent { change, kind, cut });
     crate::fuzzing::gen::fields!(TranscriptReverted {
         change,
@@ -1270,6 +1477,9 @@ mod records {
         written_at_ms,
         suppressed,
         notice,
+    } then |mut entry: EnrolledEntry| {
+        plain_notice(&mut entry.notice);
+        entry
     });
     crate::fuzzing::gen::fields!(EnrolledEntries { entries });
 
@@ -1284,10 +1494,11 @@ mod records {
 
     /// Every record kind, in kind order: a record of kind `KINDS[n]` is generated by
     /// `record_of(n, ...)`.
-    pub const KINDS: [u32; 64] = [
+    pub const KINDS: [u32; 70] = [
         1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78,
         79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100,
-        101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117,
+        101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118,
+        119, 120, 121, 122, 123,
     ];
 
     /// A generated record of the `n`th kind in [`KINDS`].
@@ -1384,7 +1595,13 @@ mod records {
             }),
             61 => Record::SendPromoted(gen(g)),
             62 => Record::SendWaiting(gen(g)),
-            _ => Record::RestoreBoundary(gen(g)),
+            63 => Record::RestoreBoundary(gen(g)),
+            64 => Record::SessionHold(gen(g)),
+            65 => Record::AccountWait(gen(g)),
+            66 => Record::QueuedAdmission(gen(g)),
+            67 => Record::QueuedSpendRetry(gen(g)),
+            68 => Record::BillingBinding(gen(g)),
+            _ => Record::StepSpendQuestion(gen(g)),
         }
     }
 
@@ -1418,9 +1635,9 @@ pub use records::{record_of, KINDS};
 // generator lives in `fold::conversation`.
 
 mod operations {
-    use super::{Gen, G};
+    use super::{gen, Gen, G};
     use crate::fold::operations::*;
-    use crate::record::{HarnessExported, HarnessFrozen, Record};
+    use crate::record::{AccountWaitReason, HarnessExported, HarnessFrozen, Record};
 
     impl Gen for HarnessFreeze {
         fn gen(g: &mut G<'_>) -> Self {
@@ -1531,8 +1748,17 @@ mod operations {
         end_error,
         end_usage,
         step_mid,
-        client_step
-    } runtime { removals, stop_met, scope_given_up });
+        client_step,
+        answer_check_step,
+    } runtime { removals, pending_prepaid_refusal, step_spend_question, stop_met, scope_given_up } then |mut run: Run| {
+        run.answer_check_step = if run.seeded || run.completed_steps == 0 {
+            None
+        } else {
+            run.answer_check_step
+                .map(|step| step.clamp(2, run.completed_steps.saturating_add(1)))
+        };
+        run
+    });
     crate::fuzzing::gen::fields!(StepAttempt { step_id, ts_ms });
     crate::fuzzing::gen::fields!(StepRequest {
         step_id,
@@ -1565,7 +1791,49 @@ mod operations {
         first_refused_ms,
         waits_for_vault,
         changed_by,
-    });
+        first_spend_check_ms,
+    } runtime { wait_for_account, account_wait, account_question, waits_for_spend_check, spend_retry, selected_turn, refuse_spend_limit } => pending_waits);
+
+    fn pending_waits(mut pending: Pending, g: &mut G<'_>) -> Pending {
+        if g.flag() {
+            pending.wait_for_account = Some(true);
+            pending.account_wait = gen(g);
+            if g.flag() {
+                let run = format!("fixture-{}", u64::gen(g));
+                pending.submission_id = format!("sub-{run}");
+                pending.account_question = Some(Box::new(super::records::account_question(&run)));
+            }
+        }
+        if pending.first_spend_check_ms.is_some() && g.flag() {
+            pending.waits_for_spend_check = Some(true);
+            pending.waits_for_vault = None;
+        }
+        if !pending.submission_id.is_empty()
+            && pending.send_id.as_deref().is_some_and(|id| !id.is_empty())
+            && g.flag()
+        {
+            pending.selected_turn = Some(true);
+            pending.interrupt = false;
+            pending.ordered = false;
+            pending.waits_for_run = None;
+            pending.expires_at_ms = None;
+            pending.promoted_into = None;
+        }
+        pending
+    }
+
+    impl Gen for AccountWaitState {
+        fn gen(g: &mut G<'_>) -> Self {
+            let reason = AccountWaitReason::gen(g);
+            Self {
+                since_ms: gen(g),
+                cause_since_ms: gen(g),
+                reason,
+                next_ms: super::records::account_next_ms(reason, g),
+                pool_reset: gen(g),
+            }
+        }
+    }
     crate::fuzzing::gen::fields!(Operations {
         run,
         refusal_schedule,
@@ -1607,8 +1875,24 @@ mod operations {
         harness_freeze,
         native_run,
     } runtime {
-        pending_refusal_time,
-    });
+        ledger_started, pending_refusal_time, hold, spend_retry_count, marked_send_count, queue_occurrences,
+    } => with_hold);
+
+    fn with_hold(mut operations: Operations, g: &mut G<'_>) -> Operations {
+        if operations.released_at_ms.is_none() && g.flag() {
+            let on = g.flag();
+            operations.hold = Some(Box::new(SessionHoldState {
+                on,
+                rev: u64::gen(g).max(1),
+                reason: super::records::hold_reason(g),
+                changed_at_ms: gen(g),
+                since_ms: on.then(|| gen(g)),
+                credit_ms: gen(g),
+                credit_since_ms: if on { gen(g) } else { None },
+            }));
+        }
+        operations
+    }
     crate::fuzzing::gen::fields!(Undelivered {
         run_id,
         error,
@@ -1678,7 +1962,9 @@ mod operations {
         scope,
         first_start,
         adopted_session_class,
-        opened_plan
+        opened_plan,
+        billing_binding,
+        opening_agent_id,
     });
     crate::fuzzing::gen::fields!(Estimate {
         run_model,
@@ -1787,7 +2073,8 @@ mod stored {
         cold_since_ms,
         appends_in_conversation,
         cipher,
-    } runtime { start, earlier });
+        history_identity,
+    } runtime { start, earlier, billing_uncertain });
     variants!(
         crate::keys::Cipher: crate::keys::Cipher::XChaCha20Poly1305,
         crate::keys::Cipher::None,

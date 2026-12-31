@@ -4,8 +4,8 @@
 //! connection it opens to the daemon first asks for a claim with `claim.mint`, sent on this
 //! connection. broca opens most of those connections while it builds itself, before the serve
 //! loop reads this connection. So until the loop takes over ([`ModuleConnection::hand_over`]), a
-//! task of its own ([`read_startup`]) reads the connection and sends the mints' requests. It
-//! gives each mint its answer and keeps every other frame it reads (a settings change, a route
+//! task of its own ([`read_startup`]) reads the connection and sends the requests for claims
+//! and restore confirmation. It matches answers and keeps unrelated frames (a settings change, a route
 //! bind) for the loop to read first. From the hand-over on, mints go out through the serve loop,
 //! which hands their answers back.
 //!
@@ -66,10 +66,10 @@ enum State {
     Serving,
 }
 
-/// The ends a mint and the hand-over hold of the running [`read_startup`]. Dropping them ends it
+/// Channels for requests before hand-over. Dropping them stops [`read_startup`]
 /// and closes the connection.
 struct Startup {
-    /// Mint requests to write.
+    /// Channel-zero requests to write.
     requests: mpsc::Sender<Frame>,
     /// Why no further answer will arrive, once that is so.
     ended: watch::Receiver<Option<Ended>>,
@@ -146,12 +146,28 @@ impl ModuleConnection {
         }
     }
 
-    /// One `claim.mint` before the serve loop runs: gives the request to [`read_startup`] and
-    /// waits for the daemon's answer.
+    /// The registered runner must use the service that started it, not look for
+    /// another connection file while the restore is in progress.
+    pub(crate) async fn restore_run(
+        &self,
+        request: &cortexkit_restore::run::RestoreRunRequest,
+    ) -> Result<Reply, String> {
+        let mut state = self.state.lock().await;
+        let State::Startup(startup) = &mut *state else {
+            return Err("the runner is already serving".into());
+        };
+        if self.startup_interrupted() {
+            return Err("daemon upgrade interrupted module startup".into());
+        }
+        self.startup_call(startup, "restore.run", request).await
+    }
+
+    /// Give one request to [`read_startup`] and wait for its answer.
     async fn startup_call(
         &self,
         startup: &mut Startup,
-        request: &ClaimMintRequest,
+        operation: &'static str,
+        request: &impl serde::Serialize,
     ) -> Result<Reply, String> {
         let (frame, answer) = self
             .gate
@@ -171,8 +187,10 @@ impl ModuleConnection {
                 self.startup_upgrade.store(true, Ordering::Release);
                 Err(interrupted_by_upgrade().into())
             }
-            Some(Ended::Failed(error)) => Err(format!("claim.mint: {error}")),
-            None => Err("claim.mint: broca's connection to the daemon is gone".into()),
+            Some(Ended::Failed(error)) => Err(format!("{operation}: {error}")),
+            None => Err(format!(
+                "{operation}: broca's connection to the daemon is gone"
+            )),
         }
     }
 }
@@ -275,7 +293,9 @@ impl ClaimMinter for ModuleConnection {
         let reply = {
             let mut state = self.state.lock().await;
             match &mut *state {
-                State::Startup(startup) => Some(self.startup_call(startup, request).await?),
+                State::Startup(startup) => {
+                    Some(self.startup_call(startup, "claim.mint", request).await?)
+                }
                 State::Serving => None,
             }
         };

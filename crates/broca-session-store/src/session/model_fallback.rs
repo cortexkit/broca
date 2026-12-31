@@ -209,6 +209,7 @@ mod tests {
             run: Some(("run".into(), ModelHandle::new("provider", "source"))),
             step: Some(StepStart {
                 run_id: "run".into(),
+                answer_check: None,
                 step_id: 1,
                 mid: Some("reply".into()),
                 started_at_ms: None,

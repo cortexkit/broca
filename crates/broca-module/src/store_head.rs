@@ -42,6 +42,7 @@ use tokio::sync::OnceCell;
 mod cut_in_part;
 mod fallback;
 mod sealed_formats;
+mod waiting_send;
 
 /// Where a head's `input` comes from. Only the serving module can quote the catalog, so the
 /// head built from the session names the source and the module resolves it.
@@ -80,6 +81,7 @@ pub fn last_run_error(error: &broca_protocol::ProviderError) -> LastRunError {
     summary.resets_at_ms = error.resets_at_ms;
     summary.provider_code = shared.provider_code.clone();
     summary.limit_window = shared.limit_window.as_deref().map(str::to_owned);
+    summary.pool_reset = shared.pool_reset.as_deref().cloned();
     summary.cause.clone_from(&shared.cause);
     summary
 }
@@ -268,7 +270,7 @@ pub(crate) fn revision<B: SessionBackend>(
         crate::store_exposure::clean_imports(&session.operations),
     );
     let expect = cortexkit_role_llm_runner::session_retention::ReleaseExpect::new(
-        broca_session_store::codec::hex(&head.incarnation.0),
+        broca_session_store::codec::hex(&head.served_incarnation().0),
         version,
     );
     match crate::chat_border::Served::of(session).newest_in_chat() {
@@ -457,6 +459,7 @@ pub(crate) async fn build_with_retry<B: SessionBackend>(
         operations,
         applied_in_run.as_deref().or(latest_manifest.as_deref()),
     );
+    reply.waiting_send = Box::pin(waiting_send::project(session)).await?;
     let mut clock = crate::store_awaits::HeadClock::default();
     if let Some(last) = &mut reply.last_run_state {
         let finished = latest
@@ -664,7 +667,7 @@ pub(crate) async fn serve_head(
             }
             // The read starts from this probe rather than probing the session again.
             let (built, served_at) = match store
-                .read_probed(registry, key, query::Head, closed, saw_actor)
+                .read_probed(registry, key, query::Head, closed, (saw_actor, None))
                 .await?
             {
                 Some((built, served_at)) => (*built?, served_at),
@@ -735,6 +738,7 @@ pub(crate) async fn finish_head(
             prefix_tokens: reading.prefix_tokens,
             expiry_basis: broca_wire::EXPIRY_BASIS_ESTIMATED.into(),
         });
+    waiting_send::refresh(&mut reply, crate::store_awaits::now_ms());
     reply
 }
 
@@ -742,6 +746,15 @@ pub(crate) fn kept_head(
     store: &crate::store_open::StoreRuntime,
     addr: &str,
     position: broca_session_store::session::Position,
+) -> Option<StoreHead> {
+    kept_head_at(store, addr, position, crate::store_awaits::now_ms())
+}
+
+fn kept_head_at(
+    store: &crate::store_open::StoreRuntime,
+    addr: &str,
+    position: broca_session_store::session::Position,
+    now_ms: u64,
 ) -> Option<StoreHead> {
     let mut built = store.heads().get(addr, position)?;
     store.heads().count_hit();
@@ -754,9 +767,10 @@ pub(crate) fn kept_head(
         built.clock.refresh(
             awaits,
             &crate::store_awaits::Labels(Some(store.executor().clone()), None),
-            crate::store_awaits::now_ms(),
+            now_ms,
         );
     }
+    waiting_send::refresh(&mut built.reply, now_ms);
     Some(built)
 }
 
@@ -929,6 +943,10 @@ impl KeptHeads {
             if let Some((_, head)) = &entry.closed {
                 add("head", std::mem::size_of_val(head.as_ref()));
                 add("reply", serde_heap_bytes(&head.reply));
+                // The reply's serde walk counts the owned strings but not the box around them.
+                if let Some(waiting) = head.reply.waiting_send.as_deref() {
+                    add("reply", std::mem::size_of_val(waiting));
+                }
                 if let Some(at) = &head.cut_in_part {
                     add("cut", at.part.heap_bytes());
                 }

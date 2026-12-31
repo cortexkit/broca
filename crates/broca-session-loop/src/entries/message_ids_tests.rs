@@ -1,6 +1,28 @@
 use super::*;
 use broca_protocol::content::{ToolCall, ToolOutput, ToolResult};
-use broca_session_store::record::{Assistant, BatchStart, Input, StepEnd};
+use broca_session_store::codec::{put_one, Message as _};
+use broca_session_store::fold::operations::Run;
+use broca_session_store::record::{Assistant, BatchStart, Input, RunStart, StepEnd};
+
+pub(super) fn synthetic_run(run_id: &str) -> Run {
+    let mut body = Vec::new();
+    put_one(&mut body, 1, false, &run_id.to_owned());
+    put_one(
+        &mut body,
+        2,
+        false,
+        &broca_session_store::synthetic::model(),
+    );
+    put_one(&mut body, 4, false, &1u32);
+    let mut operations = Operations::default();
+    let start = RunStart::decode(&body).unwrap();
+    operations
+        .apply(&Record::RunStart(Box::new(start)))
+        .unwrap();
+    let mut run = operations.run.unwrap();
+    run.start = None;
+    run
+}
 
 #[test]
 fn runner_high_water_counts_the_earlier_reply_with_its_stored_rule() {
@@ -188,7 +210,6 @@ fn message_ids_pair_only_the_assistant_with_its_final_entry_facts() {
 
 #[test]
 fn message_ids_copy_rebased_facts_not_a_converted_steps_earlier_announcement() {
-    use broca_session_store::fold::operations::Run;
     use broca_session_store::record::StepStart;
     let mut batch = multi_message_batch();
     let mut conversation = Conversation::new(false);
@@ -215,47 +236,10 @@ fn message_ids_copy_rebased_facts_not_a_converted_steps_earlier_announcement() {
     for record in seed {
         conversation.apply(&record).unwrap();
     }
+    let mut run = synthetic_run("synthetic-run");
+    run.step_mid = Some("m1".into());
     let operations = Operations {
-        run: Some(Run {
-            run_id: "synthetic-run".into(),
-            finished: None,
-            paused: None,
-            seeded: false,
-            completed_steps: 0,
-            tool_call_count: 0,
-            usage: Default::default(),
-            retries_used: 0,
-            last_finish_reason: None,
-            natural_end: None,
-            open_batch: None,
-            unknown: Vec::new(),
-            hard_stopped: None,
-            pending_steers: Vec::new(),
-            cancel: None,
-            budget: Default::default(),
-            last_step_usage: None,
-            provider_call_started: false,
-            account_limit_pause: None,
-            context_ceiling: None,
-            output_cap: None,
-            structured_downgraded: false,
-            refrozen_render: None,
-            refrozen_auth: None,
-            refused_step: None,
-            step_request: None,
-            step_attempt: None,
-            end_error: None,
-            end_usage: None,
-            step_mid: Some("m1".into()),
-            client_step: None,
-            removals: Vec::new(),
-            warms: Vec::new(),
-            keep_warm: None,
-            on_restart: None,
-            start: None,
-            stop_met: false,
-            scope_given_up: false,
-        }),
+        run: Some(run),
         ..Default::default()
     };
     // The converted step reserved zero-based position 1; a delivery takes it before retry.
@@ -266,6 +250,7 @@ fn message_ids_copy_rebased_facts_not_a_converted_steps_earlier_announcement() {
         1,
         Record::StepStart(StepStart {
             run_id: "synthetic-run".into(),
+            answer_check: None,
             step_id: 4,
             mid: None,
             started_at_ms: None,

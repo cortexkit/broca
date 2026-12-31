@@ -8,6 +8,9 @@ use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+mod namespace;
+use namespace::link_tag;
+
 // The upload maximum is derived from the largest media-store maximum (video).
 // Session bytes, upload count and global bytes are operator safety bounds, not
 // limits imposed by cortexkit_role_llm_runner::attachments. Begin prunes expired
@@ -104,6 +107,12 @@ struct Metadata {
     gone: bool,
 }
 
+impl Metadata {
+    fn into_commit_reply(self) -> wire::UploadCommitReply {
+        wire::UploadCommitReply::new(wire::states::COMMITTED, self.sha256, self.mime, self.bytes)
+    }
+}
+
 /// Creates the upload tree before the backup catalog is published, because the catalog names
 /// it and engram refuses a capture whose declared path is missing. The parent folders are
 /// synced to disk on every start, not only when created: an existing folder may be left from
@@ -146,9 +155,23 @@ pub enum UploadMissKind {
     LookupOnly,
 }
 
+/// A staging hit for a send, with the original commit declaration and its local lookup tag.
+pub struct CommittedUploadForSend {
+    pub declaration: wire::UploadCommitReply,
+    pub bytes: Vec<u8>,
+    pub tag: String,
+}
+
+impl std::fmt::Debug for CommittedUploadForSend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CommittedUploadForSend")
+            .finish_non_exhaustive()
+    }
+}
+
 /// Staging's answer and, only on a miss, the link tag for looking in the caller's chat.
 /// The upload lock has been released before this is returned.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub enum UploadStaging<T> {
     Answer(Result<T, UploadError>),
     Miss {
@@ -156,6 +179,25 @@ pub enum UploadStaging<T> {
         tag: Option<String>,
         staging: Result<T, UploadError>,
     },
+}
+
+impl<T> std::fmt::Debug for UploadStaging<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (mut debug, staging) = match self {
+            Self::Answer(staging) => (f.debug_struct("Answer"), staging),
+            Self::Miss { kind, staging, .. } => {
+                let mut debug = f.debug_struct("Miss");
+                debug.field("kind", kind);
+                (debug, staging)
+            }
+        };
+        debug
+            .field(
+                "error_code",
+                &staging.as_ref().err().map(|error| error.code),
+            )
+            .finish_non_exhaustive()
+    }
 }
 
 struct StagingObservation<T> {
@@ -208,6 +250,36 @@ impl Uploads {
         self.with_link(id, self.stage_read_committed(identity, id, now))
     }
 
+    /// Validates staged bytes and confirms the local namespace before releasing the upload lock.
+    /// A miss can look up an existing namespace, but cannot create one.
+    pub fn read_committed_for_send(
+        &self,
+        identity: &BindIdentity,
+        id: &str,
+        now: u64,
+    ) -> UploadStaging<CommittedUploadForSend> {
+        let _lock = match self.lock() {
+            Ok(lock) => lock,
+            Err(error) => return UploadStaging::Answer(Err(error)),
+        };
+        let observed = self.observe_locked(identity, id, now, |loaded| {
+            let meta = loaded?;
+            let bytes = self.read_validated_committed(id, &meta)?;
+            let tag = namespace::send_tag(&self.root, id, true)
+                .ok()
+                .flatten()
+                .ok_or_else(|| {
+                    UploadError::new("upload_store_failed", "upload namespace unavailable")
+                })?;
+            Ok(CommittedUploadForSend {
+                declaration: meta.into_commit_reply(),
+                bytes,
+                tag,
+            })
+        });
+        self.with_link_using(id, observed, || namespace::send_tag(&self.root, id, false))
+    }
+
     fn stage_read_committed(
         &self,
         identity: &BindIdentity,
@@ -216,14 +288,19 @@ impl Uploads {
     ) -> StagingObservation<(String, Vec<u8>)> {
         self.observe(identity, id, now, |loaded| {
             let meta = loaded?;
-            if !meta.committed {
-                return Err(UploadError::new("upload_not_committed", id));
-            }
-            let bytes = fs::read(self.data_path(id))?;
-            wire::verify_commit(meta.bytes, &meta.sha256, &bytes)
-                .map_err(|code| UploadError::new(code, id))?;
+            let bytes = self.read_validated_committed(id, &meta)?;
             Ok((meta.mime, bytes))
         })
+    }
+
+    fn read_validated_committed(&self, id: &str, meta: &Metadata) -> Result<Vec<u8>, UploadError> {
+        if !meta.committed {
+            return Err(UploadError::new("upload_not_committed", id));
+        }
+        let bytes = fs::read(self.data_path(id))?;
+        wire::verify_commit(meta.bytes, &meta.sha256, &bytes)
+            .map_err(|code| UploadError::new(code, id))?;
+        Ok(bytes)
     }
 
     /// Startup creates the lock and directories. Opening for a refused operation
@@ -408,6 +485,16 @@ impl Uploads {
                 };
             }
         };
+        self.observe_locked(identity, id, now, operation)
+    }
+
+    fn observe_locked<T>(
+        &self,
+        identity: &BindIdentity,
+        id: &str,
+        now: u64,
+        operation: impl FnOnce(Result<Metadata, UploadError>) -> Result<T, UploadError>,
+    ) -> StagingObservation<T> {
         // The metadata observation decides both the staging result and whether a link
         // may be consulted. Cleanup must not change that decision after the lock is released.
         let (loaded, miss) = match self.load(identity, id, now) {
@@ -421,12 +508,23 @@ impl Uploads {
     }
 
     fn with_link<T>(&self, id: &str, observed: StagingObservation<T>) -> UploadStaging<T> {
+        self.with_link_using(id, observed, || {
+            link_tag(&self.root, id, |path| {
+                broca_owner_only::OpenOptions::new().read(true).open(path)
+            })
+        })
+    }
+
+    fn with_link_using<T>(
+        &self,
+        id: &str,
+        observed: StagingObservation<T>,
+        lookup_tag: impl FnOnce() -> io::Result<Option<String>>,
+    ) -> UploadStaging<T> {
         let Some(kind) = observed.miss else {
             return UploadStaging::Answer(observed.result);
         };
-        match link_tag(&self.root, id, |path| {
-            broca_owner_only::OpenOptions::new().read(true).open(path)
-        }) {
+        match lookup_tag() {
             Ok(tag) => UploadStaging::Miss {
                 kind,
                 tag,
@@ -654,12 +752,7 @@ impl Uploads {
                 meta.expires = now.saturating_add(RETENTION_SECONDS);
                 self.save(id, &meta)?;
             }
-            Ok(wire::UploadCommitReply::new(
-                wire::states::COMMITTED,
-                meta.sha256,
-                meta.mime,
-                meta.bytes,
-            ))
+            Ok(meta.into_commit_reply())
         })
     }
 
@@ -702,38 +795,6 @@ impl Uploads {
             Err(error) => Err(error),
         })
     }
-}
-
-fn link_tag(
-    root: &Path,
-    id: &str,
-    open: impl FnOnce(&Path) -> io::Result<File>,
-) -> io::Result<Option<String>> {
-    if !issued_id(id) {
-        return Ok(None);
-    }
-    let path = root.join("origin");
-    let meta = match fs::symlink_metadata(&path) {
-        Ok(meta) => meta,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    let mut origin = [0; 16];
-    // Check the path itself: opening first can follow a symlink, including a dangling one.
-    if !meta.is_file() || broca_owner_only::is_reparse(&meta) || meta.len() != origin.len() as u64 {
-        return Err(io::Error::other("invalid upload namespace file"));
-    }
-    let mut file = open(&path)?;
-    file.read_exact(&mut origin)?;
-    if file.read(&mut [0])? != 0 {
-        return Err(io::Error::other("invalid upload namespace size"));
-    }
-
-    let mut digest = Sha256::new();
-    digest.update(b"broca/upload-link/v1");
-    digest.update(origin);
-    digest.update(id.as_bytes());
-    Ok(Some(format!("{:x}", digest.finalize())))
 }
 
 fn remove_if_present(path: &Path) -> io::Result<()> {

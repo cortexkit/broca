@@ -60,6 +60,41 @@ fn remove(root: &Path, name: &Path) {
     }
 }
 
+#[tokio::test]
+async fn a_cut_release_unlinks_only_the_history_still_proved_by_its_deleting_head() {
+    for deleting_head in [true, false] {
+        let rig = Rig::new("history-release-cut", Duration::from_secs(600)).await;
+        let key = rig.key("chat");
+        let part = seed_chat(&rig, &key, &[freeze()]).await;
+        let history = replace_identity(&rig, &key).await;
+        rig.leave(&key).await.unwrap();
+        let addr = addr(&key);
+        let mark = left::read_history(&rig.root, &addr.0, Some(&history))
+            .unwrap()
+            .unwrap();
+        left::write_left(&rig.root, &addr.0, &mark.with_history(None)).unwrap();
+        std::fs::create_dir_all(rig.root.join("restore-kept").join("1".repeat(32))).unwrap();
+        let head = CLASS
+            .store_root(&rig.root)
+            .join("heads")
+            .join(&addr.0)
+            .join("head");
+        if deleting_head {
+            std::fs::rename(&head, head.with_extension("deleting")).unwrap();
+        } else {
+            std::fs::remove_dir_all(head.parent().unwrap()).unwrap();
+        }
+        let restarted = rig.restarted().await;
+        assert_eq!(restarted.release_part(&part).await, Ok(deleting_head));
+        assert_eq!(restarted.release_part(&part).await, Ok(false));
+        assert_eq!(
+            left::history_path(&rig.root, &addr.0, Some(&history)).exists(),
+            !deleting_head
+        );
+        assert!(left::left_path(&rig.root, &addr.0).exists());
+    }
+}
+
 /// Every state the files of a left session go through while its part is released, each found by
 /// a module that starts again. The part is there whole, and is released when asked again, or it
 /// is gone; and in the end nothing of it is left.

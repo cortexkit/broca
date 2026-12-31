@@ -31,12 +31,18 @@ use cortexkit_role_llm_runner::errors;
 use tokio::sync::oneshot;
 
 use super::{
+    queue_identity::opted_in,
     queued::{unprepared, unsaved, Repeat},
-    read_failed, send_media, service_tier, session_model, warn_refusal, Start, StoreActor,
-    READ_PLAN_RETRY, RUN_SETTINGS, SAVE_SEND_FAILED, SEND_RECORD,
+    read_failed,
+    selected_turn::PendingOriginal,
+    send_media, service_tier, session_model, warn_refusal, Start, StoreActor, READ_PLAN_RETRY,
+    RUN_SETTINGS, SAVE_SEND_FAILED, SEND_RECORD,
 };
 use crate::actor::pre_user::SentWords;
 use crate::actor::{SendOutcome, StringSender};
+pub(super) use crate::store_send_waits::joins_a_run;
+
+pub(super) type OrderedStarts = std::sync::Mutex<std::collections::HashMap<String, (u64, bool)>>;
 
 /// One ordered send waiting in the queue, read back from its records.
 pub(super) struct QueuedOrder {
@@ -49,8 +55,8 @@ pub(super) struct QueuedOrder {
     pub message_marks: Option<serde_json::Value>,
 }
 
-/// Which queued sends can start a run. A send's own submission counts for queue routing,
-/// but cannot make its retry busy during scope admission.
+/// Which queued sends reserve a turn on the idle session. A held send reserves its place without
+/// starting. A send's own submission cannot make its retry busy during scope admission.
 pub(super) enum QueueRunStarts {
     None,
     OnlyThisSend,
@@ -75,7 +81,7 @@ pub(super) fn internal_late_notice(
 }
 
 /// The wall clock an ordered send's expiry is compared against.
-fn now_ms() -> u64 {
+pub(super) fn now_ms() -> u64 {
     broca_core::clock::epoch_millis().unwrap_or(0)
 }
 
@@ -84,10 +90,13 @@ thread_local! {
     /// How many queued orders this thread read back from their records, for tests pinning how
     /// many a send reads.
     pub(super) static ORDER_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Simulates failure to read one submission's order without changing the folded queue.
+    #[cfg(feature = "test-clock")]
+    pub(super) static ORDER_READ_ERROR: std::cell::RefCell<Option<(String, PartReadError)>> = const { std::cell::RefCell::new(None) };
 }
 
 /// The `SendEnded` record ending `submission_id` undelivered for `reason`.
-fn ended(submission_id: &str, reason: &SendEndReason) -> Result<Record, String> {
+pub(super) fn ended(submission_id: &str, reason: &SendEndReason) -> Result<Record, String> {
     Ok(Record::SendEnded(SendEnded {
         submission_id: submission_id.to_owned(),
         reason: Some(serde_json::to_value(reason).map_err(|error| error.to_string())?),
@@ -356,7 +365,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         phases: &mut super::send_preview::SendPhases,
     ) -> Result<(), SendOutcome> {
         if key.is_keyed() {
-            let run_id = send_phase!(
+            let (run_id, _) = send_phase!(
                 phases,
                 SenderLookup,
                 self.sender_run_id(assigned, run_id, key, request.principal.as_ref())
@@ -371,11 +380,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 );
                 read_failed(&error, SEND_RECORD)
             })?;
+            let submission_id = format!("sub-{}", run_id.0);
             let records = send_phase!(
                 phases,
                 QueueLookup,
                 self.session
-                    .find_id(IdKind::SubmissionId, &format!("sub-{}", run_id.0))
+                    .find_id(IdKind::SubmissionId, &submission_id)
                     .await
             )
             .map_err(|error| {
@@ -388,6 +398,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 );
                 read_failed(&error, SEND_RECORD)
             })?;
+            let current = self.session.operations().pending_queued_records(
+                &records,
+                &submission_id,
+                self.reads_selected_turns(),
+            );
+            let records = current.unwrap_or(&records);
             if let Some(send) = records.iter().find_map(|(_, record)| match record {
                 Record::QueuedSend(send) => Some(send),
                 _ => None,
@@ -404,6 +420,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     })?
                     .input;
                 return Ok(());
+            }
+            if current.is_some() {
+                return Err(read_failed(
+                    &super::queued::missing_queued_record(&submission_id),
+                    SEND_RECORD,
+                ));
             }
         }
         self.render_ordered_template(request, template, phases)
@@ -569,11 +591,36 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     ) -> Result<Option<QueuedOrder>, PartReadError> {
         #[cfg(test)]
         ORDER_READS.with(|reads| reads.set(reads.get() + 1));
+        #[cfg(all(test, feature = "test-clock"))]
+        if let Some(error) = ORDER_READ_ERROR.with(|fault| {
+            fault
+                .borrow()
+                .as_ref()
+                .filter(|(id, _)| id == submission_id)
+                .map(|(_, error)| error.clone())
+        }) {
+            return Err(error);
+        }
         let records = self
             .session
             .find_id(IdKind::SubmissionId, submission_id)
             .await
             .map_err(|error| PartReadError::session(&error))?;
+        let records = if self.reads_selected_turns() {
+            Record::current_queued_records(&records, submission_id)
+        } else {
+            self.session
+                .operations()
+                .exact_queued_records(&records, submission_id)
+                .unwrap_or(&records)
+        };
+        Self::queued_order_from(submission_id, records)
+    }
+
+    pub(super) fn queued_order_from(
+        submission_id: &str,
+        records: &[(u64, Record)],
+    ) -> Result<Option<QueuedOrder>, PartReadError> {
         let Some(ordered) = records.iter().find_map(|(_, record)| match record {
             Record::DeliveryOrdered(ordered) => Some(ordered),
             _ => None,
@@ -612,44 +659,93 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         }))
     }
 
-    /// The queue's ordered sends, in queue order.
-    async fn queued_orders(&self) -> Result<Vec<QueuedOrder>, String> {
-        let ids: Vec<String> = self
-            .session
-            .operations()
-            .queue
-            .iter()
-            .filter(|pending| pending.ordered)
-            .map(|pending| pending.submission_id.clone())
-            .collect();
-        let mut orders = Vec::with_capacity(ids.len());
-        for id in ids {
-            orders.push(
-                self.queued_order(&id)
-                    .await?
-                    .ok_or_else(|| format!("the queued send {id} has no order"))?,
-            );
+    /// Ordered sends that dedupe can supersede, in queue order.
+    async fn dedupe_orders(&self) -> Result<Vec<(QueuedOrder, bool)>, String> {
+        let ambiguous = self.ambiguous_queued_ids();
+        let mut orders = Vec::new();
+        for pending in self.session.operations().queue.iter().filter(|p| p.ordered) {
+            let id = &pending.submission_id;
+            if ambiguous.contains(id.as_str()) {
+                continue;
+            }
+            let original = self.supersedable_original(pending).await;
+            let releases_drain = pending.spend_retry.is_some()
+                || self.inert_send(id)
+                || matches!(&original, PendingOriginal::Ordinary(records) if Record::queued_records_have_mode(records.iter().map(|(_, record)| record), id));
+            let order = match original {
+                PendingOriginal::Legacy => self.queued_order(id).await?,
+                PendingOriginal::Ordinary(records) => Self::queued_order_from(id, &records)?,
+                PendingOriginal::Held
+                | PendingOriginal::Marked
+                | PendingOriginal::Retry
+                | PendingOriginal::Unreadable(_) => continue,
+            };
+            orders.push((
+                order.ok_or_else(|| format!("the queued send {id} has no order"))?,
+                releases_drain,
+            ));
         }
         Ok(orders)
     }
 
-    /// Which sends in the queue can start a run once the session is idle: every plain send and
-    /// every promoted one can, and an ordered one can only when its list names `idle_start`.
+    /// Whether a send should join the queue instead of starting directly. If a submission ID is
+    /// ambiguous or the executor cannot resume an account wait, later sends must queue behind
+    /// that message. Neither condition keeps an idle actor open.
     pub(super) async fn queued_run_starts(
         &self,
         run_id: Option<&RunId>,
     ) -> Result<QueueRunStarts, String> {
         let mut starts = QueueRunStarts::None;
-        // By position, without copying the queue: nothing here writes, so it doesn't change.
-        for index in 0..self.session.operations().queue.len() {
-            let pending = &self.session.operations().queue[index];
-            if !pending.ordered
-                || pending.was_promoted()
-                || self.order_starts_runs(&pending.submission_id).await?
-            {
-                if run_id.is_some_and(|run| {
-                    pending.submission_id.strip_prefix("sub-") == Some(run.0.as_str())
-                }) {
+        let operations = self.session.operations();
+        let ambiguous = self.ambiguous_queued_ids();
+        for pending in &operations.queue {
+            let id_is_ambiguous = ambiguous.contains(pending.submission_id.as_str());
+            if operations.released_at_ms.is_some() && (id_is_ambiguous || opted_in(pending)) {
+                continue;
+            }
+            let own = run_id.is_some_and(|run| {
+                pending.submission_id.strip_prefix("sub-") == Some(run.0.as_str())
+            });
+            let original = if id_is_ambiguous {
+                PendingOriginal::Legacy
+            } else {
+                self.pending_original(pending).await
+            };
+            let records = match &original {
+                PendingOriginal::Marked if !broca_session_loop::inert::starts_a_run(pending) => {
+                    continue
+                }
+                PendingOriginal::Held
+                | PendingOriginal::Marked
+                | PendingOriginal::Retry
+                | PendingOriginal::Unreadable(_) => {
+                    return Ok(if own {
+                        QueueRunStarts::OnlyThisSend
+                    } else {
+                        QueueRunStarts::AnotherSend
+                    });
+                }
+                PendingOriginal::Ordinary(records) => Some(records.as_slice()),
+                PendingOriginal::Legacy => None,
+            };
+            // An ambiguous ID holds the queue even when its first order would not start a run.
+            let starts_here = if id_is_ambiguous {
+                true
+            } else {
+                match self.pending_starts_runs(pending, records).await {
+                    Err(_) if self.denies_queued_replay(pending) => true,
+                    result => result?,
+                }
+            };
+            if starts_here {
+                if id_is_ambiguous || self.denies_queued_replay(pending) {
+                    return Ok(match run_id {
+                        None => starts,
+                        Some(_) if own && !id_is_ambiguous => QueueRunStarts::OnlyThisSend,
+                        Some(_) => QueueRunStarts::AnotherSend,
+                    });
+                }
+                if own {
                     starts = QueueRunStarts::OnlyThisSend;
                 } else {
                     return Ok(QueueRunStarts::AnotherSend);
@@ -657,6 +753,36 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             }
         }
         Ok(starts)
+    }
+
+    pub(super) async fn pending_starts_runs(
+        &self,
+        pending: &broca_session_store::fold::operations::Pending,
+        current: Option<&[(u64, Record)]>,
+    ) -> Result<bool, PartReadError> {
+        if !pending.ordered || pending.was_promoted() {
+            return Ok(true);
+        }
+        if pending.spend_retry.is_some() {
+            if pending.waits_for_run == Some(true) {
+                return Ok(false);
+            }
+            // A recycled id may have a cached answer for an earlier entry. A failed read of
+            // this entry holds the queue, but never becomes a cached answer.
+            let order = match current {
+                Some(records) => Self::queued_order_from(&pending.submission_id, records),
+                None => self.queued_order(&pending.submission_id).await,
+            };
+            return Ok(order
+                .ok()
+                .flatten()
+                .is_none_or(|queued| queued.order.starts_runs()));
+        }
+        if let Some(records) = current {
+            return Ok(Self::queued_order_from(&pending.submission_id, records)?
+                .is_some_and(|queued| queued.order.starts_runs()));
+        }
+        self.order_starts_runs(&pending.submission_id).await
     }
 
     /// Whether the queued ordered send `submission_id` names `idle_start`, read from its records
@@ -667,12 +793,21 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         &self,
         submission_id: &str,
     ) -> Result<bool, PartReadError> {
+        // A replacement can keep the same submission id and queue fields but change the order.
+        let queue_occurrences = self.session.operations().queue_occurrences;
+        let can_have_marked_sends = self
+            .session
+            .head()
+            .features
+            .iter()
+            .any(|name| name == broca_records::floor::PREPAID_REFUSAL_FEATURE);
         let known = self
             .ordered_starts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(submission_id)
-            .copied();
+            .filter(|(seen, _)| !can_have_marked_sends || *seen == queue_occurrences)
+            .map(|(_, starts)| *starts);
         if let Some(starts) = known {
             return Ok(starts);
         }
@@ -693,7 +828,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 .collect();
             kept.retain(|id, _| queued.contains(id.as_str()));
         }
-        kept.insert(submission_id.to_owned(), starts);
+        kept.insert(submission_id.to_owned(), (queue_occurrences, starts));
         Ok(starts)
     }
 
@@ -724,29 +859,57 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// A send whose order can't be read back is left for the drain, which ends it naming why.
     pub(super) async fn expire_ordered(&mut self) -> Result<(), String> {
         let now = now_ms();
+        let account_now = self.ordered_account_now();
         let mut records = Vec::new();
-        let ids: Vec<String> = self
-            .session
-            .operations()
-            .queue
-            .iter()
-            .filter(|pending| pending.ordered && !pending.was_promoted())
-            .map(|pending| pending.submission_id.clone())
-            .collect();
-        for id in ids {
-            let Ok(Some(queued)) = self.queued_order(&id).await else {
+        let mut original_reads = Vec::new();
+        let ambiguous = self.ambiguous_queued_ids();
+        for pending in self.session.operations().queue.iter().filter(|pending| {
+            pending.ordered
+                && !pending.was_promoted()
+                && !ambiguous.contains(pending.submission_id.as_str())
+        }) {
+            let now = if opted_in(pending) { account_now } else { now };
+            if self.waits_to_end_original(&pending.submission_id) {
                 continue;
-            };
-            if queued.order.expired_at(now) {
-                records.push(ended(&queued.submission_id, &SendEndReason::Expired)?);
             }
+            let original = self.pending_original(pending).await;
+            if pending.expired_at(now) {
+                original_reads.push((pending.submission_id.clone(), original.transient()));
+            }
+            if !original.allows_action() {
+                continue;
+            }
+            let expired = if pending.spend_retry.is_some() && pending.expires_at_ms.is_some() {
+                pending.expired_at(now)
+            } else {
+                let order = match original {
+                    PendingOriginal::Ordinary(records) => {
+                        Self::queued_order_from(&pending.submission_id, &records)
+                    }
+                    _ => self.queued_order(&pending.submission_id).await,
+                };
+                order
+                    .ok()
+                    .flatten()
+                    .is_some_and(|queued| queued.order.expired_at(now))
+            };
+            if expired {
+                records.push(ended(&pending.submission_id, &SendEndReason::Expired)?);
+            }
+        }
+        for (id, transient) in original_reads {
+            self.note_end_original(id, transient);
         }
         if records.is_empty() {
             return Ok(());
         }
-        let seq = Writer::append(&mut self.durable(), &records, true)
-            .await
-            .map_err(|error| format!("{error:?}"))?;
+        let seq = match Writer::append(&mut self.durable(), &records, true).await {
+            Ok(seq) => seq,
+            Err(error) => {
+                self.defer_due_queued_expiry();
+                return Err(format!("{error:?}"));
+            }
+        };
         if let Some(active) = self.run.as_mut() {
             active.link.note_own(seq, &records);
         }
@@ -894,7 +1057,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 (manifest.as_deref()).filter(|_| self.session.operations().owner.needs_admission()),
                 scope.as_ref(),
                 broca_core::clock::epoch_millis(),
-                (reply, mailbox, phases),
+                (reply, mailbox.as_deref_mut(), phases),
             )
             .await?;
         if let Some(provider) = prepared.refused.clone() {
@@ -926,10 +1089,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         // orders back.
         let superseded = match order.dedupe_key.as_deref() {
             None => None,
-            Some(dedupe_key) => send_phase!(phases, QueueDedupe, self.queued_orders().await)
+            Some(dedupe_key) => send_phase!(phases, QueueDedupe, self.dedupe_orders().await)
                 .map_err(SendOutcome::Error)?
                 .into_iter()
-                .find(|queued| {
+                .find(|(queued, _)| {
                     broca_core::delivery_order::OrderedSend {
                         admitted_at_ms: None,
                         submission_id: SubmissionId(queued.submission_id.clone()),
@@ -939,8 +1102,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     }
                     .replaced_by(sender.as_ref(), Some(dedupe_key))
                 })
-                .map(|queued| queued.submission_id),
+                .map(|(queued, releases)| (queued.submission_id, releases)),
         };
+        let releases_drain = superseded.as_ref().is_some_and(|(_, releases)| *releases);
+        let superseded = superseded.map(|(id, _)| id);
         let send_awaits = if !expired && order.starts_runs() {
             self.restart_send_wait(false, superseded.as_deref())
         } else {
@@ -1048,7 +1213,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         }
         // The queued record keeps the send's media, stored as the session's own objects before
         // the batch, as a queued send's are.
-        if self.is_accepting_drain() && !expired && order.starts_runs() {
+        if self.leaves_runs_for_later() && !expired && order.starts_runs() {
             self.track_recovery().map_err(|error| {
                 warn_refusal(
                     &self.key,
@@ -1087,7 +1252,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             &appended,
             !staged.is_empty(),
         );
-        if !expired && order.modes.first() == Some(&DeliveryMode::Steer) {
+        if !expired
+            && order.modes.first() == Some(&DeliveryMode::Steer)
+            && self.takes_queued_steer(&submission_id.0).await
+        {
             let reason = self.steer_yield(
                 request.urgent_yield,
                 sender.as_ref(),
@@ -1096,11 +1264,15 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             self.admitted_steer_for_yield(reason);
         }
         if expired {
+            if releases_drain && self.run.is_none() {
+                self.drain_for(None, mailbox, phases).await;
+            }
             return Err(SendOutcome::SendEnded {
                 submission_id,
                 reason: SendEndReason::Expired,
             });
         }
+        self.bring_account_check_forward();
         if one_shot {
             self.one_shot_submissions.insert(submission_id.clone());
         }
@@ -1109,10 +1281,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         if send_awaits.is_none() && order.starts_runs() && self.run.is_none() {
             return Ok(Some(submission_id));
         }
-        Err(SendOutcome::Pending {
-            submission_id,
-            send_awaits: send_awaits.map(Box::new),
-        })
+        let pending = self
+            .pending_reply(submission_id, send_awaits.as_ref(), None)
+            .await;
+        if releases_drain && self.run.is_none() {
+            self.drain_for(None, mailbox, phases).await;
+        }
+        Err(pending)
     }
 }
 
@@ -1181,15 +1356,4 @@ fn frozen_principal(
         .ok_or_else(|| {
             SendOutcome::Transient("the session has no frozen principal to send under".into())
         })
-}
-
-/// Whether a send that leaves its model to the session may take the model of the run it joins:
-/// it may do so when its list names a mode delivered into a running run.
-pub(super) fn joins_a_run(order: &DeliveryOrder) -> bool {
-    order.modes.iter().any(|mode| {
-        matches!(
-            mode,
-            DeliveryMode::Steer | DeliveryMode::ToolResult | DeliveryMode::TurnSystem
-        )
-    })
 }

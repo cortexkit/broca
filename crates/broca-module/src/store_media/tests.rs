@@ -29,7 +29,185 @@ use super::{RunAppends, SessionIndex};
 #[path = "tests/other_copies.rs"]
 mod other_copies;
 
+#[path = "tests/spending.rs"]
+pub(crate) mod spending;
+
 const ADDR: &str = "0123456789abcdef";
+
+pub(crate) struct Grant(pub u64);
+impl broca_session_loop::shared::QueuedStartCheck for Grant {
+    fn valid_until_ms(
+        &self,
+        _: &super::BindIdentity,
+        _: &broca_session_store::fold::operations::Pending,
+        _: &RunStart,
+        _: &dyn Parts,
+    ) -> Option<u64> {
+        Some(self.0)
+    }
+}
+
+#[cfg(feature = "test-clock")]
+pub(crate) struct BlockedCheck<F>(pub F);
+
+#[cfg(feature = "test-clock")]
+impl<F: Fn() + Send + Sync> broca_session_loop::shared::QueuedStartCheck for BlockedCheck<F> {
+    fn valid_until_ms(
+        &self,
+        _: &super::BindIdentity,
+        _: &broca_session_store::fold::operations::Pending,
+        _: &RunStart,
+        _: &dyn Parts,
+    ) -> Option<u64> {
+        None
+    }
+
+    fn check_batch(
+        &self,
+        _: &super::BindIdentity,
+        _: &broca_session_store::fold::operations::Pending,
+        start: &RunStart,
+        _: &[Record],
+        parts: &dyn Parts,
+    ) -> broca_session_loop::shared::QueuedStartDecision {
+        use broca_session_loop::shared::QueuedStartDecision;
+        let render = start
+            .setup
+            .iter()
+            .find(|part| part.kind == PartKind::RenderConfig);
+        if !render.is_some_and(|part| parts.get(part).is_ok()) {
+            return QueuedStartDecision::Refused;
+        }
+        (self.0)();
+        QueuedStartDecision::Blocked
+    }
+}
+
+pub(crate) fn account_question(submission: &str) -> Record {
+    use broca_session_store::record::{AccountQuestion, AccountQuestionInput, QueuedAdmission};
+    let question = AccountQuestion::new(submission, AccountQuestionInput {
+        params: serde_json::from_value(json!({"provider":"fixture-provider", "model":"fixture-model",
+            "affinity_model":"fixture-model", "conversation_key":"fixture-chat", "admission_id":submission.strip_prefix("sub-").unwrap(),
+            "mode":"admit", "caller":{"runner":"broca"}, "initial_input_bytes":1,
+            "initial_input_estimated":true, "hold_wait_max_s":0, "candidates":{"view_digest":"fixture-view",
+            "accounts":[{"account_id":"fixture-account","credential_id":"fixture-key"}]}})).unwrap(),
+        auth_method: broca_protocol::AuthMethod::Oauth,
+        conversation_key_source: broca_records::record::ConversationKeySource::Session,
+        pinned_credential_id: None,
+        base_wire_model_id: None,
+        provider: "fixture-provider".into(),
+        model: "fixture-model".into(),
+        scope: None,
+    }).unwrap();
+    Record::QueuedAdmission(QueuedAdmission {
+        submission_id: submission.into(),
+        previous_id: None,
+        question: Box::new(question),
+    })
+}
+
+#[tokio::test]
+async fn queued_start_checks_the_grant_after_setup_and_before_either_append() {
+    for with_media in [false, true] {
+        queued_start_checks_the_grant(with_media).await;
+    }
+}
+
+async fn queued_start_checks_the_grant(with_media: bool) {
+    use super::{BindIdentity, StartBy};
+    use broca_session_loop::shared::QueuedStartCheck;
+    use broca_session_store::session::SessionError;
+    let mut store = Store::new().await;
+    store
+        .append(
+            vec![queued_start_send(), account_question(START_SUBMISSION)],
+            true,
+        )
+        .await;
+    let records = [queued_start_record(&store)];
+    let bind = BindIdentity::new("/project", "store-actor", "s1");
+    let mut writer = store.appends();
+    let before = writer.next_seq();
+    let log = writer.open_log_records().await.unwrap();
+    for end in [None, Some(99), Some(100)] {
+        writer.start_by = Some(StartBy {
+            submission: START_SUBMISSION,
+            latest_ms: u64::MAX,
+            now_ms: &|| 100,
+            account_allows: None,
+            bind: &bind,
+            queued_start: end.map(|ms| Arc::new(Grant(ms)) as Arc<dyn QueuedStartCheck>),
+        });
+        assert!(matches!(
+            append_start(&mut writer, &records, with_media).await,
+            Err(SessionError::StartedTooLate)
+        ));
+        assert_eq!(writer.next_seq(), before);
+        assert_eq!(writer.open_log_records().await.unwrap(), log);
+        assert_eq!(writer.operations().queue.len(), 1);
+    }
+    writer.start_by.as_mut().unwrap().queued_start = Some(Arc::new(Grant(101)));
+    assert_eq!(
+        append_start(&mut writer, &records, with_media)
+            .await
+            .unwrap(),
+        before
+    );
+    assert!(writer.operations().queue.is_empty());
+}
+
+const START_SUBMISSION: &str = "sub-fixture-run";
+
+fn queued_start_send() -> Record {
+    use broca_session_store::record::QueuedSend;
+    Record::QueuedSend(QueuedSend {
+        submission_id: START_SUBMISSION.into(),
+        replaces_send_id: None,
+        refuse_spend_limit: None,
+        send_id: Some("fixture-send".into()),
+        wait_for_account: Some(true),
+        input: vec![],
+        setup: vec![],
+        written_at_ms: None,
+        ts_ms: None,
+        request: None,
+        receipt: None,
+        delivery: None,
+        media: vec![],
+        message_marks: None,
+        named_speaker: None,
+        kept_notice: None,
+    })
+}
+
+fn queued_start_record(store: &Store) -> Record {
+    let mut record = start("fixture-run", vec![store.config.clone()]);
+    let Record::RunStart(run) = &mut record else {
+        unreachable!()
+    };
+    run.submission_id = Some(START_SUBMISSION.into());
+    run.send_id = Some("fixture-send".into());
+    record
+}
+
+async fn append_start(
+    writer: &mut RunAppends<'_, &'static MemoryBackend>,
+    records: &[Record],
+    with_media: bool,
+) -> Result<u64, broca_session_store::session::SessionError> {
+    if with_media {
+        writer
+            .append_input_media(records, Vec::new(), true)
+            .await
+            .map(|(first, _)| first)
+    } else {
+        writer.append(records, true).await
+    }
+}
+
+#[cfg(feature = "test-clock")]
+#[path = "tests/blocked_start.rs"]
+mod blocked_start;
 
 pub(crate) fn addr() -> SessionAddr {
     SessionAddr(ADDR.into())
@@ -178,6 +356,8 @@ impl Store {
             index: &mut self.index,
             parts: &self.parts,
             restart_continued: None,
+            ended_spend_pause: None,
+            terminal: None,
             start_by: None,
         }
     }
@@ -991,6 +1171,8 @@ pub(crate) fn start(run: &str, setup: Vec<PartRef>) -> Record {
         refusal_schedule: None,
         imported_ids: None,
         render_identity: None,
+        model_follow: None,
+        refuse_spend_limit: None,
         message_marks: None,
     }))
 }
@@ -1066,6 +1248,7 @@ pub(crate) fn facts(ordinal: u64, mid: String) -> Record {
 pub(crate) fn step_start(run: &str, step: u64) -> Record {
     Record::StepStart(StepStart {
         run_id: run.into(),
+        answer_check: None,
         step_id: step,
         mid: None,
         started_at_ms: None,
@@ -1103,6 +1286,7 @@ pub(crate) fn attempt(run: &str, step: u64) -> Record {
         stopped_usage: None,
         estimated: Vec::new(),
         stopped_after_start: None,
+        prepaid_refusal: None,
     }))
 }
 

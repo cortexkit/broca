@@ -1976,6 +1976,7 @@ fn bedrock_error(event_type: &str, payload: &Value, header_message: Option<&str>
         affordable_max_tokens: None,
         account_continue: None,
         media_failure: None,
+        pool_reset: None,
     }
 }
 

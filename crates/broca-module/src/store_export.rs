@@ -434,6 +434,7 @@ fn project(row: &StoredEntry, results: Option<&Message>) -> Result<NeutralMessag
             delivered.notice = Some(Notice {
                 sender: ride.sender.clone(),
                 template: None,
+                answer_check: None,
             });
         }
     }
@@ -505,6 +506,17 @@ fn finish(
     entry.digest = entry_digest(entry.role.clone(), entry.notice.as_ref(), &entry.parts);
     message.facts = facts.remove(&row.ordinal).unwrap_or_default();
     name_blocks(&mut message.facts, &blocks);
+    if row
+        .state
+        .facts
+        .as_deref()
+        .is_some_and(crate::store_read::answer_check::marked)
+    {
+        // The entry already names the stored block by position.
+        message
+            .facts
+            .insert("host_parts".into(), json!(entry.host_parts));
+    }
     messages.push(message);
 }
 

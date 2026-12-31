@@ -50,6 +50,7 @@ fn error(status: Option<u16>, code: Option<&str>, retry_after_secs: Option<f64>)
         affordable_max_tokens: None,
         account_continue: None,
         media_failure: None,
+        pool_reset: None,
     }
 }
 

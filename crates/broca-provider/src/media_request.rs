@@ -536,7 +536,7 @@ fn prepare_with_fit(
     fit: &Fit,
     source: Option<&dyn broca_core::media_store::MediaBytes>,
 ) -> Result<PreparedBundle, PrepareError> {
-    let bindings = session.bindings(prompt);
+    let bindings = session.bindings_with_source(prompt, source);
     let mut by_location: HashMap<_, _> = bindings
         .iter()
         .map(|binding| {

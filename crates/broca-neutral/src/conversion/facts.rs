@@ -166,6 +166,7 @@ pub(super) fn encode(
         Notice {
             sender: notice.sender.clone(),
             template: notice.template.clone(),
+            answer_check: None,
         }
         .into()
     });

@@ -126,6 +126,8 @@ async fn import_with(
         refusal_schedule: None,
         imported_ids: None,
         render_identity: None,
+        model_follow: None,
+        refuse_spend_limit: None,
         message_marks: None,
     }))];
     for (ordinal, (texts, tag_base, runner_tag_base)) in (first..).zip(rows) {

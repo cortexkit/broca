@@ -19,6 +19,9 @@ use super::tests::{
 use crate::actor::{LineageCmd, LineageStatus, SendKey, SendOutcome};
 use crate::executor::RunKind;
 
+mod account_waits;
+mod current_occurrence;
+
 const MODES: [&str; 2] = ["tool_result", "idle_start"];
 
 /// The answer to a repeat that asks for another delivery than the message that waits.
@@ -47,6 +50,7 @@ async fn order_as(
     commands
         .send(LineageCmd::Send {
             send: crate::session_cmd::ActorSend {
+                opening_agent_id: None,
                 list_wait: Default::default(),
                 session_class: None,
                 retention: None,

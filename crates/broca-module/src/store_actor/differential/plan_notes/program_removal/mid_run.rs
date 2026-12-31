@@ -23,6 +23,7 @@ fn refresh(generation: u64, next: &PlanManifest, parts: &mut dyn Parts) -> Recor
         refetch: Vec::new(),
         system_note: None,
         accepted_at_ms: Some(generation),
+        model_timing: None,
     })
 }
 
@@ -30,6 +31,7 @@ fn ride_boundary(step: u64, view: u64) -> [Record; 2] {
     [
         Record::StepStart(StepStart {
             run_id: "r2".into(),
+            answer_check: None,
             step_id: step,
             mid: None,
             started_at_ms: None,

@@ -113,6 +113,21 @@ impl StoredSessions {
         }
     }
 
+    /// A stopped restore can meet a missing or unfinished inventory. In that case check the
+    /// heads themselves, once for the whole incoming set, without completing the census here.
+    pub fn holds_any_ref(&self, references: &BTreeSet<String>) -> Result<bool, String> {
+        for address in self.addresses()? {
+            if let Stored::Session { identity, .. } =
+                self.identity(&address).map_err(Unreadable::reason)?
+            {
+                if references.contains(&broca_core::agent_session_ref(&identity)) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// Every session folder's address, across the classes. Listing folders reads no head, so
     /// it stays cheap with many sessions; a folder without a head reads as
     /// [`Stored::NoSession`].

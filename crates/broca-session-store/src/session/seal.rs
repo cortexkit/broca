@@ -280,14 +280,63 @@ impl<B: SessionBackend> Session<B> {
         now_ms: u64,
     ) -> Result<Sealed, SessionError> {
         let (records, batches, checkpoint) = open;
-        self.fence_routing_admission_records(carry.records).await?;
+        let step_spend = self.check_step_spend_carry(carry.records)?;
+        self.check_opening_agent_ids(carry.records)?;
+        super::store_features::reject_spend_resume_marks(
+            carry.records,
+            "a seal cannot supply a spending-resume mark",
+        )?;
+        let generation = self.take_payer_generation_for(carry.records);
+        let billing_binding = self.check_billing_bindings(carry.records)?;
+        super::store_features::check_checkpoint_private_fields(&self.operations)?;
+        let queue_features = self.check_queue_records(carry.records, 1).await?;
+        let marked_close = self.check_queued_start_batch(carry.records).await?;
+        // The seal's intent takes the next seq; copied records retain their original seqs.
+        let routing_evidence = self
+            .check_routing_admission_records(carry.records, self.next_seq() + 1, marked_close)
+            .await?;
+        let holds = self.check_session_holds(carry.records)?;
+        let account_waits = self.check_account_waits(carry.records)?;
+        let retry_context = queue_features.spend_retry || self.operations.has_spend_retries();
+        let spending_waits = retry_context && self.check_spend_check_waits(carry.records)?;
+        let model_choice = super::store_features::check_model_choice_records(carry.records)?;
+        self.fence_routing_admission_records(routing_evidence)
+            .await?;
+        self.fence_step_spend_questions(step_spend).await?;
+        if model_choice {
+            self.require_record_feature(broca_records::floor::MODEL_CHOICE_FEATURE)
+                .await?;
+        }
         self.fence_tool_removal_records(carry.records).await?;
+        self.fence_session_hold_records(holds).await?;
+        self.fence_account_wait_records(account_waits).await?;
+        self.fence_queue_records(queue_features).await?;
+        if retry_context
+            && carry
+                .records
+                .iter()
+                .any(super::store_features::record_has_send_wait)
+        {
+            self.require_record_feature(broca_records::floor::SEND_WAITING_FEATURE)
+                .await?;
+        }
+        if spending_waits
+            || carry
+                .records
+                .iter()
+                .any(super::store_features::record_is_spend_check)
+        {
+            self.require_record_feature(broca_records::floor::SPEND_CHECK_WAIT_FEATURE)
+                .await?;
+        }
+        self.fence_billing_binding(billing_binding).await?;
         let addr = self.addr.clone();
         let _timing = crate::metrics::Phase::Seal
             .start()
             .with_session(|| Some(addr.0));
         let change = random_id();
         let intent = Record::ChangeIntent(ChangeIntent { change, kind, cut });
+        drop(generation);
         let intent_seq = self.append(std::slice::from_ref(&intent), true).await?;
         let mut records = records;
         records.push((intent_seq, intent));
@@ -318,6 +367,23 @@ impl<B: SessionBackend> Session<B> {
         // The carried records took the last seqs of the new log.
         let carried = created.encoder.next_seq() - carry.records.len() as u64;
         let sealed = self.commit(change, intent_seq, created, now_ms).await?;
+        if marked_close {
+            // This start is still in the open log. Keep its tail now, as a reopen would,
+            // so account moves appended after it are visible without a reopen.
+            let start = carry
+                .records
+                .iter()
+                .rposition(|record| matches!(record, Record::RunStart(_)))
+                .expect("a checked marked closing pause has a start");
+            for (seq, record) in (carried + start as u64..).zip(&carry.records[start..]) {
+                self.kept.note(seq, record);
+            }
+        } else {
+            // A carried pause supersedes the pause cached before the seal, just as on append.
+            for (seq, record) in (carried..).zip(carry.records) {
+                self.kept.note_pause(seq, record);
+            }
+        }
         // The commit made every record before it durable.
         self.observed(super::Appended::Synced);
         if !carry.records.is_empty() {
@@ -454,11 +520,7 @@ impl<B: SessionBackend> Session<B> {
                 (*seq, record)
             })
             .collect();
-        let ledger: Vec<(u64, Record)> = records
-            .iter()
-            .filter(|(_, record)| record.stream() == Stream::Ledger)
-            .cloned()
-            .collect();
+        let (ledger, segment_features) = super::store_features::ledger_for_segment(records);
 
         // The conversation state at the cut. A checkpoint's messages are always empty: the
         // window's messages are rebuilt from the open log's own records.
@@ -535,7 +597,7 @@ impl<B: SessionBackend> Session<B> {
             .last()
             .map(|(seq, _)| *seq)
             .or(checkpoint.transcript_base);
-        self.fence_checkpoint(&settled)?;
+        self.fence_checkpoint(&settled, segment_features).await?;
         let checkpoint_body = Checkpoint {
             covers_through: intent_seq,
             next_seq: self.encoder.next_seq(),
@@ -841,6 +903,7 @@ impl<B: SessionBackend> Session<B> {
         created: Created,
         now_ms: u64,
     ) -> Result<Sealed, SessionError> {
+        drop(self.payer_generation.take());
         let mut head = self.head.clone();
         head.open_log = Some(OpenLog {
             change,
@@ -899,6 +962,7 @@ impl<B: SessionBackend> Session<B> {
     /// log. If that fails too (another writer took the head, or the backend is down), the writer
     /// is poisoned and the next load undoes the change.
     pub(super) async fn abort(&mut self, change: Id128) {
+        let generation = self.payer_generation.take();
         let undone = async {
             self.backend
                 .delete_change(&self.addr, &change, self.version)
@@ -918,6 +982,8 @@ impl<B: SessionBackend> Session<B> {
         };
         if reopened.is_err() {
             self.poisoned = true;
+        } else {
+            self.payer_generation = generation;
         }
     }
 
@@ -938,6 +1004,7 @@ impl<B: SessionBackend> Session<B> {
         if due.is_empty() {
             return Ok(0);
         }
+        let generation = self.payer_generation.take();
         super::collect::delete(
             &self.backend,
             &self.addr,
@@ -951,16 +1018,19 @@ impl<B: SessionBackend> Session<B> {
         let mut head = self.head.clone();
         head.pending
             .retain(|pending| !done.contains(&pending.change));
-        self.version = self
-            .backend
-            .write_head(
+        self.version = super::payer_validity::guard_head_write(
+            &mut self.payer_generation,
+            &mut self.payer_head_uncertain,
+            self.backend.write_head(
                 &self.addr,
                 &head::seal(&head, &self.key),
                 Some(self.version),
                 self.version + 1,
-            )
-            .await?;
+            ),
+        )
+        .await?;
         self.head = head;
+        self.payer_generation = generation;
         Ok(due.len())
     }
 }

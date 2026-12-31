@@ -22,6 +22,9 @@ use serde_json::Value;
 use crate::reader_admission::{self, ReadPolicy};
 use crate::store_reads::{StoreReadReply, StoreReadRequest};
 
+mod payer;
+pub(crate) use payer::PayerFacts;
+
 const MAX_ENTRIES: usize = 4096;
 // Budget 8 KiB each for 1,024 closed sessions. Most entries are smaller; sessions with many
 // principals, senders or readers can still exceed the budget for one entry.
@@ -52,6 +55,7 @@ pub(crate) struct AuthorizationFacts {
     ownership: Option<OwnershipChecks>,
     full_ownership: Option<SessionOwnershipV1>,
     read_policy: Option<ReadPolicy>,
+    payer: Option<PayerFacts>,
 }
 
 /// Ownership as the authorization checks see it, without the first episode's tools or plan JSON.
@@ -176,6 +180,10 @@ impl OwnershipChecks {
 }
 
 impl AuthorizationFacts {
+    pub(crate) fn payer(&self) -> Option<&PayerFacts> {
+        self.payer.as_ref()
+    }
+
     pub(crate) fn read_policy(&self) -> Option<&ReadPolicy> {
         self.read_policy.as_ref()
     }
@@ -213,6 +221,7 @@ impl AuthorizationFacts {
                 .map_or(0, OwnershipChecks::heap_bytes)
             + self.read_policy.as_ref().map_or(0, ReadPolicy::heap_bytes)
             + self.full_ownership.as_ref().map_or(0, ownership_bytes)
+            + self.payer.as_ref().map_or(0, PayerFacts::heap_bytes)
     }
 }
 
@@ -232,12 +241,13 @@ impl AuthorizationCache {
         let mut kept = self.lock();
         kept.clock += 1;
         let clock = kept.clock;
-        let entry = kept
-            .entries
-            .get_mut(key)
-            .filter(|entry| entry.class == class && entry.position == position)?;
+        let (_, entry) = kept.entries.get_key_value(key).filter(|(bound, entry)| {
+            bound.project_root.as_os_str() == key.project_root.as_os_str()
+                && entry.class == class
+                && entry.position == position
+        })?;
         let facts = Arc::clone(&entry.facts);
-        let used = std::mem::replace(&mut entry.used, clock);
+        let used = std::mem::replace(&mut kept.entries.get_mut(key)?.used, clock);
         let (_, key) = kept
             .order
             .remove_entry(&used)
@@ -256,14 +266,36 @@ impl AuthorizationCache {
         parts: &dyn Parts,
         first: Option<&FirstEpisodeV1>,
     ) {
+        self.learn_session(key, class, session, parts, first, true);
+    }
+
+    pub(crate) fn learn_view<B: SessionBackend>(
+        &self,
+        key: &BindIdentity,
+        class: StorageClass,
+        session: &Session<B>,
+        parts: &dyn Parts,
+    ) {
+        self.learn_session(key, class, session, parts, None, false);
+    }
+
+    fn learn_session<B: SessionBackend>(
+        &self,
+        key: &BindIdentity,
+        class: StorageClass,
+        session: &Session<B>,
+        parts: &dyn Parts,
+        first: Option<&FirstEpisodeV1>,
+        writer: bool,
+    ) {
         if matches!(session.head().residence, Residence::Local(())) {
             self.learn_fold(
                 key,
-                class,
-                session.position(),
+                (class, session.position()),
                 &session.operations,
                 parts,
                 first,
+                writer.then(|| PayerFacts::new(session.head(), &session.operations)),
             );
         }
     }
@@ -271,11 +303,11 @@ impl AuthorizationCache {
     pub(crate) fn learn_fold(
         &self,
         key: &BindIdentity,
-        class: StorageClass,
-        position: Position,
+        (class, position): (StorageClass, Position),
         operations: &Operations,
         parts: &dyn Parts,
         first: Option<&FirstEpisodeV1>,
+        payer: Option<PayerFacts>,
     ) -> Arc<AuthorizationFacts> {
         // Whether the owner was lost depends on the session's messages, which this fold lacks.
         // Nothing is learned then, so each check reads the session itself.
@@ -284,13 +316,15 @@ impl AuthorizationCache {
                 ownership: None,
                 full_ownership: None,
                 read_policy: None,
+                payer: None,
             });
         }
         let previous = self.get(key, class, position);
-        if let Some(facts) = previous
-            .as_ref()
-            .filter(|facts| facts.full_ownership.is_some() && facts.read_policy.is_some())
-        {
+        if let Some(facts) = previous.as_ref().filter(|facts| {
+            facts.full_ownership.is_some()
+                && facts.read_policy.is_some()
+                && (payer.is_none() || facts.payer.is_some())
+        }) {
             return Arc::clone(facts);
         }
         let full_ownership = previous
@@ -298,6 +332,7 @@ impl AuthorizationCache {
             .and_then(|facts| facts.full_ownership.clone())
             .or_else(|| ownership(operations, parts, first).ok());
         let facts = AuthorizationFacts {
+            payer: payer.or_else(|| previous.as_ref().and_then(|facts| facts.payer.clone())),
             ownership: previous
                 .as_ref()
                 .and_then(|facts| facts.ownership.clone())
@@ -339,6 +374,7 @@ impl AuthorizationCache {
                 ownership: facts.ownership.clone(),
                 full_ownership: None,
                 read_policy: facts.read_policy.clone(),
+                payer: facts.payer.clone(),
             });
         }
         let facts =
@@ -348,6 +384,7 @@ impl AuthorizationCache {
                     ownership: None,
                     full_ownership: None,
                     read_policy: facts.read_policy.clone(),
+                    payer: None,
                 })
             } else {
                 facts
@@ -359,7 +396,12 @@ impl AuthorizationCache {
         let mut kept = self.lock();
         kept.clock += 1;
         let used = kept.clock;
-        if let Some(old) = kept.entries.insert(
+        // HashMap::insert retains the old key when path equality normalizes two spellings.
+        if let Some(old) = kept.entries.remove(key) {
+            kept.order.remove(&old.used);
+            kept.bytes -= old.bytes;
+        }
+        kept.entries.insert(
             key.clone(),
             Entry {
                 class,
@@ -368,10 +410,7 @@ impl AuthorizationCache {
                 bytes,
                 used,
             },
-        ) {
-            kept.order.remove(&old.used);
-            kept.bytes -= old.bytes;
-        }
+        );
         kept.order.insert(used, key.clone());
         kept.bytes += bytes;
         while kept.entries.len() > MAX_ENTRIES || kept.bytes > MAX_BYTES {

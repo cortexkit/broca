@@ -270,6 +270,7 @@ impl Pair {
         self.commands
             .send(LineageCmd::Send {
                 send: crate::session_cmd::ActorSend {
+                    opening_agent_id: None,
                     list_wait: Default::default(),
                     session_class: None,
                     retention: None,
@@ -1547,6 +1548,8 @@ async fn an_idle_start_sends_marks_are_kept_alike(cipher: Cipher) {
     pair.assert_alike().await;
 }
 
+mod answer_boundary;
+mod answer_evidence;
 mod frozen_tools;
 mod harness_freeze;
 mod pauses_and_retries;

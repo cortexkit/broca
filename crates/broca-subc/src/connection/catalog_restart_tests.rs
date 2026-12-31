@@ -215,6 +215,102 @@ async fn catalog_restart_on_a_replacement_socket_has_no_trust() {
 }
 
 #[tokio::test]
+async fn catalog_installation_needs_a_declaration_to_prove_absence() {
+    let (conn, mut write_rx, pending) = super::route_open_test_connection();
+    let capability = "test-limit-source/v1";
+    for (generation, state, enabled, known_provider, complete, expected) in [
+        (11, "starting", Some(true), false, Some(true), Some(false)),
+        (12, "starting", Some(false), false, Some(true), Some(true)),
+        (13, "starting", Some(true), true, Some(true), Some(true)),
+        (14, "starting", Some(true), false, None, None),
+        (15, "starting", Some(true), false, Some(false), Some(false)),
+        (16, "running", Some(true), false, Some(true), Some(true)),
+        (17, "restarting", None, false, Some(true), Some(false)),
+        (18, "stopped", Some(true), false, Some(true), Some(true)),
+        (19, "failed", Some(true), false, Some(true), Some(true)),
+        (20, "disabled", Some(false), false, Some(true), Some(true)),
+    ] {
+        let mut list = verified_running();
+        list["generation"] = json!(generation);
+        if let Some(flag) = complete {
+            list["catalog_complete"] = json!(flag);
+        } else {
+            list.as_object_mut().unwrap().remove("catalog_complete");
+        }
+        let entries = list["modules"].as_array_mut().unwrap();
+        let mut other = entries[0].clone();
+        other["module_id"] = json!("known-provider");
+        other["capabilities"]["provides"] = json!([capability]);
+        if let Some(enabled) = enabled {
+            entries[0]["configured_enabled"] = json!(enabled);
+        }
+        entries[0]["state"] = json!(state);
+        entries[0]["ready"] = json!(state == "running");
+        entries[0].as_object_mut().unwrap().remove("capabilities");
+        if known_provider {
+            entries.push(other);
+        }
+        let (observed, ()) = tokio::join!(
+            conn.catalog_installation(capability),
+            reply(&mut write_rx, &pending, serde_json::to_vec(&list).unwrap())
+        );
+        let (_, installed, received) = observed.unwrap();
+        assert_eq!(
+            (installed, received),
+            (known_provider, expected),
+            "generation {generation}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn catalog_installation_uses_current_rows_and_their_own_completeness() {
+    let (conn, mut write_rx, pending) = super::route_open_test_connection();
+    let capability = "test-limit-source/v1";
+    let mut list = verified_running();
+    for (generation, state, enabled, declares, complete, expected) in [
+        (11, "running", true, false, Some(true), false),
+        (12, "restarting", true, true, Some(false), true),
+        (13, "stopped", true, true, None, true),
+        (14, "stopped", false, true, Some(true), false),
+    ] {
+        list["generation"] = json!(generation);
+        list["modules"][0]["state"] = json!(state);
+        list["modules"][0]["configured_enabled"] = json!(enabled);
+        list["modules"][0]["capabilities"]["provides"] = if declares {
+            json!([capability])
+        } else {
+            json!([])
+        };
+        if let Some(complete) = complete {
+            list["catalog_complete"] = json!(complete);
+        } else {
+            list.as_object_mut().unwrap().remove("catalog_complete");
+        }
+        let (observed, ()) = tokio::join!(
+            conn.catalog_installation(capability),
+            reply(&mut write_rx, &pending, serde_json::to_vec(&list).unwrap())
+        );
+        let (entries, installed, received) = observed.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!((installed, received), (expected, complete));
+    }
+    list["generation"] = json!(13);
+    let (late, ()) = tokio::join!(
+        conn.catalog_installation(capability),
+        reply(&mut write_rx, &pending, serde_json::to_vec(&list).unwrap())
+    );
+    assert!(late.is_err());
+    list["generation"] = json!(15);
+    list["op"] = json!("catalog.not_list");
+    let (wrong, ()) = tokio::join!(
+        conn.catalog_installation(capability),
+        reply(&mut write_rx, &pending, serde_json::to_vec(&list).unwrap())
+    );
+    assert!(wrong.is_err());
+}
+
+#[tokio::test]
 async fn catalog_restart_after_a_newer_roster_read_cannot_use_the_old_watch_snapshot() {
     let (conn, mut write_rx, pending) = super::route_open_test_connection();
     let conn = Arc::new(conn);

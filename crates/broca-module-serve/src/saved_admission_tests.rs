@@ -242,12 +242,29 @@ enum Stop {
     AfterPause,
 }
 
+// Test a replay reader against history that the current appender would refuse to write.
+enum PauseReply {
+    Newest(Option<(u64, Pause)>),
+    Open(u64, Pause),
+}
+
+#[derive(Clone, Copy)]
+struct Target {
+    provider: &'static str,
+    vendor: &'static str,
+    model: &'static str,
+    level: &'static str,
+}
+
 /// One session in the session store, run by the production executor against stand-ins for the
 /// vault, routing, the budget owner and the provider's host.
 struct Rig {
+    target: Target,
     gateway: bool,
     fixed_decision: bool,
     pool: Option<String>,
+    run_id: String,
+    pause_reply: Option<PauseReply>,
     root: std::path::PathBuf,
     executor: LiveLoopExecutor,
     vault: CapturingVaultDaemon,
@@ -263,17 +280,33 @@ struct Rig {
 
 impl Rig {
     async fn start(label: &str) -> Self {
+        Self::start_at(
+            label,
+            Target {
+                provider: OPENAI_ALIAS,
+                vendor: "openai",
+                model: MODEL,
+                level: "ultrafast",
+            },
+            resume_http_fixture().await,
+        )
+        .await
+    }
+
+    async fn start_at(label: &str, target: Target, http: ResumeHttpFixture) -> Self {
         let root = fresh_vault_root(label);
         let vault = CapturingVaultDaemon::start(&root).await;
-        let http = resume_http_fixture().await;
         let routing = Arc::new(Routing::default());
-        let executor = Self::executor(&root, &vault, &http, &routing).await;
+        let executor = Self::executor(&root, &vault, &http, &routing, target).await;
         let owner = Arc::new(Owner::default());
         let budget = Arc::new(RunBudget::new(owner.clone(), drift_request(&root).session));
         Self {
+            target,
             gateway: false,
             fixed_decision: false,
             pool: None,
+            run_id: RUN.into(),
+            pause_reply: None,
             root,
             executor,
             vault,
@@ -294,12 +327,13 @@ impl Rig {
         vault: &CapturingVaultDaemon,
         http: &ResumeHttpFixture,
         routing: &Arc<Routing>,
+        target: Target,
     ) -> LiveLoopExecutor {
         let listing = Arc::new(ListingCache::default());
+        let mut row = openai_alias_row(target.provider, &[target.vendor]);
+        row["fusiform_provider_id"] = json!(target.vendor);
         listing.store(broca_subc::vault::ScopedList {
-            credentials: vec![
-                serde_json::from_value(openai_alias_row(OPENAI_ALIAS, &["openai"])).unwrap(),
-            ],
+            credentials: vec![serde_json::from_value(row).unwrap()],
             grants: 1,
             grant_tuples: vec![],
             view: "saved-view".into(),
@@ -319,7 +353,7 @@ impl Rig {
         .with_routing(Arc::new(RoutingClient::new(transport, Default::default())))
         .with_provider_overrides(
             broca_module_serve::provider_overrides::ProviderOverrides::parse(
-                &json!({"providers": {"openai": {"base_url": http.url}}}).to_string(),
+                &json!({"providers": {target.vendor: {"base_url": http.url}}}).to_string(),
             )
             .unwrap(),
         )
@@ -327,13 +361,21 @@ impl Rig {
 
     /// Replace the executor only. The session, spending reservation and stand-ins stay live.
     async fn restart_executor(&mut self) {
-        self.executor = Self::executor(&self.root, &self.vault, &self.http, &self.routing).await;
+        self.executor = Self::executor(
+            &self.root,
+            &self.vault,
+            &self.http,
+            &self.routing,
+            self.target,
+        )
+        .await;
     }
 
     fn request(&self, scope: Option<SessionScope>) -> broca_core::RunRequest {
         let mut req = drift_request(&self.root);
-        req.run_id = broca_protocol::RunId(RUN.into());
-        req.model = broca_protocol::request::ModelHandle::new(OPENAI_ALIAS, MODEL);
+        req.run_id = broca_protocol::RunId(self.run_id.clone());
+        req.model =
+            broca_protocol::request::ModelHandle::new(self.target.provider, self.target.model);
         if self.gateway {
             req.model = broca_protocol::request::ModelHandle::new(GATEWAY, "claude-haiku-4-5");
         }
@@ -362,7 +404,7 @@ impl Rig {
             req.route_decision_id = Some("approved-decision".into());
         }
         let queued_service_tier =
-            (mode == StoreRunMode::Fresh && !self.gateway).then(|| "ultrafast".to_owned());
+            (mode == StoreRunMode::Fresh && !self.gateway).then(|| self.target.level.to_owned());
         let (executor, session, parts) = (&self.executor, &mut self.session, &self.parts);
         let backend: &'static MemoryBackend = session.backend();
         let mut index = broca_module::store_media::SessionIndex::new(&*session, Some(backend));
@@ -408,8 +450,35 @@ impl Rig {
         let run = executor.execute_on_store(job, out);
         let mut own_parts = parts.clone();
         let mut fail_next_batch = fail_resume;
+        let pause_reply = &self.pause_reply;
         let actor = async {
             while let Some(request) = link.next().await {
+                let request = match (pause_reply, request) {
+                    (Some(PauseReply::Newest(pause)), Request::NewestPause { run_id, reply })
+                        if run_id == self.run_id =>
+                    {
+                        let _ = reply.send(Ok(pause
+                            .as_ref()
+                            .map(|(seq, pause)| (*seq, Arc::new(pause.clone())))));
+                        continue;
+                    }
+                    (
+                        Some(PauseReply::Open(seq, pause)),
+                        Request::OpenLogRecords {
+                            include_sealed_calls: false,
+                            reply,
+                        },
+                    ) => {
+                        use broca_session_store::session::OpenCallRecords;
+                        let records = session.open_log_records().await.map(|mut records| {
+                            records.push((*seq, Record::Pause(pause.clone())));
+                            OpenCallRecords::open(records)
+                        });
+                        let _ = reply.send(records);
+                        continue;
+                    }
+                    (_, request) => request,
+                };
                 // The resume's refreezes and `Resumed` are the run's first held batch: make the
                 // storage refuse its write.
                 if fail_next_batch && matches!(request, Request::Hold { .. }) {
@@ -1709,3 +1778,6 @@ async fn a_tierless_saved_request_runs_at_standard_unless_its_decision_fixed_the
 
 #[path = "saved_admission_recorded_tests.rs"]
 mod recorded;
+
+#[path = "saved_admission_marked_tests.rs"]
+mod marked;

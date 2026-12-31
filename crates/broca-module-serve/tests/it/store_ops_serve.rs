@@ -339,6 +339,12 @@ struct Rig {
     admission_ids: Arc<std::sync::Mutex<Option<Vec<String>>>>,
 }
 
+#[derive(Default)]
+struct StoreFixtures {
+    billing: bool,
+    outgoing: Option<broca_module::store_status::outgoing::Snapshot>,
+}
+
 impl Drop for Rig {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
@@ -389,6 +395,30 @@ impl Rig {
         attempts: bool,
         billing: bool,
     ) -> Self {
+        Self::start_with_fixtures(
+            tag,
+            steps,
+            compaction,
+            marks,
+            gate,
+            attempts,
+            StoreFixtures {
+                billing,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    async fn start_with_fixtures(
+        tag: &str,
+        steps: Vec<Vec<NormalizedEvent>>,
+        compaction: ReadyProvider,
+        marks: Option<broca_protocol::MessageMarks>,
+        gate: Option<Arc<app_readers::RunGate>>,
+        attempts: bool,
+        fixtures: StoreFixtures,
+    ) -> Self {
         let dir = broca_test_support::scratch_root().join(format!(
             "broca-store-ops-serve-{}-{tag}",
             std::process::id()
@@ -418,10 +448,13 @@ impl Rig {
         )
         .await
         .unwrap();
-        if billing {
+        if fixtures.billing {
             runtime = runtime.with_billing(broca_module::store_billing::StoreBilling {
                 index: store.clone(),
             });
+        }
+        if let Some(snapshot) = fixtures.outgoing {
+            runtime = runtime.with_outgoing_receipts(snapshot);
         }
         let opener = DefaultOpener::new(
             Arc::new(FileLeaseStore::new(dir.join("leases"))),
@@ -480,6 +513,7 @@ impl Rig {
             .route_submission(
                 &self.key,
                 broca_module::session_cmd::ActorSend {
+                    opening_agent_id: None,
                     list_wait: Default::default(),
                     session_class: None,
                     retention: None,
@@ -733,6 +767,16 @@ impl Rig {
         principal: Principal,
         roles: Option<BTreeMap<String, String>>,
     ) -> Frame {
+        self.bind_with_stamp(channel, principal, roles, None).await
+    }
+
+    async fn bind_with_stamp(
+        &mut self,
+        channel: u16,
+        principal: Principal,
+        roles: Option<BTreeMap<String, String>>,
+        scope: Option<subc_protocol::scope::ScopeStamp>,
+    ) -> Frame {
         let bind = ModuleControlRequest::RouteBind {
             route_channel: channel,
             epoch: 1,
@@ -743,7 +787,7 @@ impl Rig {
             principal: Some(principal),
             consumer_capabilities: None,
             admission_facts: None,
-            scope: None,
+            scope,
             role_versions: roles,
             call_mode: None,
         };
@@ -1395,6 +1439,7 @@ async fn request_dump_writes_a_refused_steps_request() {
     let refused = vec![NormalizedEvent::Control(ProviderControl::Error {
         error: broca_protocol::ProviderError {
             media_failure: None,
+            pool_reset: None,
             provider_details: None,
             cause: None,
             provider_subcode: None,

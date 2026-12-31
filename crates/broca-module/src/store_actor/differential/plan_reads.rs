@@ -516,6 +516,7 @@ async fn closed_plan_reads_recover_an_unfinished_cut_before_replying() {
                 Record::RunStart(Box::new(start)),
                 Record::StepStart(broca_session_store::record::StepStart {
                     run_id: "orphan".into(),
+                    answer_check: None,
                     step_id: 1,
                     mid: None,
                     started_at_ms: None,

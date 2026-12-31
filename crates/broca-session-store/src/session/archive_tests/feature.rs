@@ -16,7 +16,7 @@ use super::imports::{ids, import, joined, receipt, Import};
 use super::{addr, deployment, load, snapshot, try_create, Folder, SEALED_IMPORT_FEATURE, START};
 use crate::backend::{LocalBackend, MemoryBackend, SessionBackend};
 use crate::keys::Cipher;
-use crate::record::Record;
+use crate::record::{ModelFollow, Record};
 use crate::session::moves::{Error, Export};
 use crate::session::{PartError, SealedPart, Session, SessionError};
 
@@ -28,6 +28,61 @@ cipher_tests!(
 );
 
 const BOTH: [&str; 2] = [SEALED_IMPORT_FEATURE, SEALED_IMPORT_FEATURE_V2];
+
+#[test]
+fn a_seeded_model_follow_is_refused_before_preparing_archive_objects_or_features() {
+    block_on(async {
+        let folder = Folder::new();
+        let mut session = try_create(LocalBackend::new(&folder.0), Cipher::None, START)
+            .await
+            .unwrap();
+        let mut import = with_reasoning("archive", START.first_ordinal, true);
+        let Record::RunStart(seed) = &mut import.records[0] else {
+            panic!("the import must start with its seed");
+        };
+        assert_eq!(seed.seeded, Some(true));
+        seed.model_follow = Some(Box::new(ModelFollow { tier: None }));
+        let before = files(&folder.0);
+        let at = session.next_seq();
+        assert_eq!(folder.features(), [SEALED_IMPORT_FEATURE]);
+
+        let error = session
+            .prepare_import(
+                &import.records,
+                import.media.clone(),
+                ids(&[&import]),
+                &receipt(),
+                None,
+            )
+            .await
+            .err();
+        assert_eq!(
+            folder.features(),
+            [SEALED_IMPORT_FEATURE],
+            "a refused import must not raise the second archive feature"
+        );
+        assert!(files(&folder.0) == before, "a refused preparation must not store objects, raise the format floor or publish a head");
+        assert!(
+            matches!(error, Some(SessionError::InvalidModelChoice(_))),
+            "{error:?}"
+        );
+        assert_eq!(session.next_seq(), at);
+        assert_eq!(session.head().features, [SEALED_IMPORT_FEATURE]);
+        assert!(!session.poisoned());
+
+        let valid = with_reasoning("archive", START.first_ordinal, true);
+        write_import(&mut session, &valid, ids(&[&valid]))
+            .await
+            .unwrap();
+        assert_eq!(folder.features(), BOTH);
+        session.seal_import_end(1).await.unwrap();
+        assert_eq!(
+            session.entries(0, 100).await.unwrap().len(),
+            valid.messages.len()
+        );
+        session.close().await.unwrap();
+    });
+}
 
 /// An import whose last row begins with reasoning. With `left_out`, the row says that the block was
 /// never in the message; otherwise that the source's requests didn't have it.

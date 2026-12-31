@@ -33,6 +33,9 @@ async fn closed_send_status_keeps_at_most_the_receipt_capacity() {
             .append(
                 &[
                     Record::QueuedSend(QueuedSend {
+                        wait_for_account: None,
+                        replaces_send_id: None,
+                        refuse_spend_limit: None,
                         submission_id: submission_id.clone(),
                         send_id: Some(id.into()),
                         input: Vec::new(),

@@ -1,11 +1,16 @@
 use super::*;
 use broca_protocol::{PauseReason, SpendLimitReached};
 use broca_records::record::AuthSelection;
-use broca_session_loop::spend_limit::{ReleaseAccount, RunBudget};
+use broca_session_loop::spend_limit::{CheckWait, ReleaseAccount, RunBudget};
 use broca_session_store::fold::operations::Run;
 use broca_session_store::session::StoredRecords;
 
 const RECHECK_MS: u64 = 60_000;
+
+enum Boundary {
+    Limit(u64),
+    Check(CheckWait),
+}
 
 pub(super) struct TrackedBudget {
     run_id: RunId,
@@ -143,6 +148,50 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         {
             return;
         }
+        let abandoned = self.ended_spend_pause.take_if(|(id, _)| id == run_id);
+        // A step can leave an extension unanswered after a queued placement was granted.
+        // The original reservation uses the saved placement ID, not the abandoned step ID.
+        let earlier_placement = abandoned.as_ref().is_some_and(|(_, pause)| {
+            pause.question == broca_session_store::record::SpendLimitQuestion::BudgetOwner
+                && finished.is_some_and(|run| {
+                    run.refrozen_auth.is_some()
+                        && run
+                            .start
+                            .as_ref()
+                            .and_then(|start| start.queued_placement_id().ok().flatten())
+                            .is_some_and(|id| id != pause.request_id)
+                })
+        });
+        // A question can be abandoned in the opening batch, before the turn
+        // ever showed a spending pause. It must not be asked again either.
+        let no_lookup = (abandoned.is_some() && !earlier_placement)
+            || self.terminal_spending.verified_end(run_id)
+            || self.terminal_quarantined(&run_id.0)
+            || finished
+                .and_then(|run| run.start.as_ref())
+                .is_some_and(|start| start.abandoned_routing_admission().is_some());
+        if let Some(abandoned) = abandoned {
+            // An invalid placement cannot identify a spending question to withdraw.
+            if self.executor.spending_cards().is_none()
+                && finished
+                    .and_then(|run| run.start.as_ref())
+                    .is_none_or(|start| start.queued_placement_id().is_ok())
+            {
+                crate::spend_card::withdraw(&self.executor, abandoned);
+            }
+        }
+        if self.marked_cancelled_run.as_ref() == Some(run_id)
+            && !self
+                .spend_budget
+                .as_ref()
+                .is_some_and(|item| item.run_id == *run_id && item.budget.has_hold())
+        {
+            // A cancelled marked run can release a known hold, but cannot look up a missing one.
+            // Settle cleanup even if a later call could construct a fresh budget for this run.
+            self.spend_release_scheduled = Some(run_id.clone());
+            self.spend_budget.take_if(|item| item.run_id == *run_id);
+            return;
+        }
         let budget = if self
             .spend_budget
             .as_ref()
@@ -162,6 +211,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let Some((budget, recovered)) = budget else {
             return;
         };
+        if no_lookup {
+            // A zero estimate can claim an approval given after Stop. A reservation
+            // whose ID was lost on restart must expire at the spending service.
+            self.spend_release_scheduled = Some(run_id.clone());
+            budget.release_abandoned_hold(&run_id.0);
+            return;
+        }
         // Some runs end without the run loop, which would have told the budget how the run started.
         if let Some(start) = finished.and_then(|run| run.start.as_ref()) {
             budget.started_with(start);
@@ -229,7 +285,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         })
     }
 
-    async fn spend_boundary(&self) -> Result<Option<(RunId, u64, SpendLimitReached)>, String> {
+    async fn spend_boundary(&self) -> Result<Option<(RunId, u64, Boundary)>, String> {
         #[cfg(all(test, feature = "test-clock"))]
         if self
             .spend_boundary_fault
@@ -240,7 +296,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let Some(run) = self.session.operations().run.as_ref().filter(|run| {
             run.finished.is_none()
                 && run.cancel.is_none()
-                && run.paused == Some(PauseReason::SpendLimit)
+                && matches!(
+                    run.paused,
+                    Some(PauseReason::SpendLimit | PauseReason::SpendCheck)
+                )
         }) else {
             return Ok(None);
         };
@@ -250,15 +309,29 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .await
             .map_err(|error| format!("{error:?}"))?;
         Ok(pause.and_then(|(seq, pause)| {
-            pause
-                .spend_limit
-                .as_ref()
-                .map(|evidence| (RunId(run.run_id.clone()), seq, evidence.detail.clone()))
+            if run.paused != Some(pause.reason) || pause.run_id != run.run_id {
+                return None;
+            }
+            let boundary = match pause.reason {
+                PauseReason::SpendLimit => {
+                    Boundary::Limit(pause.spend_limit.as_ref()?.detail.limit.resets_at_ms)
+                }
+                PauseReason::SpendCheck
+                    if pause.spend_limit.is_none()
+                        && pause.routing_admission.is_none()
+                        && pause.account_limit.is_none()
+                        && pause.error.is_none() =>
+                {
+                    Boundary::Check(CheckWait::from_run(run, pause.ts_ms?))
+                }
+                _ => return None,
+            };
+            Some((RunId(run.run_id.clone()), seq, boundary))
         }))
     }
 
     pub(super) async fn arm_spend_limit(&mut self, at_open: bool) {
-        if self.harness_frozen() {
+        if self.inert_run() || self.terminal_held() || self.harness_frozen() {
             self.spend_limit_timer = None;
             return;
         }
@@ -267,20 +340,25 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         }
         self.spend_limit_timer = match self.spend_boundary().await {
             Ok(Some((run_id, pause_seq, first)))
-                if self
-                    .budget_for(&run_id, StoreRunMode::RecheckSpendLimit)
-                    .is_some() =>
+                if matches!(first, Boundary::Check(_))
+                    || self
+                        .budget_for(&run_id, StoreRunMode::RecheckSpendLimit)
+                        .is_some() =>
             {
                 let now = (self.now_ms)();
-                let resets_at_ms = self.live_spend_limit().unwrap_or(first).limit.resets_at_ms;
+                let wake_ms = match first {
+                    Boundary::Check(check) => check.next(now),
+                    Boundary::Limit(_) if at_open => now,
+                    Boundary::Limit(reset) => next_wake(
+                        now,
+                        self.live_spend_limit()
+                            .map_or(reset, |detail| detail.limit.resets_at_ms),
+                    ),
+                };
                 Some(Timer {
                     run_id,
                     pause_seq: Some(pause_seq),
-                    wake_ms: if at_open {
-                        now
-                    } else {
-                        next_wake(now, resets_at_ms)
-                    },
+                    wake_ms,
                 })
             }
             Ok(_) => None,
@@ -293,7 +371,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     .filter(|run| {
                         run.finished.is_none()
                             && run.cancel.is_none()
-                            && run.paused == Some(PauseReason::SpendLimit)
+                            && matches!(
+                                run.paused,
+                                Some(PauseReason::SpendLimit | PauseReason::SpendCheck)
+                            )
                     })
                     .map(|run| Timer {
                         run_id: RunId(run.run_id.clone()),
@@ -309,6 +390,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .as_ref()
             .filter(|_| {
                 !self.stopping
+                    && !self.stop_alls.hold_runs()
                     && self.registry.as_ref().is_none_or(|registry| {
                         registry.restart_resume_ready()
                             && !registry.is_stopping()
@@ -319,7 +401,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     }
 
     pub(super) async fn wake_spend_limit(&mut self) {
-        if self.harness_frozen() {
+        if self.inert_run() || self.terminal_held() || self.harness_frozen() {
             self.spend_limit_timer = None;
             return;
         }
@@ -334,8 +416,26 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .as_ref()
             .expect("deadline belongs to the timer");
         match self.spend_boundary().await {
-            Ok(Some((id, seq, _)))
-                if id == timer.run_id && timer.pause_seq.is_none_or(|expected| seq == expected) => {
+            Ok(Some((id, seq, boundary)))
+                if id == timer.run_id && timer.pause_seq.is_none_or(|expected| seq == expected) =>
+            {
+                // Expiry must not depend on admitting another executor job. In particular,
+                // an unavailable sign-in must not turn a due deadline into a busy loop.
+                if matches!(boundary, Boundary::Check(wait) if wait.expired((self.now_ms)())) {
+                    self.record_terminal_error(&id, &CheckWait::unavailable())
+                        .await;
+                    if self.session.poisoned() || self.unfinished_run().is_some() {
+                        if let Some(timer) = self.spend_limit_timer.as_mut() {
+                            timer.wake_ms = (self.now_ms)().saturating_add(1_000);
+                        }
+                        return;
+                    }
+                    self.spend_limit_timer = None;
+                    self.release_finished_budget(&id).await;
+                    self.bill_owed().await;
+                    self.drain().await;
+                    return;
+                }
             }
             Ok(_) => {
                 self.spend_limit_timer = None;

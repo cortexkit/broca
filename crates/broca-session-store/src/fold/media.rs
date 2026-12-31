@@ -604,6 +604,7 @@ impl MediaFold {
                     }
                 }
             }
+            Record::StepSpendQuestion(_) => {}
             _ => {}
         }
     }
@@ -644,6 +645,7 @@ impl MediaFold {
             | Record::BudgetFire(_)
             | Record::SendEnded(_)
             | Record::Billed(_)
+            | Record::StepSpendQuestion(_)
             | Record::WriterOpened(_) => false,
             Record::StepStart(_) | Record::RunEnd(_) => !self.awaits_placement(),
             _ => true,

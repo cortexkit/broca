@@ -193,11 +193,15 @@ fn request_kind(request: &broca_session_loop::shared::Request) -> &'static str {
     match request {
         Request::Append { .. } => "append",
         Request::Hold { .. } => "hold",
+        Request::WriterSnapshot { .. } => "writer_snapshot",
+        Request::ArmPayer { .. } => "arm payer",
+        Request::PayerDecision(_) => "decide payer",
         Request::RequireCycleGuidance { .. } => "require cycle guidance",
         Request::RequirePersistentReasoning { .. } => "require persistent reasoning",
         Request::RequireChatArrivalOrder { .. } => "require Chat arrival order",
         Request::CaughtUp { .. } => "caught up",
         Request::SendRecords { .. } => "send records",
+        Request::AnswerEvidence { .. } => "read answer evidence",
         Request::OpenLogRecords { .. } => "open log records",
         Request::CutRecords { .. } => "cut records",
         Request::NewestAnsweredStep { .. } => "newest answered step",
@@ -464,6 +468,7 @@ async fn an_idle_start_creating_send_freezes_the_same_cache_as_a_plain_send() {
         commands
             .send(LineageCmd::Send {
                 send: broca_module::session_cmd::ActorSend {
+                    opening_agent_id: None,
                     list_wait: Default::default(),
                     session_class: None,
                     retention: None,

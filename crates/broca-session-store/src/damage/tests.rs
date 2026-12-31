@@ -51,6 +51,7 @@ fn input(text: &str) -> Record {
 fn step(step_id: u64) -> Record {
     Record::StepStart(StepStart {
         run_id: "r".into(),
+        answer_check: None,
         step_id,
         mid: None,
         started_at_ms: None,

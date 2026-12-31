@@ -6,8 +6,63 @@ use std::sync::Arc;
 use broca_core::RunError;
 use broca_module_serve::account_routing::{AccountChoice, SPEND_LIMIT_REACHED};
 use broca_module_serve::AuthMethod;
+use broca_protocol::AuthRequest;
 
 use super::{latest_listing, AdmissionList, LiveLoopExecutor, FALLBACK_METHOD};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum EpisodeAuthContext {
+    FreshSession,
+    NewEpisode,
+    Resume,
+}
+
+pub(super) fn episode_auth_context(
+    fresh_episode: bool,
+    session_has_prior_episode: bool,
+) -> EpisodeAuthContext {
+    if !fresh_episode {
+        EpisodeAuthContext::Resume
+    } else if session_has_prior_episode {
+        EpisodeAuthContext::NewEpisode
+    } else {
+        EpisodeAuthContext::FreshSession
+    }
+}
+
+pub(super) fn caller_auth_for_episode(
+    auth: Option<&AuthRequest>,
+    context: EpisodeAuthContext,
+) -> Result<(Option<AuthMethod>, Option<&str>), RunError> {
+    let Some(auth) = auth else {
+        return Ok((None, None));
+    };
+    if context == EpisodeAuthContext::Resume {
+        return Err(RunError::Config(
+            "auth pin refused: this send is a genuine resume of an unfinished episode; \
+                 a fresh run (a new session or a new episode after the prior episode finishes) \
+                 would honor the pin"
+                .into(),
+        ));
+    }
+    let method = AuthMethod::from_token(&auth.method).ok_or_else(|| {
+        RunError::Config(format!(
+            "unknown auth method '{}'; accepted methods are 'apikey', 'oauth', \
+                 'antigravity', and 'chatgpt'",
+            auth.method
+        ))
+    })?;
+    Ok((Some(method), auth.account.as_deref()))
+}
+
+pub(super) fn preserve_billing_vault_snapshot(
+    selection: &mut Option<broca_core::AuthSelection>,
+    frozen: Option<&broca_core::AuthSelection>,
+) {
+    if let (Some(selection), Some(frozen)) = (selection, frozen) {
+        selection.billing_vault_facts = frozen.billing_vault_facts.clone();
+    }
+}
 
 /// Whether a resumed run asks routing for its account again. A run that never moved resumes
 /// on the account it froze without asking, as every resume does. A run that moved to another
@@ -82,6 +137,8 @@ pub(super) struct EpisodeAccountPreference<'a> {
     pub(super) warm_credential: Option<&'a str>,
     /// The id that a run which already started had its account admitted under.
     pub(super) admission_id: Option<&'a str>,
+    /// Only a recorded account change allows a different serving decision on resume.
+    pub(super) moved: bool,
 }
 
 impl LiveLoopExecutor {
@@ -121,7 +178,6 @@ impl LiveLoopExecutor {
             .map(|bytes| bytes.len() as u64)
             .unwrap_or_default();
         let send = model_list.send();
-        // An ask that is out already is waited for, so that the account it brings is given back.
         if let Some(Err(error)) = send.map(|send| send.is_wanted()) {
             return (Err(error), None);
         }
@@ -137,12 +193,15 @@ impl LiveLoopExecutor {
         let catalog_serves =
             move |id: &str| catalog.is_some_and(|catalog| catalog.serves_provider(id));
         let routing = match preference.admission_id {
-            Some(id) => routing.for_started_run(&req.run_id.0, Some(id)),
-            None => Cow::Owned(routing.for_unstarted_run()),
+            Some(id) => routing.for_started_run(&req.run_id.0, id, preference.moved),
+            None => Cow::Owned(match send {
+                Some(send) => send.routing_for_send(routing),
+                None => routing.for_unstarted_run(),
+            }),
         };
         let routing = routing.for_session(&self.plane, &req.session, req.scope.as_ref());
         let mut refused = None;
-        let chosen = broca_module_serve::account_routing::choose_account_keeping_refused(
+        let ask = broca_module_serve::account_routing::choose_account_keeping_refused(
             &routing,
             broca_module_serve::account_routing::ChoiceInputs {
                 catalog_serves: &catalog_serves,
@@ -176,11 +235,14 @@ impl LiveLoopExecutor {
                 }
             }),
             &mut refused,
-        )
-        .await
-        .map_err(RunError::from);
+        );
+        let chosen = match send {
+            Some(send) if preference.admission_id.is_none() => send.wait_for_routing(ask).await,
+            _ => Ok(ask.await),
+        }
+        .and_then(|answer| answer.map_err(RunError::from));
         if let Some(send) = send {
-            send.routing_answered(began, &chosen);
+            send.routing_answered(began);
         }
         (chosen, refused)
     }

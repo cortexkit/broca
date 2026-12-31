@@ -361,6 +361,7 @@ async fn an_import_is_made_once_and_a_send_waits_for_it() {
             .route_submission(
                 &chat.second,
                 crate::session_cmd::ActorSend {
+                    opening_agent_id: None,
                     list_wait: Default::default(),
                     session_class: None,
                     retention: None,
@@ -652,6 +653,7 @@ impl Sent {
         let sent = self.rig.registry.route_submission(
             &self.second,
             crate::session_cmd::ActorSend {
+                opening_agent_id: None,
                 list_wait: Default::default(),
                 session_class: None,
                 retention: None,

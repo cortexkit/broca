@@ -5,8 +5,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use broca_core::ReconciledRunState;
-use broca_protocol::{request::SubmissionRequest, RunId};
+use broca_core::{payer_observation::PayerObservation, ReconciledRunState};
+use broca_protocol::{request::SubmissionRequest, BindIdentity, BindPrincipal, BindScope, RunId};
+use broca_session_loop::session_payer::AcceptedPayerObservation;
+use broca_session_store::codec::Id128;
 use cortexkit_role_llm_runner::send::Delivered;
 use tokio::sync::{mpsc, oneshot};
 
@@ -96,6 +98,7 @@ pub struct ActorSend {
     /// looks up the original run or assigns a new one.
     pub run_id: Option<RunId>,
     pub request: Box<SubmissionRequest>,
+    pub opening_agent_id: Option<broca_session_store::OpeningAgentId>,
     pub kind: RunKind,
     pub key: SendKey,
     pub skip_materialization: bool,
@@ -110,9 +113,61 @@ pub struct ActorSend {
     pub order: Option<Box<broca_protocol::DeliveryOrder>>,
 }
 
-/// A command to a session actor. Each carries a reply channel; the actor NEVER silently drops a
-/// command with a live reply (on close it replies `Reopen` so the caller re-routes).
+/// A payer observation and scope from the same authenticated owner bind. An actor observation
+/// must use the verified handle; a closed observation must use the corresponding closed read.
+#[doc(hidden)]
+pub struct OwnerPayerObservation {
+    pub principal: BindPrincipal,
+    pub presented: BindScope,
+    pub observation: PayerObservation,
+    pub session_id: Id128,
+    pub identity: BindIdentity,
+}
+
+/// An owner observation accepted at the actor's mailbox boundary.
+#[doc(hidden)]
+pub struct AcceptedOwnerPayerObservation {
+    pub(crate) principal: BindPrincipal,
+    pub(crate) presented: BindScope,
+    pub(crate) observation: AcceptedPayerObservation,
+    pub(crate) session_id: Id128,
+    pub(crate) identity: BindIdentity,
+}
+
+/// A session-local acknowledgement, never authority to spend.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum OwnerPayerReply {
+    /// The binding is synced. Different ordinary payers can match without changing the owner.
+    Matched,
+    /// A new or existing lock is synced.
+    Locked,
+    ParentPending,
+    ParentEnded,
+    ScopeEnded,
+    Uncertain,
+    Unverified,
+    /// The request was ineligible. No information about the binding is disclosed.
+    Refused,
+    /// The target was no longer current, the submission deadline elapsed, or the mailbox was
+    /// full. Nothing was enqueued.
+    NotAccepted,
+    /// The mailbox was closed or the actor did not acknowledge the decision. Never re-routed
+    /// or retried; this does not prove that a decision in progress stored nothing.
+    Closed,
+    /// The durable outcome is not confirmed.
+    LocalFailure,
+}
+
+/// A command to a session actor. Each carries a reply channel. Commands that can be re-routed
+/// get a `Reopen` reply on an idle close; an owner payer observation stays with this actor.
 pub enum LineageCmd {
+    #[doc(hidden)]
+    ObserveOwnerPayer {
+        request: Box<AcceptedOwnerPayerObservation>,
+        reply: oneshot::Sender<OwnerPayerReply>,
+    },
     /// Pause dispatch while the cut holds its actor critical section. The reply
     /// carries a release channel whose drop also unblocks a cancelled operation.
     /// A mutating cut may instead retire an idle actor; see
@@ -191,6 +246,9 @@ pub enum LineageCmd {
         scope: broca_protocol::SendScope,
         reply: oneshot::Sender<CancelOutcome>,
     },
+    /// End the active or paused run and start no other until the request is over (see
+    /// [`crate::stop_all`]). Answered once the run's end is stored.
+    StopAll(Box<crate::stop_all::Ask>),
     /// Retract a still-pending queued submission (durable tombstone). Replies the outcome.
     Retract {
         submission_id: broca_protocol::SubmissionId,
@@ -407,6 +465,8 @@ pub enum SendOutcome {
     Retracted {
         submission_id: broca_protocol::SubmissionId,
     },
+    /// The chat was replaced, and the message may have run in the displaced copy.
+    ReplacedChatOutcomeUnknown,
     /// A deterministic send identity was reused for a request whose frozen payload differs.
     SendIdReuse {
         differing: &'static str,

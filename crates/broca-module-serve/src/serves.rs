@@ -76,6 +76,12 @@ pub(crate) async fn describe(
     if let Some(stores) = handler.history_stores() {
         describe.role = stores.declare(describe.role);
     }
+    if handler.card_withdrawal_supported() {
+        describe
+            .role
+            .capabilities
+            .push(cortexkit_role_llm_runner::capabilities::CARD_WITHDRAWAL.into());
+    }
     describe.session_class.backup_classes = handler.backup_classes();
     if let Some(source) = source {
         describe.role.serves = Some(source.snapshot().await);

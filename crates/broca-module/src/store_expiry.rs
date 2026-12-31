@@ -18,6 +18,37 @@ pub(crate) struct ExpiryRead {
     /// asked has it repaired and asks again. Still set after that, it says that the session
     /// can't be repaired, and the operation goes on to the refusal of its own read.
     pub(crate) needs_repair: bool,
+    pub(crate) repaired: bool,
+    pub(crate) raced: bool,
+    pub(crate) inconclusive: bool,
+    pub(crate) has_markers: Option<bool>,
+    pub(crate) checked_absent: bool,
+    pub(crate) probed_class: Option<Option<StorageClass>>,
+    pub(crate) retention_deadline: DeadlineDecision,
+    pub(crate) clock_believed: Option<bool>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) enum DeadlineDecision {
+    #[default]
+    Unknown,
+    None,
+    At(u64),
+}
+
+impl DeadlineDecision {
+    fn time(self) -> Option<u64> {
+        match self {
+            Self::At(at) => Some(at),
+            Self::Unknown | Self::None => None,
+        }
+    }
+}
+
+impl From<Option<u64>> for DeadlineDecision {
+    fn from(at: Option<u64>) -> Self {
+        at.map_or(Self::None, Self::At)
+    }
 }
 
 pub(super) fn deletion_generation(markers: &[Marker]) -> u64 {
@@ -179,8 +210,14 @@ impl StoreRuntime {
         known_class: Option<Option<StorageClass>>,
     ) -> Result<ExpiryRead, OpenError> {
         let markers = self.expiry_markers(key)?;
-        let current = ExpiryRead {
+        let mut current = ExpiryRead {
             deletion_generation: deletion_generation(&markers),
+            has_markers: Some(!markers.is_empty()),
+            retention_deadline: if retention.is_none() {
+                DeadlineDecision::None
+            } else {
+                DeadlineDecision::Unknown
+            },
             ..Default::default()
         };
         if now_ms == 0 && markers.is_empty() {
@@ -208,6 +245,7 @@ impl StoreRuntime {
             Some(class) => class,
             None => self.class_of(key)?,
         };
+        current.probed_class = Some(class);
         if class.is_some_and(|class| class != StorageClass::Ephemeral) {
             return Ok(current);
         }
@@ -216,36 +254,61 @@ impl StoreRuntime {
         // (by now most of them) would otherwise read the whole session here and drop it, before
         // its actor read it again. A session that is due is loaded all the same: its refusal
         // reads the policy, and may read the runs.
+        // Distinguish a missing position from a read that expiry skipped or couldn't complete.
+        let mut probed_position = None;
         if let (Some(class), Some(retention)) = (class, retention) {
             let addr = SessionAddr(broca_core::session_addr(key));
-            if let Ok(Some(position)) =
-                Session::stored_position(&self.backend(class), &addr, self.deployment()).await
-            {
-                let deadline = Box::pin(self.deadline_at(key, class, position, retention)).await;
-                if deadline
-                    .is_some_and(|deadline| deadline.is_none_or(|deadline| deadline > now_ms))
-                {
-                    return Ok(ExpiryRead {
-                        unexpired_position: Some(position),
-                        ..current
-                    });
+            let position =
+                Session::stored_position(&self.backend(class), &addr, self.deployment()).await;
+            #[cfg(all(test, feature = "test-clock"))]
+            if let Ok(at) = position {
+                super::closed_position_test_hook::observed(at);
+            }
+            match position {
+                Ok(Some(position)) => {
+                    #[cfg(all(test, feature = "test-clock"))]
+                    self.closed_payer_test
+                        .probe(crate::store_open::closed_payer::Probe::ExpiryLogEnd);
+                    probed_position = Some(Some(position));
+                    let deadline =
+                        Box::pin(self.deadline_at(key, class, position, retention)).await;
+                    if let Some(deadline) = deadline.filter(|d| d.is_none_or(|d| d > now_ms)) {
+                        return Ok(ExpiryRead {
+                            unexpired_position: Some(position),
+                            retention_deadline: deadline.into(),
+                            ..current
+                        });
+                    }
                 }
+                Ok(None) => probed_position = Some(None),
+                Err(SessionError::NeedsRecovery) => {}
+                Err(_) => current.inconclusive = true,
             }
         }
         let view = match class {
-            Some(class) => match self.current_view_in(key, class, "expiry").await {
-                // The caller has the log repaired. A refusal here would come before that, on
-                // every try, so the session would never be repaired.
-                Err(SessionError::NeedsRecovery) => {
-                    return Ok(ExpiryRead {
-                        needs_repair: true,
-                        ..current
-                    });
+            Some(class) => {
+                #[cfg(all(test, feature = "test-clock"))]
+                self.closed_payer_test
+                    .probe(crate::store_open::closed_payer::Probe::ExpiryFallback);
+                match self
+                    .current_view_in_tracked(key, class, "expiry", &mut current.raced)
+                    .await
+                {
+                    // The caller has the log repaired. A refusal here would come before that, on
+                    // every try, so the session would never be repaired.
+                    Err(SessionError::NeedsRecovery) => {
+                        return Ok(ExpiryRead {
+                            needs_repair: true,
+                            ..current
+                        });
+                    }
+                    loaded => loaded.map_err(|error| view_error(key, error))?,
                 }
-                loaded => loaded.map_err(|error| view_error(key, error))?,
-            },
+            }
             None => None,
         };
+        current.raced |=
+            probed_position.is_some_and(|at| view.as_ref().map(|view| view.position()) != at);
         let Some(view) = view else {
             // The copy of a session that moved away can be deleted here. Its name stays held, so
             // it is still refused as moved, never as gone.
@@ -258,6 +321,8 @@ impl StoreRuntime {
             };
             let current = ExpiryRead {
                 deletion_generation: deletion_generation(&markers),
+                has_markers: Some(!markers.is_empty()),
+                checked_absent: true,
                 ..current
             };
             let newest = newest_marker(&markers);
@@ -272,11 +337,11 @@ impl StoreRuntime {
                 ..current
             });
         };
-        let Some(deadline) = self
-            .deadline_of(key, &view, retention)
-            .await?
-            .filter(|deadline| *deadline <= now_ms)
-        else {
+        let decision = self.deadline_decision_of(key, &view, retention).await?;
+        if retention.is_some() {
+            current.retention_deadline = decision;
+        }
+        let Some(deadline) = decision.time().filter(|deadline| *deadline <= now_ms) else {
             return Ok(ExpiryRead {
                 view: Some(view),
                 ..current
@@ -284,9 +349,10 @@ impl StoreRuntime {
         };
         // Nor is one expired by a clock that can't be believed: it isn't deleted then, so nobody
         // may hear that it is gone. A released session is due by its owner's word.
-        if view.operations.released_at_ms.is_none()
-            && retention.is_some_and(|retention| !retention.clock_believed(now_ms))
-        {
+        if view.operations.released_at_ms.is_none() {
+            current.clock_believed = retention.map(|retention| retention.clock_believed(now_ms));
+        }
+        if current.clock_believed == Some(false) {
             return Ok(ExpiryRead {
                 view: Some(view),
                 ..current
@@ -350,6 +416,9 @@ impl StoreRuntime {
             return Some(deadline);
         }
         let _slot = closed_view_load::acquire(&addr.0, "expiry").await;
+        #[cfg(all(test, feature = "test-clock"))]
+        self.closed_payer_test
+            .probe(crate::store_open::closed_payer::Probe::ExpirySlot);
         // Another check of the session may have read it while this one waited for the slot.
         if let Some(deadline) = retention.kept_deadline(&addr.0, &position) {
             return Some(deadline);
@@ -426,17 +495,28 @@ impl StoreRuntime {
         view: &crate::store_read::StoredView<LocalBackend>,
         retention: Option<&crate::retention::RetentionService>,
     ) -> Result<Option<u64>, OpenError> {
+        self.deadline_decision_of(key, view, retention)
+            .await
+            .map(DeadlineDecision::time)
+    }
+
+    async fn deadline_decision_of(
+        &self,
+        key: &BindIdentity,
+        view: &crate::store_read::StoredView<LocalBackend>,
+        retention: Option<&crate::retention::RetentionService>,
+    ) -> Result<DeadlineDecision, OpenError> {
         let operations = &view.operations;
         if self.keeps_off(&SessionAddr(broca_core::session_addr(key))) {
-            return Ok(None);
+            return Ok(DeadlineDecision::Unknown);
         }
         if without_retention(operations) {
-            return Ok(None);
+            return Ok(DeadlineDecision::None);
         }
         let addr = broca_core::session_addr(key);
         let position = view.position();
         if let Some(deadline) = retention.and_then(|known| known.kept_deadline(&addr, &position)) {
-            return Ok(deadline);
+            return Ok(deadline.into());
         }
         let records = view
             .records_from(0)
@@ -445,18 +525,18 @@ impl StoreRuntime {
         // A frozen policy that no longer decodes can't be decided, so it expires nothing, as the
         // pass deletes nothing it can't decide.
         let Ok(deadline) = crate::retention::store::session_deadline(&records, operations) else {
-            return Ok(None);
+            return Ok(DeadlineDecision::Unknown);
         };
         if let Some(known) = retention {
             known.keep_deadline(&addr, position, deadline);
         }
-        Ok(deadline)
+        Ok(deadline.into())
     }
 }
 
 /// Whether the session's folded state alone says it has no deadline: its first run set no
 /// retention seconds, and it has no storage policy and no release.
-pub(super) fn without_retention(operations: &Operations) -> bool {
+pub(crate) fn without_retention(operations: &Operations) -> bool {
     operations.retention_policy.is_none()
         && operations.released_at_ms.is_none()
         && operations

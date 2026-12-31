@@ -4,10 +4,12 @@
 //! A send's storage policy (llm-runner `session_retention`) is admitted here too: the session's
 //! first send carrying one freezes it, and a released session takes no send.
 
-use super::*;
+use std::collections::HashSet;
+
+use super::{queue_identity::opted_in, *};
 use crate::retention::policy::{self, Effective, Refusal};
+use crate::store_open::left::starts_a_run;
 use broca_records::session_storage::StorageClass;
-use broca_session_store::fold::operations::Pending;
 use broca_session_store::record::{Retention, RetentionEvent};
 use cortexkit_role_llm_runner::session_retention::{Keep, ReleaseExpect, RunActiveState};
 
@@ -223,7 +225,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 policy: None,
             });
             let mut records = vec![released];
-            records.extend(self.undeliverable());
+            records.extend(self.undeliverable().await);
             self.append_own_batch_with_media(&records, &[])
                 .await
                 .map_err(|error| ReleaseOutcome::Error(format!("{error:?}")))?;
@@ -234,37 +236,70 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         Ok(())
     }
 
-    /// The retraction of every queued send, when none of them can start a run and no run is
-    /// unfinished: in a released session, which takes no new send, nothing can deliver them any
-    /// more. While a run goes on, or a queued send can start one, they can still join it. None in a
-    /// session frozen for a move: its chat goes on in another session, and its sends are answered
-    /// as moved.
-    fn undeliverable(&self) -> Vec<Record> {
+    /// What to retract at or after release, once no run can deliver these sends. A released
+    /// session cannot start a run for a send that opted into waiting for an account, or for any
+    /// send that shares its ID. Ordinary sends accepted before release can still start. None in
+    /// a session frozen for a move: its chat goes on in another session, and its sends are
+    /// answered as moved.
+    async fn undeliverable(&self) -> Vec<Record> {
         let operations = self.session.operations();
         if self.run.is_some()
             || operations.harness_freeze.is_some()
-            || crate::store_open::left::unfinished(operations).is_some()
+            || self.unfinished_run().is_some()
         {
             return Vec::new();
         }
-        let retraction = |pending: &Pending| {
-            Record::Retraction(Retraction {
-                submission_id: pending.submission_id.clone(),
-                failure: None,
-                ended: None,
+        let mut protected = HashSet::new();
+        if self.checks_queued_originals() {
+            use super::selected_turn::PendingOriginal;
+            for pending in &operations.queue {
+                match self.pending_original(pending).await {
+                    PendingOriginal::Held | PendingOriginal::Retry
+                        if self.reads_selected_turns() =>
+                    {
+                        return Vec::new();
+                    }
+                    original if !original.allows_action() => {
+                        protected.insert(pending.submission_id.as_str());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let ambiguous = self.ambiguous_queued_ids();
+        if operations.queue.iter().any(|pending| {
+            !opted_in(pending)
+                && !ambiguous.contains(pending.submission_id.as_str())
+                && starts_a_run(pending)
+        }) {
+            return Vec::new();
+        }
+        // A retraction removes all queue entries with that ID.
+        let mut retracted = HashSet::new();
+        operations
+            .queue
+            .iter()
+            .filter(|pending| {
+                !protected.contains(pending.submission_id.as_str())
+                    && retracted.insert(pending.submission_id.as_str())
             })
-        };
-        operations.queue.iter().map(retraction).collect()
+            .map(|pending| {
+                Record::Retraction(Retraction {
+                    submission_id: pending.submission_id.clone(),
+                    failure: None,
+                    ended: None,
+                })
+            })
+            .collect()
     }
 
     /// Retracts the queued sends that a released session can't deliver any more, once its last run
-    /// has ended. When the write fails, the next opening tries again; they don't hold back the
-    /// session's deletion meanwhile.
+    /// has ended. When the write fails, the next open of this session retries the cleanup.
     pub(super) async fn retract_undeliverable(&mut self) {
         if self.session.operations().released_at_ms.is_none() {
             return;
         }
-        let records = self.undeliverable();
+        let records = self.undeliverable().await;
         if records.is_empty() {
             return;
         }

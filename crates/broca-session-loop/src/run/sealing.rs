@@ -234,11 +234,12 @@ where
             // Messages steered in stay unplaced, for the resume, as at a boundary pause.
             records.push(restart_pause(&run_id, now));
             let mut batch = Some(records);
+            let marks_spend_resumes = writer.marks_spend_resumes();
             writer
                 .append_with(
-                    &mut |_, _, first_seq| {
+                    &mut |_, operations, first_seq| {
                         let mut batch = batch.take().expect("one batch");
-                        name_resumed_from(&mut batch, first_seq);
+                        name_resumed_from(&mut batch, operations, first_seq, marks_spend_resumes);
                         batch
                     },
                     true,

@@ -475,14 +475,11 @@ pub fn parse_plan(plan: &Value, compaction: CompactionSupport) -> Result<Plan, R
 /// word's shape.
 pub const TURN_END_WORD_GROUPS: &[&str] = &[cortexkit_role_llm_runner::capabilities::TURN_END_WORD];
 
-const PLAN_DISPLAY_GROUPS: &[&str] = if broca_protocol::REPLY_METHOD_SERVED {
-    &[
-        cortexkit_role_llm_runner::capabilities::TURN_END_WORD,
-        cortexkit_role_llm_runner::capabilities::REPLY_METHOD,
-    ]
-} else {
-    TURN_END_WORD_GROUPS
-};
+const PLAN_DISPLAY_GROUPS: &[&str] = &[
+    cortexkit_role_llm_runner::capabilities::ANSWER_CHECK,
+    cortexkit_role_llm_runner::capabilities::TURN_END_WORD,
+    cortexkit_role_llm_runner::capabilities::REPLY_METHOD,
+];
 
 /// [`parse_plan`] on a runner whose `output_refs` support is `output_refs`: with
 /// [`OutputRefsSupport::Supported`], a
@@ -492,7 +489,15 @@ pub fn parse_plan_with(
     compaction: CompactionSupport,
     output_refs: OutputRefsSupport,
 ) -> Result<Plan, Refusal> {
-    parse_new_plan(plan, compaction, output_refs, PLAN_DISPLAY_GROUPS)
+    // The always-served group sits between the two switchable neighbors.
+    let start = usize::from(!broca_protocol::answer_check_served());
+    let end = PLAN_DISPLAY_GROUPS.len() - usize::from(!broca_protocol::REPLY_METHOD_SERVED);
+    parse_new_plan(
+        plan,
+        compaction,
+        output_refs,
+        &PLAN_DISPLAY_GROUPS[start..end],
+    )
 }
 
 /// [`parse_plan_with`] for a runner declaring `declared` groups. A plan carrying
@@ -509,6 +514,8 @@ pub fn parse_new_plan(
         cortexkit_role_llm_runner::turn_end_word::check_plan(object, declared)
             .map_err(Refusal::invalid)?;
         cortexkit_role_llm_runner::reply_method::check_plan(object, declared)
+            .map_err(Refusal::invalid)?;
+        cortexkit_role_llm_runner::answer_check::check_plan(object, declared)
             .map_err(Refusal::invalid)?;
     }
     parse_plan_supporting_routes(
@@ -1254,6 +1261,73 @@ mod reply_method_tests {
             .unwrap_err();
             assert_eq!(refusal.detail()["field"], "plan.reply_method", "{value}");
         }
+    }
+}
+
+#[cfg(test)]
+mod answer_check_tests {
+    use super::*;
+    use cortexkit_role_llm_runner::{answer_check, capabilities};
+    use serde_json::json;
+
+    #[test]
+    fn answer_check_requires_the_group_and_a_valid_reminder() {
+        let declared = &[capabilities::ANSWER_CHECK, capabilities::CALL_YIELD];
+        let check = |value: Value, groups: &[&str]| {
+            parse_new_plan(
+                &json!({"answer_check": value}),
+                CompactionSupport::Supported,
+                OutputRefsSupport::Supported,
+                groups,
+            )
+            .unwrap_err()
+            .detail()["field"]
+                .clone()
+        };
+        let valid = json!({"tool": "send_answer", "text": "Please send your answer."});
+        assert_eq!(
+            check(valid.clone(), &[]),
+            answer_check::PLAN_ANSWER_CHECK_FIELD
+        );
+        for invalid in [
+            Value::Null,
+            json!({"tool": "send_answer", "text": "  "}),
+            json!({"tool": "send_answer", "text": "reply", "extra": true}),
+            json!({"tool": "bad name", "text": "reply"}),
+            json!({"tool": "send_answer", "text": "é".repeat(1025)}),
+        ] {
+            assert_eq!(
+                check(invalid, declared),
+                answer_check::PLAN_ANSWER_CHECK_FIELD
+            );
+        }
+        let composition = json!({"providers": [], "step_transform_items": []});
+        let mut plan = json!({
+            "tool_items": [], "system_text_items": [], "step_transform_items": [],
+            "composition_digest": cortexkit_role_tool_provider::catalog::composition_digest(&composition).unwrap(),
+            "composition": composition,
+        });
+        let parse = |plan: &Value| {
+            parse_new_plan(
+                plan,
+                CompactionSupport::Supported,
+                OutputRefsSupport::Supported,
+                declared,
+            )
+            .unwrap()
+        };
+        let plain = parse(&plan);
+        plan["answer_check"] = valid;
+        // A missing tool suppresses the reminder at run time, not admission of the plan.
+        let marked = parse(&plan);
+        assert_ne!(plain.identity, marked.identity);
+        assert_eq!(serde_json::from_str::<Value>(&marked.text).unwrap(), plan);
+        assert_eq!(
+            parse_plan(&plan, CompactionSupport::Supported)
+                .unwrap_err()
+                .detail()["field"],
+            answer_check::PLAN_ANSWER_CHECK_FIELD
+        );
     }
 }
 

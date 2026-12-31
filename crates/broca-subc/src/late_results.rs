@@ -57,7 +57,14 @@ pub async fn withdraw_held_call(
         ));
     }
     let federated = routed_withdrawal(call);
-    let open = open_withdrawal(conn, describer, call, session_identity);
+    let open = open_session_route(
+        conn,
+        describer,
+        &call.module,
+        &call.bind,
+        call.scope.as_ref(),
+        session_identity,
+    );
     let (route, later_epoch) = match tokio::time::timeout(BEFORE_SEND_TIMEOUT, open).await {
         Ok(Ok(opened)) => opened,
         Ok(Err(error)) => return before_delivery(federated, error),
@@ -84,48 +91,42 @@ pub async fn withdraw_held_call(
     result
 }
 
-/// The route for one withdrawal, with the later epoch it followed the call's scope to, if it did.
-/// It closes when dropped: the caller may stop waiting for the answer.
-async fn open_withdrawal(
+/// A route of its own to `module` for one request of the session `bind`, with the later epoch it
+/// followed the session's `scope` to, if it did. It carries the identity that the session's tool
+/// calls to the module carry. It closes when dropped: the caller may stop waiting for the answer.
+pub(crate) async fn open_session_route(
     conn: &SubcConnection,
     describer: &dyn ScopeDescriber,
-    call: &broca_core::tool_plane::LateResultRegistration,
+    module: &str,
+    bind: &BindIdentity,
+    scope: Option<&broca_protocol::SessionScope>,
     session_identity: bool,
 ) -> Result<(OwnRoute, Option<u64>), ConnError> {
-    let selector = call
-        .scope
-        .as_ref()
+    let selector = scope
         .map(frozen_scope_selector)
         .transpose()
         .map_err(ConnError::Protocol)?;
     if selector.is_some() {
-        scoped_withdrawal_admitted(conn).await?;
+        scoped_route_admitted(conn).await?;
     }
     let catalog = conn.provider_catalog().await?;
     let policy = crate::connection::ToolProviderRoutePolicy::for_provider(
         &catalog,
-        &call.module,
+        module,
         session_identity,
     );
     let open = |selector| {
-        conn.route_open_tool_provider_with_policy(
-            &call.module,
-            &call.bind,
-            selector,
-            policy.clone(),
-        )
+        conn.route_open_tool_provider_with_policy(module, bind, selector, policy.clone())
     };
     let mut later_epoch = None;
-    let opened = match (open(selector).await, &call.scope) {
+    let opened = match (open(selector).await, scope) {
         (Err(error), Some(scope))
             if matches!(&error, ConnError::Rejected(refusal)
                 if matches!(refusal.code(), SCOPE_ENDED | SCOPE_NOT_LIVE)) =>
         {
-            // A refused open made no route and sent no withdrawal. Only this path may ask
-            // again at a later epoch; keep the stored registration at the call's own epoch.
-            match followed_scope_selector(Some(describer), scope, None, &call.bind, &call.module)
-                .await
-            {
+            // A refused open made no route and sent no request. Only this path may ask again at a
+            // later epoch; what is stored about the session or its call keeps its own epoch.
+            match followed_scope_selector(Some(describer), scope, None, bind, module).await {
                 Ok(later)
                     if later
                         .selector
@@ -147,10 +148,10 @@ fn routed_withdrawal(call: &broca_core::tool_plane::LateResultRegistration) -> b
     call.routed && call.module.starts_with("fed:")
 }
 
-/// Whether the daemon admits a scoped withdrawal: one without scopes/v1 drops the selector and
-/// opens an unscoped route, so a scoped withdrawal is refused rather than sent on an unscoped
-/// bind, as scoped dispatch is.
-async fn scoped_withdrawal_admitted(conn: &SubcConnection) -> Result<(), ConnError> {
+/// Whether the daemon admits a scoped route: one without scopes/v1 drops the selector and opens an
+/// unscoped route, so a scoped request is refused rather than sent on an unscoped bind, as scoped
+/// dispatch is.
+async fn scoped_route_admitted(conn: &SubcConnection) -> Result<(), ConnError> {
     let capabilities = conn.server_capabilities().await?;
     if capabilities
         .iter()
@@ -159,7 +160,7 @@ async fn scoped_withdrawal_admitted(conn: &SubcConnection) -> Result<(), ConnErr
         Ok(())
     } else {
         Err(ConnError::Protocol(format!(
-            "the subc daemon does not advertise {}, so a scoped withdrawal isn't sent",
+            "the subc daemon does not advertise {}, so a scoped request isn't sent",
             subc_protocol::scope::CAP_SCOPES_V1
         )))
     }
@@ -599,7 +600,7 @@ mod tests {
     async fn a_scoped_withdrawal_needs_a_daemon_that_admits_scopes() {
         for (capabilities, admitted) in [(vec![], false), (vec!["scopes/v1"], true)] {
             let (conn, _, mut daemon) = SubcConnection::in_process_for_test(5, 3);
-            let (result, ()) = tokio::join!(scoped_withdrawal_admitted(&conn), async {
+            let (result, ()) = tokio::join!(scoped_route_admitted(&conn), async {
                 let request = daemon.next_request().await;
                 let reply = subc_control::ClientControlResponse::ServerDescribe {
                     protocol_ver: 1,

@@ -152,13 +152,22 @@ async fn a_due_send_taken_back_while_its_run_is_admitted_never_starts() {
         assert_eq!(take_back(&broca).await, RetractResponse::Retracted);
         assert_eq!(send_status(&broca, "due").await["state"], "retracted");
         if let Some(release) = release {
-            // Routing's answer may grant an account that the run must give back.
-            release.send(()).unwrap();
+            // Routing may have lost its caller by the time the delayed answer is ready.
+            let _ = release.send(());
         }
         // The queue goes on even when the due run's vault read gets no answer.
         assert_eq!(runs_to_its_end(&broca, &mut model, "later").await, 1111);
         router.assert_none_live().await;
-        assert_eq!(admissions_of_due(&router), ["asked due", "finished due"]);
+        let expected = if at_routing {
+            &["asked due", "released due", "released due"][..]
+        } else {
+            &["asked due", "released due"][..]
+        };
+        broca_test_support::wait_until("the abandoned question is released", || async {
+            let log = admissions_of_due(&router);
+            (log == expected).then_some(()).ok_or(format!("{log:?}"))
+        })
+        .await;
         assert_taken_back(&broca).await;
         model.assert_no_request();
         assert_eq!(lists.reads(), 0);

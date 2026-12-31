@@ -242,6 +242,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             Some("cache_warm")
         } else if self.media_build.is_some() || self.media_waiting.is_some() {
             Some("send_queued")
+        } else if self.stop_alls.hold_runs() {
+            // The session's modules are being asked to stop its work.
+            Some("stop_all")
         } else {
             None
         }

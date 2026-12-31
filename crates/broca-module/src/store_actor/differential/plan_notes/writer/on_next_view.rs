@@ -1296,6 +1296,7 @@ async fn on_next_view_accepted_after_step_start_still_waits_after_restart() {
         .collect();
     let start = Record::StepStart(StepStart {
         run_id: "r2".into(),
+        answer_check: None,
         step_id: 2,
         mid: None,
         started_at_ms: None,
@@ -1546,6 +1547,7 @@ pub(super) async fn store_next_view(
                 refetch: Vec::new(),
                 system_note: None,
                 accepted_at_ms: Some(1),
+                model_timing: None,
             })],
             true,
         )

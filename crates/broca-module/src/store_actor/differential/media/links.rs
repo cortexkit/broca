@@ -126,6 +126,9 @@ pub(in super::super) async fn plant(
                 })),
                 _ => {
                     records.push(Record::QueuedSend(QueuedSend {
+                        wait_for_account: None,
+                        replaces_send_id: None,
+                        refuse_spend_limit: None,
                         named_speaker: None,
                         kept_notice: None,
                         media: Vec::new(),
@@ -922,6 +925,7 @@ async fn route_fixture_send(
         .route_submission(
             key,
             crate::session_cmd::ActorSend {
+                opening_agent_id: None,
                 list_wait: Default::default(),
                 session_class: None,
                 retention: None,

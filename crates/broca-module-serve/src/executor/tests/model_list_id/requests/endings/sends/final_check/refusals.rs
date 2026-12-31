@@ -66,7 +66,7 @@ async fn a_refusal_from_a_list_that_went_out_of_use_is_not_the_sends_answer() {
                     "detail": {"class": "permanent", "provider": "deepseek", "model": "listed"},
                 });
                 assert_eq!(refused(answer), unknown);
-                assert_eq!(router.log(), ["asked sent", "finished sent"]);
+                assert_eq!(router.log(), ["asked sent", "released sent"]);
             }
             "withdrawn" => {
                 let withdrawn = json!({"code": "catalog_withdrawn", "detail": {}});

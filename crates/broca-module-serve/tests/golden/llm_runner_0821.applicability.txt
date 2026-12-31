@@ -21,12 +21,12 @@ PASS call_yield_without_plans
 PASS call_yield_without_delivery_order
 PASS call_yield_without_notices
 PASS call_yield_without_message_marks
-N/A stop_all_without_run_cancel_by_interrupt: runner does not declare stop_all
-N/A stop_all_after_durable_turn_end: runner does not declare stop_all
-N/A stop_all_request_id_replays: runner does not declare stop_all
-N/A stop_all_provider_failure_isolated: runner does not declare stop_all
-N/A stop_all_plan_union_only: runner does not declare stop_all
-N/A stop_all_interrupt_grant_required: runner does not declare stop_all
+PASS stop_all_without_run_cancel_by_interrupt
+PASS stop_all_after_durable_turn_end
+PASS stop_all_request_id_replays
+PASS stop_all_provider_failure_isolated
+PASS stop_all_plan_union_only
+PASS stop_all_interrupt_grant_required
 PASS call_yield_queue_does_not_yield
 PASS call_yield_marked_message_does_not_yield
 PASS call_yield_unmarked_sender_does_not_yield

@@ -8,6 +8,9 @@ use broca_session_store::record::{Assistant, BatchEnd, BatchStart, RunEnd, RunSt
 use broca_session_store::session::Session;
 use serde_json::json;
 
+#[path = "reader_turn_tests/queued_blocked_start.rs"]
+mod queued_blocked_start;
+
 fn placed<'a, W: Writer>(inner: &'a mut W) -> Placed<'a, W> {
     Placed {
         inner,

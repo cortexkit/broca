@@ -30,8 +30,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{
-    append_len_prefixed, compute_run_billing, usage_policy_version, ModelShare, OpenRun,
-    SpendSegment,
+    admission_id_at_start, append_len_prefixed, compute_segments_matching, usage_policy_version,
+    ModelShare, OpenRun, SpendSegment,
 };
 
 /// What the session recorded about one model attempt, as the attempt fact needs it.
@@ -195,7 +195,12 @@ pub fn compute_attempt_facts(
     source_instance_id: &str,
 ) -> RunAttemptFacts {
     let attempt_seqs: Vec<u64> = attempts.iter().map(|attempt| attempt.seq).collect();
-    let billing = compute_run_billing(records, run_id, source_instance_id, &attempt_seqs);
+    let (billing, admission_id) = compute_segments_matching(
+        records,
+        Some(run_id),
+        source_instance_id,
+        Some(&attempt_seqs),
+    );
     let owners = match share_owners(attempts, &billing.shares) {
         Ok(owners) => owners,
         Err(step_id) => {
@@ -206,7 +211,7 @@ pub fn compute_attempt_facts(
             }
         }
     };
-    let context = RunContext::read(records, run_id, attempts);
+    let context = RunContext::read(records, run_id, attempts, admission_id);
     let Some(session) = context.session.clone() else {
         return RunAttemptFacts {
             segments: billing.segments,
@@ -264,16 +269,20 @@ impl StepAttemptBilling {
     pub fn new(start: &BillingRecord, source_instance_id: &str) -> Option<Self> {
         let BillingEvent::RunStarted {
             run_id,
+            queued_placement_id,
             session,
             config,
             ts_ms,
             scope,
-            ..
         } = &start.event
         else {
             return None;
         };
-        let mut context = RunContext::default();
+        let admission_id = admission_id_at_start(queued_placement_id.as_deref(), config, run_id);
+        let mut context = RunContext {
+            admission_id: admission_id.map(str::to_owned),
+            ..RunContext::default()
+        };
         context.observe(start, &[]);
         Some(Self {
             open: OpenRun::new(
@@ -283,6 +292,7 @@ impl StepAttemptBilling {
                 (**config).clone(),
                 *ts_ms,
                 scope.clone(),
+                admission_id.map(str::to_owned),
             ),
             context,
             attempts: Vec::new(),
@@ -464,8 +474,16 @@ struct RunContext {
 }
 
 impl RunContext {
-    fn read(records: &[BillingRecord], run_id: &RunId, attempts: &[AttemptEvidence]) -> Self {
-        let mut context = RunContext::default();
+    fn read(
+        records: &[BillingRecord],
+        run_id: &RunId,
+        attempts: &[AttemptEvidence],
+        admission_id: Option<String>,
+    ) -> Self {
+        let mut context = RunContext {
+            admission_id,
+            ..RunContext::default()
+        };
         let mut own = false;
         for framed in records {
             if let BillingEvent::RunStarted {
@@ -484,13 +502,11 @@ impl RunContext {
     fn observe(&mut self, framed: &BillingRecord, attempts: &[AttemptEvidence]) {
         match &framed.event {
             BillingEvent::RunStarted {
-                run_id,
                 session,
                 config,
                 scope,
                 ..
             } => {
-                self.admission_id = super::admission_id_at_start(config, run_id);
                 self.configs.push((framed.seq, (**config).clone()));
                 self.session = Some(session.clone());
                 self.scope = scope.clone();

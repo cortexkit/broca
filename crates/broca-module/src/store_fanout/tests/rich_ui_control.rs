@@ -31,6 +31,7 @@ async fn before_apply(rich_ui: Option<Value>) -> Session<&'static MemoryBackend>
                     refetch: vec![],
                     system_note: None,
                     accepted_at_ms: None,
+                    model_timing: None,
                 }),
                 step,
             ],

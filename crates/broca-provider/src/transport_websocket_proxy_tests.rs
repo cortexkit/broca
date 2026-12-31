@@ -115,25 +115,49 @@ async fn a_mistyped_address_opens_no_socket() {
     assert_eq!((seen.handshakes, seen.http_bodies.len()), (0, 0));
 }
 
-/// The computer has no network when a socket is lost, before anything was answered or in the middle
-/// of the answer. The step waits for one and then asks again over a new socket.
-async fn a_lost_socket_waits_for_the_network() {
+/// A socket is lost before an answer or in the middle of one. Only the default request waits for
+/// the network; an opted-out request still gets its ordinary stream retry.
+async fn a_lost_socket_retries(opt_out: bool) {
     use super::super::network::{no_proxy, Network};
-    use super::super::tests::offline_wait::{awaits, chat, lost_connection::Away, Step};
+    use super::super::tests::offline_wait::{
+        awaits, chat, lost_connection::Away, NoNetworkWait, Step,
+    };
+    use broca_core::provider::BeforeAttempt;
     for answered in [Vec::new(), text_events()[..1].to_vec()] {
         let mock = Mock::start(vec![answered, text_events()], true, false).await;
         let proxy = TestProxy::start(encrypted(&mock).await, |_| Answer::Forward).await;
         set_proxy(proxy.port);
         let mut provider = behind_the_proxy(&mock);
         let outage = Duration::from_secs(31 * 60);
-        provider.client.network = Arc::new(Network::new(Away::lasting(outage), no_proxy()));
+        let network = Away::lasting(outage);
+        let dials = network.asked.clone();
+        provider.client.network = Arc::new(Network::new(network, no_proxy()));
+        let before_attempt = opt_out.then(|| Arc::new(NoNetworkWait) as Arc<dyn BeforeAttempt>);
         let started = Instant::now();
-        let step = Step::start(&provider, "r1", opts(), chat(), Default::default()).await;
+        let step = Step::start_with_gate(
+            &provider,
+            "r1",
+            opts(),
+            chat(),
+            Default::default(),
+            before_attempt,
+        )
+        .await;
         let events = step.ended().await;
-        assert!(started.elapsed() >= outage);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            NormalizedEvent::Control(ProviderControl::Finished {
+                retries_used: 1,
+                ..
+            })
+        )));
         let attempts: Vec<_> = attempts(&events)
             .into_iter()
-            .map(|attempt| (attempt.outcome.as_str(), attempt.transport.as_deref()))
+            .map(|attempt| {
+                assert!(attempt.sent_at_ms.is_some());
+                assert!(attempt.websocket_request.is_some());
+                (attempt.outcome.as_str(), attempt.transport.as_deref())
+            })
             .collect();
         assert_eq!(
             attempts,
@@ -143,8 +167,15 @@ async fn a_lost_socket_waits_for_the_network() {
             ]
         );
         let awaits = awaits(&events);
-        assert_eq!(awaits.len(), 1, "{awaits:?}");
-        assert_eq!(awaits[0]["reason"], "no_network");
+        if opt_out {
+            assert!(awaits.iter().all(|wait| wait["reason"] != "no_network"));
+            assert_eq!(dials.load(Ordering::SeqCst), 0);
+        } else {
+            assert!(started.elapsed() >= outage);
+            assert_eq!(awaits.len(), 1, "{awaits:?}");
+            assert_eq!(awaits[0]["reason"], "no_network");
+            assert!(dials.load(Ordering::SeqCst) > 0);
+        }
         assert_eq!(proxy.requests(), [TUNNEL; 2]);
         let seen = mock.observed.lock().unwrap();
         assert_eq!((seen.handshakes, seen.requests.len()), (2, 2));
@@ -185,7 +216,8 @@ async fn proxy_child() {
         "socket" => the_socket_takes_the_proxy().await,
         "refused_socket" => a_refused_socket_goes_on_over_https_once().await,
         "mistyped_socket" => a_mistyped_address_opens_no_socket().await,
-        "lost_socket" => a_lost_socket_waits_for_the_network().await,
+        "lost_socket" => a_lost_socket_retries(false).await,
+        "lost_socket_opt_out" => a_lost_socket_retries(true).await,
         "warm" => a_warm_takes_the_proxy().await,
         other => panic!("unknown case {other}"),
     }
@@ -216,6 +248,11 @@ fn a_mistyped_proxy_address_opens_no_socket_and_sends_nothing() {
 #[test]
 fn a_socket_lost_without_a_network_is_opened_again_when_the_network_is_back() {
     run("lost_socket");
+}
+
+#[test]
+fn a_socket_cut_with_network_wait_disabled_still_tries_the_ordinary_retry() {
+    run("lost_socket_opt_out");
 }
 
 #[test]

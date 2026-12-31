@@ -7,6 +7,7 @@
 use serde::{Deserialize, Serialize};
 
 use cortexkit_role_compaction::media::MediaOver;
+use cortexkit_role_llm_runner::pool_reset::PoolReset;
 
 pub const MEDIA_UNSUPPORTED: &str = "media_unsupported";
 pub const MEDIA_OBJECT_MISSING: &str = "media_object_missing";
@@ -334,9 +335,24 @@ pub struct ProviderError {
     /// routing answered the sign-in continuation request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_continue: Option<Box<AccountContinueAnswer>>,
+    /// Routing's snapshot for display, not the failed account's reset or a retry deadline.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_pool_reset"
+    )]
+    pub pool_reset: Option<Box<PoolReset>>,
     /// Request-local media sizing or upstream classification, not a durable error field.
     #[serde(skip)]
     pub media_failure: Option<Box<MediaFailure>>,
+}
+
+// An unusable display hint must not hide the rest of a stored error.
+fn read_pool_reset<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Box<PoolReset>>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).ok())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

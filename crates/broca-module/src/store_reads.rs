@@ -90,6 +90,10 @@ pub enum StoreReadRequest {
         assigned: Option<RunId>,
         send_id: String,
         principal: Option<BindPrincipal>,
+        /// Preserve the live read's sender list for a final caller-visible miss only.
+        include_replaced: bool,
+        /// A live chat found after a provisional absent hit needs its own read admission.
+        recheck_access: bool,
     },
     /// `session.head`, as the session alone decides it.
     Head,
@@ -305,6 +309,12 @@ pub enum StoreReadReply {
     RunResult(Result<broca_wire::RunResultResponse, ServeError>),
     RunToolCalls(Result<cortexkit_role_llm_runner::tool_calls::ToolCallsPage, ServeError>),
     SendStatus(Result<broca_wire::SendReplyWire, ServeError>),
+    /// An ordinary unknown send, with the facts needed if this read is accepted as final.
+    SendStatusMiss {
+        chat: broca_session_store::head::SessionTriple,
+        stored_name: crate::store_status::outgoing::StoredName,
+        senders: Vec<cortexkit_role_llm_runner::delivery_order::PlanSender>,
+    },
     Head(Result<Box<crate::store_head::StoreHead>, ServeError>),
     Page(Result<PageAnswer, ServeError>),
     Entries(Result<Vec<StoredEntry>, ServeError>),
@@ -337,12 +347,12 @@ pub enum StoreReadReply {
     Position(Position),
 }
 
-/// A medium a record of the session names: its reference, and its bytes or why they couldn't be
-/// read.
+/// A medium a record of the session names, and the result of reading its stored bytes, if any.
 #[derive(Debug)]
 pub struct StoredMedia {
     pub reference: broca_protocol::MediaRef,
-    pub bytes: Result<Arc<Vec<u8>>, String>,
+    /// `None` only when no record stored the bytes.
+    pub bytes: Option<Result<Arc<Vec<u8>>, String>>,
 }
 
 /// The plan identities a later send's plan is checked against once the session took a refresh:
@@ -553,17 +563,40 @@ async fn execute_with_actor<B: SessionBackend>(
             assigned,
             send_id,
             principal,
-        } => StoreReadReply::SendStatus(
-            reader
-                .send_status(
+            include_replaced,
+            recheck_access,
+        } => {
+            if *recheck_access {
+                let access = crate::reader_admission::ReadAccess {
+                    principal: principal.clone(),
+                    op: "send.status".into(),
+                    send: Some((assigned.clone(), send_id.clone())),
+                    run: None,
+                };
+                let admission = Box::pin(crate::reader_admission::admit(
                     session,
+                    read_parts,
+                    &access,
+                    ctx.deletion_generation,
+                ))
+                .await;
+                if let Err(error) = admission {
+                    return StoreReadReply::SendStatus(Err(error));
+                }
+            }
+            let source = crate::store_status::StatusSource::session(session)
+                .with_deletion_generation(ctx.deletion_generation);
+            reader
+                .read_send_status_from(
+                    &source,
                     assigned.as_ref(),
                     send_id,
                     principal.as_ref(),
-                    ctx.deletion_generation,
+                    false,
+                    *include_replaced,
                 )
-                .await,
-        ),
+                .await
+        }
         StoreReadRequest::Head => {
             Box::pin(execute_head(
                 session,
@@ -739,7 +772,7 @@ async fn stored_media<B: SessionBackend>(
             media_timing::set_index(media_timing::MediaIndexOutcome::Kept);
             return Ok(Some(StoredMedia {
                 reference: medium.reference,
-                bytes: Ok(bytes),
+                bytes: Some(Ok(bytes)),
             }));
         }
         Some((medium, None)) => {
@@ -753,7 +786,7 @@ async fn stored_media<B: SessionBackend>(
     };
     drop(lookup);
     let mut read = None;
-    if let Some(medium) = unscanned {
+    if let Some(medium) = unscanned.filter(NamedMedium::stored) {
         let bytes = medium_bytes(session, &medium).await;
         // Another record may have stored bytes that are missing or damaged here again, and only
         // the scan finds it.
@@ -788,11 +821,14 @@ async fn stored_media<B: SessionBackend>(
                 }
             };
             drop(lookup);
+            if !medium.stored() {
+                return Ok(Some(StoredMedia {
+                    reference: medium.reference,
+                    bytes: None,
+                }));
+            }
             let bytes = medium_bytes(session, &medium).await;
-            // Only a medium a record stored is kept: a later record may yet store one named
-            // without its bytes, and the read then serves that one.
-            let keep = medium.stored();
-            (medium, bytes, keep)
+            (medium, bytes, true)
         }
     };
     let bytes = bytes.map_err(|error| format!("{error:?}"));
@@ -809,7 +845,7 @@ async fn stored_media<B: SessionBackend>(
     }
     Ok(Some(StoredMedia {
         reference: medium.reference,
-        bytes,
+        bytes: Some(bytes),
     }))
 }
 
@@ -825,11 +861,13 @@ async fn earlier_media<B: SessionBackend>(
         return Ok(None);
     };
     let found = crate::chat_parts::ask_parts!(earlier, rows => rows.medium(sha256).await)?;
-    Ok(found.map(|medium| StoredMedia {
-        reference: medium.reference,
-        bytes: medium
-            .bytes
-            .ok_or_else(|| "the message was stored without the attachment's bytes".into()),
+    // A medium that was gone already when its message was sealed is held by nobody: asking again
+    // can't help, so the reader is told so rather than sent to try once more.
+    Ok(found.and_then(|medium| {
+        Some(StoredMedia {
+            reference: medium.reference,
+            bytes: Some(Ok(medium.bytes?)),
+        })
     }))
 }
 

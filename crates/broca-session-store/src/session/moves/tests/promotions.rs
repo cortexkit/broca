@@ -6,6 +6,9 @@ use broca_records::floor::{read_floor, FEATURE_FLOOR_FILENAME, SEND_PROMOTED_FEA
 
 fn queued() -> Record {
     Record::QueuedSend(QueuedSend {
+        wait_for_account: None,
+        replaces_send_id: None,
+        refuse_spend_limit: None,
         submission_id: "sub-1".into(),
         send_id: Some("send-1".into()),
         input: Vec::new(),

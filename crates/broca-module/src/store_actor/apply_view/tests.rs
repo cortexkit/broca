@@ -602,6 +602,8 @@ async fn cut_summary_rebuilds_after_revert_and_does_not_reuse_an_old_id_at() {
                     refusal_schedule: None,
                     imported_ids: None,
                     render_identity: None,
+                    model_follow: None,
+                    refuse_spend_limit: None,
                     message_marks: None,
                     named_speaker: None,
                     kept_notice: None,

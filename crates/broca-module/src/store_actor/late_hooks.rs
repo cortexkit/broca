@@ -75,6 +75,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .await
             .map_err(|error| format!("the call's intent: {error:?}"))?
             .ok_or("the chat has no intent for the call")?;
+        if self.inert_run()
+            && self
+                .unfinished_run()
+                .is_some_and(|run| run.run_id == intent.run_id)
+        {
+            return Err(crate::held_slots::HELD_UNTIL_RESTART.into());
+        }
         // A dispatched batch's id ends in the number of its step.
         let step_id = intent
             .batch_id

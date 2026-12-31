@@ -51,6 +51,8 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+#[path = "differential/answer_check.rs"]
+mod answer_check;
 #[path = "compaction/statement_seq.rs"]
 mod statement_seq;
 
@@ -299,6 +301,19 @@ impl Provider for ScriptedProvider {
         account().map(|_| harness_now())
     }
 
+    async fn step_with_runtime(
+        &self,
+        step_id: StepId,
+        opts: Arc<CallOptions>,
+        runtime: broca_core::provider::StepRuntime,
+    ) -> mpsc::Receiver<NormalizedEvent> {
+        if let Some(refused) = answer_check::payer_before_send(&runtime).await {
+            return refused;
+        }
+        let reply = self.step(step_id, &opts).await;
+        answer_check::transport_wait(step_id, runtime, reply)
+    }
+
     /// Refuses while the run's requests aren't ready to render, as a store run's media renderer
     /// refuses before its run waited for the session's media.
     fn try_render_request(
@@ -341,7 +356,8 @@ impl Provider for ScriptedProvider {
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
-    async fn step(&self, _step_id: StepId, opts: &CallOptions) -> mpsc::Receiver<NormalizedEvent> {
+    async fn step(&self, step_id: StepId, opts: &CallOptions) -> mpsc::Receiver<NormalizedEvent> {
+        answer_check::at_send(step_id);
         // The route the loop told the provider rides with each sent request, so a loop that
         // sends a fallback step without saying so sends a different request.
         let mut opts = opts.clone();
@@ -470,6 +486,8 @@ enum ReadyScript {
     Fails,
     /// The run's model list is gone, so no step may start.
     ListGone,
+    /// The model is withdrawn once the first step has rendered.
+    ListGoneAfterFirstStep,
 }
 
 /// The error a failed wait for a run's requests to be ready gives.
@@ -495,7 +513,7 @@ impl broca_session_loop::run::ModelCallReady for Readiness {
     async fn ready(&self) -> Result<(), broca_protocol::ProviderError> {
         tokio::task::yield_now().await;
         match self.script {
-            ReadyScript::Ready | ReadyScript::ListGone => {
+            ReadyScript::Ready | ReadyScript::ListGone | ReadyScript::ListGoneAfterFirstStep => {
                 self.ready.store(true, std::sync::atomic::Ordering::SeqCst);
                 Ok(())
             }
@@ -505,8 +523,13 @@ impl broca_session_loop::run::ModelCallReady for Readiness {
 
     async fn may_start_step(&self) -> Result<(), broca_protocol::ProviderError> {
         match self.script {
-            ReadyScript::Ready | ReadyScript::Fails => Ok(()),
             ReadyScript::ListGone => Err(not_ready_error("the model list was withdrawn")),
+            ReadyScript::ListGoneAfterFirstStep
+                if self.ready.load(std::sync::atomic::Ordering::SeqCst) =>
+            {
+                Err(not_ready_error("the model list was withdrawn"))
+            }
+            _ => Ok(()),
         }
     }
 }
@@ -1485,6 +1508,7 @@ async fn pin_entries(session: &Session<&MemoryBackend>) {
                             broca_session_store::record::Notice {
                                 sender: "prefrontal-core".into(),
                                 template: None,
+                                answer_check: None,
                             }
                             .into(),
                         )
@@ -2409,10 +2433,16 @@ macro_rules! through {
             };
             let actor = async {
                 while let Some(request) = link.next().await {
+                    if matches!(request, Request::Hold { .. }) {
+                        answer_check::before_held_append(recording.operations(), &injected);
+                    }
+                    let arrival = if matches!(request, Request::AnswerEvidence { .. }) {
+                        answer_check::at_read_request(&injected)
+                    } else { false };
                     if matches!(
                         request,
                         Request::Append { .. } | Request::Hold { .. } | Request::SendRecords { .. }
-                    ) {
+                    ) || arrival {
                         let pending: Vec<Record> = std::mem::take(&mut *injected.lock().unwrap());
                         if !pending.is_empty() {
                             let first = recording
@@ -2767,6 +2797,15 @@ impl Recording<'_, '_> {
 }
 
 impl Writer for Recording<'_, '_> {
+    async fn answer_evidence(
+        &self,
+        query: broca_session_loop::answer_evidence::Query,
+    ) -> Result<broca_session_loop::answer_evidence::Row, SessionError> {
+        answer_check::at_evidence_read(&query);
+        answer_check::hold_evidence(&query).await;
+        self.session.answer_evidence(query).await
+    }
+
     fn record_tool_outcome_watermarks(&self, records: &mut [Record]) -> Result<(), SessionError> {
         self.session.record_tool_outcome_watermarks(records)
     }
@@ -2854,6 +2893,7 @@ impl Writer for Recording<'_, '_> {
         self.batch_ends.push(self.records.len());
         let seq = self.media.append(self.session, records, barrier).await?;
         self.snapshot();
+        answer_check::at_records(records);
         if barrier
             && records
                 .iter()
@@ -2872,11 +2912,33 @@ impl Writer for Recording<'_, '_> {
     fn session_id(&self) -> String {
         Writer::session_id(&*self.session)
     }
+
+    fn account_history(&self) -> broca_session_store::codec::Id128 {
+        Writer::account_history(&*self.session)
+    }
     async fn caught_up(&mut self) -> Result<(), SessionError> {
         // As the actor answers a catch-up: with the records it appended meanwhile.
         self.flush().await
     }
-    async fn send_records(&mut self, submission_id: &str) -> Result<Vec<Record>, SessionError> {
+    fn names_selected_turn(&self) -> bool {
+        Writer::names_selected_turn(&*self.session)
+    }
+
+    fn names_refusal_mode(&self) -> bool {
+        Writer::names_refusal_mode(&*self.session)
+    }
+
+    fn watch_queue_boundary(
+        &self,
+        submission_ids: &[&str],
+    ) -> broca_session_loop::writer::QueueBoundary {
+        Writer::watch_queue_boundary(&*self.session, submission_ids)
+    }
+
+    async fn send_records(
+        &mut self,
+        submission_id: &str,
+    ) -> Result<broca_session_loop::writer::SendRecords, SessionError> {
         self.flush().await?;
         Writer::send_records(&mut *self.session, submission_id).await
     }
@@ -3270,7 +3332,7 @@ async fn new_source_with_plane(
             &backend,
             SessionAddr("0123456789abcdef".into()),
             &triple,
-            &DeploymentKey::new(1, &[7; 32]),
+            &DeploymentKey::new(1, &[7; 32]).creating(answer_check::cipher()),
         )
         .await
         .expect("the cut session reopens")
@@ -3279,7 +3341,7 @@ async fn new_source_with_plane(
             &backend,
             SessionAddr("0123456789abcdef".into()),
             triple,
-            &DeploymentKey::new(1, &[7; 32]),
+            &DeploymentKey::new(1, &[7; 32]).creating(answer_check::cipher()),
             converted_off_contract,
         )
         .await
@@ -3343,7 +3405,7 @@ async fn new_source_with_plane(
         batch_ends: Vec::new(),
         backend: Some(&backend),
         snapshots: Vec::new(),
-        injected: saved_held_results::meanwhile(),
+        injected: answer_check::injection().unwrap_or_else(saved_held_results::meanwhile),
         ended: Default::default(),
         media: Default::default(),
     };
@@ -3351,7 +3413,7 @@ async fn new_source_with_plane(
     let cancel = TEST_CANCEL.try_with(Clone::clone).unwrap_or_default();
     let display_out = DISPLAY_OUT.try_with(Clone::clone).ok();
     let ordered_out = ORDERED_OUT.try_with(Arc::clone).ok();
-    let spending = client_fallback::spending::accounts();
+    let spending = client_fallback::spending::accounts().or_else(answer_check::accounts);
     let seams = Seams {
         ordered: ordered_out
             .as_deref()
@@ -3362,7 +3424,7 @@ async fn new_source_with_plane(
         bind: bind.clone(),
         out: display_out.as_ref(),
         cancel: cancel.clone(),
-        stop: Default::default(),
+        stop: answer_check::stop(),
         held: Some(&*lifecycle),
         approval: &HarnessPolicy,
         hook_plane: Some(harness_hooks_cancelling(cancel)),
@@ -3680,9 +3742,8 @@ fn as_rendered(opts: &CallOptions) -> CallOptions {
     opts
 }
 
-/// Every call the new loop sent carried a key that finds, through the session's own id lookup,
-/// exactly one intent, that call's. A key the new loop minted names the intent's position:
-/// `<session id>:<seq>`.
+/// Each dispatched key must find exactly one intent for the same tool call. These ordinary
+/// sessions keep `<session id>:<seq>` for new calls, including when a run resumes after a restart.
 async fn keys_match(session: &Session<&MemoryBackend>, plane: &Spy) {
     let id = broca_session_store::codec::hex(&session.head().session_id.0);
     for (call, key) in plane.keys() {
@@ -3706,7 +3767,9 @@ async fn keys_match(session: &Session<&MemoryBackend>, plane: &Spy) {
         // A converted intent keeps the key today's runner sent, made from today's log; only a
         // key the new loop minted names the new log's position.
         if intent.key_derived != Some(true) {
-            assert_eq!(key, format!("{id}:{seq}"), "key of call {}", call.0);
+            let (lineage, place) = key.rsplit_once(':').unwrap();
+            assert_eq!(lineage, id, "key of call {}", call.0);
+            assert_eq!(place, seq.to_string(), "key of call {}", call.0);
         }
     }
 }
@@ -5199,6 +5262,9 @@ fn ordered_with(id: &str, order: Value, text: &str, supersedes: Option<&str>) ->
             sent_by: None,
         }),
         Record::QueuedSend(QueuedSend {
+            wait_for_account: None,
+            replaces_send_id: None,
+            refuse_spend_limit: None,
             media: Vec::new(),
             named_speaker: None,
             kept_notice: None,
@@ -12511,6 +12577,7 @@ async fn a_converted_session_with_a_joined_ride_enrolls_and_keeps_its_bytes() {
                         notice: Some(broca_session_store::record::Notice {
                             sender: "occipital".into(),
                             template: None,
+                            answer_check: None,
                         }),
                         written_at_ms: Some(8),
                         send_id: Some("q2".into()),
@@ -13931,6 +13998,8 @@ async fn a_repeated_id_beside_a_held_call_waits_for_the_held_result() {
     assert_eq!(end, RunFinishReason::Completed);
 }
 
+#[path = "differential/restored_keys.rs"]
+mod restored_keys;
 #[path = "differential/saved_held_results.rs"]
 mod saved_held_results;
 #[path = "differential/tool_routes_holds.rs"]

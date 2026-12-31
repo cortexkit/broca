@@ -12,7 +12,9 @@ use broca_session_loop::writer::Writer as _;
 use broca_session_store::backend::SessionBackend;
 use cortexkit_role_llm_runner::head_selection::PlanModel;
 
-use super::{read_failed, warn_refusal, Start, StoreActor, READ_PLAN_RETRY, RUN_SETTINGS};
+use super::{
+    queue, read_failed, warn_refusal, RunId, Start, StoreActor, READ_PLAN_RETRY, RUN_SETTINGS,
+};
 use crate::actor::SendOutcome;
 
 /// Whether `request` leaves its model to the session.
@@ -42,6 +44,15 @@ pub(super) fn effort_beside(request: &SubmissionRequest, effort: Option<String>)
     effort.filter(|_| request.reasoning_mode.is_none())
 }
 
+type ModelChoice = (broca_protocol::ModelHandle, Option<String>);
+
+pub(super) struct WaitingModel {
+    request: SubmissionRequest,
+    manifest: Option<std::sync::Arc<PlanManifest>>,
+    run_id: RunId,
+    before: ModelChoice,
+}
+
 impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// The model that the session's plan chooses for a run starting now. A session's first run
     /// starts under `manifest`, the plan its send brings.
@@ -69,16 +80,29 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         if !leaves_model(request) {
             return Ok(());
         }
+        (request.model, request.variant) =
+            self.model_for_inheriting_send(request, manifest.as_deref(), run_id)?;
+        Ok(())
+    }
+
+    fn model_for_inheriting_send(
+        &self,
+        request: &SubmissionRequest,
+        manifest: Option<&PlanManifest>,
+        run_id: &RunId,
+    ) -> Result<ModelChoice, SendOutcome> {
         let refused = |what: &str, error: &dyn std::fmt::Debug| {
             warn_refusal(&self.key, Some(&run_id.0), what, error);
         };
-        let choice = self.session_choice(manifest.as_deref()).map_err(|error| {
+        let choice = self.session_choice(manifest).map_err(|error| {
             refused("read the session's model for a queued send", &error);
             SendOutcome::Transient(READ_PLAN_RETRY.into())
         })?;
         if let Some(choice) = choice {
-            take(request, &choice);
-            return Ok(());
+            return Ok((
+                broca_protocol::ModelHandle::new(&choice.provider, &choice.model),
+                effort_beside(request, choice.variant),
+            ));
         }
         let latest = self.latest_admission().map_err(|error| {
             refused("read the latest run's model for a queued send", &error);
@@ -86,8 +110,58 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         })?;
         // Without an earlier run the model it was accepted on is the only one there is.
         if let Some(latest) = latest {
-            fill(request, latest.model, latest.variant);
+            return Ok((latest.model, effort_beside(request, latest.variant)));
         }
-        Ok(())
+        Ok((request.model.clone(), request.variant.clone()))
+    }
+
+    /// Read the waiting send's choice before a new refresh, so an unchanged or overridden choice
+    /// does not advance its alarm. Only the next run's model and effort matter, not plan identity.
+    pub(super) async fn account_model_before_refresh(&self) -> Option<WaitingModel> {
+        let first = self.account_refresh_submission()?;
+        if !self
+            .pending_original(self.queued_opted_in(first)?)
+            .await
+            .allows_action()
+        {
+            return None;
+        }
+        let (_, send) = self.queued_record(first).await.ok()??;
+        let request = queue::request_of_for_idle(&send, &self.parts).ok()?;
+        if !leaves_model(&request) {
+            return None;
+        }
+        let manifest = if self.session.operations().owner.needs_admission() {
+            match queue::queued_manifest(&send, &self.parts).ok()? {
+                Some(manifest) => Some(manifest),
+                None => self.frozen_manifest().ok()?,
+            }
+        } else {
+            None
+        };
+        let run_id =
+            crate::actor::run_id_of_queued(&broca_protocol::SubmissionId(first.to_owned()));
+        let before = self
+            .model_for_inheriting_send(&request, manifest.as_deref(), &run_id)
+            .ok()?;
+        Some(WaitingModel {
+            request,
+            manifest,
+            run_id,
+            before,
+        })
+    }
+
+    pub(super) fn account_model_refreshed(&mut self, before: Option<WaitingModel>) {
+        if let Some(waiting) = before {
+            let after = self.model_for_inheriting_send(
+                &waiting.request,
+                waiting.manifest.as_deref(),
+                &waiting.run_id,
+            );
+            if after.is_ok_and(|after| after != waiting.before) {
+                self.bring_account_check_forward();
+            }
+        }
     }
 }

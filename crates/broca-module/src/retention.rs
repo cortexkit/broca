@@ -144,7 +144,11 @@ impl PolicyFold {
 
 type EvictCaches = dyn Fn(&BindIdentity, u64) + Send + Sync;
 
+type ForgetRequests =
+    dyn Fn(&BindIdentity) -> futures::future::BoxFuture<'static, ()> + Send + Sync;
+
 type AcquireLease = dyn Fn(&BindIdentity) -> Result<Box<dyn LeaseHandle>, String> + Send + Sync;
+type SweepExchanges = dyn Fn(u64, &tokio_util::sync::CancellationToken) + Send + Sync;
 
 /// Shared by actors and the registry. A deletion holds the session's lease.
 /// A call a provider still holds for a session about to be deleted.
@@ -174,10 +178,14 @@ pub struct RetentionService {
     judging: Mutex<()>,
     pub clock: Clock,
     evict: std::sync::OnceLock<Arc<EvictCaches>>,
+    /// Deletes what is kept of the requests to stop everything that a deleted session ran.
+    forget_requests: std::sync::OnceLock<Arc<ForgetRequests>>,
     /// Withdraws the calls a provider still holds for a session about to be deleted.
     withdraw: std::sync::OnceLock<Arc<dyn WithdrawBeforeDelete>>,
     /// Where the whole text of cut tool results is saved, which goes with its session.
     outputs: std::sync::OnceLock<broca_core::saved_output::OutputFolder>,
+    sweep_exchanges: std::sync::OnceLock<Arc<SweepExchanges>>,
+    sweeping_exchanges: Arc<Mutex<()>>,
     acquire: Arc<AcquireLease>,
     store: store::StoreRetention,
 }
@@ -192,8 +200,11 @@ impl RetentionService {
             judging: Mutex::default(),
             clock: Clock::for_state_root(state_root)?,
             evict: std::sync::OnceLock::new(),
+            forget_requests: std::sync::OnceLock::new(),
             withdraw: std::sync::OnceLock::new(),
             outputs: std::sync::OnceLock::new(),
+            sweep_exchanges: std::sync::OnceLock::new(),
+            sweeping_exchanges: Arc::default(),
             acquire: Arc::new(move |session| {
                 leases
                     .acquire(&broca_core::lease_key_for(session))
@@ -207,6 +218,10 @@ impl RetentionService {
         let _ = self.evict.set(evict);
     }
 
+    pub(crate) fn set_forget_requests(&self, forget: Arc<ForgetRequests>) {
+        let _ = self.forget_requests.set(forget);
+    }
+
     /// Installs what withdraws a session's held calls before the session is deleted. Without
     /// it, a session is deleted without withdrawing them.
     pub fn set_withdraw_before_delete(&self, withdraw: Arc<dyn WithdrawBeforeDelete>) {
@@ -216,6 +231,33 @@ impl RetentionService {
     /// Installs the folder of saved tool outputs, so that a session's files go with the session.
     pub fn set_output_folder(&self, folder: broca_core::saved_output::OutputFolder) {
         let _ = self.outputs.set(folder);
+    }
+
+    /// Installs the serving process's cleanup of displaced chats and send evidence.
+    pub fn set_exchange_sweeper(
+        &self,
+        sweep: impl Fn(u64, &tokio_util::sync::CancellationToken) + Send + Sync + 'static,
+    ) {
+        let _ = self.sweep_exchanges.set(Arc::new(sweep));
+    }
+
+    pub(crate) fn sweep_exchanges_after_start(
+        &self,
+        now_ms: u64,
+        full: bool,
+        startup: bool,
+        stopping: tokio_util::sync::CancellationToken,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let sweep = self.sweep_exchanges.get().cloned()?;
+        if !full || startup || stopping.is_cancelled() || !self.clock_believed(now_ms) {
+            return None;
+        }
+        let one_at_a_time = self.sweeping_exchanges.clone();
+        Some(tokio::task::spawn_blocking(move || {
+            if let Ok(_one) = one_at_a_time.try_lock() {
+                sweep(now_ms, &stopping);
+            }
+        }))
     }
 
     /// Removes saved tool outputs that are too old at `now_ms`, or the oldest ones when all of them

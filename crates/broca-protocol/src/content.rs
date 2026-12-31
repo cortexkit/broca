@@ -1009,6 +1009,27 @@ pub enum FinishReason {
     Other,
 }
 
+impl FinishReason {
+    /// Whether a reply with no calls ended on its own rather than hitting a limit or failing.
+    pub fn is_natural_end(self, raw: Option<&str>) -> bool {
+        match self {
+            Self::Stop => true,
+            // Some Responses and Gemini image refusals fall in the otherwise open bucket.
+            Self::Other => !matches!(
+                raw,
+                Some(
+                    "failed"
+                        | "cancelled"
+                        | "IMAGE_SAFETY"
+                        | "IMAGE_PROHIBITED_CONTENT"
+                        | "IMAGE_RECITATION"
+                )
+            ),
+            Self::Length | Self::ToolCalls | Self::ContentFilter | Self::Error => false,
+        }
+    }
+}
+
 /// Decode a step finish reason on a caller-facing surface, where a newer runner may send a
 /// reason this build does not know.
 ///

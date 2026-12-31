@@ -96,6 +96,10 @@ macro_rules! query_table {
                     send_id: String,
                     /// The sender the caller asks as, when it names one.
                     principal: Option<BindPrincipal>,
+                    /// Whether to collect a miss for the displaced-send checkpoint.
+                    include_replaced: bool,
+                    /// Whether the current stored revision must authorize the read again.
+                    recheck_access: bool,
                 } => SendStatus: Result<broca_wire::SendReplyWire, ServeError>
             )
             (
@@ -387,6 +391,8 @@ macro_rules! exhaustive_checks {
         };
         const _: fn(StoreReadReply) = |reply| match reply {
             $($reply_arms)*
+            // Only the replacement-aware raw read consumes this alternative to SendStatus.
+            StoreReadReply::SendStatusMiss { .. } => {},
         };
     };
     (

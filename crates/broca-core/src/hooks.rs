@@ -261,6 +261,13 @@ impl HookPlan {
         matching
     }
 
+    /// A restore has no live hook connection. It checks the original plan alone before
+    /// deciding whether an older saved result can be used without calling any module.
+    pub fn asks_post_tool(&self, tool: &str, accepted: Option<&Map<String, Value>>) -> bool {
+        let subject = Subject::post_tool("", tool, "", Vec::new(), false);
+        !self.matching(&subject, accepted).is_empty()
+    }
+
     /// The user's grants that both this plan and `accepted` have.
     fn grants_in_force(&self, accepted: Option<&Map<String, Value>>) -> Vec<UserGrant> {
         match accepted {
@@ -397,9 +404,8 @@ async fn cancelled(token: Option<&CancellationToken>) {
 impl HookRuntime<'_> {
     /// Whether a hook is to be asked about a result of `tool` now.
     pub fn asks_post_tool(&self, tool: &str) -> bool {
-        let subject = Subject::post_tool("", tool, "", Vec::new(), false);
         let accepted = self.plane.accepted_plan();
-        !self.plan.matching(&subject, accepted.as_deref()).is_empty()
+        self.plan.asks_post_tool(tool, accepted.as_deref())
     }
 
     /// Run one ordered chain. `observe` receives a whole-chain fallback before the

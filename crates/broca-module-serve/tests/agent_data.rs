@@ -2106,6 +2106,9 @@ async fn seed_queued_send(rig: &Rig, session: &BindIdentity, order: Option<Value
             }));
     }
     seeded.records.push(Record::QueuedSend(QueuedSend {
+        wait_for_account: None,
+        replaces_send_id: None,
+        refuse_spend_limit: None,
         submission_id: "pending".into(),
         send_id: None,
         input: vec![],

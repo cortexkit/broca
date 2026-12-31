@@ -311,6 +311,7 @@ async fn repaired(
         if let Record::RunEnd(end) = &mut record {
             if end.run_id == "r1" {
                 let second = Record::StepStart(StepStart {
+                    answer_check: None,
                     run_id: "r1".into(),
                     step_id: 2,
                     mid: None,
@@ -509,5 +510,307 @@ fn another_runs_end_does_not_end_a_run() {
         records.insert(at + 1, (records[at].0, Record::RunEnd(end)));
         let billed = billing_records(&records, "r2", &bind(), &parts).unwrap();
         assert_eq!(kinds(&billed), expected);
+    });
+}
+
+const MARKED_RUN: &str = "r1";
+const MARKED_ID: &str = "r1:0123456789abcdef";
+const MARKED_SUBMISSION: &str = "sub-r1";
+
+#[test]
+fn billing_projection_refuses_an_invalid_queued_placement() {
+    let fixture = stored("log");
+    let mut start = fixture
+        .records
+        .into_iter()
+        .find_map(|record| match record {
+            Record::RunStart(start) if start.run_id == MARKED_RUN => Some(start),
+            _ => None,
+        })
+        .unwrap();
+    start.run_choices.as_mut().unwrap()["record"] =
+        serde_json::json!({"queued_placement_id": null});
+    let parts = MemoryParts {
+        parts: fixture.parts,
+    };
+    let error =
+        billing_records(&[(1, Record::RunStart(start))], MARKED_RUN, &bind(), &parts).unwrap_err();
+    assert!(
+        error.contains("RunStart.run_choices.record.queued_placement_id"),
+        "{error}"
+    );
+}
+
+/// A send that can wait for an account, with a saved admission id distinct from the run id.
+fn saved_question() -> (Vec<Record>, serde_json::Value) {
+    use broca_session_store::codec::{Raw, Value as _};
+    use broca_session_store::record::{AccountQuestion, QueuedAdmission, QueuedSend};
+    use serde_json::json;
+
+    let mut saved: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../broca-session-store/src/record/account_question/account_question.golden.json"
+    ))
+    .unwrap();
+    saved["provider"] = json!("catalog-provider");
+    saved["model"] = json!("catalog-model");
+    saved["admission"]["params"]["admission_id"] = json!(MARKED_ID);
+    saved["admission"]["params"]
+        .as_object_mut()
+        .unwrap()
+        .remove("card");
+    saved["admission"]["params"]["service_tier"] = json!("fast");
+    saved.as_object_mut().unwrap().remove("scope");
+    let question = AccountQuestion::read(Raw::Len(saved.to_string().as_bytes())).unwrap();
+    (
+        vec![
+            Record::QueuedSend(QueuedSend {
+                wait_for_account: Some(true),
+                media: Vec::new(),
+                named_speaker: None,
+                kept_notice: None,
+                message_marks: None,
+                submission_id: MARKED_SUBMISSION.into(),
+                replaces_send_id: None,
+                refuse_spend_limit: None,
+                send_id: Some("fixture-send".into()),
+                input: Vec::new(),
+                setup: Vec::new(),
+                written_at_ms: None,
+                ts_ms: Some(40),
+                request: None,
+                receipt: None,
+                delivery: None,
+            }),
+            Record::QueuedAdmission(QueuedAdmission {
+                submission_id: MARKED_SUBMISSION.into(),
+                previous_id: None,
+                question: Box::new(question),
+            }),
+        ],
+        saved,
+    )
+}
+
+fn marked_pause(admission: &serde_json::Value) -> Record {
+    use broca_protocol::spend_budget::{Period, Scope, SpendLimit};
+    use broca_protocol::{PauseReason, SpendLimitReached};
+    use broca_session_store::codec::{Raw, Value as _};
+    use broca_session_store::record::{
+        Pause, RoutingAdmission, SpendLimitPause, SpendLimitQuestion,
+    };
+
+    Record::Pause(Pause {
+        run_id: MARKED_RUN.into(),
+        reason: PauseReason::SpendLimit,
+        ts_ms: Some(100),
+        error: None,
+        account_limit: None,
+        spend_limit: Some(Box::new(SpendLimitPause {
+            detail: SpendLimitReached::new(SpendLimit::new(Scope::Overall, Period::Day, 20, 21, 5)),
+            request_id: MARKED_ID.into(),
+            question: SpendLimitQuestion::RoutingAdmission,
+        })),
+        routing_admission: Some(Box::new(
+            RoutingAdmission::read(Raw::Len(admission.to_string().as_bytes())).unwrap(),
+        )),
+    })
+}
+
+fn refreeze_for_billing(account: &str, at: u64, admission: Option<&str>) -> Record {
+    use broca_session_store::record::AuthRefrozen;
+    use serde_json::json;
+
+    let mut auth_selection = json!({
+        "credential_id": format!("apikey:{account}"), "account_ref": account,
+        "auth_method": "apikey",
+    });
+    if let Some(admission) = admission {
+        auth_selection["account_decision"] = json!({
+            "path": "routed", "decision_id": "fixture-decision", "admission_id": admission,
+        });
+    }
+    Record::AuthRefrozen(AuthRefrozen {
+        run_id: MARKED_RUN.into(),
+        ts_ms: Some(at),
+        auth_selection,
+    })
+}
+
+fn paid_attempt() -> Record {
+    use broca_session_store::codec::Digest;
+    use broca_session_store::record::Attempt;
+
+    Record::Attempt(Box::new(Attempt {
+        run_id: MARKED_RUN.into(),
+        step_id: 1,
+        attempt: 1,
+        attempt_id: Some("fixture-attempt".into()),
+        outcome: "complete".into(),
+        http_status: Some(200),
+        request_body_len: 1,
+        request_body_sha256: Digest([1; 32]),
+        response_body_len: 2,
+        response_body_sha256: Digest([2; 32]),
+        ts_ms: 110,
+        sent_at_ms: Some(108),
+        first_content_at_ms: Some(109),
+        last_content_at_ms: Some(109),
+        transport: None,
+        served_account_ref: None,
+        billing: None,
+        telemetry: None,
+        reached_cache: None,
+        requested_cache_ttl_ms: None,
+        tools_digest: None,
+        system_digest: None,
+        signed_floor: None,
+        removed_reasoning: Vec::new(),
+        stopped_usage: None,
+        estimated: Vec::new(),
+        stopped_after_start: None,
+        prepaid_refusal: None,
+    }))
+}
+
+#[test]
+fn paid_facts_keep_the_queued_placement_through_refreezes_and_cold_export() {
+    use broca_core::billing::attempt::compute_attempt_facts;
+    use broca_protocol::RunId;
+    use broca_session_store::record::{PartKind, Resumed};
+    use broca_session_store::setup::SetupStore;
+    use serde_json::{json, to_value};
+
+    block_on(async {
+        for seal in [false, true] {
+            let backend = MemoryBackend::default();
+            let mut fixture = stored("log");
+            let at = fixture.records.iter().position(|record| {
+                matches!(record, Record::RunStart(start) if start.run_id == MARKED_RUN)
+            }).unwrap();
+            let mut episode = fixture.records.split_off(at).into_iter();
+            let Some(Record::RunStart(mut start)) = episode.next() else {
+                unreachable!();
+            };
+            let (pending, saved) = saved_question();
+            let addr = SessionAddr("feed".into());
+            let triple = SessionTriple {
+                project_root: "/project".into(),
+                harness: "runner".into(),
+                session: "s".into(),
+            };
+            let key = DeploymentKey::new(1, &[1; 32]);
+            let mut session = Session::create(&backend, addr.clone(), triple.clone(), &key, false)
+                .await
+                .unwrap();
+            session.append(&pending, true).await.unwrap();
+
+            let render = json!({"wire_mode":"fast", "service_tier_applied":"fast"})
+                .to_string()
+                .into_bytes();
+            let setup_key = key.setup_key_for(key.new_sessions()).unwrap();
+            let (part, _) = SetupStore::new(&backend, &setup_key)
+                .put(PartKind::RenderConfig, &render)
+                .await
+                .unwrap();
+            fixture.parts.insert(part.digest, render);
+            let parts = MemoryParts {
+                parts: fixture.parts,
+            };
+
+            start.submission_id = Some(MARKED_SUBMISSION.into());
+            start.send_id = Some("fixture-send".into());
+            start.setup.push(part);
+            start.model.model_id = "catalog-model".into();
+            start.principal = Some(json!({"kind":"direct"}));
+            start.route_decision_id = Some("fixture-decision".into());
+            let choices = start.run_choices.as_mut().unwrap();
+            choices["record"] = json!({"queued_placement_id": MARKED_ID});
+            choices["config"]["served_provider"] = json!("catalog-provider");
+            session
+                .append(
+                    &[Record::RunStart(start), marked_pause(&saved["admission"])],
+                    true,
+                )
+                .await
+                .unwrap();
+
+            let resumed_from_seq = session.newest_pause(MARKED_RUN).await.unwrap().unwrap().0;
+            if seal {
+                session.seal(None, 101).await.unwrap();
+                session.close().await.unwrap();
+                session = Session::load(&backend, addr.clone(), &triple, &key)
+                    .await
+                    .unwrap();
+            }
+            session
+                .append(
+                    &[
+                        refreeze_for_billing("approved", 102, Some(MARKED_ID)),
+                        Record::Resumed(Resumed {
+                            run_id: MARKED_RUN.into(),
+                            resumed_from_seq,
+                            messages: 0,
+                            model_steps: 0,
+                            tool_results: 0,
+                            redone: Vec::new(),
+                            indeterminate: Vec::new(),
+                            terminal_batch: None,
+                        }),
+                    ],
+                    true,
+                )
+                .await
+                .unwrap();
+            session
+                .append(&[refreeze_for_billing("moved", 103, None)], true)
+                .await
+                .unwrap();
+
+            let mut paid_step = Vec::new();
+            for record in episode {
+                let ended = matches!(&record, Record::RunEnd(end) if end.run_id == MARKED_RUN);
+                if matches!(&record, Record::Assistant(_)) {
+                    paid_step.push(paid_attempt());
+                }
+                paid_step.push(record);
+                if ended {
+                    break;
+                }
+            }
+            session.append(&paid_step, true).await.unwrap();
+
+            let read_facts = async |session: &Session<&MemoryBackend>| {
+                let (events, attempts) =
+                    super::run_billing_inputs(session, MARKED_RUN, &bind(), &parts)
+                        .await
+                        .unwrap();
+                let facts =
+                    compute_attempt_facts(&events, &RunId(MARKED_RUN.into()), &attempts, "source");
+                assert_eq!(facts.orphan_step, None);
+                let [attempt] = facts.attempts.as_slice() else {
+                    panic!("expected one paid attempt")
+                };
+                let attempt = to_value(attempt).unwrap();
+                let shares = attempt["usage_by_model"].as_array().unwrap();
+                assert_eq!(shares.len(), 1);
+                let segment = facts
+                    .segments
+                    .iter()
+                    .map(|segment| to_value(segment).unwrap())
+                    .find(|segment| segment["fact_id"] == shares[0]["segment_fact_id"])
+                    .unwrap();
+                for fact in [&attempt, &segment] {
+                    assert_eq!(fact["run_id"], MARKED_RUN);
+                    assert_eq!(fact["admission_id"], MARKED_ID);
+                    assert_eq!(fact["auth_selection"], "apikey:moved");
+                }
+                assert_eq!(segment["usage"]["input_tokens"], 3);
+                (attempt, segment)
+            };
+            let before = read_facts(&session).await;
+            session.close().await.unwrap();
+            let reopened = Session::load(&backend, addr, &triple, &key).await.unwrap();
+            assert_eq!(read_facts(&reopened).await, before, "sealed={seal}");
+        }
     });
 }
